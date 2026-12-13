@@ -1688,8 +1688,11 @@ impl Network {
             served = false;
             let mut timed = Timed::new(s, limits.message_grace, limits.min_message_rate);
             let msg = match transport::read_message(&mut timed, recv, self.max_message) {
-                Ok(bytes) => match decode_msg(&bytes) {
+                Ok(bytes) => match crate::wire::decode(&bytes) {
                     Ok(m) => m,
+                    // A message this release does not know: the peer may run a later protocol,
+                    // so it is left without blame and an upgrade never gets honest nodes banned.
+                    Err(e) if e == crate::wire::UNKNOWN_TAG => return format!("decode: {e} (a later protocol?)"),
                     Err(e) => {
                         self.misbehaved(id, key, SCORE_MALFORMED, "malformed message");
                         return format!("decode: {e}");

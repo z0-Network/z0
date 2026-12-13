@@ -111,7 +111,9 @@ impl RelayBlock {
 
     /// Statement and proof bytes held.
     pub fn bytes(&self) -> usize {
-        self.body.payments.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>() + self.stake.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>()
+        self.body.payments.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>()
+            + self.stake.iter().map(|t| t.statement.len() + t.proof.len()).sum::<usize>()
+            + self.body.aggregate.as_ref().map_or(0, |a| a.root_proof.len())
     }
 
     pub fn body_bytes(&self) -> Vec<u8> {
@@ -317,6 +319,10 @@ impl Partial {
         if txs.len() != self.asked.len() || txs.iter().zip(&self.asked).any(|(tx, asked)| tx.index != *asked) {
             return Err("not the transactions asked for");
         }
+        // Aggregated payments come with the announcement, never asked for.
+        if txs.iter().any(|tx| tx.kind == 0 && is_aggregated(tx.proof_suite)) {
+            return Err("aggregated payment outside the announcement");
+        }
         self.give(txs)
     }
 
@@ -514,6 +520,11 @@ mod tests {
         // A section on a block without aggregated payments.
         let plain = relay(&block(vec![payment(1)], vec![])).compact();
         assert!(Partial::decode(Compact { aggregate: Some(section(1)), ..plain }).is_err());
+        // An aggregated payment is never taken from a `BlockTxs` answer.
+        let mut p = Partial::decode(good.clone()).unwrap();
+        p.asked = vec![0];
+        assert!(p.answer(vec![WireTx { index: 0, ..whole.wire_tx(1).unwrap() }]).is_err());
+        assert!(p.answer(vec![whole.wire_tx(0).unwrap()]).is_ok());
         // Another root proof under the same count: rebuilt, then caught by the body root.
         let mut other = good.clone();
         other.aggregate.as_mut().unwrap().root_proof[0] ^= 1;

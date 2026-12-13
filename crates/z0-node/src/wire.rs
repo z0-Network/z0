@@ -47,6 +47,9 @@ const TX_MIN: usize = 4 + 1 + 4 + 4 + 8 + 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Malformed(pub &'static str);
 
+/// A message of a later protocol version.
+pub const UNKNOWN_TAG: Malformed = Malformed("unknown tag");
+
 impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "malformed message: {}", self.0)
@@ -167,7 +170,14 @@ impl<'a> Reader<'a> {
             return Err(Malformed("aggregate version"));
         }
         let (root_suite, count) = (self.u16("root suite")?, self.u32("aggregate count")?);
-        Ok(AggregateSection { version, root_suite, count, root_proof: self.bytes(aggregate::MAX_ROOT_PROOF_BYTES, "root proof")? })
+        if count == 0 {
+            return Err(Malformed("aggregate count"));
+        }
+        let root_proof = self.bytes(aggregate::MAX_ROOT_PROOF_BYTES, "root proof")?;
+        if root_proof.is_empty() {
+            return Err(Malformed("root proof"));
+        }
+        Ok(AggregateSection { version, root_suite, count, root_proof })
     }
     fn key(&mut self, what: &'static str) -> Result<BlockKey, Malformed> {
         self.array(what)
@@ -311,7 +321,7 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
                 Msg::NewStemStake { kind, statement, proof, reference_height, proof_suite }
             }
         }
-        _ => return Err(Malformed("unknown tag")),
+        _ => return Err(UNKNOWN_TAG),
     };
     if !r.0.is_empty() {
         return Err(Malformed("trailing bytes"));
@@ -422,7 +432,22 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[14]), Err(Malformed("unknown tag")));
+        assert_eq!(decode(&[14]), Err(UNKNOWN_TAG));
+        // An aggregated announcement without aggregated payments or without a root proof.
+        let agg = |count: u32, proof: Vec<u8>| {
+            Msg::CompactBlock(Compact {
+                header: vec![1; 10],
+                seal: vec![],
+                rewards: vec![],
+                payments: vec![],
+                stake: vec![],
+                prefilled: vec![],
+                aggregate: Some(AggregateSection { version: aggregate::SECTION_VERSION, root_suite: 9, count, root_proof: proof }),
+            })
+        };
+        assert!(decode(&encode(&agg(1, vec![1]))).is_ok());
+        assert_eq!(decode(&encode(&agg(0, vec![1]))), Err(Malformed("aggregate count")));
+        assert_eq!(decode(&encode(&agg(1, vec![]))), Err(Malformed("root proof")));
         assert_eq!(decode(b"{\"Hello\":{}}"), Err(Malformed("unknown tag")));
         assert_eq!(decode(&[BLOCKS, 2, 0, 0, 0, 0]), Err(Malformed("more")));
         let mut hello = encode(&Msg::Hello { network: "ab".into(), genesis: [0; 64], height: 0 });
