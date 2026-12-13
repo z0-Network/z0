@@ -24,8 +24,10 @@
 //!   `parent_hash` in the byte order of `getanchorstate` `tip_hash`, `parent_height` null when
 //!   the header is not relayed), coinbase openings (role, amount, recipient address), and per
 //!   payment `{id, fee, proof_suite, statement_bytes, proof_bytes, reference_height,
-//!   nullifiers, commitments}`, per stake transaction `{kind, proof_suite, statement_bytes,
-//!   proof_bytes}`.
+//!   nullifiers, commitments, suite_name}`, per stake transaction `{kind, proof_suite,
+//!   statement_bytes, proof_bytes}`. A block with aggregated payments adds `aggregate`
+//!   `{version, root_suite, root_suite_name, count, root_proof_bytes}`, and each aggregated
+//!   payment `aggregated: true` and its `leaf_suite` (`proof_suite` stays as in the block).
 //! * `getblocksummary` {from?, count? (1..=100, default 20)} -> newest first, one line per block
 //!   (with `target_hex`).
 //! * `getburns` {from?, count? (<= 1000)} -> `{supported, burned, supply_burned, outputs,
@@ -420,12 +422,17 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
             Err(_) => json!({"role": "unreadable", "commitment": hex::encode(c)}),
         })
         .collect();
+    let suite_name = |suite: u16| match suite {
+        z0_ledger::DEFAULT_PROOF_SUITE => Some("OpenVM".to_string()),
+        _ => n.payment_suites().iter().find(|s| s.suite == suite).map(|s| s.name.clone()),
+    };
     let payments: Vec<Value> = body
         .payments
         .iter()
         .map(|tx: &PaymentTx| {
             let s = PaymentStatement::from_bytes(&tx.statement).ok();
-            json!({
+            let leaf = z0_ledger::aggregate::leaf_suite(tx.proof_suite);
+            let mut p = json!({
                 "id": hex::encode(crate::mempool::payment_id(tx)),
                 "fee": s.as_ref().map(|s| s.native_fee.atomic()),
                 "proof_suite": tx.proof_suite,
@@ -434,13 +441,29 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
                 "reference_height": tx.reference_height,
                 "nullifiers": s.as_ref().map(|s| s.input_nullifiers.iter().map(hex::encode).collect::<Vec<_>>()),
                 "commitments": s.as_ref().map(|s| s.outputs.iter().map(|o| hex::encode(o.commitment)).collect::<Vec<_>>()),
-            })
+                "suite_name": suite_name(leaf.unwrap_or(tx.proof_suite)),
+            });
+            if let Some(leaf) = leaf {
+                p["aggregated"] = json!(true);
+                p["leaf_suite"] = json!(leaf);
+            }
+            p
         })
         .collect();
     let stake: Vec<Value> = stake.iter().map(|t| json!({"kind": t.kind.name(), "proof_suite": t.proof_suite, "statement_bytes": t.statement.len(), "proof_bytes": t.proof.len()})).collect();
     let family = n.chain().work_params().families.get(header.family as usize).map(|f| family_name(f.family));
     let fees = with_index(n, |i| i.blocks.get(height as usize).map(|b| b.payment_fees));
-    Ok(merge(
+    let root_name = n.params().aggregation_pins().ok().flatten().map(|p| p.name);
+    let aggregate = body.aggregate.as_ref().map(|a| {
+        json!({
+            "version": a.version,
+            "root_suite": a.root_suite,
+            "root_suite_name": root_name,
+            "count": a.count,
+            "root_proof_bytes": a.root_proof.len(),
+        })
+    });
+    let mut info = merge(
         json!({
             "height": height,
             "id": hex::encode(id),
@@ -456,7 +479,11 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
             "stake": stake,
         }),
         finality(n, height),
-    ))
+    );
+    if let Some(a) = aggregate {
+        info["aggregate"] = a;
+    }
+    Ok(info)
 }
 
 fn block_summary(n: &Node, p: &Value) -> Result<Value, String> {

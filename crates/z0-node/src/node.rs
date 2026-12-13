@@ -224,16 +224,18 @@ const PROOF_THREADS: usize = 4;
 pub struct ProofWork {
     payments: Vec<ProofJob>,
     stake: Vec<crate::stake_gate::Job>,
+    /// The block's root, with its statement digest.
+    root: Option<(Arc<crate::aggregation::RememberingRoot>, Digest64)>,
 }
 
 impl ProofWork {
     pub fn is_empty(&self) -> bool {
-        self.payments.is_empty() && self.stake.is_empty()
+        self.payments.is_empty() && self.stake.is_empty() && self.root.is_none()
     }
 
     /// Verify every proof of `block`, up to [`PROOF_THREADS`] at a time.
     pub fn run(&self, block: &Incoming) {
-        let total = self.payments.len() + self.stake.len();
+        let total = self.payments.len() + self.stake.len() + usize::from(self.root.is_some());
         if total == 0 {
             return;
         }
@@ -247,6 +249,8 @@ impl ProofWork {
                         let _ = verifier.verify_hashed(&tx.statement, &tx.proof, (&d.statement, &d.proof), context);
                     } else if let Some(job) = self.stake.get(i - self.payments.len()) {
                         let _ = job.run();
+                    } else if let (Some((verifier, digest)), Some(section), true) = (&self.root, &block.body.aggregate, i == total - 1) {
+                        let _ = z0_ledger::aggregate::RootProofVerifier::verify(verifier.as_ref(), digest, section.count, &section.root_proof);
                     } else {
                         break;
                     }
@@ -649,6 +653,10 @@ pub struct Node {
     watch: crate::conflict::ConflictWatch,
     /// Proves the roots templates fold payments under while aggregation is active.
     root_worker: Option<crate::aggregation::RootWorker>,
+    /// The root verifier shared with the ledger, for blocks' roots verified ahead.
+    root_check: Option<Arc<crate::aggregation::RememberingRoot>>,
+    /// Payments this node folded into disconnected blocks, for `return_folded`.
+    folded_back: Vec<z0_ledger::PaymentTx>,
 }
 
 pub struct OpenReport {
@@ -813,12 +821,15 @@ impl Node {
         }
         // Aggregated payments: refused unless the network has rules and this node a verifier
         // for their root.
+        let mut root_check = None;
         if let Some(pins) = params.aggregation_pins().map_err(NodeError::Params)? {
             let verifier = match root {
                 Some(load) => load(&pins),
                 None => crate::aggregation::root_verifier(&pins, dir)?,
             };
-            let rules = crate::aggregation::rules(&pins, &suites, verifier)?;
+            let shared = Arc::new(crate::aggregation::RememberingRoot::new(verifier));
+            let rules = crate::aggregation::rules(&pins, &suites, Box::new(crate::aggregation::SharedRoot(shared.clone())))?;
+            root_check = Some(shared);
             chain.set_aggregation(Some(rules)).map_err(|e| NodeError::Params(format!("aggregation: {e:?}")))?;
         }
         // Every stake verifier is wrapped so that admission verifies proofs outside the node
@@ -964,6 +975,8 @@ impl Node {
             block_refusals: Vec::new(),
             watch: crate::conflict::ConflictWatch::open(dir),
             root_worker: None,
+            root_check,
+            folded_back: vec![],
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -1271,6 +1284,19 @@ impl Node {
         self.root_worker = prover.map(crate::aggregation::RootWorker::new);
     }
 
+    /// After a reorganization: the payments this node folded whose inputs are unspent again
+    /// and not pooled, for `return_folded`. Payments that came folded from other producers
+    /// have no proofs here; their wallets resubmit them.
+    fn take_folded_back(&mut self) {
+        let Some(worker) = &self.root_worker else { return };
+        let (ledger, mempool) = (self.chain.ledger(), &self.mempool);
+        let back = worker.folded_back(|tx| {
+            z0_relation::PaymentStatement::from_bytes(&tx.statement)
+                .is_ok_and(|s| s.input_nullifiers.iter().all(|n| !ledger.is_spent(n) && !mempool.spends(n)))
+        });
+        self.folded_back.extend(back);
+    }
+
     /// Whether a root for a template is being proved.
     pub fn root_proof_pending(&self) -> bool {
         self.root_worker.as_ref().is_some_and(|w| w.busy())
@@ -1480,6 +1506,7 @@ impl Node {
     fn note_outcome(&mut self, outcome: &Submitted) {
         match outcome {
             Submitted::Reorganized => {
+                self.take_folded_back();
                 let Some(r) = self.chain.last_reorg() else { return };
                 self.reorgs.count += 1;
                 self.reorgs.deepest = self.reorgs.deepest.max(r.depth);
@@ -1628,7 +1655,25 @@ impl Node {
         } else {
             crate::stake_gate::collect(|| ledger.stage_block_stake(&block.stake, &block.digest.stake)).1
         };
-        ProofWork { payments, stake }
+        ProofWork { payments, stake, root: self.block_root(block) }
+    }
+
+    /// The root of `block` if it has one not yet known to verify, with the statement digest
+    /// the ledger will compute for it.
+    fn block_root(&self, block: &Incoming) -> Option<(Arc<crate::aggregation::RememberingRoot>, Digest64)> {
+        let section = block.body.aggregate.as_ref()?;
+        let verifier = self.root_check.clone()?;
+        let ledger = self.chain.ledger();
+        let rules = ledger.aggregation_rules().filter(|r| r.active_at(block.header.height))?;
+        let mut entries = Vec::new();
+        for (tx, d) in block.body.payments.iter().zip(&block.digest.payments) {
+            let Some(leaf) = z0_ledger::aggregate::leaf_suite(tx.proof_suite) else { continue };
+            let statement = z0_relation::PaymentStatement::from_bytes(&tx.statement).ok()?;
+            let context = ledger.context_at(statement.anchor, tx.reference_height)?;
+            entries.push(z0_ledger::aggregate::Entry { leaf_suite: leaf, leaf_key: *rules.leaf_key(leaf)?, statement: d.statement, context });
+        }
+        let digest = z0_ledger::aggregate::statement_digest(ledger.params(), section.root_suite, &entries);
+        (!verifier.accepted(&digest, section.count, &section.root_proof)).then_some((verifier, digest))
     }
 
     /// Header, time and proof-of-work checks of `block` (`Chain::check_work`), without its body.
@@ -2024,7 +2069,18 @@ pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), No
     if let Err(e) = sync.run() {
         return Err(node.lock().unwrap().poison(e));
     }
+    if outcome == Submitted::Reorganized {
+        return_folded(node);
+    }
     Ok(outcome)
+}
+
+/// Give the mempool back the payments this node folded into blocks a reorganization
+/// disconnected, through the usual admission (proofs checked without the node lock). One the
+/// new chain no longer allows is refused like any other payment.
+pub fn return_folded(node: &Mutex<Node>) -> usize {
+    let back = std::mem::take(&mut node.lock().unwrap().folded_back);
+    back.into_iter().filter(|tx| submit_payment(node, tx.statement.clone(), tx.proof.clone(), Some(tx.reference_height), tx.proof_suite).is_ok()).count()
 }
 
 /// The ledger id of the block with this header and body (`None` if either does not decode).

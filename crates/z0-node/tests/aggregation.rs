@@ -17,7 +17,7 @@ use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, Submitted, U320};
 use z0_node::aggregation::{Leaf, RootProver};
 use z0_node::compact::{Partial, RelayBlock};
-use z0_node::node::TemplateInfo;
+use z0_node::node::{Incoming, TemplateInfo};
 use z0_node::params::{AggregationPins, PaymentSuitePins, PQZK_PARAMS_ID};
 use z0_node::store::StoredBlock;
 use z0_node::{rpc, NetworkParams, Node};
@@ -249,6 +249,16 @@ fn templates_fold_payments_from_the_activation_height() {
     let digests: Vec<[u8; 64]> = flagged.iter().map(|p| Sha3_512::digest(&p.statement).into()).collect();
     assert!(digests.windows(2).all(|w| w[0] < w[1]));
     assert_eq!(z0_ledger::decode_body(&stored.body).unwrap(), t.body);
+    // Explorers see the section and which payments it covers.
+    let info = |h: u64| rpc::handle(&node, &json!({"method": "getblockinfo", "params": {"height": h}}))["result"].clone();
+    let b = info(3);
+    assert_eq!(b["aggregate"], json!({"version": 1, "root_suite": ROOT_SUITE, "root_suite_name": "ROOT-TEST", "count": 3, "root_proof_bytes": 64}));
+    let pays = b["payments"].as_array().unwrap();
+    assert_eq!(pays.iter().filter(|p| p["aggregated"] == true && p["leaf_suite"] == 2 && p["proof_bytes"] == 0).count(), 3);
+    assert!(pays.iter().all(|p| p["suite_name"] == "PA2-TEST"));
+    let b = info(1);
+    assert!(b.get("aggregate").is_none());
+    assert!(b["payments"].as_array().unwrap().iter().all(|p| p.get("aggregated").is_none() && p["suite_name"] == "PA2-TEST"));
     let n = node.lock().unwrap();
     for x in 3..=5 {
         assert!(n.chain().ledger().is_spent(&[x; 64]));
@@ -325,6 +335,7 @@ impl RootProver for Counting {
         match self.mode {
             1 => Err("no root today".into()),
             2 => panic!("prover bug"),
+            3 => Ok(vec![1; 64]),
             _ => StubProver.prove(digest, leaves),
         }
     }
@@ -373,4 +384,122 @@ fn a_failing_or_panicking_prover_leaves_plain_payments_and_a_working_node() {
         assert!(!node.is_poisoned());
         assert!(node.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
     }
+}
+
+/// Counts the roots the node verifies.
+struct CountedRoot(Arc<AtomicUsize>);
+impl RootProofVerifier for CountedRoot {
+    fn verify(&self, digest: &Digest64, count: u32, proof: &[u8]) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        StubRoot.verify(digest, count, proof)
+    }
+}
+
+fn counted_peer(tag: &str) -> (Mutex<Node>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let loader = Arc::new(|_: &PaymentSuitePins| Arc::new(KindBound) as Arc<dyn PaymentProofVerifier>);
+    let root = Arc::new(move |_: &AggregationPins| Box::new(CountedRoot(c.clone())) as Box<dyn RootProofVerifier>);
+    let (n, _) = Node::open_with_loaders(&dir(tag), params(Some(pins())), loader, root).map_err(|e| format!("{e:?}")).unwrap();
+    (Mutex::new(n), calls)
+}
+
+/// A template of `producer` at height `h` sealed, but not submitted to it.
+fn sealed(producer: &Mutex<Node>, h: u64) -> StoredBlock {
+    let t = settled_template(producer, T0 + 60 * h);
+    assert!(t.body.aggregate.is_some());
+    StoredBlock { header: t.header.to_bytes().to_vec(), seal: seal_for(&t).to_bytes(), body: Node::encode_body(&t.body) }
+}
+
+#[test]
+fn a_block_root_is_verified_ahead_without_the_node_lock() {
+    let (producer, _) = node_with("ahead-good", 0);
+    let (liar, _) = node_with("ahead-bad", 3);
+    let (peer, calls) = counted_peer("ahead-peer");
+    for h in 1..ACTIVATION {
+        let (_, b) = mine(&producer, h);
+        for n in [&liar, &peer] {
+            n.lock().unwrap().submit(&b.header, &b.seal, &b.body, T0 + 60 * h).unwrap();
+        }
+    }
+    for x in [1, 2] {
+        submit(&producer, x).unwrap();
+        submit(&liar, x).unwrap();
+    }
+    let now = T0 + 60 * ACTIVATION;
+
+    // A bad root fails ahead and is not remembered: the ledger verifies it again and refuses.
+    let bad = sealed(&liar, ACTIVATION);
+    let incoming = Incoming::decode(&bad.header, &bad.seal, &bad.body).unwrap();
+    let work = peer.lock().unwrap().block_proofs(&incoming);
+    assert!(!work.is_empty());
+    work.run(&incoming);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(work.submit(&mut peer.lock().unwrap(), incoming, now).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // A good root verified ahead is taken as verified when the block connects.
+    let good = sealed(&producer, ACTIVATION);
+    let incoming = Incoming::decode(&good.header, &good.seal, &good.body).unwrap();
+    let work = peer.lock().unwrap().block_proofs(&incoming);
+    work.run(&incoming);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let (outcome, _) = work.submit(&mut peer.lock().unwrap(), incoming, now).unwrap();
+    assert_eq!(outcome, Submitted::Extended);
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "the ledger found the root verified");
+    let again = Incoming::decode(&good.header, &good.seal, &good.body).unwrap();
+    assert!(peer.lock().unwrap().block_proofs(&again).is_empty(), "nothing left to verify");
+}
+
+#[test]
+fn a_reorganization_gives_the_producer_its_folded_payments_back() {
+    let wide = || {
+        let mut p = params(Some(pins()));
+        p.payment_window = 20;
+        p
+    };
+    let open_wide = |tag: &str, prover: bool| {
+        let mut n = open_dir(&dir(tag), wide()).unwrap();
+        if prover {
+            n.set_root_prover(Some(Arc::new(StubProver)));
+        }
+        Mutex::new(n)
+    };
+    let producer = open_wide("reorg-producer", true);
+    let rival = open_wide("reorg-rival", false);
+    let peer = open_wide("reorg-peer", false);
+    for h in 1..ACTIVATION {
+        let (_, b) = mine(&producer, h);
+        for n in [&rival, &peer] {
+            n.lock().unwrap().submit(&b.header, &b.seal, &b.body, T0 + 60 * h).unwrap();
+        }
+    }
+    for x in [1, 2] {
+        submit(&producer, x).unwrap();
+        submit(&peer, x).unwrap();
+    }
+    let (t, folded) = mine(&producer, ACTIVATION);
+    assert_eq!(t.body.aggregate.map(|a| a.count), Some(2));
+    peer.lock().unwrap().submit(&folded.header, &folded.seal, &folded.body, T0 + 60 * ACTIVATION).unwrap();
+    assert!(peer.lock().unwrap().mempool().is_empty(), "mined, so out of the peer's pool");
+
+    // A heavier branch without the payments replaces the aggregated block everywhere.
+    let branch: Vec<StoredBlock> = (ACTIVATION..ACTIVATION + 2).map(|h| mine(&rival, h).1).collect();
+    for n in [&producer, &peer] {
+        let outcomes: Vec<Submitted> = branch
+            .iter()
+            .zip(ACTIVATION..)
+            .map(|(b, h)| z0_node::node::submit_block(n, Incoming::decode(&b.header, &b.seal, &b.body).unwrap(), T0 + 60 * h).unwrap())
+            .collect();
+        assert!(outcomes.contains(&Submitted::Reorganized), "{outcomes:?}");
+        assert_eq!(n.lock().unwrap().chain().ledger().tip_id(), rival.lock().unwrap().chain().ledger().tip_id());
+        assert!(!n.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
+    }
+    // The producer kept the plain proofs and pools the payments again; the peer, which only
+    // saw them folded, does not.
+    assert_eq!(producer.lock().unwrap().mempool().len(), 2);
+    assert!(peer.lock().unwrap().mempool().is_empty());
+    let (t, _) = mine(&producer, ACTIVATION + 2);
+    assert_eq!(t.body.aggregate.map(|a| a.count), Some(2));
+    assert!(producer.lock().unwrap().chain().ledger().is_spent(&[1; 64]) && producer.lock().unwrap().chain().ledger().is_spent(&[2; 64]));
 }

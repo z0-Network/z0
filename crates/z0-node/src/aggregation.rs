@@ -8,6 +8,7 @@
 //! its selection, gets it if it is ready, and otherwise starts it and carries plain payments
 //! until a later template finds it.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,67 @@ pub fn root_verifier(pins: &AggregationPins, _dir: &Path) -> Result<Box<dyn Root
         "aggregation: this z0d build verifies no root kind `{}` (root suite {}); refusing to start",
         pins.kind, pins.root_suite
     )))
+}
+
+/// Roots remembered per generation; two generations at most.
+const REMEMBERED_ROOTS: usize = 1024;
+
+/// The root verifier the ledger and the block prefetch share: a root verified ahead of its
+/// block, without the node lock, is not verified again when the block connects. Only roots
+/// that verified are remembered.
+pub struct RememberingRoot {
+    inner: Box<dyn RootProofVerifier>,
+    accepted: Mutex<(HashSet<Digest64>, HashSet<Digest64>)>,
+}
+
+impl RememberingRoot {
+    pub fn new(inner: Box<dyn RootProofVerifier>) -> Self {
+        Self { inner, accepted: Mutex::default() }
+    }
+
+    fn key(digest: &Digest64, count: u32, proof: &[u8]) -> Digest64 {
+        let mut h = Sha3_512::new();
+        h.update(b"z0.node.root-proof.v1");
+        h.update(digest);
+        h.update(count.to_be_bytes());
+        h.update(Sha3_512::digest(proof));
+        h.finalize().into()
+    }
+
+    /// Whether this root was verified.
+    pub fn accepted(&self, digest: &Digest64, count: u32, proof: &[u8]) -> bool {
+        let key = Self::key(digest, count, proof);
+        let seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        seen.0.contains(&key) || seen.1.contains(&key)
+    }
+}
+
+impl RootProofVerifier for RememberingRoot {
+    fn verify(&self, digest: &Digest64, count: u32, proof: &[u8]) -> Result<(), String> {
+        let key = Self::key(digest, count, proof);
+        {
+            let seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.0.contains(&key) || seen.1.contains(&key) {
+                return Ok(());
+            }
+        }
+        self.inner.verify(digest, count, proof)?;
+        let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0.len() >= REMEMBERED_ROOTS {
+            seen.1 = std::mem::take(&mut seen.0);
+        }
+        seen.0.insert(key);
+        Ok(())
+    }
+}
+
+/// The ledger's handle on a shared [`RememberingRoot`].
+pub struct SharedRoot(pub Arc<RememberingRoot>);
+
+impl RootProofVerifier for SharedRoot {
+    fn verify(&self, digest: &Digest64, count: u32, proof: &[u8]) -> Result<(), String> {
+        self.0.verify(digest, count, proof)
+    }
 }
 
 /// The ledger rules of `pins`. Each leaf's key is the pinned manifest of its payment suite.
@@ -139,6 +201,37 @@ impl FoldPlan {
 /// Roots kept per tip; a pool polling templates finds its selection's root here.
 const KEPT_ROOTS: usize = 8;
 
+/// Bytes of folded payments kept for a reorganization.
+const FOLDED_BYTES: usize = 64 << 20;
+
+/// The plain payments this node folded, by statement digest, oldest first: a block of them
+/// that a reorganization disconnects has no proofs to give back.
+#[derive(Default)]
+struct Folded {
+    txs: HashMap<Digest64, PaymentTx>,
+    order: VecDeque<Digest64>,
+    bytes: usize,
+}
+
+impl Folded {
+    fn keep(&mut self, plan: &FoldPlan) {
+        for (tx, e) in &plan.folded {
+            if self.txs.contains_key(&e.statement) {
+                continue;
+            }
+            self.bytes += tx.statement.len() + tx.proof.len();
+            self.txs.insert(e.statement, tx.clone());
+            self.order.push_back(e.statement);
+        }
+        while self.bytes > FOLDED_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(tx) = self.txs.remove(&old) {
+                self.bytes -= tx.statement.len() + tx.proof.len();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Roots {
     tip: Option<BlockId>,
@@ -151,11 +244,19 @@ struct Roots {
 pub struct RootWorker {
     prover: Arc<dyn RootProver>,
     roots: Arc<Mutex<Roots>>,
+    folded: Mutex<Folded>,
 }
 
 impl RootWorker {
     pub fn new(prover: Arc<dyn RootProver>) -> Self {
-        Self { prover, roots: Arc::default() }
+        Self { prover, roots: Arc::default(), folded: Mutex::default() }
+    }
+
+    /// The folded payments `back` takes (in the order they were folded): those of blocks
+    /// a reorganization disconnected, whose inputs are unspent again.
+    pub fn folded_back(&self, back: impl Fn(&PaymentTx) -> bool) -> Vec<PaymentTx> {
+        let f = self.folded.lock().unwrap_or_else(|e| e.into_inner());
+        f.order.iter().filter_map(|d| f.txs.get(d)).filter(|tx| back(tx)).cloned().collect()
     }
 
     /// The root proof of `plan` on `tip` if it is ready. Otherwise the worker starts on it
@@ -167,6 +268,9 @@ impl RootWorker {
             r.done.clear();
         }
         if let Some((_, proof)) = r.done.iter().find(|(d, _)| *d == plan.digest) {
+            if proof.is_some() {
+                self.folded.lock().unwrap_or_else(|e| e.into_inner()).keep(plan);
+            }
             return proof.clone();
         }
         if r.busy {
