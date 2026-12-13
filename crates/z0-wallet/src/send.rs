@@ -1033,8 +1033,26 @@ fn submitted_from(v: &Value) -> Result<Submitted, WalletError> {
 /// node refused it or was never reached, and nothing is recorded. The caller saves the wallet.
 pub fn submit_and_record(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, prepared: &PreparedSend, proof: &[u8], suite: u16, now_unix: u64) -> Result<SubmitOutcome, WalletError> {
     let outcome = submit_outcome(rpc, prepared, proof, suite)?;
-    record_pending(wallet, prepared, outcome.submitted(), now_unix);
+    let mut submitted = outcome.submitted().clone();
+    if suite != z0_ledger::DEFAULT_PROOF_SUITE {
+        // Best effort: without the node's answer the window alone bounds the lock.
+        if let Ok(suites) = rpc.call("getpaymentsuites", json!({})) {
+            submitted.valid_until_height = lock_end(submitted.valid_until_height, &suites, suite);
+        }
+    }
+    record_pending(wallet, prepared, &submitted, now_unix);
     Ok(outcome)
+}
+
+/// The last height a payment of `suite` can be mined at: the end of its window, or the block
+/// before the suite's sunset (`getpaymentsuites`) when that comes first. A payment the node
+/// drops at the sunset frees its inputs then, not at the end of its window.
+pub fn lock_end(valid_until_height: u64, suites: &Value, suite: u16) -> u64 {
+    let sunset = suites["suites"]
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["suite"].as_u64() == Some(u64::from(suite))))
+        .and_then(|s| s["sunset_height"].as_u64());
+    sunset.map_or(valid_until_height, |h| valid_until_height.min(h.saturating_sub(1)))
 }
 
 /// The id the node computes for this payment, with its window, before the node is asked.
@@ -1184,6 +1202,9 @@ mod tests {
         }
 
         fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            if method == "getpaymentsuites" {
+                return Err(CallFailure::Lost("cannot reach node".into()));
+            }
             assert_eq!(method, "submitpayment");
             self.calls += 1;
             Err(match self.lost {
@@ -1191,6 +1212,45 @@ mod tests {
                 false => CallFailure::Answer(WalletError::Node("refused: bad proof".into())),
             })
         }
+    }
+
+    /// Takes every payment; its suite retires at `sunset`.
+    struct Retiring {
+        sunset: Option<u64>,
+    }
+
+    impl NodeRpc for Retiring {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.request(method, params).map_err(CallFailure::into_error)
+        }
+
+        fn request(&mut self, method: &str, _: Value) -> Result<Value, CallFailure> {
+            Ok(match method {
+                "submitpayment" => json!({"id": "aa", "reference_height": 100, "valid_until_height": 341}),
+                "getpaymentsuites" => json!({"suites": [{"suite": 1, "sunset_height": null}, {"suite": 2, "sunset_height": self.sunset}]}),
+                other => panic!("{other}"),
+            })
+        }
+    }
+
+    #[test]
+    fn inputs_of_a_retiring_suite_are_locked_until_its_sunset() {
+        for (sunset, end) in [(Some(200), 199), (Some(400), 341), (None, 341)] {
+            let mut w = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+            *w.scan_mut() = final_payment_notes(&[30, 40]);
+            let note = select_input(w.scan(), 20).unwrap();
+            let prepared = prepared_spending(&w, &note);
+            let outcome = submit_and_record(&mut w, &mut Retiring { sunset }, &prepared, &[7; 16], 2, 5).unwrap();
+            assert_eq!(outcome.submitted().valid_until_height, 341, "the node's answer as given");
+            assert_eq!(w.scan().pending[0].valid_until_height, end, "sunset {sunset:?}");
+            // Released once the last block that could mine it has passed.
+            let scan = w.scan_mut();
+            assert_eq!(scan.settle_pending(end - 1), (0, 0));
+            assert_eq!(scan.settle_pending(end), (1, 0));
+            assert!(!scan.is_pending(&note));
+        }
+        // Suite 1 never asks: it has no sunset.
+        assert_eq!(lock_end(341, &json!({"suites": [{"suite": 1, "sunset_height": 9}]}), 2), 341);
     }
 
     fn prepared_spending(wallet: &Wallet, note: &Note) -> PreparedSend {
