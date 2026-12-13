@@ -63,6 +63,9 @@ pub struct Chain {
     pub burns: Vec<(u64, &'static str, u64)>,
     pub stake_enabled: bool,
     pub mempool: u64,
+    /// Blocks at multiples of 14 carry their payments aggregated under one root proof, and
+    /// payments name their suite (a node with aggregation rules).
+    pub aggregated: bool,
 }
 
 impl Chain {
@@ -87,6 +90,7 @@ impl Chain {
             burns: vec![],
             stake_enabled: true,
             mempool: 3,
+            aggregated: false,
         }
     }
 
@@ -111,6 +115,7 @@ impl Chain {
             burns: vec![],
             stake_enabled: true,
             mempool: 0,
+            aggregated: false,
         }
     }
 
@@ -233,6 +238,21 @@ impl Chain {
                 } else {
                     json!([])
                 };
+            }
+            if self.aggregated && !payments.is_empty() {
+                let folded = h % 14 == 0;
+                for p in &mut payments {
+                    p["suite_name"] = json!("PA2-V1");
+                    if folded {
+                        p["proof_suite"] = json!(0x8002);
+                        p["proof_bytes"] = json!(0);
+                        p["aggregated"] = json!(true);
+                        p["leaf_suite"] = json!(2);
+                    }
+                }
+                if folded {
+                    b["aggregate"] = json!({"version": 1, "root_suite": 9, "root_suite_name": "ROOT-V1", "count": payments.len(), "root_proof_bytes": 120_000});
+                }
             }
             b["rewards"] = json!(rewards);
             b["payments"] = json!(payments);

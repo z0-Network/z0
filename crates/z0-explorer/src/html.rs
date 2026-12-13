@@ -776,6 +776,15 @@ pub fn render_block(m: &Value) -> String {
     }
     b.push_str("</table></div>");
 
+    let aggregate = k.get("aggregate").filter(|a| a.is_object());
+    if let Some(a) = aggregate {
+        b.push_str("<h2>Aggregate section</h2>");
+        b.push_str(&kv(&[
+            ("Aggregated payments", n(&a["count"])),
+            ("Root suite", suite_label(&a["root_suite_name"], &a["root_suite"])),
+            ("Root proof size", format!("{} bytes", n(&a["root_proof_bytes"]))),
+        ]));
+    }
     b.push_str("<h2>Private payments</h2>");
     let pays = arr(&k["payments"]);
     if pays.is_empty() {
@@ -785,13 +794,16 @@ pub fn render_block(m: &Value) -> String {
         for p in pays {
             let id = p["id"].as_str().unwrap_or("");
             b.push_str(&format!(
-                "<tr><td class=\"mono\"><a href=\"/tx/{}\">{}</a></td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} B</td><td class=\"n\">{} B</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
+                "<tr><td class=\"mono\"><a href=\"/tx/{}\">{}</a></td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{} B</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
                 esc(id),
                 short(id),
                 z(&p["fee"]),
-                p.get("proof_suite").filter(|x| !x.is_null()).map_or("<span class=\"mute\">not reported</span>".into(), s),
+                match aggregate {
+                    Some(_) => payment_suite(p),
+                    None => p.get("proof_suite").filter(|x| !x.is_null()).map_or("<span class=\"mute\">not reported</span>".into(), s),
+                },
                 n(&p["statement_bytes"]),
-                n(&p["proof_bytes"]),
+                if p["aggregated"] == true { "in the root".into() } else { format!("{} B", n(&p["proof_bytes"])) },
                 arr(&p["nullifiers"]).len(),
                 arr(&p["commitments"]).len(),
                 n(&p["reference_height"]),
@@ -816,6 +828,23 @@ pub fn render_block(m: &Value) -> String {
     layout("/blocks", &format!("Block {h}"), c, &b, false)
 }
 
+/// A suite by name and id, or by id where the node reports no name.
+fn suite_label(name: &Value, id: &Value) -> String {
+    match name.as_str() {
+        Some(name) => format!("{} ({})", esc(name), s(id)),
+        None => s(id),
+    }
+}
+
+/// A payment's suite in a block with an aggregate section, marked when the root covers it.
+fn payment_suite(p: &Value) -> String {
+    if p["aggregated"] == true {
+        format!("{} <span class=\"badge\">aggregated</span>", suite_label(&p["suite_name"], &p["leaf_suite"]))
+    } else {
+        suite_label(&p["suite_name"], &p["proof_suite"])
+    }
+}
+
 pub fn render_tx(m: &Value) -> String {
     let c = &m["chrome"];
     let key = m["key"].as_str().unwrap_or("");
@@ -824,15 +853,16 @@ pub fn render_tx(m: &Value) -> String {
         Some("payment") => {
             let p = &m["payment"];
             let k = &m["block"];
+            let aggregated = p["aggregated"] == true;
             b.push_str("<h1>Private payment</h1>");
             b.push_str(&kv(&[
                 ("Payment id", format!("<span class=\"mono\">{}</span>", esc(key))),
                 ("Block", format!("{} &middot; {}", block_link(&k["height"]), time(&k["time"]))),
                 ("Status", format!("{} &middot; {} confirmations", if k["final"] == true { "<span class=\"ok\">final</span>" } else { "<span class=\"mute\">not final yet</span>" }, n(&k["confirmations"]))),
                 ("Fee (public)", format!("{} Z0", z(&p["fee"]))),
-                ("Proof suite", p.get("proof_suite").filter(|x| !x.is_null()).map_or("<span class=\"mute\">not reported by this node version</span>".into(), s)),
+                ("Proof suite", if aggregated { payment_suite(p) } else { p.get("proof_suite").filter(|x| !x.is_null()).map_or("<span class=\"mute\">not reported by this node version</span>".into(), s) }),
                 ("Statement size", format!("{} bytes", n(&p["statement_bytes"]))),
-                ("Proof size", format!("{} bytes", n(&p["proof_bytes"]))),
+                ("Proof size", if aggregated { "covered by the block's root proof".into() } else { format!("{} bytes", n(&p["proof_bytes"])) }),
                 ("Reference height", n(&p["reference_height"])),
                 ("Amount, sender, recipient", "<span class=\"mute\">private</span>".into()),
             ]));

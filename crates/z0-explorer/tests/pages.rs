@@ -867,3 +867,46 @@ fn pool_share_pages() {
     assert_eq!(m["pools"][0]["treasury"]["DGB"].as_u64(), Some(pool_sums(&chain, POOL_A, this_week, all_matured).0["DGB"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aggregated_blocks_show_their_section_and_suites() {
+    let fresh = || {
+        let mut c = Chain::main(9000);
+        c.fields = true;
+        Arc::new(c)
+    };
+    let plain = synced(&fresh());
+    let mut c = Chain::main(9000);
+    c.fields = true;
+    c.aggregated = true;
+    let chain = Arc::new(c);
+    let ex = synced(&chain);
+
+    let page = html(&ex, "/block/14", "");
+    check_document("/block/14", &page, "");
+    for text in ["Aggregate section", "Aggregated payments", "ROOT-V1 (9)", "120,000 bytes", "PA2-V1 (2) <span class=\"badge\">aggregated</span>", "in the root"] {
+        assert!(page.contains(text), "aggregated block: {text}");
+    }
+    assert!(!page.contains("32770"), "the leaf suite, not the flagged id");
+    let b = json(&ex, "/api/page/block/14", "");
+    assert_eq!(b["block"]["aggregate"]["count"].as_u64(), Some(2));
+
+    // Blocks without a section render exactly as before, names reported or not.
+    for h in [7, 21, 22] {
+        assert_eq!(html(&ex, &format!("/block/{h}"), ""), html(&plain, &format!("/block/{h}"), ""), "block {h}");
+    }
+    let mut model = json(&ex, "/api/page/block/7", "");
+    let named = z0_explorer::html::render_block(&model);
+    for p in model["block"]["payments"].as_array_mut().unwrap() {
+        p.as_object_mut().unwrap().remove("suite_name");
+    }
+    assert_eq!(named, z0_explorer::html::render_block(&model));
+
+    // An aggregated payment's own page.
+    let pid = chain.payment_id(14, 0);
+    let tx = html(&ex, &format!("/tx/{pid}"), "");
+    assert!(tx.contains("covered by the block&#39;s root proof") || tx.contains("covered by the block's root proof"), "{tx}");
+    assert!(tx.contains("PA2-V1 (2) <span class=\"badge\">aggregated</span>"));
+    let plain_tx = format!("/tx/{}", chain.payment_id(7, 0));
+    assert_eq!(html(&ex, &plain_tx, ""), html(&plain, &plain_tx, ""));
+}
