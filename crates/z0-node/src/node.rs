@@ -855,6 +855,9 @@ impl Node {
             let dev = crate::profile::Profile::of(&params).map_err(NodeError::Params)? == crate::profile::Profile::Dev;
             let registry = a.params(dev).map_err(NodeError::Params)?;
             chain.set_anchoring(registry).map_err(|e| NodeError::Params(format!("anchoring: {e}")))?;
+            if let Some(lock) = params.aux_lock_pins().map_err(NodeError::Params)? {
+                chain.set_aux_lock(lock.rule()).map_err(|e| NodeError::Params(format!("aux lock: {e}")))?;
+            }
         }
         // Owner-signed registry updates (network.json `governance`; absent = none).
         if let Some(g) = &params.governance {

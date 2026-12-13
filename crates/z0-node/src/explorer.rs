@@ -363,6 +363,7 @@ fn anchors_json(n: &Node, seal: &[u8]) -> Vec<Value> {
                 (AnchorProof::Parent { .. }, Seal::Qpow(q)) => ("parent", Some(q.header.parent_hash)),
                 (AnchorProof::Parent { .. }, Seal::AuxPow(x) | Seal::ScryptAuxPow(x)) => ("parent", x.parent_header[4..36].try_into().ok()),
                 (AnchorProof::CoChild { child_header, .. }, _) => ("cochild", child_header[4..36].try_into().ok()),
+                (AnchorProof::Vacant { .. }, _) => ("vacant", None),
             };
             let height = prev.and_then(|h| n.chain().relay_node(chain, &h)).map(|x| x.height);
             // Display order of `getanchorstate` `tip_hash`.

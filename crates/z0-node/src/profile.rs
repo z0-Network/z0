@@ -364,6 +364,15 @@ pub mod rules {
     /// Aggregation on main and test: not scheduled yet.
     pub const AGGREGATION: Option<AggregationRule> = None;
 
+    /// The merged-mining lock of main and test (`z0_mining::anchor::AuxLock`): from this height
+    /// a Dogecoin block mined in z0's merged-mining tree is declared as a co-child (or its slot
+    /// shown vacant), so every anchor chain a seal mines pays its treasury. Not scheduled yet:
+    /// the release that schedules it sets the height, announced like a protocol activation.
+    pub const AUX_LOCK_HEIGHT: Option<u64> = None;
+    /// With the lock, a seal may anchor on a Dogecoin co-child alone under a parent of a chain
+    /// outside the registry (whose reward is the miner's).
+    pub const AUX_LOCK_FREE_PARENTS: bool = true;
+
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.
     pub const FORK_FLOOR: u64 = 10_000;
@@ -417,6 +426,11 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
 /// The compiled payment suite forks of main or test as fork pins (none for dev networks).
 pub fn fork_pins(profile: Profile) -> Vec<crate::params::PaymentSuiteFork> {
     fork_pins_of(profile, &rules::PAYMENT_FORKS)
+}
+
+/// The compiled merged-mining lock of main and test.
+pub fn aux_lock_pins() -> Option<crate::params::AuxLockPins> {
+    rules::AUX_LOCK_HEIGHT.map(|height| crate::params::AuxLockPins { height, free_parents: rules::AUX_LOCK_FREE_PARENTS })
 }
 
 /// The compiled aggregation rule of main or test as pins (none for dev networks).
@@ -741,6 +755,15 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         if params.aggregation.is_some() {
             return fail("aggregation: main and test use the rule compiled into z0d; remove `aggregation`".into());
         }
+        if params.aux_lock.is_some() {
+            return fail("aux_lock: main and test use the rule compiled into z0d; remove `aux_lock`".into());
+        }
+        if rules::AUX_LOCK_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
+            return fail(format!("aux lock: the height must be above {}", rules::FORK_FLOOR));
+        }
+    }
+    if params.aux_lock.is_some_and(|l| l.height == 0) {
+        return fail("aux_lock: the height must be above 0".into());
     }
     match params.aggregation_pins() {
         Ok(Some(a)) => {

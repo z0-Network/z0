@@ -82,8 +82,8 @@
 //! * `getanchorstate` -> {enabled, required_from, dev_qpow_unanchored, next_height, chains:
 //!   [{id, name, ticker, families, parent, cochild_aux_chain_id, active, implemented, tip_hash
 //!   (display order), tip_height, tip_time, next_bits, freshness_n, max_tip_age,
-//!   treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}]}, or {enabled: false}
-//!   without anchoring.
+//!   treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}], aux_lock: null or
+//!   {height, free_parents, active}}, or {enabled: false} without anchoring.
 //! * `getpoolshare` {from_height?, to_height?, from_time?, to_time?, pool?} -> {from_height,
 //!   to_height, tip_height, next_height, rows: [{height, z0_hash, time, family, pool_address,
 //!   parent_chain, parent_chain_id, position, parent_hash, parent_height, treasury_amount,
@@ -1682,7 +1682,8 @@ pub fn anchor_state(n: &Node) -> Value {
             })
         })
         .collect();
-    json!({"enabled": true, "required_from": p.required_from, "dev_qpow_unanchored": p.dev_qpow_unanchored, "next_height": next, "chains": chains})
+    let lock = n.chain().aux_lock().map(|l| json!({"height": l.height, "free_parents": l.free_parents, "active": l.active_at(next)}));
+    json!({"enabled": true, "required_from": p.required_from, "dev_qpow_unanchored": p.dev_qpow_unanchored, "next_height": next, "chains": chains, "aux_lock": lock})
 }
 
 /// The reward openings of a stored block as RPC serves them: always the full openings (with the

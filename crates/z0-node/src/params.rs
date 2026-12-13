@@ -86,6 +86,11 @@ pub struct NetworkParams {
     /// (`profile::rules::AGGREGATION`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregation: Option<AggregationPins>,
+    /// The merged-mining lock: from a height every anchor chain a seal's work mines is declared
+    /// and pays its treasury. Absent = not scheduled. Main and test use the profile's compiled
+    /// rule (`profile::rules::AUX_LOCK_HEIGHT`); not part of the validation tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_lock: Option<AuxLockPins>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
@@ -563,6 +568,21 @@ impl PaymentSuitePins {
     }
 }
 
+/// The merged-mining lock of a network (`z0_mining::anchor::AuxLock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuxLockPins {
+    pub height: u64,
+    /// A seal may anchor on a Dogecoin co-child alone, under a parent of another chain.
+    #[serde(default)]
+    pub free_parents: bool,
+}
+
+impl AuxLockPins {
+    pub fn rule(&self) -> z0_mining::anchor::AuxLock {
+        z0_mining::anchor::AuxLock { height: self.height, free_parents: self.free_parents }
+    }
+}
+
 /// The aggregation rules of a network: the root suite, its key package, its window and the
 /// leaf suites its key covers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,6 +657,7 @@ impl NetworkParams {
             payment_suites: vec![],
             payment_forks: vec![],
             aggregation: None,
+            aux_lock: None,
             dev_stake_native: false,
             staking_proofs: None,
             stake_suites: vec![],
@@ -674,6 +695,15 @@ impl NetworkParams {
         Ok(match crate::profile::Profile::of(self)? {
             p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::aggregation_pins(p),
             crate::profile::Profile::Dev => self.aggregation.clone(),
+        })
+    }
+
+    /// The merged-mining lock in force: the profile's compiled rule on main and test, else the
+    /// file's.
+    pub fn aux_lock_pins(&self) -> Result<Option<AuxLockPins>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => crate::profile::aux_lock_pins(),
+            crate::profile::Profile::Dev => self.aux_lock,
         })
     }
 
@@ -905,6 +935,7 @@ impl NetworkParams {
             m.remove("protocol");
             m.remove("payment_forks");
             m.remove("aggregation");
+            m.remove("aux_lock");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

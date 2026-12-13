@@ -54,6 +54,10 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
         h.update(b"aggregation");
         h.update(serde_json::to_vec(&a).unwrap_or_default());
     }
+    if let Some(l) = params.aux_lock_pins().ok().flatten() {
+        h.update(b"aux-lock");
+        h.update(serde_json::to_vec(&l).unwrap_or_default());
+    }
     h.finalize().into()
 }
 

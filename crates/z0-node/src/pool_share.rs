@@ -104,9 +104,11 @@ fn parents(n: &Node, header: &ChildHeader, seal: &[u8]) -> Vec<Parent> {
     let height_after = |chain: Option<u8>, prev: &[u8; 32]| chain.and_then(|id| n.chain().relay_node(id, prev)).map(|x| x.height + 1);
     let declared = anchors.iter().find_map(|a| match a {
         AnchorProof::Parent { chain } => Some(*chain),
-        AnchorProof::CoChild { .. } => None,
+        _ => None,
     });
-    let chain = declared.or_else(|| only_parent_chain(anchoring, seal.family(), header.height));
+    // Under the aux lock a seal anchored on co-children alone has a free parent.
+    let free = declared.is_none() && anchors.iter().any(|a| matches!(a, AnchorProof::CoChild { .. }));
+    let chain = declared.or_else(|| (!free).then(|| only_parent_chain(anchoring, seal.family(), header.height)).flatten());
     let mut out = Vec::new();
     match &seal {
         Seal::Qpow(q) => out.push(Parent {

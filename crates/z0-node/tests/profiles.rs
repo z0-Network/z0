@@ -868,3 +868,20 @@ fn main_and_test_refuse_aggregation_in_their_genesis_file() {
         assert!(e.contains("aggregation"), "{e}");
     }
 }
+
+/// The aux lock of main and test is compiled into the release: a genesis file carrying one is
+/// refused, and the lock is left out of the validation tag.
+#[test]
+fn main_and_test_take_the_aux_lock_from_the_release() {
+    for p in [Profile::Main, Profile::Test] {
+        let keys = dir(&format!("aux-lock-keys-{}", p.name()));
+        let good = profile::genesis_params(p, &main_options(p, &keys)).unwrap();
+        assert_eq!(good.aux_lock_pins().unwrap(), profile::aux_lock_pins());
+        let mut q = good.clone();
+        q.aux_lock = Some(z0_node::params::AuxLockPins { height: profile::rules::FORK_FLOOR + 1, free_parents: true });
+        assert_eq!(q.validation_tag(), good.validation_tag());
+        let e = profile::check(&q).unwrap_err();
+        assert!(e.contains("aux_lock"), "{e}");
+        let _ = std::fs::remove_dir_all(&keys);
+    }
+}
