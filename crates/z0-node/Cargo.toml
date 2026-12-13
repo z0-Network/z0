@@ -92,6 +92,11 @@ path = "src/bin/z0d.rs"
 name = "staking_sa2_e2e"
 required-features = ["stake-air", "test-hooks"]
 
+# Needs Z0_MAINNET_SNAPSHOT (a copy of a main block store); skipped without it.
+[[test]]
+name = "mainnet_auxlock"
+required-features = ["pqzk", "test-hooks"]
+
 [[test]]
 name = "main_suites"
 required-features = ["pqzk"]

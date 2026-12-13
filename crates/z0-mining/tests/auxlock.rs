@@ -598,3 +598,28 @@ fn vacant_proofs_round_trip_and_stay_out_of_the_header() {
     bytes[at] = 2;
     assert_eq!(AnchorSection::from_bytes(&bytes), None, "unknown leaf form");
 }
+
+#[test]
+fn by_default_a_cochild_alone_is_refused() {
+    let l = AuxLock { height: 2, ..AuxLock::default() };
+    assert!(!l.free_parents);
+    let mut n = net(registry(REG, G - 3600, REG), Some(l), true);
+    let (doge, ltc) = (n.doge, n.ltc);
+    let good = doge_block(doge, doge_pay());
+    let r = submit(&mut n.c, n.b1, SCRYPT, G + 120, vec![], &[(1, DOGE)], |aux, t| {
+        let tree = with_doge(aux, sha256d(&good.0));
+        Built { seal: seal(t, None, &tree, 0x2000_0000), anchors: vec![cochild(&tree, &good)] }
+    });
+    assert_eq!(err(r), AnchorError::NoParent);
+    // z0 + Dogecoin as the parent, and an LTC parent with the Dogecoin co-child.
+    submit(&mut n.c, n.b1, SCRYPT, G + 120, vec![], &[(0, DOGE)], |aux, t| {
+        let tree = solo(aux);
+        Built { seal: Seal::ScryptAuxPow(auxpow(coinbase(DOGE_CP + 4, tree.mm(), &doge_pay()), &tree, 0x0062_0004, doge, t)), anchors: vec![AnchorProof::Parent { chain: DOGE }] }
+    })
+    .unwrap();
+    submit(&mut n.c, n.b1, SCRYPT, G + 121, vec![], &[(0, LTC), (1, DOGE)], |aux, t| {
+        let tree = with_doge(aux, sha256d(&good.0));
+        Built { seal: seal(t, Some((ltc, ltc_pay())), &tree, 0x2000_0000), anchors: vec![AnchorProof::Parent { chain: LTC }, cochild(&tree, &good)] }
+    })
+    .unwrap();
+}

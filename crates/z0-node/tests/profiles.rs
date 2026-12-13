@@ -877,6 +877,7 @@ fn main_and_test_take_the_aux_lock_from_the_release() {
         let keys = dir(&format!("aux-lock-keys-{}", p.name()));
         let good = profile::genesis_params(p, &main_options(p, &keys)).unwrap();
         assert_eq!(good.aux_lock_pins().unwrap(), profile::aux_lock_pins());
+        assert!(!profile::rules::AUX_LOCK_FREE_PARENTS, "a co-child alone stays refused");
         let mut q = good.clone();
         q.aux_lock = Some(z0_node::params::AuxLockPins { height: profile::rules::FORK_FLOOR + 1, free_parents: true });
         assert_eq!(q.validation_tag(), good.validation_tag());

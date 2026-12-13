@@ -369,9 +369,10 @@ pub mod rules {
     /// shown vacant), so every anchor chain a seal mines pays its treasury. Not scheduled yet:
     /// the release that schedules it sets the height, announced like a protocol activation.
     pub const AUX_LOCK_HEIGHT: Option<u64> = None;
-    /// With the lock, a seal may anchor on a Dogecoin co-child alone under a parent of a chain
-    /// outside the registry (whose reward is the miner's).
-    pub const AUX_LOCK_FREE_PARENTS: bool = true;
+    /// With the lock, whether a seal may anchor on a Dogecoin co-child alone under a parent of
+    /// a chain outside the registry (whose reward is the miner's). Off: a co-child needs a
+    /// parent anchor, and z0 with Dogecoin alone mines Dogecoin as the parent.
+    pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.

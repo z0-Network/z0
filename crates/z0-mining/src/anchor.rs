@@ -446,7 +446,7 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
     }
     if ctx.lock.is_some() {
         if let Some(aux) = aux_of(seal) {
-            check_slots(ctx, family, aux, anchors)?;
+            check_slots(ctx.params, ctx.header.height, family, aux, anchors)?;
             if free_parent {
                 check_free_parent(ctx, family, aux)?;
             }
@@ -456,11 +456,12 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
 }
 
 /// Under the lock: the slot of every undeclared co-child chain of the family in z0's tree.
-fn check_slots(ctx: &AnchorCtx<'_>, family: ProofFamily, aux: &AuxPow, anchors: &[AnchorProof]) -> Result<(), AnchorError> {
+/// The aux lock's slot rule alone (it needs no relay state): every co-child chain of `family`
+/// in `params` that `anchors` does not declare is shown absent from the seal's tree.
+pub fn check_slots(params: &AnchorParams, height: u64, family: ProofFamily, aux: &AuxPow, anchors: &[AnchorProof]) -> Result<(), AnchorError> {
     let (root, _, nonce) = merged_mining_commitment(&aux.coinbase_tx).map_err(|_| AnchorError::ChildSlot)?;
     let depth = aux.chain_branch.len() as u32;
-    let height = ctx.header.height;
-    for chain in ctx.params.chains.iter().filter(|c| c.active_at(height) && c.families.contains(&family)) {
+    for chain in params.chains.iter().filter(|c| c.active_at(height) && c.families.contains(&family)) {
         let Some(child_id) = chain.positions.cochild else { continue };
         if anchors.iter().any(|a| matches!(a, AnchorProof::CoChild { chain: id, .. } if *id == chain.id)) {
             continue;

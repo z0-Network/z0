@@ -49,6 +49,11 @@ thread_local! {
     static REPLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static AUX_LOCK_OVERRIDE: std::cell::Cell<Option<crate::params::AuxLockPins>> = const { std::cell::Cell::new(None) };
+}
+
 /// True while this thread replays the block store at open. Every stored block passed full
 /// validation, proofs included, before it was written, so replay rebuilds the state without
 /// verifying its proofs again; every other rule is checked as before.
@@ -742,6 +747,17 @@ impl Node {
         Self::open_checkpointed(dir, params, None, Some(loader), Some(root))
     }
 
+    /// TEST HOOK (feature `test-hooks`, never in z0d): as `open_existing`, replaying the block
+    /// store under the merged-mining lock `lock` whatever the network's own.
+    #[cfg(feature = "test-hooks")]
+    pub fn open_existing_with_aux_lock(dir: &Path, lock: crate::params::AuxLockPins) -> Result<(Self, OpenReport), NodeError> {
+        checkpoint::remove(dir);
+        AUX_LOCK_OVERRIDE.with(|l| l.set(Some(lock)));
+        let r = Self::open_existing(dir);
+        AUX_LOCK_OVERRIDE.with(|l| l.set(None));
+        r
+    }
+
     /// TEST HOOK (feature `test-hooks`, never in z0d): open with overridden ledger chain
     /// parameters and reward policy, so a test can rebuild a fixture's ledger state
     /// (its chain id / validation tag and synthetic reward notes) under real PoW headers.
@@ -855,7 +871,10 @@ impl Node {
             let dev = crate::profile::Profile::of(&params).map_err(NodeError::Params)? == crate::profile::Profile::Dev;
             let registry = a.params(dev).map_err(NodeError::Params)?;
             chain.set_anchoring(registry).map_err(|e| NodeError::Params(format!("anchoring: {e}")))?;
-            if let Some(lock) = params.aux_lock_pins().map_err(NodeError::Params)? {
+            let lock = params.aux_lock_pins().map_err(NodeError::Params)?;
+            #[cfg(feature = "test-hooks")]
+            let lock = AUX_LOCK_OVERRIDE.with(std::cell::Cell::get).or(lock);
+            if let Some(lock) = lock {
                 chain.set_aux_lock(lock.rule()).map_err(|e| NodeError::Params(format!("aux lock: {e}")))?;
             }
         }
