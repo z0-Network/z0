@@ -519,8 +519,9 @@ pub fn payment_kind_params_id(kind: &str) -> Option<&'static str> {
     PaymentKind::parse(kind).map(PaymentKind::params_id)
 }
 
-/// A payment suite fork (fork.md section 1): `suite` is accepted from its `activation_height`,
-/// and suite `retires` is refused from `retirement_height` on.
+/// A payment suite fork: `suite` is accepted from its `activation_height`, and suite `retires`
+/// is refused from `retirement_height` on. Both suites prove the same owner binding, and the
+/// overlap lasts at least one payment window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentSuiteFork {
     pub suite: PaymentSuitePins,
@@ -610,18 +611,18 @@ impl NetworkParams {
 
     /// The payment suite forks in force: the profile's compiled table on main and test, else
     /// network.json's.
-    pub fn payment_forks(&self) -> Vec<PaymentSuiteFork> {
-        match crate::profile::Profile::of(self) {
-            Ok(p @ (crate::profile::Profile::Main | crate::profile::Profile::Test)) => crate::profile::fork_pins(p),
-            _ => self.payment_forks.clone(),
-        }
+    pub fn payment_forks(&self) -> Result<Vec<PaymentSuiteFork>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::fork_pins(p),
+            crate::profile::Profile::Dev => self.payment_forks.clone(),
+        })
     }
 
     /// `payment_suites` with every fork applied: each new suite added, each retired suite's
     /// sunset moved to its retirement height.
     pub fn effective_payment_suites(&self) -> Result<Vec<PaymentSuitePins>, String> {
         let mut out = self.payment_suites.clone();
-        for f in self.payment_forks() {
+        for f in self.payment_forks()? {
             let s = &f.suite;
             let who = format!("payment_forks[suite {}]", s.suite);
             s.check()?;

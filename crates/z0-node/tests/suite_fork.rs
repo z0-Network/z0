@@ -204,7 +204,9 @@ fn main_and_test_take_forks_only_from_the_release() {
     let mut p = params(true);
     p.profile = Some(z0_node::profile::ProfilePins { name: "main".into(), launch_reserve: String::new(), founders: [String::new(), String::new()], dev_options: vec![] });
     p.network = "z0-main".into();
-    assert!(p.payment_forks().is_empty(), "a genesis file's forks are never used on main");
+    assert!(p.payment_forks().unwrap().is_empty(), "a genesis file's forks are never used on main");
+    p.profile.as_mut().unwrap().name = "mian".into();
+    assert!(p.payment_forks().is_err(), "an unknown profile is an error, not a dev network");
 }
 
 #[test]
@@ -368,4 +370,32 @@ fn reorganizing_across_the_activation_height_drops_and_restores_by_height() {
     submit(&node, 1, D2N.0, D2N.1).unwrap();
     mine(&node, 5);
     assert!(node.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
+}
+
+#[test]
+fn the_compiled_fork_table_passes_the_startup_checks() {
+    use z0_node::profile::{check_fork_table, rules, Profile};
+    for p in [Profile::Main, Profile::Test] {
+        check_fork_table(p, &rules::PAYMENT_FORKS, rules::FORK_FLOOR).unwrap();
+    }
+    let floor = rules::FORK_FLOOR;
+    let entry = rules::PaymentForkRule {
+        suite: 3,
+        kind: "pa2-d2n-pqzk",
+        main: rules::PA2_MAIN,
+        test: rules::PA2_TEST,
+        activation_height: floor + 1,
+        retires: 2,
+        retirement_height: Some(floor + 1 + rules::PAYMENT_WINDOW),
+    };
+    for p in [Profile::Main, Profile::Test] {
+        check_fork_table(p, &[entry], floor).unwrap();
+        let bad = |e: rules::PaymentForkRule| check_fork_table(p, &[e], floor).unwrap_err();
+        assert!(bad(rules::PaymentForkRule { retirement_height: Some(floor + rules::PAYMENT_WINDOW), ..entry }).contains("payment window"));
+        assert!(bad(rules::PaymentForkRule { activation_height: floor, retirement_height: None, ..entry }).contains("above"));
+        assert!(bad(rules::PaymentForkRule { kind: "pa2-d2x", ..entry }).contains("pa2-d2x"));
+        assert!(bad(rules::PaymentForkRule { retires: 1, ..entry }).contains("not configured"));
+        assert!(bad(rules::PaymentForkRule { kind: "pa2-v1-pqzk", ..entry }).contains("owner binding"));
+    }
+    assert!(check_fork_table(Profile::Dev, &[entry], floor).is_err());
 }

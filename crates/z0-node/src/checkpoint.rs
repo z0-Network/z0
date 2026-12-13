@@ -45,7 +45,7 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(serde_json::to_vec(params).unwrap_or_default());
     // compiled forks are rules too; no fork leaves the binding as it was
-    let forks = params.payment_forks();
+    let forks = params.payment_forks().unwrap_or_default();
     if !forks.is_empty() {
         h.update(b"payment-forks");
         h.update(serde_json::to_vec(&forks).unwrap_or_default());

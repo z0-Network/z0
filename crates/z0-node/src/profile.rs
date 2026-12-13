@@ -330,10 +330,10 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const SA2_MAIN: SuitePackage = SuitePackage { name: "SA2-MAIN", keys: "stake-suites/sa2-main", manifest_sha3_512: SA2_TEST.manifest_sha3_512 };
 
-    /// A payment suite fork of main and test (fork.md section 1): the new suite, its key
-    /// packages, its activation height and the retirement height of the suite it replaces.
-    /// A release that ships a fork appends it to [`PAYMENT_FORKS`], announced at least four
-    /// weeks ahead like a protocol activation.
+    /// A payment suite fork of main and test: the new suite, its key packages, its activation
+    /// height and the retirement height of the suite it replaces. A release that ships a fork
+    /// appends it to [`PAYMENT_FORKS`], announced at least four weeks ahead like a protocol
+    /// activation, and raises [`FORK_FLOOR`] to the tip at release time.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PaymentForkRule {
         pub suite: u16,
@@ -347,6 +347,10 @@ pub mod rules {
 
     /// Payment suite forks of main and test: none yet.
     pub const PAYMENT_FORKS: [PaymentForkRule; 0] = [];
+
+    /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
+    /// history below it was validated under the old suites and has to replay unchanged.
+    pub const FORK_FLOOR: u64 = 10_000;
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
@@ -397,6 +401,25 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
 /// The compiled payment suite forks of main or test as fork pins (none for dev networks).
 pub fn fork_pins(profile: Profile) -> Vec<crate::params::PaymentSuiteFork> {
     fork_pins_of(profile, &rules::PAYMENT_FORKS)
+}
+
+/// The startup checks of a fork table against the suites of main or test, and the floor:
+/// every activation and retirement above `floor`.
+pub fn check_fork_table(profile: Profile, table: &[rules::PaymentForkRule], floor: u64) -> Result<(), String> {
+    let (pins, _) = main_suites(profile).ok_or("fork tables exist for main and test only")?;
+    let mut p = NetworkParams::dev(0);
+    (p.payment_suites, p.payment_window) = (vec![pins], rules::PAYMENT_WINDOW);
+    p.payment_forks = fork_pins_of(profile, table);
+    p.effective_payment_suites()?;
+    for f in table {
+        if f.activation_height <= floor || f.retirement_height.is_some_and(|r| r <= floor) {
+            return Err(format!("payment fork of suite {}: heights must be above {floor}", f.suite));
+        }
+        if crate::params::PaymentKind::parse(f.kind).is_none() {
+            return Err(format!("payment fork of suite {}: unknown kind `{}`", f.suite, f.kind));
+        }
+    }
+    Ok(())
 }
 
 fn fork_pins_of(profile: Profile, table: &[rules::PaymentForkRule]) -> Vec<crate::params::PaymentSuiteFork> {
@@ -670,6 +693,11 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     }
     if let Err(e) = params.effective_payment_suites() {
         return fail(e);
+    }
+    if !dev {
+        if let Err(e) = check_fork_table(profile, &rules::PAYMENT_FORKS, rules::FORK_FLOOR) {
+            return fail(e);
+        }
     }
     let (ss, sk) = rules::STAKE_SUITE;
     let sk = if upstream { rules::UPSTREAM_STAKE_KIND } else { sk };
