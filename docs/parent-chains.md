@@ -34,6 +34,7 @@ The registry code is generic. The `Bitcoin80` header format and the Bitcoin and 
 3. From the anchoring start height, every seal must carry anchors, and every anchor it declares must pass the rules: the anchor is a header on the relayed best branch of a registered chain, fresh within the limits in the table, with exactly the chain's required difficulty bits, and its coinbase pays that chain's treasury.
 4. A SHA256d or Scrypt seal declares exactly one parent anchor: the AuxPoW parent header is a block of a registered chain. Its coinbase always pays that chain's treasury. A Scrypt pool picks DigiByte, Litecoin or Dogecoin as its parent.
 5. Dogecoin can be the AuxPoW parent of a Scrypt seal, or a co-child that sits in the same merged-mining tree as z0 under a DigiByte or Litecoin parent. A declared co-child pays the Dogecoin treasury too. A co-child alone does not anchor a seal.
+6. From the aux lock height (`POOL-OPERATORS.md` 7.4) a Dogecoin block in z0's tree must be declared, so its coinbase pays the Dogecoin treasury; Dogecoin's slot is otherwise z0's, empty, or shown to hold another chain's block. A declared Dogecoin co-child may then anchor a seal alone, under a parent of a chain outside the registry whose reward is the miner's. Other merge-mined chains stay free.
 
 ## Treasury rule
 

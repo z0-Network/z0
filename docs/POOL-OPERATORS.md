@@ -484,7 +484,7 @@ An anchor is valid when, on the relay view after this block's relay section:
 2. The parent is a block of DigiByte (both algos), Litecoin (Scrypt) or Dogecoin (Scrypt).
 3. The parent coinbase pays the parent chain's treasury script 100%: at least `max(sum of all coinbase outputs, chain subsidy at anchor height + 1)`. Every other output must carry 0 (for example the segwit witness commitment). Otherwise `Anchor(Underpaid { paid, required })`.
 4. With BIP34 (DGB, DOGE, LTC) the coinbase scriptSig starts with the height push of anchor height + 1 (`Anchor(Bip34)`).
-5. A Dogecoin block may additionally be declared as `cochild` next to a DigiByte or Litecoin parent. Its coinbase must pay the Dogecoin treasury in the same way. A co-child alone is refused.
+5. A Dogecoin block may additionally be declared as `cochild` next to a DigiByte or Litecoin parent. Its coinbase must pay the Dogecoin treasury in the same way. A co-child alone is refused (until the aux lock, 7.4).
 6. Every declared anchor must pass. Declaring a co-child that fails makes the block invalid.
 
 ### 7.2 QPoW
@@ -494,6 +494,30 @@ The seal's Quantus header carries a rewards preimage (the node's `--rewards-inne
 ### 7.3 Where the values come from
 
 Take the treasury scripts and the Quantus inner hash from `getregistry` (or `treasury_script_hex` of `getanchorstate`) at every start, never from a config file. A registry change is listed under `pending` of `getregistry` before it activates.
+
+### 7.4 Aux lock (from height `H_lock`)
+
+Every anchor chain a seal's work also mines pays its treasury 100%, solo or pool. Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. `H_lock` is announced with the release that schedules it (`profile::rules::AUX_LOCK_HEIGHT`, not scheduled yet); `getanchorstate` shows it as `aux_lock {height, free_parents, active}`. Below `H_lock` every rule is the one above.
+
+1. Dogecoin is the only anchor chain that can be merge-mined as a child (DigiByte, Litecoin and Quantus have no AuxPoW). On Scrypt, take the tree's nonce `n` and depth `d` from the parent coinbase commitment; Dogecoin's slot is `expected_chain_index(n, 0x62, d)`. Unless Dogecoin is declared `cochild`, that slot must provably hold no Dogecoin block, or the block is refused (`Anchor(HiddenChild(2))`):
+   - it is z0's own slot (every tree of depth 0 or 1: with z0's chain id Dogecoin's slot is z0's at depth 1 and two further at depth 2), or
+   - the sibling subtree of z0's branch that holds it is all zero leaves (z0's branch already shows this; empty slots must be the zero hash), or
+   - the seal carries a `vacant` proof (8.3.3) for it.
+2. A Dogecoin parent does not excuse a second Dogecoin block in its tree: the slot rule applies to it too.
+3. With `free_parents` (on with the lock), a Scrypt seal may declare a Dogecoin `cochild` and no parent: the parent is a block of a chain outside the registry and its coinbase is the miner's. It must not be a block of an anchor chain (`Anchor(HiddenParent(id))`): its version must not carry Dogecoin's chain id 0x62, and its scrypt hash must stay above twice the target DigiByte (Scrypt algo) and Litecoin require on their relayed tips (their registry floor when that tip is older than `max_tip_age`). The Dogecoin co-child is checked as in 7.1 (fresh anchor, exact bits, treasury, BIP34).
+4. At least one anchor stays mandatory (`Missing`, `NoParent`), and the parent coinbase commits to z0's tree once: one `fabe6d6d` marker in the scriptSig. A chain that finds a marker reads its root right after it, so a second, markerless root cannot hide a Dogecoin block.
+
+What pools change:
+
+| Setup | Change at `H_lock` |
+|---|---|
+| Parent anchor (DGB, LTC or DOGE) with z0 alone, or with a declared Dogecoin co-child | none |
+| QPoW, Quantus parent | none |
+| SHA256d with free children (Fractal Bitcoin and others) | none (Dogecoin is Scrypt only) |
+| Scrypt with free children, tree depth 0 or 1 | none |
+| Scrypt with free children at depth 2 or more, none in Dogecoin's half of z0's branch | none, if empty slots are the zero hash |
+| Scrypt that mines Dogecoin undeclared | declare it as `cochild`, its coinbase paying the Dogecoin treasury |
+| Scrypt with a free child next to or on Dogecoin's slot | add a `vacant` anchor to the seal (no template change); or a tree nonce that keeps the child out of the half of z0's branch holding Dogecoin's slot (next to it), or another depth (on it: slot distances depend only on chain ids and depth) |
 
 ## 8. Seals
 
@@ -559,6 +583,14 @@ The Dogecoin block sits in the same merged-mining tree as z0:
 
 Anchor entry bytes: `01 | chain (1) | child header (80) | chain index (u32 LE) | m (u8) | m x 32 | coinbase length (u32 LE) | coinbase | k (u8) | k x 32`.
 
+#### 8.3.3 Vacant Dogecoin slot (from `H_lock`)
+
+Shows what sits in Dogecoin's slot when Dogecoin is not declared (7.4). The leaf is either the zero hash or the SHA256d of an 80-byte header whose version does not carry chain id 0x62 (for example the free child's own block header). The branch leads from the leaf at Dogecoin's slot to z0's tree root, with z0's depth.
+
+Anchor entry bytes: `02 | chain (1, Dogecoin's id 2) | form (u8: 0 zero leaf, 1 header) | header (80, form 1 only) | m (u8) | m x 32`.
+
+It is bound by the work (the branch reaches the committed root), so the template does not declare it: put it after the declared anchors in the seal only. It is refused where nothing needs showing (`Anchor(VacantSlot)`) and below `H_lock` (`Anchor(VacantBeforeLock)`).
+
 ### 8.4 QPoW
 
 The seal is the unsealed Quantus header and a 64-byte nonce:
@@ -590,7 +622,7 @@ On main and test every seal carries an anchor section:
 | n | inner seal (8.3.1 or 8.4) |
 | r | `relay_hex` of the template, unchanged |
 | 1 | anchor count (at most 8) |
-| . | anchors in template order: `00 | chain` for a parent, 8.3.2 for a co-child |
+| . | anchors in template order: `00 | chain` for a parent, 8.3.2 for a co-child, then any 8.3.3 vacant entry |
 
 The relay batch encoding (inside `relay_hex`): `u8 batch count`, then per batch `chain (u8) | header count (u16 LE) | per header: length (u32 LE), bytes`.
 
@@ -795,7 +827,8 @@ Feed and templates:
 - [ ] Header feed running for every chain used; `getanchorstate` `tip_height` within `freshness_n` of each parent node and `pooled_headers` draining.
 - [ ] DigiByte feed includes all five algorithms.
 - [ ] Dogecoin headers sent as header plus AuxPoW only, no transactions after it.
-- [ ] Templates declare `anchors`: exactly one `parent` for SHA256d and Scrypt; a Dogecoin `cochild` only next to a parent.
+- [ ] Templates declare `anchors`: exactly one `parent` for SHA256d and Scrypt; a Dogecoin `cochild` only next to a parent (from the aux lock, also alone under a free parent).
+- [ ] From the aux lock (7.4): a Scrypt pool that mines Dogecoin declares it; empty tree slots are the zero hash; a free child next to or on Dogecoin's slot gets a `vacant` entry in the seal.
 - [ ] New template and clean jobs on every parent tip and every z0 tip.
 
 Seals and treasury:
