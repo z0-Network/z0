@@ -55,7 +55,7 @@ use z0_ledger::{
 };
 use z0_qpow::{QuantusSeal, SealError};
 
-use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, BlockSeal};
+use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, AuxLock, BlockSeal};
 use crate::auxpow::{AuxPow, AuxPowError};
 use crate::big::U320;
 use crate::header::{body_root_anchored, body_root_of_digest, ChildHeader, HEADER_VERSION};
@@ -235,6 +235,8 @@ pub struct Chain {
     rules: Option<Arc<RegistryRules>>,
     /// Headers below this height (but the genesis) are dropped: the ledger archived them.
     pruned_below: u64,
+    /// The merged-mining lock (`set_aux_lock`); `None`: not scheduled.
+    aux_lock: Option<AuxLock>,
 }
 
 impl Chain {
@@ -278,6 +280,7 @@ impl Chain {
             anchoring: None,
             rules: None,
             pruned_below: 0,
+            aux_lock: None,
         })
     }
 
@@ -322,6 +325,22 @@ impl Chain {
 
     pub fn anchoring(&self) -> Option<&AnchorParams> {
         self.anchoring.as_ref().map(|(p, _)| p)
+    }
+
+    /// Schedule the merged-mining lock. After `set_anchoring`, before the first block.
+    pub fn set_aux_lock(&mut self, lock: AuxLock) -> Result<(), &'static str> {
+        if self.headers.len() != 1 || self.aux_lock.is_some() {
+            return Err("the aux lock is set once, before the first block");
+        }
+        if self.anchoring.is_none() || lock.height == 0 {
+            return Err("the aux lock needs anchoring and a height above the genesis");
+        }
+        self.aux_lock = Some(lock);
+        Ok(())
+    }
+
+    pub fn aux_lock(&self) -> Option<AuxLock> {
+        self.aux_lock
     }
 
     /// Owner-signed registry updates (docs/governance.md): the genesis key set and, for
@@ -1198,6 +1217,7 @@ impl Chain {
                 anchoring: self.anchoring.as_ref().map(|(p, _)| std::borrow::Cow::Borrowed(p)),
             },
         };
+        let lock = self.aux_lock.filter(|l| l.active_at(header.height));
         let treasury_params = registry.treasury.into_owned();
         let anchor_params = registry.anchoring.map(std::borrow::Cow::into_owned);
         let gov = if stake.iter().any(|t| t.kind == z0_ledger::StakeKind::RegistryUpdate) {
@@ -1216,7 +1236,7 @@ impl Chain {
                 let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
                 let budget = relay_budget(&self.work, parent.time, header.time);
                 let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
-                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height) };
+                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), lock };
                 parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
                 Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
             }
@@ -1224,8 +1244,9 @@ impl Chain {
         };
         // The network-wide SOAP rule, unless a parent-position anchor passed: then the parent
         // IS a registry chain and its per-chain treasury rule (R5) already governed this
-        // coinbase (one treasury script per chain). Without anchoring: always. Neither from
-        // the treasury end height on.
+        // coinbase (one treasury script per chain). Under the aux lock an undeclared parent is
+        // not an anchor chain's block and its coinbase is the miner's. Without anchoring:
+        // always. Neither from the treasury end height on.
         if !parent_anchored && self.work.treasury_due(header.height) {
             match seal {
                 Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),

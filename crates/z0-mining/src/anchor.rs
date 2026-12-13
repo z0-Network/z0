@@ -22,6 +22,22 @@
 //! that. From `required_from`, a seal without anchors is invalid (QPoW is exempt under
 //! `dev_qpow_unanchored`).
 //!
+//! The merged-mining lock (`AuxLock`, a hard fork at its height). Every anchor chain the seal's
+//! work also mines must be declared and pay its treasury; other chains stay free.
+//! - An AuxPoW seal declares exactly one `Parent`, or with `free_parents` none and at least one
+//!   `CoChild`. A seal with only co-children has a free parent, which must not be a block of an
+//!   anchor chain of the seal's family (`HiddenParent`): a Dogecoin block carries Dogecoin's
+//!   chain id in its version, any other block meets its chain's target, so the parent's work
+//!   hash must stay above twice the target the chain's relayed tip requires (the floor when
+//!   that tip is old).
+//! - The slot each undeclared co-child chain of the family takes in z0's tree (from the tree
+//!   nonce and size) holds z0 itself, or lies in a sibling subtree of z0's branch made of zero
+//!   leaves, or a `Vacant` proof in the seal shows it: a zero leaf, or an 80-byte header
+//!   without that chain's id in its version, which that chain refuses (`HiddenChild`). Other
+//!   chains in the tree are free.
+//!   The tree commitment is the only one: the scriptSig carries exactly one marker, and a
+//!   chain that finds a marker reads its root right after it.
+//!
 //! Shares stay valid: nothing here asks the seal's hash to meet the anchor chain's target, and
 //! no z0 reward depends on a parent block being found, published or confirmed.
 //!
@@ -37,12 +53,16 @@ use crate::chain::Seal;
 use crate::header::{sha256d, ChildHeader};
 use crate::parents::{push_script_num, ProofFamily};
 use crate::registry::{AnchorChain, AnchorParams, AnchorTreasury, HeaderFormat, Position, AUXPOW_VERSION_FLAG};
-use crate::relay::{compact_to_target, decode_batches, encode_batches, parse_header, BranchRelay, ParsedHeader, RelayBatch, RelayError, RelayStore};
+use crate::relay::{compact_to_target, decode_batches, encode_batches, parse_header, BranchRelay, DgbAlgo, ParsedHeader, RelayBatch, RelayError, RelayStore};
 use crate::treasury::PPM;
+use crate::U320;
 
 /// Seal wire tag of an anchored seal (`BlockSeal`); tags 0..=2 are the plain family seals.
 pub const ANCHORED_SEAL_TAG: u8 = 3;
 pub const MAX_ANCHORS: usize = 8;
+/// A free parent's work hash must stay above this many times the target an anchor chain's
+/// relayed tip requires next.
+pub const FREE_PARENT_SLACK: u64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnchorProof {
@@ -55,12 +75,33 @@ pub enum AnchorProof {
         child_coinbase: Vec<u8>,
         coinbase_branch: Vec<[u8; 32]>,
     },
+    /// The slot an undeclared co-child chain takes in z0's tree, and what it holds instead.
+    /// Not declared in the header: the branch to the committed root binds it.
+    Vacant { chain: u8, leaf: SlotLeaf, chain_branch: Vec<[u8; 32]> },
+}
+
+/// The leaf of a vacant co-child slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotLeaf {
+    /// The all-zero hash: no block.
+    Empty,
+    /// The header of another chain's block (its SHA256d is the leaf).
+    Header([u8; 80]),
+}
+
+impl SlotLeaf {
+    pub fn hash(&self) -> [u8; 32] {
+        match self {
+            SlotLeaf::Empty => [0; 32],
+            SlotLeaf::Header(h) => sha256d(h),
+        }
+    }
 }
 
 impl AnchorProof {
     pub fn chain(&self) -> u8 {
         match self {
-            AnchorProof::Parent { chain } | AnchorProof::CoChild { chain, .. } => *chain,
+            AnchorProof::Parent { chain } | AnchorProof::CoChild { chain, .. } | AnchorProof::Vacant { chain, .. } => *chain,
         }
     }
 
@@ -69,7 +110,22 @@ impl AnchorProof {
         match self {
             AnchorProof::Parent { chain } => (0, *chain),
             AnchorProof::CoChild { chain, .. } => (1, *chain),
+            AnchorProof::Vacant { chain, .. } => (2, *chain),
         }
+    }
+}
+
+/// The merged-mining lock (see the module notes), a hard fork from `height`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuxLock {
+    pub height: u64,
+    /// A seal may anchor on co-children alone, with a free parent.
+    pub free_parents: bool,
+}
+
+impl AuxLock {
+    pub fn active_at(&self, height: u64) -> bool {
+        height >= self.height
     }
 }
 
@@ -84,8 +140,10 @@ impl AnchorSection {
         self.relay.is_empty() && self.anchors.is_empty()
     }
 
+    /// What the header binds: parents and co-children. A `Vacant` proof is bound by the work
+    /// (its branch leads to the committed tree root), so templates never name it.
     pub fn declarations(&self) -> Vec<(u8, u8)> {
-        self.anchors.iter().map(AnchorProof::declaration).collect()
+        self.anchors.iter().filter(|a| !matches!(a, AnchorProof::Vacant { .. })).map(AnchorProof::declaration).collect()
     }
 
     /// The digest bound into the z0 body root (None for an empty section).
@@ -110,6 +168,18 @@ impl AnchorSection {
                     out.extend_from_slice(child_coinbase);
                     out.push(coinbase_branch.len() as u8);
                     coinbase_branch.iter().for_each(|h| out.extend_from_slice(h));
+                }
+                AnchorProof::Vacant { chain, leaf, chain_branch } => {
+                    out.extend_from_slice(&[2, *chain]);
+                    match leaf {
+                        SlotLeaf::Empty => out.push(0),
+                        SlotLeaf::Header(h) => {
+                            out.push(1);
+                            out.extend_from_slice(h);
+                        }
+                    }
+                    out.push(chain_branch.len() as u8);
+                    chain_branch.iter().for_each(|h| out.extend_from_slice(h));
                 }
             }
         }
@@ -153,6 +223,19 @@ impl AnchorSection {
                     }
                     let coinbase_branch = (0..k).map(|_| take(&mut at, 32).map(|s| s.try_into().unwrap())).collect::<Option<_>>()?;
                     AnchorProof::CoChild { chain, child_header, chain_index, chain_branch, child_coinbase, coinbase_branch }
+                }
+                2 => {
+                    let leaf = match take(&mut at, 1)?[0] {
+                        0 => SlotLeaf::Empty,
+                        1 => SlotLeaf::Header(take(&mut at, 80)?.try_into().ok()?),
+                        _ => return None,
+                    };
+                    let m = take(&mut at, 1)?[0] as usize;
+                    if m > MAX_CHAIN_BRANCH {
+                        return None;
+                    }
+                    let chain_branch = (0..m).map(|_| take(&mut at, 32).map(|s| s.try_into().unwrap())).collect::<Option<_>>()?;
+                    AnchorProof::Vacant { chain, leaf, chain_branch }
                 }
                 _ => return None,
             });
@@ -262,6 +345,16 @@ pub enum AnchorError {
     EmptyCoinbase,
     Underpaid { paid: u64, required: u64 },
     Bip34,
+    /// A `Vacant` proof below the lock height.
+    VacantBeforeLock,
+    /// The slot this co-child chain takes in z0's tree is neither declared nor shown vacant.
+    HiddenChild(u8),
+    /// A `Vacant` proof that does not lead to z0's tree root, or for a slot z0 itself holds.
+    VacantSlot,
+    /// The leaf of a vacant slot is a header carrying that chain's id.
+    SlotHoldsChain(u8),
+    /// The undeclared parent could be a block of this anchor chain.
+    HiddenParent(u8),
 }
 
 impl From<RelayError> for AnchorError {
@@ -279,11 +372,14 @@ pub struct AnchorCtx<'a> {
     pub aux_chain_id: u32,
     /// Below `WorkParams::treasury_end_height`: parent coinbases must pay the treasury (R5).
     pub treasury_due: bool,
+    /// The merged-mining lock in force at this height, if any.
+    pub lock: Option<AuxLock>,
 }
 
 /// R1 and R3-R5 for the seal's anchors, on the branch view after this block's relay section.
-/// Returns true when a PARENT-position anchor passed: its own treasury rule (R5, per chain)
-/// then governs the parent coinbase instead of the network-wide SOAP script.
+/// Returns true when the network-wide SOAP script does not govern the parent coinbase: a
+/// PARENT-position anchor passed (its own treasury rule, R5, applied), or under the lock the
+/// anchors passed and an undeclared parent is free.
 pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) -> Result<bool, AnchorError> {
     if anchors.len() > MAX_ANCHORS {
         return Err(AnchorError::TooManyAnchors);
@@ -301,7 +397,12 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
     let mut entries = Vec::with_capacity(anchors.len());
     for (i, a) in anchors.iter().enumerate() {
         let id = a.chain();
-        if anchors[..i].iter().any(|b| b.chain() == id) {
+        if matches!(a, AnchorProof::Vacant { .. }) && ctx.lock.is_none() {
+            return Err(AnchorError::VacantBeforeLock);
+        }
+        // One entry per chain; a Dogecoin parent may also show its co-child slot vacant.
+        let pair = |b: &AnchorProof| matches!((a, b), (AnchorProof::Parent { .. }, AnchorProof::Vacant { .. }) | (AnchorProof::Vacant { .. }, AnchorProof::Parent { .. }));
+        if anchors[..i].iter().any(|b| b.chain() == id && !pair(b)) {
             return Err(AnchorError::Duplicate(id));
         }
         let index = ctx.params.index(id).ok_or(AnchorError::UnknownChain(id))?;
@@ -314,7 +415,7 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
         }
         let position = match a {
             AnchorProof::Parent { .. } => Position::Parent,
-            AnchorProof::CoChild { .. } => match chain.positions.cochild {
+            AnchorProof::CoChild { .. } | AnchorProof::Vacant { .. } => match chain.positions.cochild {
                 Some(aux_chain_id) => Position::CoChild { aux_chain_id },
                 None => return Err(AnchorError::PositionNotAllowed(id)),
             },
@@ -328,7 +429,9 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
         entries.push((index, chain));
     }
     let parents = anchors.iter().filter(|a| matches!(a, AnchorProof::Parent { .. })).count();
-    if family != ProofFamily::QuantusQpow && parents != 1 {
+    let cochildren = anchors.iter().filter(|a| matches!(a, AnchorProof::CoChild { .. })).count();
+    let free_parent = ctx.lock.is_some_and(|l| l.free_parents) && parents == 0 && cochildren > 0;
+    if family != ProofFamily::QuantusQpow && parents != 1 && !free_parent {
         return Err(AnchorError::NoParent);
     }
     // R3-R5: every declared anchor must pass.
@@ -338,9 +441,105 @@ pub fn check_anchors(ctx: &AnchorCtx<'_>, seal: &Seal, anchors: &[AnchorProof]) 
             AnchorProof::CoChild { child_header, chain_index, chain_branch, child_coinbase, coinbase_branch, .. } => {
                 check_cochild(ctx, index, chain, seal, child_header, *chain_index, chain_branch, child_coinbase, coinbase_branch)?
             }
+            AnchorProof::Vacant { .. } => {}
         }
     }
-    Ok(parents > 0)
+    if ctx.lock.is_some() {
+        if let Some(aux) = aux_of(seal) {
+            check_slots(ctx, family, aux, anchors)?;
+            if free_parent {
+                check_free_parent(ctx, family, aux)?;
+            }
+        }
+    }
+    Ok(parents > 0 || free_parent)
+}
+
+/// Under the lock: the slot of every undeclared co-child chain of the family in z0's tree.
+fn check_slots(ctx: &AnchorCtx<'_>, family: ProofFamily, aux: &AuxPow, anchors: &[AnchorProof]) -> Result<(), AnchorError> {
+    let (root, _, nonce) = merged_mining_commitment(&aux.coinbase_tx).map_err(|_| AnchorError::ChildSlot)?;
+    let depth = aux.chain_branch.len() as u32;
+    let height = ctx.header.height;
+    for chain in ctx.params.chains.iter().filter(|c| c.active_at(height) && c.families.contains(&family)) {
+        let Some(child_id) = chain.positions.cochild else { continue };
+        if anchors.iter().any(|a| matches!(a, AnchorProof::CoChild { chain: id, .. } if *id == chain.id)) {
+            continue;
+        }
+        let slot = expected_chain_index(nonce, child_id, depth);
+        let shown = anchors.iter().find_map(|a| match a {
+            AnchorProof::Vacant { chain: id, leaf, chain_branch } if *id == chain.id => Some((leaf, chain_branch)),
+            _ => None,
+        });
+        let visible = slot == aux.chain_index || empty_subtree(&aux.chain_branch, aux.chain_index, slot);
+        match shown {
+            None if visible => {}
+            None => return Err(AnchorError::HiddenChild(chain.id)),
+            Some(_) if visible => return Err(AnchorError::VacantSlot),
+            Some((leaf, branch)) => {
+                if branch.len() as u32 != depth || merkle_root(leaf.hash(), branch, slot) != root {
+                    return Err(AnchorError::VacantSlot);
+                }
+                if let SlotLeaf::Header(h) = leaf {
+                    if u32::from_le_bytes(h[0..4].try_into().unwrap()) >> 16 == child_id {
+                        return Err(AnchorError::SlotHoldsChain(chain.id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether z0's own branch shows `slot` empty: the sibling subtree that holds it is the tree
+/// of zero leaves.
+fn empty_subtree(branch: &[[u8; 32]], z0_index: u32, slot: u32) -> bool {
+    let level = (31 - (z0_index ^ slot).leading_zeros()) as usize;
+    let mut zero = [0u8; 32];
+    for _ in 0..level {
+        zero = sha256d(&[zero, zero].concat());
+    }
+    branch.get(level) == Some(&zero)
+}
+
+/// Under the lock, a parent no anchor declares must not be a block of an anchor chain of the
+/// seal's family: the work would then pay that chain's miner.
+fn check_free_parent(ctx: &AnchorCtx<'_>, family: ProofFamily, aux: &AuxPow) -> Result<(), AnchorError> {
+    let h = ParsedHeader::from_80(aux.parent_header);
+    let (pow, algo) = match family {
+        ProofFamily::Sha256dAuxPow => (crate::auxpow::PowHash::Sha256d, DgbAlgo::Sha256d),
+        ProofFamily::ScryptAuxPow => (crate::auxpow::PowHash::Scrypt, DgbAlgo::Scrypt),
+        ProofFamily::QuantusQpow => return Ok(()),
+    };
+    let work = U320::from_le_bytes(&pow.hash(&aux.parent_header));
+    let height = ctx.header.height;
+    for (index, chain) in ctx.params.chains.iter().enumerate() {
+        if !chain.positions.parent || !chain.active_at(height) || !chain.families.contains(&family) {
+            continue;
+        }
+        let possible = match chain.format {
+            HeaderFormat::DogeAuxPow => h.version >> 16 == chain.positions.cochild.unwrap_or(crate::registry::DOGE_AUX_CHAIN_ID),
+            HeaderFormat::DgbMultiAlgo { .. } => DgbAlgo::from_version(h.version) == Some(algo) && work <= reach(ctx, index, chain, h.version),
+            HeaderFormat::Bitcoin80(_) => work <= reach(ctx, index, chain, h.version),
+            HeaderFormat::QuantusSubstrate => false,
+        };
+        if possible {
+            return Err(AnchorError::HiddenParent(chain.id));
+        }
+    }
+    Ok(())
+}
+
+/// The easiest target a block of `chain` can have now: `FREE_PARENT_SLACK` times what its
+/// relayed tip requires next while that tip is within `max_tip_age`, else the floor.
+fn reach(ctx: &AnchorCtx<'_>, index: usize, chain: &AnchorChain, version: u32) -> U320 {
+    let tip = ctx.branch.tip(index, chain);
+    let recent = ctx.store.get(chain.id, &tip).is_some_and(|n| ctx.header.time.saturating_sub(n.time) <= chain.max_tip_age);
+    recent
+        .then(|| ctx.store.required_bits(chain, &tip, version, None).ok())
+        .flatten()
+        .and_then(compact_to_target)
+        .and_then(|t| t.checked_mul_u64(FREE_PARENT_SLACK))
+        .unwrap_or(chain.floor_target)
 }
 
 /// R3: the anchor's relay node, if fresh and healthy.
