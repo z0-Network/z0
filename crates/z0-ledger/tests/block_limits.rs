@@ -21,7 +21,7 @@ fn ledger(limits: BlockLimits) -> Ledger {
 fn funded(limits: BlockLimits) -> (Ledger, [u8; 64]) {
     let mut l = ledger(limits);
     let g = l.genesis_id();
-    l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![[1; 64], [2; 64]], payments: vec![], reward_openings: vec![] }).unwrap();
+    l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![[1; 64], [2; 64]], payments: vec![], reward_openings: vec![], aggregate: None }).unwrap();
     l.finalize(1).unwrap();
     let a = l.note_root_at(1).unwrap();
     (l, a)
@@ -34,7 +34,7 @@ fn pay(l: &Ledger, anchor: [u8; 64]) -> PaymentTx {
 }
 
 fn block(payments: Vec<PaymentTx>) -> BlockBody {
-    BlockBody { header_commitment: header(2), reward_outputs: vec![], payments, reward_openings: vec![] }
+    BlockBody { header_commitment: header(2), reward_outputs: vec![], payments, reward_openings: vec![], aggregate: None }
 }
 
 #[test]

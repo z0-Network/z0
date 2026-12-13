@@ -152,6 +152,7 @@ pub fn body_digest_from(body: &BlockBody, stake: &[StakeTx], payment_digests: &[
         reward_openings: body.reward_openings.iter().map(|o| Sha3_512::digest(o).into()).collect(),
         payments: body.payments.iter().zip(payment_digests).map(|(t, d)| tx(0, d, t.reference_height, t.proof_suite)).collect(),
         stake: stake.iter().zip(stake_digests).map(|(t, d)| tx(t.kind as u8, d, t.reference_height, t.proof_suite)).collect(),
+        aggregate: body.aggregate.as_ref().map(z0_ledger::aggregate::AggregateSection::digest),
     })
 }
 
@@ -203,6 +204,14 @@ pub fn body_root_of_digest(body: &BodyDigest, anchors: Option<&[u8; 64]>) -> [u8
             h.update(index.to_le_bytes());
             h.update(suite.to_le_bytes());
         }
+    }
+    // Aggregate section: absent from every block without aggregated payments.
+    if let Some(a) = &body.aggregate {
+        h.update(b"z0.mining.payment-aggregate.v1");
+        h.update([z0_ledger::aggregate::SECTION_VERSION]);
+        h.update(a.root_suite.to_le_bytes());
+        h.update(a.count.to_le_bytes());
+        h.update(a.proof);
     }
     // Parent anchoring (docs/parent-anchoring.md): absent when the block has no anchor section.
     if let Some(d) = anchors {

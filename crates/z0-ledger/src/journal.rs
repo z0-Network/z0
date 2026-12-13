@@ -369,11 +369,36 @@ fn encode_accept(parent: &BlockId, body: &BlockBody, stake: &[StakeTx]) -> Vec<u
             out.extend_from_slice(&suite.to_be_bytes());
         }
     }
+    // Optional aggregate section, last. Marker 0xFFFFFFFD (never a stake count).
+    if let Some(a) = &body.aggregate {
+        out.extend_from_slice(&AGGREGATE_MARKER.to_be_bytes());
+        a.encode_into(&mut out);
+    }
     out
 }
 
 const SUITES_MARKER: u32 = u32::MAX;
 const STAKE_SUITES_MARKER: u32 = u32::MAX - 1;
+const AGGREGATE_MARKER: u32 = u32::MAX - 2;
+
+/// Reads the aggregate section (canonical: known version, a count equal to the number of
+/// aggregated payments, a nonempty root proof within the decoding cap).
+fn read_aggregate(r: &mut Reader<'_>, payments: &[PaymentTx]) -> Option<crate::aggregate::AggregateSection> {
+    if r.take(1)?[0] != crate::aggregate::SECTION_VERSION {
+        return None;
+    }
+    let root_suite = u16::from_be_bytes(r.take(2)?.try_into().ok()?);
+    let count = u32::from_be_bytes(r.take(4)?.try_into().ok()?);
+    let flagged = payments.iter().filter(|t| crate::aggregate::is_aggregated(t.proof_suite)).count();
+    if count == 0 || count as usize != flagged {
+        return None;
+    }
+    let len = u32::from_be_bytes(r.take(4)?.try_into().ok()?) as usize;
+    if len == 0 || len > crate::aggregate::MAX_ROOT_PROOF_BYTES {
+        return None;
+    }
+    Some(crate::aggregate::AggregateSection { root_suite, count, root_proof: r.take(len)?.to_vec() })
+}
 
 /// Reads the optional stake-suite section into `stake` (canonical: nonempty, strictly
 /// increasing indices in range, no default suite).
@@ -457,7 +482,7 @@ fn decode_accept(bytes: &[u8]) -> Option<(BlockId, BlockBody, Vec<StakeTx>)> {
         reward_openings.push(r.take(len)?.to_vec());
     }
     let mut stake = Vec::new();
-    if r.at != bytes.len() && peek_u32(&r) != Some(SUITES_MARKER) && peek_u32(&r) != Some(STAKE_SUITES_MARKER) {
+    if r.at != bytes.len() && !matches!(peek_u32(&r), Some(SUITES_MARKER | STAKE_SUITES_MARKER | AGGREGATE_MARKER)) {
         // Optional stake section: present only when nonempty (canonical encoding).
         let n = u32::from_be_bytes(r.take(4)?.try_into().ok()?) as usize;
         if n == 0 || n > MAX_BLOCK_STAKE_TXS {
@@ -487,10 +512,15 @@ fn decode_accept(bytes: &[u8]) -> Option<(BlockId, BlockBody, Vec<StakeTx>)> {
         r.take(4)?;
         read_stake_suites(&mut r, &mut stake)?;
     }
+    let mut aggregate = None;
+    if r.at != bytes.len() && peek_u32(&r) == Some(AGGREGATE_MARKER) {
+        r.take(4)?;
+        aggregate = Some(read_aggregate(&mut r, &payments)?);
+    }
     if r.at != bytes.len() {
         return None;
     }
-    Some((parent, BlockBody { header_commitment, reward_outputs, payments, reward_openings }, stake))
+    Some((parent, BlockBody { header_commitment, reward_outputs, payments, reward_openings, aggregate }, stake))
 }
 
 struct Reader<'a> {

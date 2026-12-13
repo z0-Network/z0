@@ -45,7 +45,7 @@ fn treasury(seq: u64, activation: u64) -> RegistryUpdate {
 }
 
 fn body(n: u64) -> BlockBody {
-    BlockBody { header_commitment: header(n), reward_outputs: vec![], payments: vec![], reward_openings: vec![] }
+    BlockBody { header_commitment: header(n), reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None }
 }
 
 fn extend(l: &mut Ledger, salt: u64, stake: Vec<StakeTx>) -> Result<BlockId, LedgerError> {

@@ -377,7 +377,7 @@ fn reorg_drops_payments_and_replay_reproduces_the_state() {
         let n = node.lock().unwrap();
         let side_id = z0_ledger::block_id(&side.header.parent, side.height, &side.body);
         let index = n.chain().family_index(ProofFamily::Sha256dAuxPow).unwrap();
-        let mut body = z0_ledger::BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let mut body = z0_ledger::BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         let (outs, opens) = z0_ledger::issuance::SplitIssuance {
             chain_id: n.params().chain().chain_id,
             protocol_version: n.params().chain().protocol_version,

@@ -268,7 +268,7 @@ fn a_malformed_compact_block_costs_the_sender_its_connection() {
     let broken: Vec<(&str, Compact)> = vec![
         ("header cut", Compact { header: good.header[..100].into(), ..good.clone() }),
         ("seal is no seal", Compact { seal: vec![0xFF], ..good.clone() }),
-        ("rewards of another header", Compact { rewards: Node::encode_body(&z0_ledger::BlockBody { header_commitment: [9; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] }), ..good.clone() }),
+        ("rewards of another header", Compact { rewards: Node::encode_body(&z0_ledger::BlockBody { header_commitment: [9; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None }), ..good.clone() }),
         ("too many payments", Compact { payments: vec![[0; 8]; z0_ledger::MAX_BLOCK_PAYMENTS + 1], ..good.clone() }),
         (
             "prefilled out of range",

@@ -556,6 +556,7 @@ mod tests {
             reward_outputs: vec![[n; 64]],
             payments: vec![z0_ledger::PaymentTx::new(vec![n; 3], vec![n; proof], 1)],
             reward_openings: vec![],
+            aggregate: None,
         };
         StoredBlock { header: header.to_bytes().to_vec(), seal: vec![n ^ 0xFF; 7], body: z0_ledger::encode_block_body(&body, &[]) }
     }

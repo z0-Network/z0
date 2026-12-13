@@ -137,7 +137,7 @@ fn three_families_share_one_chain_at_180s_each() {
     let treasury = TreasuryParams::dev();
     for i in 1..=6u64 {
         let family = ((i - 1) % 3) as usize;
-        let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[i as u8; 64]], payments: vec![], reward_openings: vec![] };
+        let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[i as u8; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
         let h = c.template(&tip, family, &b, 1_800_000_000 + 60 * i).unwrap();
         b.header_commitment = h.commitment();
         let target = h.target_value();
@@ -156,7 +156,7 @@ fn three_families_share_one_chain_at_180s_each() {
     }
     assert_eq!(c.tip_family_blocks(), vec![2, 2, 2]);
     // A scrypt seal presented as a SHA256d block is refused.
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[9; 64]], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[9; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     let h = c.template(&tip, 0, &b, 1_800_000_500).unwrap();
     b.header_commitment = h.commitment();
     let wrong = Seal::ScryptAuxPow(ltc_seal(h.aux_hash(), &h.target_value(), 1_000_000));

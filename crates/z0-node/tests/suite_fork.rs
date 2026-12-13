@@ -168,6 +168,7 @@ fn kinds_are_mapped_explicitly() {
         assert_eq!(PaymentKind::parse(unknown), None, "{unknown}");
         assert!(PaymentSuitePins { kind: unknown.into(), ..pins(3, "pa2-d2n-pqzk", 3) }.check().is_err());
     }
+    assert!(PaymentSuitePins { suite: 0x8003, ..pins(3, "pa2-d2n-pqzk", 3) }.check().is_err(), "aggregated ids are not suites");
 }
 
 #[test]
@@ -341,7 +342,7 @@ fn reorganizing_across_the_activation_height_drops_and_restores_by_height() {
         let n = node.lock().unwrap();
         let side_id = z0_ledger::block_id(&side.header.parent, side.height, &side.body);
         let index = n.chain().family_index(ProofFamily::Sha256dAuxPow).unwrap();
-        let mut body = z0_ledger::BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let mut body = z0_ledger::BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         let (outs, opens) = z0_ledger::issuance::SplitIssuance {
             chain_id: n.params().chain().chain_id,
             protocol_version: n.params().chain().protocol_version,

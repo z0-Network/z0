@@ -84,6 +84,7 @@ impl H {
             reward_outputs: coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect(),
             payments: vec![],
             reward_openings: coins.iter().map(|c| c.opening.to_bytes()).collect(),
+            aggregate: None,
         }
     }
 
@@ -223,7 +224,7 @@ fn bonded(finality_after_create: bool) -> (H, BlockId, Digest64) {
 
 #[test]
 fn stake_section_encoding_and_block_ids_are_unchanged_without_stake() {
-    let body = BlockBody { header_commitment: [7; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![vec![1, 2, 3]] };
+    let body = BlockBody { header_commitment: [7; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![vec![1, 2, 3]], aggregate: None };
     assert_eq!(encode_block_body(&body, &[]), encode_body(&body));
     assert_eq!(block_id_full(&[9; 64], 5, &body, &[]), block_id(&[9; 64], 5, &body));
     let tx = StakeTx { kind: StakeKind::Attestation, statement: vec![1; 10], proof: vec![2; 20], reference_height: 0, proof_suite: z0_ledger::DEFAULT_STAKE_PROOF_SUITE };
@@ -252,7 +253,7 @@ fn stake_section_encoding_and_block_ids_are_unchanged_without_stake() {
 /// the block id and the body root, round-trips canonically, and is refused by the ledger.
 #[test]
 fn stake_proof_suites_encode_only_when_not_default() {
-    let body = BlockBody { header_commitment: [7; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+    let body = BlockBody { header_commitment: [7; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
     let a = StakeTx::new(StakeKind::Attestation, vec![1; 10], vec![2; 20], 0);
     let b = StakeTx { proof_suite: 2, ..a.clone() };
     let one = encode_block_body(&body, &[a.clone(), a.clone()]);
@@ -331,7 +332,7 @@ fn stake_transactions_are_refused_without_a_stake_verifier() {
     let mut l = new_ledger(false);
     assert!(!l.stake_enabled());
     let tx = StakeTx { kind: StakeKind::BondCreate, statement: vec![1], proof: vec![], reference_height: 0, proof_suite: z0_ledger::DEFAULT_STAKE_PROOF_SUITE };
-    let body = BlockBody { header_commitment: [1; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+    let body = BlockBody { header_commitment: [1; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
     let r = l.accept_block_full(l.genesis_id(), body.clone(), vec![tx]);
     assert!(matches!(r, Err(LedgerError::Stake { index: 0, .. })), "{r:?}");
     l.accept_block(l.genesis_id(), body).unwrap();
@@ -492,7 +493,7 @@ fn reorg_reverts_all_staking_state() {
     // A longer empty branch from height 10080 (before the bonds) wins.
     let mut parent = fork_id;
     for height in 10_081..=h.tip() + 1 {
-        let body = BlockBody { header_commitment: header(height, 0x5B), reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let body = BlockBody { header_commitment: header(height, 0x5B), reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         let (id, how) = h.l.accept_block(parent, body).unwrap();
         assert_eq!(how, Accepted::StoredSideBranch);
         parent = id;

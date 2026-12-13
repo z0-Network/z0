@@ -65,6 +65,7 @@ fn body(height: u64, tag: u8, coins: &[&Coin]) -> BlockBody {
         reward_outputs: coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect(),
         payments: vec![],
         reward_openings: coins.iter().map(|c| c.opening.to_bytes()).collect(),
+        aggregate: None,
     }
 }
 

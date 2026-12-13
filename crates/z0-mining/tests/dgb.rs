@@ -222,7 +222,7 @@ fn z0_seal_anchored_on_the_real_digibyte_tip() {
 
     let mine = |c: &mut Chain, relay: Vec<RelayBatch>, version: u32, bits: Option<u32>| -> Result<([u8; 64], Submitted), ChainError> {
         let time = tip_time + 30;
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[0x5B; 64]], payments: vec![], reward_openings: vec![] };
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[0x5B; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
         let parent = c.ledger().tip_id();
         let header = c.template_anchored(&parent, 0, &body, &[], &relay, &[(0, DGB)], time)?;
         body.header_commitment = header.commitment();

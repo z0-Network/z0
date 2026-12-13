@@ -121,6 +121,7 @@ impl Harness {
             reward_outputs: coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect(),
             payments: vec![],
             reward_openings: coins.iter().map(|c| c.opening.to_bytes()).collect(),
+            aggregate: None,
         };
         let (id, accepted) = self.ledger.accept_block_full(self.ledger.tip_id(), body, stake.clone()).unwrap();
         assert_eq!(accepted, Accepted::Connected);

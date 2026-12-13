@@ -203,7 +203,7 @@ type ProofJob = (usize, Arc<Remembering>, TransportContext);
 /// `body` without its proofs (what the witness index reads).
 fn strip_proofs(body: &BlockBody) -> BlockBody {
     let payments = body.payments.iter().map(|p| PaymentTx { statement: p.statement.clone(), proof: vec![], ..*p }).collect();
-    BlockBody { header_commitment: body.header_commitment, reward_outputs: body.reward_outputs.clone(), payments, reward_openings: body.reward_openings.clone() }
+    BlockBody { header_commitment: body.header_commitment, reward_outputs: body.reward_outputs.clone(), payments, reward_openings: body.reward_openings.clone(), aggregate: None }
 }
 
 /// Active blocks below the tip whose bodies the ledger keeps in memory; older ones are read
@@ -1294,7 +1294,7 @@ impl Node {
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings };
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate: None };
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
         let relay = self.relay_batches(time);
@@ -1997,7 +1997,7 @@ pub fn fit_block_bytes(
     stake: Vec<z0_ledger::stake::StakeTx>,
 ) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>) {
     let Some(max) = limits.max_block_bytes else { return (payments, stake) };
-    let body = |p: Vec<z0_ledger::PaymentTx>| BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p, reward_openings: vec![] };
+    let body = |p: Vec<z0_ledger::PaymentTx>| BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p, reward_openings: vec![], aggregate: None };
     let base = z0_ledger::encode_block_body(&body(vec![]), &[]).len();
     let budget = max.saturating_sub(TEMPLATE_REWARD_RESERVE);
     let mut used = base;

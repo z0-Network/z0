@@ -493,7 +493,7 @@ impl Chain {
 
     /// The genesis header: no work, empty body, genesis time, family 0's initial target recorded.
     pub fn genesis_header(work: &WorkParams) -> ChildHeader {
-        let empty = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let empty = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         ChildHeader {
             version: HEADER_VERSION,
             family: 0,

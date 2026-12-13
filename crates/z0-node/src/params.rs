@@ -537,6 +537,9 @@ impl PaymentSuitePins {
         if self.suite < 2 {
             return Err(format!("{who}: suite ids below 2 are reserved (1 = `payments`)"));
         }
+        if z0_ledger::aggregate::is_aggregated(self.suite) {
+            return Err(format!("{who}: suite ids from {} on mark aggregated payments", z0_ledger::aggregate::AGGREGATED));
+        }
         let Some(want_params) = payment_kind_params_id(&self.kind) else {
             return Err(format!("{who}: unknown kind `{}`", self.kind));
         };

@@ -60,7 +60,7 @@ fn mine_on(c: &mut Chain, parent: [u8; 64], family: usize, tag: u8, time: u64) -
     let mut reward = [tag; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8] = family as u8;
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template(&parent, family, &b, time)?;
     b.header_commitment = header.commitment();
     let seal = seal_for(family, header.aux_hash(), &header.target_value());
@@ -87,7 +87,7 @@ fn both_families_mine_one_chain_at_120s_each() {
     assert_eq!(c.ledger().tip_height(), 20);
     // Each family is on its own 120 s schedule from the genesis: both count as active
     // before their first block, so SHA is exactly on schedule.
-    let next_sha = c.template(&tip, SHA, &BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] }, G + 1260).unwrap();
+    let next_sha = c.template(&tip, SHA, &BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None }, G + 1260).unwrap();
     assert_eq!(next_sha.target_value(), U320::pow2(250));
     assert_eq!(next_sha.family, 0);
 }
@@ -96,7 +96,7 @@ fn both_families_mine_one_chain_at_120s_each() {
 fn seal_must_match_header_family_and_commitment() {
     let mut c = chain();
     let g = c.ledger().genesis_id();
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template(&g, QPOW, &b, G + 60).unwrap();
     b.header_commitment = header.commitment();
     // An AuxPoW seal on a QPoW header.
@@ -127,7 +127,7 @@ fn seal_must_match_header_family_and_commitment() {
 fn chain_stays_live_when_one_family_disappears() {
     let mut c = chain();
     let mut tip = balanced_prefix(&mut c);
-    let empty = || BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+    let empty = || BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
     // GPUs leave. SHA alone keeps producing blocks every 120 s for 2 half-lives of chain time.
     let start = G + 1200;
     let n = 2 * HALF_LIFE / 120;

@@ -72,7 +72,7 @@ fn add_at(c: &mut Chain, parent: Id, family: usize, time: u64, now: u64) -> Resu
     let mut reward = [family as u8; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8..40].copy_from_slice(&parent[..32]);
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template(&parent, family, &b, time)?;
     b.header_commitment = header.commitment();
     let seal = seal_for(family, header.aux_hash(), &header.target_value());
@@ -327,7 +327,7 @@ fn a_family_mining_alone_raises_its_difficulty() {
 }
 
 fn target_at(c: &Chain, parent: Id, family: usize, time: u64) -> U320 {
-    let b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[family as u8; 64]], payments: vec![], reward_openings: vec![] };
+    let b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[family as u8; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     c.template(&parent, family, &b, time).unwrap().target_value()
 }
 

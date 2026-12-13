@@ -153,6 +153,17 @@ fn digest_list(v: &Value, k: &str) -> Result<Vec<[u8; 64]>, WalletError> {
     v.get(k).and_then(Value::as_array).ok_or_else(bad)?.iter().map(|x| x.as_str().and_then(|s| hex::decode(s).ok()).and_then(|b| b.try_into().ok()).ok_or_else(bad)).collect()
 }
 
+fn aggregate_digest(v: &Value) -> Result<Option<z0_ledger::aggregate::AggregateDigest>, WalletError> {
+    let Some(a) = v.get("aggregate").filter(|a| !a.is_null()) else { return Ok(None) };
+    let bad = || WalletError::Format("getheaders: aggregate".into());
+    let num = |f: &str| a.get(f).and_then(Value::as_u64).ok_or_else(bad);
+    Ok(Some(z0_ledger::aggregate::AggregateDigest {
+        root_suite: u16::try_from(num("root_suite")?).map_err(|_| bad())?,
+        count: u32::try_from(num("count")?).map_err(|_| bad())?,
+        proof: a.get("proof").and_then(Value::as_str).and_then(|s| hex::decode(s).ok()).and_then(|b| b.try_into().ok()).ok_or_else(bad)?,
+    }))
+}
+
 fn tx_list(v: &Value, k: &str) -> Result<Vec<TxDigest>, WalletError> {
     let bad = || WalletError::Format(format!("getheaders: {k}"));
     let num = |t: &Value, f: &str| t.get(f).and_then(Value::as_u64).ok_or_else(bad);
@@ -192,6 +203,7 @@ pub fn parse_headers(v: &Value) -> Result<(u64, Vec<HeaderItem>), WalletError> {
             reward_openings: digest_list(e, "reward_openings")?,
             payments: tx_list(e, "payments")?,
             stake: tx_list(e, "stake")?,
+            aggregate: aggregate_digest(e)?,
         };
         out.push(HeaderItem { header, seal, anchors, body, claimed_id: hex_n(e, "id")? });
     }

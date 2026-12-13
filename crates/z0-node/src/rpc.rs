@@ -503,6 +503,9 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
             "payments": digest.payments.iter().map(tx).collect::<Vec<_>>(),
             "stake": digest.stake.iter().map(tx).collect::<Vec<_>>(),
         }));
+        if let (Some(a), Some(h)) = (&digest.aggregate, headers.last_mut()) {
+            h["aggregate"] = json!({"root_suite": a.root_suite, "count": a.count, "proof": hex::encode(a.proof)});
+        }
     }
     Ok((json!({ "tip_height": tip_height, "tip": hex::encode(tip), "headers": headers, "more": more }), stored_read))
 }

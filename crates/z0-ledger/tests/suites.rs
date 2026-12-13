@@ -66,7 +66,7 @@ const SUITE2_TAG: &[u8] = b"z0.ledger.test-proof.suite-2";
 /// Funded ledger (block 1 with rewards, finalized) and its anchor.
 fn funded(mut l: Ledger) -> (Ledger, [u8; 64]) {
     let g = l.genesis_id();
-    l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![[1; 64], [2; 64]], payments: vec![], reward_openings: vec![] }).unwrap();
+    l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![[1; 64], [2; 64]], payments: vec![], reward_openings: vec![], aggregate: None }).unwrap();
     l.finalize(1).unwrap();
     let a = l.note_root_at(1).unwrap();
     (l, a)
@@ -79,7 +79,7 @@ fn pay(l: &Ledger, anchor: [u8; 64], n: u8, out: u8, tag: &[u8], suite: u16) -> 
 }
 
 fn body(n: u64, payments: Vec<PaymentTx>) -> BlockBody {
-    BlockBody { header_commitment: header(n), reward_outputs: vec![], payments, reward_openings: vec![] }
+    BlockBody { header_commitment: header(n), reward_outputs: vec![], payments, reward_openings: vec![], aggregate: None }
 }
 
 fn with_suite2(activation: u64, sunset: Option<u64>) -> Ledger {
@@ -177,7 +177,7 @@ fn old_note_spends_under_a_new_suite() {
         let suite = |suite, activation_height, sunset_height, tag| PaymentSuite { suite, protocol_version: PROTOCOL, activation_height, sunset_height, verifier: Box::new(BoundVerifier(tag)) };
         l.set_payment_suites(vec![suite(1, 0, None, SUITE1_TAG), suite(2, 0, Some(6), SUITE2_TAG), suite(3, 3, None, SUITE3_TAG)]).unwrap();
         let g = l.genesis_id();
-        l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![commitment, [2; 64]], payments: vec![], reward_openings: vec![] }).unwrap();
+        l.accept_block(g, BlockBody { header_commitment: header(1), reward_outputs: vec![commitment, [2; 64]], payments: vec![], reward_openings: vec![], aggregate: None }).unwrap();
         l.finalize(1).unwrap();
         let a = l.note_root_at(1).unwrap();
         let b1 = l.tip_id();

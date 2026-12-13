@@ -288,7 +288,7 @@ fn submit_stake(
     let mut reward = [0x5A; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8] = family as u8;
-    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![] };
+    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template_anchored(&parent, family, &body, &stake, &relay, &declared, time)?;
     body.header_commitment = header.commitment();
     let b = make(header.aux_hash(), &header.target_value());
@@ -1256,7 +1256,7 @@ fn anchoring_off_refuses_anchor_sections_and_registry_validation() {
     let lp = ChainParams { chain_id: [0x35; 32], protocol_version: 1, validation_tag: [0x46; 32], anchor_window: 100, payment_window: 100 };
     let mut c = Chain::new(lp, work_params(), Box::new(NoProofs), Box::new(ZeroRewards)).unwrap();
     let g = c.ledger().genesis_id();
-    let body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+    let body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
     assert_eq!(c.template_anchored(&g, SHA, &body, &[], &[], &[(0, XEC)], G + 60), Err(ChainError::Anchor(AnchorError::NotEnabled)));
     // Registry validation.
     let mut p = registry(0);

@@ -89,6 +89,7 @@ impl H {
             reward_outputs: coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect(),
             payments: vec![],
             reward_openings: coins.iter().map(|c| c.opening.to_bytes()).collect(),
+            aggregate: None,
         };
         let parent = self.l.tip_id();
         let (id, how) = self.l.accept_block_full(parent, body, stake.clone())?;

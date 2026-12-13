@@ -57,6 +57,7 @@
 //! properties of the proof verifier plugged in (those belong to the verifier).
 
 pub mod accounts;
+pub mod aggregate;
 pub mod archive;
 mod archived;
 mod checkpoint;
@@ -265,6 +266,8 @@ pub struct BlockBody {
     /// Public openings of the reward notes, same order as `reward_outputs`
     /// (`issuance::RewardOpening` bytes). Interpreted only by the `RewardPolicy`.
     pub reward_openings: Vec<Vec<u8>>,
+    /// The root proof of the block's aggregated payments (`aggregate`); `None` without them.
+    pub aggregate: Option<aggregate::AggregateSection>,
 }
 
 /// Verifies one payment proof against the context derived by the ledger. Implementations must
@@ -396,6 +399,8 @@ pub enum PaymentReject {
     /// No suite `(protocol_version, proof_suite)` is registered and active at the block height.
     UnknownProofSuite,
     Proof(String),
+    /// An aggregated payment breaks a rule of its own (`aggregate::AggregateReject`).
+    Aggregated(aggregate::AggregateReject),
     /// The statement has the wrong form for this chain: a chain with note version 3 takes
     /// statements with an attachment field (possibly empty), any other chain those without.
     StatementVersion,
@@ -430,6 +435,10 @@ pub enum LedgerError {
     StakeSuitesLocked,
     InvalidStakeSuites(String),
     Capacity,
+    /// The block's aggregate section or its aggregated payments as a whole are refused.
+    Aggregate(aggregate::AggregateReject),
+    /// Changing the aggregation rules after blocks were connected.
+    AggregationLocked,
     /// The block creates a note-tree leaf (reward output, payment output, bond leaf, exit output
     /// or claim note) whose commitment is already in the tree on this branch, or creates it twice.
     /// Two equal leaves open to one note, of which only one can ever be spent (a
@@ -471,6 +480,7 @@ impl LedgerError {
                 | LedgerError::Payment { .. }
                 | LedgerError::Stake { .. }
                 | LedgerError::Capacity
+                | LedgerError::Aggregate(_)
                 | LedgerError::DuplicateCommitment(_)
         )
     }
@@ -565,7 +575,7 @@ impl StoredBlock {
         let b = &h.body;
         let txs: usize = b.payments.iter().map(|t| t.statement.capacity() + t.proof.capacity() + size_of::<PaymentTx>()).sum();
         let stake: usize = h.stake.iter().map(|t| t.statement.capacity() + t.proof.capacity() + size_of::<StakeTx>()).sum();
-        let openings: usize = b.reward_openings.iter().map(|o| o.capacity() + 24).sum();
+        let openings: usize = b.reward_openings.iter().map(|o| o.capacity() + 24).sum::<usize>() + b.aggregate.as_ref().map_or(0, |a| a.root_proof.capacity());
         let d = &h.digest;
         let digests = (d.reward_outputs.capacity() + d.reward_openings.capacity()) * 64 + (d.payments.capacity() + d.stake.capacity()) * size_of::<TxDigest>();
         size_of::<Held>() + txs + stake + openings + b.reward_outputs.capacity() * 64 + digests
@@ -647,6 +657,8 @@ pub struct Ledger {
     stake_verifier: Box<dyn StakeProofVerifier>,
     /// Stake suites >= 2 (`set_stake_suites`); empty by default.
     stake_suites: Vec<StakeSuite>,
+    /// Aggregated payments (`set_aggregation`); `None`: refused.
+    aggregation: Option<aggregate::AggregationRules>,
     blocks: HashMap<BlockId, StoredBlock>,
     /// Every held block that is or may be off the active chain, by height: what
     ///  looks at. Active blocks leave it there and come back when disconnected.
@@ -715,7 +727,7 @@ impl Ledger {
         verifier: Box<dyn PaymentProofVerifier>,
         rewards: Box<dyn RewardPolicy>,
     ) -> Self {
-        let body = BlockBody { header_commitment: genesis_header, reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let body = BlockBody { header_commitment: genesis_header, reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         let id = block_id(&NO_PARENT, 0, &body);
         let chain_id = params.chain_id;
         let stake_acc = hash(b"z0.ledger.stake-acc.genesis.v1", &[&params.chain_id]);
@@ -747,6 +759,7 @@ impl Ledger {
             rewards,
             stake_verifier: Box::new(NoStakeVerifier),
             stake_suites: Vec::new(),
+            aggregation: None,
             blocks,
             side: BTreeSet::new(),
             invalid: HashSet::new(),
@@ -1309,6 +1322,9 @@ impl Ledger {
             if a.sunset_height.is_some_and(|s| s <= a.activation_height) {
                 return Err(LedgerError::InvalidPaymentSuites(format!("suite {}: empty window", a.suite)));
             }
+            if aggregate::is_aggregated(a.suite) {
+                return Err(LedgerError::InvalidPaymentSuites(format!("suite {}: ids with the aggregated flag are reserved", a.suite)));
+            }
             if suites[..i].iter().any(|b| b.suite == a.suite && b.protocol_version == a.protocol_version) {
                 return Err(LedgerError::InvalidPaymentSuites(format!("suite {} registered twice", a.suite)));
             }
@@ -1324,6 +1340,21 @@ impl Ledger {
             .iter()
             .find(|s| s.suite == suite && s.protocol_version == protocol_version && s.active_at(height))
             .map(|s| s.verifier.as_ref())
+    }
+
+    /// Set the aggregation rules (fork.md section 2). Only before the first block is stored,
+    /// like the payment suites.
+    pub fn set_aggregation(&mut self, rules: Option<aggregate::AggregationRules>) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 {
+            return Err(LedgerError::AggregationLocked);
+        }
+        self.aggregation = rules;
+        Ok(())
+    }
+
+    /// The aggregation rules: `(root suite, activation, sunset)`.
+    pub fn aggregation(&self) -> Option<(u16, u64, Option<u64>)> {
+        self.aggregation.as_ref().map(|a| (a.root_suite, a.activation_height, a.sunset_height))
     }
 
     /// Registered suites: `(suite, protocol_version, activation, sunset)`.
@@ -1459,7 +1490,7 @@ impl Ledger {
             })
             .collect();
         origins.append_batch(&records).map_err(|_| LedgerError::Capacity)?;
-        let body = BlockBody { header_commitment, reward_outputs: outputs, payments: vec![], reward_openings: openings };
+        let body = BlockBody { header_commitment, reward_outputs: outputs, payments: vec![], reward_openings: openings, aggregate: None };
         let id = block_id(&NO_PARENT, 0, &body);
         let entry = &mut self.chain[0];
         entry.id = id;
@@ -2090,6 +2121,7 @@ impl Ledger {
         let mut outputs: Vec<(Digest64, u32)> = Vec::new();
         let mut fees: u128 = 0;
         let mut registrations = registry::RegistryStage::default();
+        let (mut aggregated, mut plain) = (Vec::new(), Vec::new());
         for (index, tx) in body.payments.iter().enumerate() {
             let reject = |reason| LedgerError::Payment { index, reason };
             if tx.statement.len() > MAX_STATEMENT_BYTES {
@@ -2128,6 +2160,16 @@ impl Ledger {
                 .context_at(statement.anchor, tx.reference_height)
                 .ok_or(LedgerError::Internal("reference height above parent"))?;
             let digests = &held.digest.payments[index];
+            if aggregate::is_aggregated(tx.proof_suite) {
+                // Checked by the block's root proof below; the leaf suite must be active here.
+                let leaf = aggregate::leaf_suite(tx.proof_suite).ok_or_else(|| reject(PaymentReject::Aggregated(aggregate::AggregateReject::ReservedLeafSuite)))?;
+                if !tx.proof.is_empty() {
+                    return Err(reject(PaymentReject::Aggregated(aggregate::AggregateReject::ProofPresent)));
+                }
+                self.payment_verifier(statement.protocol_version, leaf, height).ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
+                aggregated.push(aggregate::Entry { leaf_suite: leaf, statement: digests.statement, context });
+            } else {
+            plain.push(digests.statement);
             let fact = proof_fact_suite(&digests.statement, &digests.proof, &context, tx.proof_suite);
             let known = self.proof_facts.contains(&fact);
             let verifier = self
@@ -2139,9 +2181,21 @@ impl Ledger {
                     .map_err(|e| reject(PaymentReject::Proof(e)))?;
                 self.proof_facts.insert(fact);
             }
+            }
             fees += u128::from(statement.native_fee.atomic());
             staged_nullifiers.extend_from_slice(&statement.input_nullifiers);
             outputs.extend(statement.outputs.iter().map(|o| (o.commitment, statement.protocol_version)));
+        }
+        if let Some(digest) =
+            aggregate::check(self.aggregation.as_ref(), &self.params, height, body.aggregate.as_ref(), &aggregated, &plain).map_err(LedgerError::Aggregate)?
+        {
+            let (section, rules) = (body.aggregate.as_ref().zip(held.digest.aggregate.as_ref()), self.aggregation.as_ref());
+            let ((section, section_digest), rules) = section.zip(rules).ok_or(LedgerError::Internal("aggregate checked without a section"))?;
+            let fact = aggregate::root_fact(&digest, section_digest);
+            if !self.proof_facts.contains(&fact) {
+                rules.verifier.verify(&digest, section.count, &section.root_proof).map_err(|e| LedgerError::Aggregate(aggregate::AggregateReject::Root(e)))?;
+                self.proof_facts.insert(fact);
+            }
         }
         if let Some(capability) = self.miner_capability_in_full(&note_openings) {
             self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
@@ -2301,6 +2355,7 @@ pub struct BodyDigest {
     pub reward_openings: Vec<Digest64>,
     pub payments: Vec<TxDigest>,
     pub stake: Vec<TxDigest>,
+    pub aggregate: Option<aggregate::AggregateDigest>,
 }
 
 impl BodyDigest {
@@ -2319,6 +2374,7 @@ impl BodyDigest {
                 .iter()
                 .map(|t| TxDigest { kind: t.kind as u8, statement: digest(&t.statement), proof: digest(&t.proof), reference_height: t.reference_height, suite: t.proof_suite })
                 .collect(),
+            aggregate: body.aggregate.as_ref().map(aggregate::AggregateSection::digest),
         }
     }
 
@@ -2384,6 +2440,14 @@ pub fn block_id_of_digest(parent: &BlockId, height: u64, body: &BodyDigest) -> B
             fields.push(index.to_be_bytes().to_vec());
             fields.push(suite.to_be_bytes().to_vec());
         }
+    }
+    // Aggregate section: absent from every block without aggregated payments.
+    if let Some(a) = &body.aggregate {
+        fields.push(b"payment-aggregate.v1".to_vec());
+        fields.push(vec![aggregate::SECTION_VERSION]);
+        fields.push(a.root_suite.to_be_bytes().to_vec());
+        fields.push(a.count.to_be_bytes().to_vec());
+        fields.push(a.proof.to_vec());
     }
     let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
     hash(b"z0.ledger.block-id.v1", &refs)

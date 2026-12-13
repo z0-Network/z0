@@ -79,7 +79,7 @@ fn build(c: &Chain, parent: Id, family: usize, time: u64) -> Block {
     let mut reward = [family as u8; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8..40].copy_from_slice(&parent[..32]);
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template(&parent, family, &b, time).unwrap();
     b.header_commitment = header.commitment();
     let seal = seal_for(family, header.aux_hash(), &header.target_value());

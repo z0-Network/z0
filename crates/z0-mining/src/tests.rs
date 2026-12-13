@@ -266,7 +266,7 @@ fn chain() -> Chain {
 }
 
 fn body(tag: u8) -> BlockBody {
-    BlockBody { header_commitment: [0; 64], reward_outputs: vec![[tag; 64]], payments: vec![], reward_openings: vec![] }
+    BlockBody { header_commitment: [0; 64], reward_outputs: vec![[tag; 64]], payments: vec![], reward_openings: vec![], aggregate: None }
 }
 
 /// Template, seal and submit one block on `parent` at `time`.
@@ -410,7 +410,7 @@ fn reward_openings_and_reference_heights_are_bound_by_the_header() {
     let g = c.ledger().genesis_id();
     let t0 = params().genesis_time;
     let payment = PaymentTx { statement: vec![1], proof: vec![2], reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE };
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![payment], reward_openings: vec![vec![0xA1; 40]] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![payment], reward_openings: vec![vec![0xA1; 40]], aggregate: None };
     let header = c.template(&g, 0, &b, t0 + 60).unwrap();
     b.header_commitment = header.commitment();
     let pow = Seal::AuxPow(mine(header.aux_hash(), CHAIN_ID, &header.target_value(), None, 0));
@@ -524,7 +524,7 @@ fn heavier_branch_with_invalid_body_is_rejected_and_tip_kept() {
     let (a2, _) = mine_on(&mut c, a1, 2, t(2)).unwrap();
     let digest = c.ledger().state_digest();
     // Side block with a garbage payment: valid header and work, invalid body.
-    let mut bad = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![PaymentTx { statement: vec![1], proof: vec![], reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }], reward_openings: vec![] };
+    let mut bad = BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: vec![PaymentTx { statement: vec![1], proof: vec![], reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }], reward_openings: vec![], aggregate: None };
     let header = c.template(&a1, 0, &bad, t(2)).unwrap();
     bad.header_commitment = header.commitment();
     let pow = mine(header.aux_hash(), CHAIN_ID, &header.target_value(), None, 0);

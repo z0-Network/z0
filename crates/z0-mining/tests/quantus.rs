@@ -129,7 +129,7 @@ fn chain(account: [u8; 32]) -> Chain {
 /// A QPoW z0 block whose Quantus header extends `anchor` with `number`, paying `preimage`.
 fn mine(c: &mut Chain, relay: Vec<RelayBatch>, anchor: [u8; 32], number: u32, preimage: [u8; 32], declare: bool) -> Result<([u8; 64], Submitted), ChainError> {
     let time = TIME_S + 60;
-    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[0x5C; 64]], payments: vec![], reward_openings: vec![] };
+    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[0x5C; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     let parent = c.ledger().tip_id();
     let declared = if declare { vec![(0, QTC)] } else { vec![] };
     let header = c.template_anchored(&parent, 0, &body, &[], &relay, &declared, time)?;

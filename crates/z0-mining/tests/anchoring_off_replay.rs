@@ -124,7 +124,7 @@ fn make(c: &mut Chain, parent: [u8; 64], family: u8, tag: u8, time: u64) -> Bloc
     let mut reward = [tag; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8] = family;
-    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![] };
+    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
     let header = c.template(&parent, family as usize, &body, time).unwrap();
     body.header_commitment = header.commitment();
     let target = header.target_value();

@@ -68,6 +68,7 @@ impl H {
             reward_outputs: coins.iter().map(|c| c.commitment(NET.chain, NET.protocol)).collect(),
             payments: vec![],
             reward_openings: coins.iter().map(|c| c.opening.to_bytes()).collect(),
+            aggregate: None,
         };
         let parent = self.l.tip_id();
         let (id, how) = self.l.accept_block_full(parent, body, stake.clone())?;
@@ -228,7 +229,7 @@ fn open_bonds_attest_unbond_and_exit() {
     let main = (h.l.tip_id(), h.l.state_digest());
     let mut parent = before_request.0;
     for height in h.tip()..=h.tip() + 1 {
-        let body = BlockBody { header_commitment: header(height, 0x5B), reward_outputs: vec![], payments: vec![], reward_openings: vec![] };
+        let body = BlockBody { header_commitment: header(height, 0x5B), reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None };
         parent = h.l.accept_block(parent, body).unwrap().0;
     }
     h.l.reorganize_to(parent).unwrap();

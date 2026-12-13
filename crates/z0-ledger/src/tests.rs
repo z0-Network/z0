@@ -111,7 +111,7 @@ pub(crate) fn pay(l: &Ledger, anchor: Digest64, nullifiers: &[Digest64], outputs
 }
 
 pub(crate) fn block(n: u64, rewards: &[Digest64], payments: Vec<PaymentTx>) -> BlockBody {
-    BlockBody { header_commitment: header(n), reward_outputs: rewards.to_vec(), payments, reward_openings: vec![] }
+    BlockBody { header_commitment: header(n), reward_outputs: rewards.to_vec(), payments, reward_openings: vec![], aggregate: None }
 }
 
 /// Genesis -> block 1 with four reward notes, finalized at 1. Returns the spendable anchor.

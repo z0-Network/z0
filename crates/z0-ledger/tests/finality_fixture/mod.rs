@@ -28,7 +28,7 @@ pub fn header(height: u64, tag: u8) -> [u8; 64] {
 
 /// The body of every block that the fixture does not list.
 pub fn empty_body(height: u64) -> BlockBody {
-    BlockBody { header_commitment: header(height, 0xAB), reward_outputs: vec![], payments: vec![], reward_openings: vec![] }
+    BlockBody { header_commitment: header(height, 0xAB), reward_outputs: vec![], payments: vec![], reward_openings: vec![], aggregate: None }
 }
 
 /// Running digest over the block ids, in height order.

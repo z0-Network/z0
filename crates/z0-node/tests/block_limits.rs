@@ -16,7 +16,7 @@ fn stake(n: u8, proof: usize) -> StakeTx {
 }
 
 fn size(p: &[PaymentTx], s: &[StakeTx]) -> usize {
-    encode_block_body(&BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p.to_vec(), reward_openings: vec![] }, s).len()
+    encode_block_body(&BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p.to_vec(), reward_openings: vec![], aggregate: None }, s).len()
 }
 
 #[test]

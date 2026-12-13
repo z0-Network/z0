@@ -544,7 +544,7 @@ mod tests {
     /// Extend the tip with a block that also creates a note, so the origin tree moves on.
     fn extend(l: &mut Ledger, n: u8, payments: Vec<PaymentTx>) {
         let tip = l.tip_id();
-        let body = BlockBody { header_commitment: [n; 64], reward_outputs: vec![[0xE0 ^ n; 64]], payments, reward_openings: vec![] };
+        let body = BlockBody { header_commitment: [n; 64], reward_outputs: vec![[0xE0 ^ n; 64]], payments, reward_openings: vec![], aggregate: None };
         l.accept_block(tip, body).unwrap();
     }
 

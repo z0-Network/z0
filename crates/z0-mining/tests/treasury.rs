@@ -117,7 +117,7 @@ fn chain_rejects_blocks_that_do_not_pay_the_treasury() {
     let mut c = chain(0);
     let g = c.ledger().genesis_id();
     let t = 1_800_000_060;
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     let h = c.template(&g, 0, &b, t).unwrap();
     b.header_commitment = h.commitment();
     let target = h.target_value();
@@ -144,7 +144,7 @@ fn parent_miners_keep_the_reward_from_the_treasury_end_height() {
     let mut c = chain(2);
     let g = c.ledger().genesis_id();
     let t = 1_800_000_060;
-    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![] };
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[1; 64]], payments: vec![], reward_openings: vec![], aggregate: None };
     let h = c.template(&g, 0, &b, t).unwrap();
     b.header_commitment = h.commitment();
     let greedy = |h: &z0_mining::ChildHeader| {

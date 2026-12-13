@@ -79,7 +79,7 @@ fn mine_on_id(n: &mut Node, parent: Digest64, parent_height: u64, payout: &str, 
     let rule = SplitIssuance { chain_id: c.chain_id, protocol_version: c.protocol_version, development_capability: p.development_capability_bytes().unwrap() };
     let issued = n.chain().ledger().issued_at(parent_height).unwrap();
     let (reward_outputs, reward_openings) = rule.rewards_for(parent_height + 1, issued, &n.payout_capability(payout).unwrap(), &parent).unwrap();
-    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments: vec![], reward_openings };
+    let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments: vec![], reward_openings, aggregate: None };
     let index = n.chain().family_index(ProofFamily::Sha256dAuxPow).unwrap();
     let header = n.chain().template(&parent, index, &body, time).unwrap();
     body.header_commitment = header.commitment();

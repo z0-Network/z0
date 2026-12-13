@@ -100,7 +100,7 @@ fn mine(l: &mut Ledger, r: &EmissionIssuance, miner: &[u8], count: u64) {
         let budget = l.next_block_budget().unwrap();
         let tip = l.tip_id();
         let (reward_outputs, reward_openings) = r.rewards_for_budget_with_fees(height, &budget, 0, miner, &tip).unwrap();
-        let body = BlockBody { header_commitment: [height as u8; 64], reward_outputs, payments: vec![], reward_openings };
+        let body = BlockBody { header_commitment: [height as u8; 64], reward_outputs, payments: vec![], reward_openings, aggregate: None };
         l.accept_block(tip, body).unwrap();
     }
 }
@@ -266,7 +266,7 @@ fn stake_transactions_need_a_verifier_for_the_profiles_relation_parameters() {
         let budget = l.next_block_budget().unwrap();
         let tip = l.tip_id();
         let (reward_outputs, reward_openings) = r.rewards_for_budget_with_fees(1, &budget, 0, &capability(), &tip).unwrap();
-        let body = BlockBody { header_commitment: [1; 64], reward_outputs, payments: vec![], reward_openings };
+        let body = BlockBody { header_commitment: [1; 64], reward_outputs, payments: vec![], reward_openings, aggregate: None };
         let err = l.accept_block_full(tip, body, vec![tx.clone()]).unwrap_err();
         let wrong_epoch = matches!(err, LedgerError::Stake { index: 0, reason: StakeReject::WrongEpoch });
         assert_eq!(wrong_epoch, refused, "{}: {err:?}", emission.name);
@@ -324,7 +324,7 @@ fn version_3_chain_implies_the_fixed_reward_recipients() {
         .collect();
     assert_eq!(slots, vec![0, 1, 2]);
     assert_eq!(l.expand_reward_openings(&compact).unwrap(), full);
-    let block = |openings: Vec<Vec<u8>>, n: u8| BlockBody { header_commitment: [n; 64], reward_outputs: reward_outputs.clone(), payments: vec![], reward_openings: openings };
+    let block = |openings: Vec<Vec<u8>>, n: u8| BlockBody { header_commitment: [n; 64], reward_outputs: reward_outputs.clone(), payments: vec![], reward_openings: openings, aggregate: None };
     // Full fixed openings, and the two founders' slots swapped, are refused.
     assert!(matches!(l.accept_block(tip, block(full.clone(), 1)), Err(LedgerError::Rewards(_))));
     let mut swapped = compact.clone();

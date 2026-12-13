@@ -122,6 +122,7 @@ impl RelayBlock {
             reward_outputs: self.body.reward_outputs.clone(),
             payments: vec![],
             reward_openings: self.body.reward_openings.clone(),
+            aggregate: None,
         };
         let payments = self.body.payments.iter().zip(&self.payment_digests).map(|(tx, d)| short_id(&self.key, 0, d, tx.reference_height, tx.proof_suite)).collect();
         let mut stake = Vec::with_capacity(self.stake.len());
@@ -346,7 +347,7 @@ mod tests {
 
     /// A block of these transactions with a consistent header (no valid seal is needed here).
     fn block(payments: Vec<PaymentTx>, stake: Vec<StakeTx>) -> StoredBlock {
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[3; 64]], payments, reward_openings: vec![vec![1, 2, 3]] };
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[3; 64]], payments, reward_openings: vec![vec![1, 2, 3]], aggregate: None };
         let header = ChildHeader { version: HEADER_VERSION, family: 1, parent: [5; 64], height: 9, body_root: body_root_full(&body, &stake), time: 77, target: [0xFF; 32] };
         body.header_commitment = header.commitment();
         let seal = z0_mining::Seal::Qpow(z0_qpow::mine(z0_qpow::test_header(1, [0; 32]), header.aux_hash(), &[0xFF; 32], 1 << 10).unwrap());
