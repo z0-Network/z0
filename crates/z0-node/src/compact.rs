@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use sha3::{Digest, Sha3_256};
+use z0_ledger::aggregate::{is_aggregated, AggregateSection};
 use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
 use z0_ledger::{decode_block_body, encode_block_body, BlockBody, BlockId, PaymentTx, StakeKind, StakeTx, MAX_BLOCK_PAYMENTS};
 use z0_mining::header::{body_root_from_digests, ChildHeader, TxDigests};
@@ -69,6 +70,8 @@ impl WireTx {
 
 /// The `CompactBlock` message. `rewards` is the block body encoding without payments and
 /// without a stake section; `payments` and `stake` are the short ids in block order.
+/// `aggregate` is the block's aggregate section; its aggregated payments are always prefilled,
+/// since no pool holds them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compact {
     pub header: Vec<u8>,
@@ -77,6 +80,7 @@ pub struct Compact {
     pub payments: Vec<ShortId>,
     pub stake: Vec<ShortId>,
     pub prefilled: Vec<WireTx>,
+    pub aggregate: Option<AggregateSection>,
 }
 
 /// A whole block with the digests of its transactions: what this node announces, and what it
@@ -114,8 +118,8 @@ impl RelayBlock {
         encode_block_body(&self.body, &self.stake)
     }
 
-    /// The announcement. Vote batches travel whole: the miner assembled them from single
-    /// votes, so no pool holds them.
+    /// The announcement. Vote batches and aggregated payments travel whole: the miner
+    /// assembled them, so no pool holds them.
     pub fn compact(&self) -> Compact {
         let rewards = BlockBody {
             header_commitment: self.body.header_commitment,
@@ -126,14 +130,15 @@ impl RelayBlock {
         };
         let payments = self.body.payments.iter().zip(&self.payment_digests).map(|(tx, d)| short_id(&self.key, 0, d, tx.reference_height, tx.proof_suite)).collect();
         let mut stake = Vec::with_capacity(self.stake.len());
-        let mut prefilled = Vec::new();
+        let mut prefilled: Vec<WireTx> =
+            self.body.payments.iter().enumerate().filter(|(_, tx)| is_aggregated(tx.proof_suite)).map(|(i, tx)| WireTx::payment(i as u32, tx)).collect();
         for (i, (tx, d)) in self.stake.iter().zip(&self.stake_digests).enumerate() {
             stake.push(short_id(&self.key, tx.kind as u8, d, tx.reference_height, tx.proof_suite));
             if tx.kind == StakeKind::VoteBatch {
                 prefilled.push(WireTx::stake((self.body.payments.len() + i) as u32, tx));
             }
         }
-        Compact { header: self.header.clone(), seal: self.seal.clone(), rewards: encode_block_body(&rewards, &[]), payments, stake, prefilled }
+        Compact { header: self.header.clone(), seal: self.seal.clone(), rewards: encode_block_body(&rewards, &[]), payments, stake, prefilled, aggregate: self.body.aggregate.clone() }
     }
 
     /// The transaction at `index` (payments first, then stake transactions).
@@ -188,6 +193,7 @@ pub struct Partial {
     header_bytes: Vec<u8>,
     seal_bytes: Vec<u8>,
     rewards: BlockBody,
+    aggregate: Option<AggregateSection>,
     payments: Vec<Slot<PaymentTx>>,
     stake: Vec<Slot<StakeTx>>,
     /// Positions by short id (a short id may repeat within a block).
@@ -229,6 +235,7 @@ impl Partial {
             header_bytes: c.header,
             seal_bytes: c.seal,
             rewards,
+            aggregate: c.aggregate,
             payments: c.payments.iter().map(|_| Slot::Empty).collect(),
             stake: c.stake.iter().map(|_| Slot::Empty).collect(),
             payment_ids: positions(&c.payments),
@@ -236,6 +243,13 @@ impl Partial {
             asked: vec![],
         };
         partial.give(c.prefilled)?;
+        // The section comes with exactly its aggregated payments, all of them prefilled.
+        let flagged = partial.payments.iter().filter(|s| matches!(s, Slot::Given(tx, _) if is_aggregated(tx.proof_suite))).count();
+        match &partial.aggregate {
+            None if flagged == 0 => {}
+            Some(s) if flagged > 0 && s.count as usize == flagged => {}
+            _ => return Err("aggregate section does not match its prefilled payments"),
+        }
         Ok(partial)
     }
 
@@ -269,7 +283,7 @@ impl Partial {
 
     /// Offer a pooled payment: it is taken if its short id is one of the block's.
     pub fn offer_payment(&mut self, tx: &PaymentTx, d: &TxDigests) {
-        if self.payments.is_empty() {
+        if self.payments.is_empty() || is_aggregated(tx.proof_suite) {
             return;
         }
         if let Some(at) = self.payment_ids.get(&short_id(&self.key, 0, d, tx.reference_height, tx.proof_suite)) {
@@ -310,6 +324,7 @@ impl Partial {
     /// header's. `None` on a mismatch: a short id collision or a wrong transaction.
     pub fn complete(self) -> Option<RelayBlock> {
         let mut body = self.rewards;
+        body.aggregate = self.aggregate;
         let mut payment_digests = Vec::with_capacity(self.payments.len());
         for slot in self.payments {
             let (tx, d) = slot.take()?;
@@ -347,7 +362,11 @@ mod tests {
 
     /// A block of these transactions with a consistent header (no valid seal is needed here).
     fn block(payments: Vec<PaymentTx>, stake: Vec<StakeTx>) -> StoredBlock {
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[3; 64]], payments, reward_openings: vec![vec![1, 2, 3]], aggregate: None };
+        block_with(payments, stake, None)
+    }
+
+    fn block_with(payments: Vec<PaymentTx>, stake: Vec<StakeTx>, aggregate: Option<AggregateSection>) -> StoredBlock {
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs: vec![[3; 64]], payments, reward_openings: vec![vec![1, 2, 3]], aggregate };
         let header = ChildHeader { version: HEADER_VERSION, family: 1, parent: [5; 64], height: 9, body_root: body_root_full(&body, &stake), time: 77, target: [0xFF; 32] };
         body.header_commitment = header.commitment();
         let seal = z0_mining::Seal::Qpow(z0_qpow::mine(z0_qpow::test_header(1, [0; 32]), header.aux_hash(), &[0xFF; 32], 1 << 10).unwrap());
@@ -454,5 +473,66 @@ mod tests {
         for (i, c) in bad.into_iter().enumerate() {
             assert!(Partial::decode(c).is_err(), "case {i}");
         }
+    }
+
+    fn aggregated(n: u8) -> PaymentTx {
+        PaymentTx { proof: vec![], proof_suite: z0_ledger::aggregate::AGGREGATED | 2, ..payment(n) }
+    }
+
+    fn section(count: u32) -> AggregateSection {
+        AggregateSection { version: z0_ledger::aggregate::SECTION_VERSION, root_suite: 9, count, root_proof: vec![0xAB; 120] }
+    }
+
+    fn over_the_wire(c: Compact) -> Compact {
+        match crate::wire::decode(&crate::wire::encode(&crate::p2p::Msg::CompactBlock(c))).unwrap() {
+            crate::p2p::Msg::CompactBlock(c) => c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_aggregated_block_is_rebuilt_with_its_section_and_the_same_id() {
+        let stored = block_with(vec![payment(1), aggregated(2), aggregated(3)], vec![stake(4, StakeKind::VoteBatch)], Some(section(2)));
+        let whole = relay(&stored);
+        let compact = whole.compact();
+        // The aggregated payments and the vote batch travel whole, the section with them.
+        assert_eq!(compact.prefilled.iter().map(|t| t.index).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(compact.aggregate, Some(section(2)));
+        let compact = over_the_wire(compact);
+        let mut p = Partial::decode(compact).unwrap();
+        assert_eq!(p.missing(), vec![0]);
+        let tx = payment(1);
+        p.offer_payment(&tx, &TxDigests::of(&tx.statement, &tx.proof));
+        let rebuilt = p.complete().expect("the body root of the header");
+        assert_eq!(rebuilt.body_bytes(), stored.body);
+        assert_eq!(z0_ledger::block_id(&rebuilt.parent, 9, &rebuilt.body), z0_ledger::block_id(&whole.parent, 9, &whole.body));
+        // Without its section, or with a section of another count, the announcement is malformed.
+        let good = whole.compact();
+        assert!(Partial::decode(Compact { aggregate: None, ..good.clone() }).is_err());
+        assert!(Partial::decode(Compact { aggregate: Some(section(3)), ..good.clone() }).is_err());
+        assert!(Partial::decode(Compact { prefilled: vec![good.prefilled[0].clone(), good.prefilled[2].clone()], ..good.clone() }).is_err());
+        // A section on a block without aggregated payments.
+        let plain = relay(&block(vec![payment(1)], vec![])).compact();
+        assert!(Partial::decode(Compact { aggregate: Some(section(1)), ..plain }).is_err());
+        // Another root proof under the same count: rebuilt, then caught by the body root.
+        let mut other = good.clone();
+        other.aggregate.as_mut().unwrap().root_proof[0] ^= 1;
+        let mut p = Partial::decode(other).unwrap();
+        p.offer_payment(&tx, &TxDigests::of(&tx.statement, &tx.proof));
+        assert!(p.complete().is_none());
+    }
+
+    #[test]
+    fn announcements_without_a_section_keep_their_format() {
+        let stored = block(vec![payment(1), payment(2)], vec![stake(4, StakeKind::VoteBatch)]);
+        let compact = relay(&stored).compact();
+        assert_eq!(compact.aggregate, None);
+        let bytes = crate::wire::encode(&crate::p2p::Msg::CompactBlock(compact.clone()));
+        // The pre-aggregation layout: tag 5, then exactly the fields that existed before.
+        assert_eq!(bytes[0], 5);
+        let tx_len = |t: &WireTx| 4 + 1 + 4 + t.statement.len() + 4 + t.proof.len() + 8 + 2;
+        let expect = 1 + 4 + compact.header.len() + 4 + compact.seal.len() + 4 + compact.rewards.len() + 4 + 8 * 2 + 4 + 8 + 4 + compact.prefilled.iter().map(tx_len).sum::<usize>();
+        assert_eq!(bytes.len(), expect);
+        assert_eq!(over_the_wire(compact.clone()), compact);
     }
 }

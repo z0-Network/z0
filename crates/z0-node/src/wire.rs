@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use z0_ledger::aggregate::{self, AggregateSection};
 use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
 use z0_ledger::MAX_BLOCK_PAYMENTS;
 use z0_relation::MAX_STATEMENT_BYTES;
@@ -36,6 +37,7 @@ const NEW_PAYMENT: u8 = 9;
 const NEW_STEM_PAYMENT: u8 = 10;
 const NEW_STAKE: u8 = 11;
 const NEW_STEM_STAKE: u8 = 12;
+const COMPACT_BLOCK_AGGREGATE: u8 = 13;
 
 /// Smallest encodings, for the count check of a list.
 const BLOCK_MIN: usize = 12;
@@ -159,6 +161,14 @@ impl<'a> Reader<'a> {
         let (statement, proof, reference_height, proof_suite) = self.payment()?;
         Ok(WireTx { index, kind, statement, proof, reference_height, proof_suite })
     }
+    fn aggregate(&mut self) -> Result<AggregateSection, Malformed> {
+        let version = self.u8("aggregate version")?;
+        if version != aggregate::SECTION_VERSION {
+            return Err(Malformed("aggregate version"));
+        }
+        let (root_suite, count) = (self.u16("root suite")?, self.u32("aggregate count")?);
+        Ok(AggregateSection { version, root_suite, count, root_proof: self.bytes(aggregate::MAX_ROOT_PROOF_BYTES, "root proof")? })
+    }
     fn key(&mut self, what: &'static str) -> Result<BlockKey, Malformed> {
         self.array(what)
     }
@@ -192,7 +202,9 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.block(block);
         }
         Msg::CompactBlock(c) => {
-            w.u8(COMPACT_BLOCK);
+            // Announcements of blocks with an aggregate section have their own tag, so every
+            // other announcement keeps its bytes.
+            w.u8(if c.aggregate.is_some() { COMPACT_BLOCK_AGGREGATE } else { COMPACT_BLOCK });
             w.bytes(&c.header);
             w.bytes(&c.seal);
             w.bytes(&c.rewards);
@@ -202,6 +214,9 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             c.stake.iter().for_each(|id| w.raw(id));
             w.count(c.prefilled.len());
             c.prefilled.iter().for_each(|t| w.tx(t));
+            if let Some(a) = &c.aggregate {
+                a.encode_into(&mut w.0);
+            }
         }
         Msg::GetBlockTxs { block, indexes } => {
             w.u8(GET_BLOCK_TXS);
@@ -244,6 +259,7 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::NewBlock { block: b } => block(b),
         Msg::CompactBlock(c) => {
             12 + c.header.len() + c.seal.len() + c.rewards.len() + 8 + SHORT_ID_BYTES * (c.payments.len() + c.stake.len()) + 4 + c.prefilled.iter().map(tx).sum::<usize>()
+                + c.aggregate.as_ref().map_or(0, |a| aggregate::SECTION_OVERHEAD + a.root_proof.len())
         }
         Msg::GetBlockTxs { indexes, .. } => 64 + 4 + 4 * indexes.len(),
         Msg::BlockTxs { txs, .. } => 64 + 4 + txs.iter().map(tx).sum::<usize>(),
@@ -266,13 +282,14 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
             Msg::Blocks { blocks: r.list(BATCH, BLOCK_MIN, "blocks", Reader::block)?, more }
         }
         NEW_BLOCK => Msg::NewBlock { block: r.block()? },
-        COMPACT_BLOCK => Msg::CompactBlock(Compact {
+        tag @ (COMPACT_BLOCK | COMPACT_BLOCK_AGGREGATE) => Msg::CompactBlock(Compact {
             header: r.bytes(MAX_HEADER, "header")?,
             seal: r.bytes(usize::MAX, "seal")?,
             rewards: r.bytes(usize::MAX, "rewards")?,
             payments: r.list(MAX_BLOCK_PAYMENTS, SHORT_ID_BYTES, "payment ids", Reader::short_id)?,
             stake: r.list(MAX_BLOCK_STAKE_TXS, SHORT_ID_BYTES, "stake ids", Reader::short_id)?,
             prefilled: r.list(MAX_TXS, TX_MIN, "prefilled", Reader::tx)?,
+            aggregate: if tag == COMPACT_BLOCK_AGGREGATE { Some(r.aggregate()?) } else { None },
         }),
         GET_BLOCK_TXS => Msg::GetBlockTxs { block: r.key("block")?, indexes: r.list(MAX_TXS, 4, "indexes", |r| r.u32("index"))? },
         BLOCK_TXS => Msg::BlockTxs { block: r.key("block")?, txs: r.list(MAX_TXS, TX_MIN, "transactions", Reader::tx)? },
@@ -327,6 +344,16 @@ mod tests {
                 payments: vec![[1; 8], [2; 8]],
                 stake: vec![[3; 8]],
                 prefilled: vec![tx(2, 5)],
+                aggregate: None,
+            }),
+            Msg::CompactBlock(Compact {
+                header: block.header.clone(),
+                seal: block.seal.clone(),
+                rewards: vec![9; 200],
+                payments: vec![[1; 8], [2; 8]],
+                stake: vec![],
+                prefilled: vec![tx(1, 0)],
+                aggregate: Some(AggregateSection { version: aggregate::SECTION_VERSION, root_suite: 9, count: 1, root_proof: vec![7; 90] }),
             }),
             Msg::GetBlockTxs { block: [10; 64], indexes: vec![0, 3, 9] },
             Msg::BlockTxs { block: [11; 64], txs: vec![tx(0, 0), tx(3, 3)] },
@@ -383,7 +410,7 @@ mod tests {
         over(Msg::GetBlockTxs { block: [0; 64], indexes: vec![0; MAX_TXS + 1] }, "indexes");
         over(Msg::Blocks { blocks: vec![WireBlock { header: vec![], seal: vec![], body: vec![] }; BATCH + 1], more: false }, "blocks");
         let compact = |payments: usize, stake: usize| {
-            Msg::CompactBlock(Compact { header: vec![], seal: vec![], rewards: vec![], payments: vec![[0; 8]; payments], stake: vec![[0; 8]; stake], prefilled: vec![] })
+            Msg::CompactBlock(Compact { header: vec![], seal: vec![], rewards: vec![], payments: vec![[0; 8]; payments], stake: vec![[0; 8]; stake], prefilled: vec![], aggregate: None })
         };
         assert!(decode(&encode(&compact(MAX_BLOCK_PAYMENTS, MAX_BLOCK_STAKE_TXS))).is_ok());
         over(compact(MAX_BLOCK_PAYMENTS + 1, 0), "payment ids");
@@ -395,7 +422,7 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[13]), Err(Malformed("unknown tag")));
+        assert_eq!(decode(&[14]), Err(Malformed("unknown tag")));
         assert_eq!(decode(b"{\"Hello\":{}}"), Err(Malformed("unknown tag")));
         assert_eq!(decode(&[BLOCKS, 2, 0, 0, 0, 0]), Err(Malformed("more")));
         let mut hello = encode(&Msg::Hello { network: "ab".into(), genesis: [0; 64], height: 0 });

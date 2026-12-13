@@ -21,7 +21,8 @@
 //! again).
 //!
 //! Block relay (`crate::compact`): a new block is announced as `CompactBlock`: header, seal,
-//! the rewards part of the body and an 8-byte short id per transaction. The receiver checks
+//! the rewards part of the body and an 8-byte short id per transaction; vote batches and
+//! aggregated payments travel whole, the aggregate section with them. The receiver checks
 //! the header and the proof of work (`Chain::check_work`), fills the transactions from its
 //! mempool, its stake pool and the last announced blocks, asks the announcing peer for what
 //! is missing (`GetBlockTxs`, answered by `BlockTxs`) and compares the body root of the result
