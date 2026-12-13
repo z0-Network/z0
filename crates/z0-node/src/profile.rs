@@ -330,6 +330,24 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const SA2_MAIN: SuitePackage = SuitePackage { name: "SA2-MAIN", keys: "stake-suites/sa2-main", manifest_sha3_512: SA2_TEST.manifest_sha3_512 };
 
+    /// A payment suite fork of main and test (fork.md section 1): the new suite, its key
+    /// packages, its activation height and the retirement height of the suite it replaces.
+    /// A release that ships a fork appends it to [`PAYMENT_FORKS`], announced at least four
+    /// weeks ahead like a protocol activation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PaymentForkRule {
+        pub suite: u16,
+        pub kind: &'static str,
+        pub main: SuitePackage,
+        pub test: SuitePackage,
+        pub activation_height: u64,
+        pub retires: u16,
+        pub retirement_height: Option<u64>,
+    }
+
+    /// Payment suite forks of main and test: none yet.
+    pub const PAYMENT_FORKS: [PaymentForkRule; 0] = [];
+
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
         "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 2.8 MB each, not aggregated";
@@ -374,6 +392,39 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
             params_id: rules::PARAMS_ID.into(),
         },
     ))
+}
+
+/// The compiled payment suite forks of main or test as fork pins (none for dev networks).
+pub fn fork_pins(profile: Profile) -> Vec<crate::params::PaymentSuiteFork> {
+    fork_pins_of(profile, &rules::PAYMENT_FORKS)
+}
+
+fn fork_pins_of(profile: Profile, table: &[rules::PaymentForkRule]) -> Vec<crate::params::PaymentSuiteFork> {
+    table
+        .iter()
+        .filter_map(|f| {
+            let package = match profile {
+                Profile::Main => f.main,
+                Profile::Test => f.test,
+                Profile::Dev => return None,
+            };
+            Some(crate::params::PaymentSuiteFork {
+                suite: crate::params::PaymentSuitePins {
+                    suite: f.suite,
+                    name: package.name.into(),
+                    kind: f.kind.into(),
+                    protocol_version: None,
+                    activation_height: f.activation_height,
+                    sunset_height: None,
+                    keys: package.keys.into(),
+                    manifest_sha3_512: package.manifest_sha3_512.into(),
+                    params_id: crate::params::payment_kind_params_id(f.kind).unwrap_or_default().into(),
+                },
+                retires: f.retires,
+                retirement_height: f.retirement_height,
+            })
+        })
+        .collect()
 }
 
 /// Checkpoint finality (K = 360, N = 5, 2/3).
@@ -609,6 +660,16 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     if !payment_ok {
         let kinds = if upstream { rules::UPSTREAM_PAYMENT_KINDS.join(" or ") } else { pk.to_string() };
         return fail(format!("payment_suites must be exactly suite {ps} kind {kinds} from height 0 (keys and manifest are operator-local)"));
+    }
+    // Forks: compiled into z0d on main and test; a dev network lists its own, of the same build.
+    if !dev && !params.payment_forks.is_empty() {
+        return fail("payment_forks: main and test use the fork table compiled into z0d; remove `payment_forks`".into());
+    }
+    if let Some(f) = params.payment_forks.iter().find(|f| crate::params::PaymentKind::parse(&f.suite.kind).is_none_or(|k| k.zero_knowledge() == upstream)) {
+        return fail(format!("payment_forks: kind `{}` is not a suite of this network's build", f.suite.kind));
+    }
+    if let Err(e) = params.effective_payment_suites() {
+        return fail(e);
     }
     let (ss, sk) = rules::STAKE_SUITE;
     let sk = if upstream { rules::UPSTREAM_STAKE_KIND } else { sk };

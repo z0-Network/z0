@@ -315,7 +315,9 @@ macro_rules! payment_air_suite {
                     pins.suite, $feature, $krate::PARAMS_ID, pins.kind, crate::params::payment_kind_params_id(&pins.kind).unwrap_or_default()
                 )));
             }
-            let mode = if pins.kind.starts_with("pa2-d2") { $krate::payment::KeyMode::D2 } else { $krate::payment::KeyMode::V1 };
+            let mode = $krate::suite::kind_mode(&pins.kind).ok_or_else(|| {
+                NodeError::Params(format!("payment_suites[suite {}]: this z0d's `{}` build does not verify kind `{}`; refusing to start", pins.suite, $feature, pins.kind))
+            })?;
             let keys = dir.join(&pins.keys);
             let v = $krate::suite::SuiteVerifier::load_cached(&keys, &pins.manifest_sha3_512, mode, 20, Some(&dir.join(VERIFIER_CACHE)))
                 .map_err(|e| NodeError::Params(format!("payment_suites[suite {}] {}: {e}; refusing to start", pins.suite, keys.display())))?;
@@ -359,18 +361,22 @@ fn pqzk_suite_verifier(pins: &crate::params::PaymentSuitePins, _: &Path, _: u64,
 
 /// The verifier of a checked suite: the zero-knowledge build for the `-pqzk` kinds.
 pub(crate) fn suite_verifier(pins: &crate::params::PaymentSuitePins, dir: &Path, maturity: u64, note_version: u16) -> Result<Arc<dyn PaymentProofVerifier>, NodeError> {
-    if crate::params::payment_kind_params_id(&pins.kind) == Some(crate::params::PQZK_PARAMS_ID) {
+    if crate::params::PaymentKind::parse(&pins.kind).is_some_and(crate::params::PaymentKind::zero_knowledge) {
         pqzk_suite_verifier(pins, dir, maturity, note_version)
     } else {
         upstream_suite_verifier(pins, dir, maturity, note_version)
     }
 }
 
-/// Suites of network.json `payment_suites` (checked, keys loaded and pinned).
-fn configured_suites(params: &NetworkParams, dir: &Path) -> Result<Vec<NodeSuite>, NodeError> {
+/// Makes a payment suite's verifier from its pins instead of its key directory (test hook).
+pub type SuiteLoader = dyn Fn(&crate::params::PaymentSuitePins) -> Arc<dyn PaymentProofVerifier> + Send + Sync;
+
+/// Suites of network.json `payment_suites` with the forks applied (checked, keys loaded and
+/// pinned).
+fn configured_suites(params: &NetworkParams, dir: &Path, loader: Option<&SuiteLoader>) -> Result<Vec<NodeSuite>, NodeError> {
     let chain_pv = params.chain().protocol_version;
     let mut out: Vec<NodeSuite> = vec![];
-    for pins in &params.payment_suites {
+    for pins in &params.effective_payment_suites().map_err(NodeError::Params)? {
         pins.check().map_err(NodeError::Params)?;
         let pv = pins.protocol_version.unwrap_or(chain_pv);
         if out.iter().any(|s| s.suite == pins.suite && s.protocol_version == pv) {
@@ -385,7 +391,10 @@ fn configured_suites(params: &NetworkParams, dir: &Path) -> Result<Vec<NodeSuite
             protocol_version: pv,
             activation_height: pins.activation_height,
             sunset_height: pins.sunset_height,
-            verifier: suite_verifier(pins, dir, params.emission().reward_maturity_blocks, params.note_version())?,
+            verifier: match loader {
+                Some(load) => load(pins),
+                None => suite_verifier(pins, dir, params.emission().reward_maturity_blocks, params.note_version())?,
+            },
         });
     }
     Ok(out)
@@ -670,14 +679,19 @@ impl Node {
     pub fn open_with(dir: &Path, initial: NetworkParams) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
-        Self::open_checkpointed(dir, params, verifier)
+        Self::open_checkpointed(dir, params, verifier, None)
     }
 
     /// Open from the checkpoint if it can be used, else by a full replay.
-    fn open_checkpointed(dir: &Path, params: NetworkParams, verifier: Option<Arc<dyn PaymentProofVerifier>>) -> Result<(Self, OpenReport), NodeError> {
+    fn open_checkpointed(
+        dir: &Path,
+        params: NetworkParams,
+        verifier: Option<Arc<dyn PaymentProofVerifier>>,
+        loader: Option<Arc<SuiteLoader>>,
+    ) -> Result<(Self, OpenReport), NodeError> {
         let attempt = |from_checkpoint| {
             let (chain, rewards) = (params.chain(), issuance(&params)?.into_policy());
-            Self::open_parts(dir, params.clone(), chain, verifier.clone(), rewards, from_checkpoint)
+            Self::open_parts(dir, params.clone(), chain, verifier.clone(), loader.as_deref(), rewards, from_checkpoint)
         };
         match attempt(true) {
             Err(NodeError::Checkpoint(why)) => {
@@ -697,7 +711,16 @@ impl Node {
         verifier: Arc<dyn PaymentProofVerifier>,
     ) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
-        Self::open_checkpointed(dir, params, Some(verifier))
+        Self::open_checkpointed(dir, params, Some(verifier), None)
+    }
+
+    /// TEST HOOK (feature `test-hooks`, never in z0d): open with every payment suite's verifier
+    /// made by `loader` instead of its key directory. Suites, windows and forks are the
+    /// configured ones.
+    #[cfg(feature = "test-hooks")]
+    pub fn open_with_suite_loader(dir: &Path, initial: NetworkParams, loader: Arc<SuiteLoader>) -> Result<(Self, OpenReport), NodeError> {
+        let params = Self::load_params(dir, initial)?;
+        Self::open_checkpointed(dir, params, None, Some(loader))
     }
 
     /// TEST HOOK (feature `test-hooks`, never in z0d): open with overridden ledger chain
@@ -714,7 +737,7 @@ impl Node {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
         checkpoint::remove(dir);
-        Self::open_parts(dir, params, chain, verifier, rewards, false)
+        Self::open_parts(dir, params, chain, verifier, None, rewards, false)
     }
 
     fn load_params(dir: &Path, initial: NetworkParams) -> Result<NetworkParams, NodeError> {
@@ -735,6 +758,7 @@ impl Node {
         params: NetworkParams,
         chain_params: ChainParams,
         verifier: Option<Arc<dyn PaymentProofVerifier>>,
+        loader: Option<&SuiteLoader>,
         rewards: Box<dyn RewardPolicy>,
         from_checkpoint: bool,
     ) -> Result<(Self, OpenReport), NodeError> {
@@ -745,7 +769,7 @@ impl Node {
             Some(v) => Box::new(SharedVerifier(v.clone())),
             None => Box::new(NoPaymentsYet),
         };
-        let mut suites = configured_suites(&params, dir)?;
+        let mut suites = configured_suites(&params, dir, loader)?;
         let suite_verifiers: Vec<Arc<Remembering>> = suites.iter().map(|s| Arc::new(Remembering::new(s.verifier.clone()))).collect();
         for (s, v) in suites.iter_mut().zip(&suite_verifiers) {
             s.verifier = v.clone() as Arc<dyn PaymentProofVerifier>;

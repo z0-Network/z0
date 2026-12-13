@@ -211,6 +211,9 @@ pub fn check_against_tip(
     {
         return Err(PaymentRefusal::WrongChain);
     }
+    if ledger.payment_verifier(parsed.protocol_version, tx.proof_suite, ledger.tip_height() + 1).is_none() {
+        return Err(PaymentRefusal::UnknownProofSuite);
+    }
     ledger.check_attachment(tx, &parsed, ledger.tip_height() + 1).map_err(|e| PaymentRefusal::Attachment(format!("{e:?}")))?;
     let mut seen = HashSet::new();
     for n in &parsed.input_nullifiers {
@@ -242,6 +245,7 @@ pub fn check_against_tip(
 fn still_valid(ledger: &Ledger, e: &Entry) -> bool {
     let (tip, r) = (ledger.tip_height(), e.tx.reference_height);
     ledger.reference_in_window(tip, r)
+        && ledger.payment_verifier(e.context.protocol_version, e.tx.proof_suite, tip + 1).is_some()
         && ledger.context_at(e.context.anchor, r).as_ref() == Some(&e.context)
         && ledger.is_eligible_anchor_at(&e.context.anchor, tip, r)
         && !e.nullifiers.iter().any(|n| ledger.is_spent(n))

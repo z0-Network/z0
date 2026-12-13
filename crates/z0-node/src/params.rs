@@ -75,6 +75,12 @@ pub struct NetworkParams {
     /// A node refuses to start if an entry needs a verifier it was built without.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payment_suites: Vec<PaymentSuitePins>,
+    /// Payment suite forks: a new suite from one height, the suite it replaces refused from a
+    /// later one. Absent = none. Main and test use the profile's compiled table
+    /// (`profile::rules::PAYMENT_FORKS`) and may not carry their own. Not part of the
+    /// validation tag, so a fork never changes what statements bind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub payment_forks: Vec<PaymentSuiteFork>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
@@ -463,13 +469,65 @@ pub const UPSTREAM_PARAMS_ID: &str = "upstream-100bit-ls20";
 /// report exactly this id.
 pub const PQZK_PARAMS_ID: &str = "fork-pq128-zk-m5pre-k2-list4";
 
+/// A payment suite kind, by its exact name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentKind {
+    Pa2V1,
+    Pa2D2,
+    Pa2V1Pqzk,
+    Pa2D2Pqzk,
+    /// Circuit revision 2 (narrow sponge and digest-bytes AIRs), d2 binding.
+    Pa2D2nPqzk,
+}
+
+impl PaymentKind {
+    pub const ALL: [Self; 5] = [Self::Pa2V1, Self::Pa2D2, Self::Pa2V1Pqzk, Self::Pa2D2Pqzk, Self::Pa2D2nPqzk];
+
+    pub fn parse(kind: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == kind)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pa2V1 => "pa2-v1",
+            Self::Pa2D2 => "pa2-d2",
+            Self::Pa2V1Pqzk => "pa2-v1-pqzk",
+            Self::Pa2D2Pqzk => "pa2-d2-pqzk",
+            Self::Pa2D2nPqzk => "pa2-d2n-pqzk",
+        }
+    }
+
+    pub fn params_id(self) -> &'static str {
+        match self {
+            Self::Pa2V1 | Self::Pa2D2 => UPSTREAM_PARAMS_ID,
+            Self::Pa2V1Pqzk | Self::Pa2D2Pqzk | Self::Pa2D2nPqzk => PQZK_PARAMS_ID,
+        }
+    }
+
+    /// Whether the suite proves the d2 owner binding of version 3 addresses.
+    pub fn d2_binding(self) -> bool {
+        !matches!(self, Self::Pa2V1 | Self::Pa2V1Pqzk)
+    }
+
+    pub fn zero_knowledge(self) -> bool {
+        self.params_id() == PQZK_PARAMS_ID
+    }
+}
+
 /// The parameter set a payment suite kind needs (`None`: unknown kind).
 pub fn payment_kind_params_id(kind: &str) -> Option<&'static str> {
-    match kind {
-        "pa2-d2" | "pa2-v1" => Some(UPSTREAM_PARAMS_ID),
-        "pa2-d2-pqzk" | "pa2-v1-pqzk" => Some(PQZK_PARAMS_ID),
-        _ => None,
-    }
+    PaymentKind::parse(kind).map(PaymentKind::params_id)
+}
+
+/// A payment suite fork (fork.md section 1): `suite` is accepted from its `activation_height`,
+/// and suite `retires` is refused from `retirement_height` on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentSuiteFork {
+    pub suite: PaymentSuitePins,
+    pub retires: u16,
+    /// Absent = the old suite is not retired yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement_height: Option<u64>,
 }
 
 impl PaymentSuitePins {
@@ -524,6 +582,7 @@ impl NetworkParams {
             development_capability: String::new(),
             payments: None,
             payment_suites: vec![],
+            payment_forks: vec![],
             dev_stake_native: false,
             staking_proofs: None,
             stake_suites: vec![],
@@ -544,6 +603,49 @@ impl NetworkParams {
             aux_treasury_script: None,
         }
         .with_dev_development()
+    }
+
+    /// The payment suite forks in force: the profile's compiled table on main and test, else
+    /// network.json's.
+    pub fn payment_forks(&self) -> Vec<PaymentSuiteFork> {
+        match crate::profile::Profile::of(self) {
+            Ok(p @ (crate::profile::Profile::Main | crate::profile::Profile::Test)) => crate::profile::fork_pins(p),
+            _ => self.payment_forks.clone(),
+        }
+    }
+
+    /// `payment_suites` with every fork applied: each new suite added, each retired suite's
+    /// sunset moved to its retirement height.
+    pub fn effective_payment_suites(&self) -> Result<Vec<PaymentSuitePins>, String> {
+        let mut out = self.payment_suites.clone();
+        for f in self.payment_forks() {
+            let s = &f.suite;
+            let who = format!("payment_forks[suite {}]", s.suite);
+            s.check()?;
+            if s.activation_height == 0 || s.sunset_height.is_some() {
+                return Err(format!("{who}: a new suite activates at a height above 0 and has no sunset"));
+            }
+            if out.iter().any(|o| o.suite == s.suite) {
+                return Err(format!("{who}: suite id already in use"));
+            }
+            let old = out.iter_mut().find(|o| o.suite == f.retires).ok_or_else(|| format!("{who}: retires suite {}, which is not configured", f.retires))?;
+            if old.activation_height >= s.activation_height {
+                return Err(format!("{who}: activates before the suite it retires"));
+            }
+            let (a, b) = (PaymentKind::parse(&old.kind), PaymentKind::parse(&s.kind));
+            if a.map(PaymentKind::d2_binding) != b.map(PaymentKind::d2_binding) {
+                return Err(format!("{who}: kind `{}` proves another owner binding than `{}`", s.kind, old.kind));
+            }
+            if let Some(r) = f.retirement_height {
+                let floor = s.activation_height.saturating_add(self.payment_window.max(1));
+                if r < floor {
+                    return Err(format!("{who}: retirement_height must be at least {floor} (activation plus the payment window)"));
+                }
+                old.sunset_height = Some(old.sunset_height.map_or(r, |x| x.min(r)));
+            }
+            out.push(s.clone());
+        }
+        Ok(out)
     }
 
     /// The emission profile (`crate::profile::emission`): dev unless `profile` says otherwise.
@@ -738,6 +840,7 @@ impl NetworkParams {
         strip_local(&mut v);
         if let serde_json::Value::Object(m) = &mut v {
             m.remove("protocol");
+            m.remove("payment_forks");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

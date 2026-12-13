@@ -241,3 +241,92 @@ fn registry_rules() {
     let (mut l, _) = funded(ledger());
     assert_eq!(l.set_payment_suites(vec![dup()]), Err(LedgerError::PaymentSuitesLocked));
 }
+
+/// Suite 2 until its retirement at 6, suite 3 from its activation at 3 (overlap 3..6); block 1
+/// funded and final, blocks up to `tip` empty.
+fn fork_ledger(tip: u64) -> (Ledger, [u8; 64]) {
+    let mut l = ledger();
+    let suite = |suite, activation_height, sunset_height, tag| PaymentSuite { suite, protocol_version: PROTOCOL, activation_height, sunset_height, verifier: Box::new(BoundVerifier(tag)) };
+    l.set_payment_suites(vec![suite(1, 0, None, SUITE1_TAG), suite(2, 0, Some(6), SUITE2_TAG), suite(3, 3, None, SUITE3_TAG)]).unwrap();
+    let (mut l, a) = funded(l);
+    while l.tip_height() < tip {
+        let n = l.tip_height() + 1;
+        l.accept_block(l.tip_id(), body(n, vec![])).unwrap();
+    }
+    (l, a)
+}
+
+/// A payment proven at reference height 1, valid on every branch above it.
+fn pay_at1(l: &Ledger, a: [u8; 64], n: u8, out: u8, tag: &[u8], suite: u16) -> PaymentTx {
+    let st = statement(a, &[nul(n)], &[[out; 64]], 3);
+    PaymentTx { proof: bound_proof(tag, &st, &l.context_at(a, 1).unwrap()), statement: st, reference_height: 1, proof_suite: suite }
+}
+
+fn side_body(n: u64, payments: Vec<PaymentTx>) -> BlockBody {
+    let mut b = body(n, payments);
+    b.header_commitment[9] = 0x5D;
+    b
+}
+
+#[test]
+fn a_reorganization_across_the_activation_height_follows_the_height_rules() {
+    // Main: block 3 spends with suite 3 (active from 3). Side from block 1: 2', 3', 4' empty.
+    let (mut l, a) = fork_ledger(2);
+    let b2 = l.tip_id();
+    let p3 = pay_at1(&l, a, 1, 10, SUITE3_TAG, 3);
+    let (b3, _) = l.accept_block(b2, body(3, vec![p3.clone()])).unwrap();
+    let b1 = l.block_at(1).unwrap();
+    let (s2, _) = l.accept_block(b1, side_body(2, vec![])).unwrap();
+    let (s3, _) = l.accept_block(s2, side_body(3, vec![])).unwrap();
+    let (s4, _) = l.accept_block(s3, side_body(4, vec![])).unwrap();
+    l.reorganize_to(s4).unwrap();
+    assert!(!l.is_spent(&nul(1)), "the suite 3 spend left with its block");
+    // The same payment is valid again on the new branch, at height 5.
+    let (s5, _) = l.accept_block(s4, side_body(5, vec![p3.clone()])).unwrap();
+    assert!(l.is_spent(&nul(1)));
+    // A side branch that puts a suite 3 payment below the activation height is refused when it
+    // would become the best chain; the tip stays.
+    let (bad2, _) = l.accept_block(b1, { let mut b = side_body(2, vec![pay_at1(&l, a, 2, 11, SUITE3_TAG, 3)]); b.header_commitment[10] = 1; b }).unwrap();
+    let mut b3x = side_body(3, vec![]);
+    b3x.header_commitment[10] = 1;
+    let (bad3, _) = l.accept_block(bad2, b3x).unwrap();
+    let mut b4x = side_body(4, vec![]);
+    b4x.header_commitment[10] = 1;
+    let (bad4, _) = l.accept_block(bad3, b4x).unwrap();
+    let mut b5x = side_body(5, vec![]);
+    b5x.header_commitment[10] = 1;
+    let (bad5, _) = l.accept_block(bad4, b5x).unwrap();
+    let mut b6x = side_body(6, vec![]);
+    b6x.header_commitment[10] = 1;
+    let (bad6, _) = l.accept_block(bad5, b6x).unwrap();
+    assert_eq!(reason(l.reorganize_to(bad6)), PaymentReject::UnknownProofSuite);
+    assert_eq!(l.tip_id(), s5);
+    let _ = b3;
+}
+
+#[test]
+fn a_reorganization_across_the_retirement_height_follows_the_height_rules() {
+    // Main: block 5 spends with suite 2 (last height of the overlap).
+    let (mut l, a) = fork_ledger(4);
+    let b4 = l.tip_id();
+    let p2 = pay_at1(&l, a, 1, 10, SUITE2_TAG, 2);
+    l.accept_block(b4, body(5, vec![p2.clone()])).unwrap();
+    // Side from 4: 5' empty, 6' with the same suite 2 payment: refused at 6.
+    let (s5, _) = l.accept_block(b4, side_body(5, vec![])).unwrap();
+    let (s6, _) = l.accept_block(s5, side_body(6, vec![p2.clone()])).unwrap();
+    assert_eq!(reason(l.reorganize_to(s6)), PaymentReject::UnknownProofSuite);
+    assert!(l.is_spent(&nul(1)), "the main branch stays");
+    // Side from 4 with the payment under suite 3 at 6: taken, the note spends once.
+    let mut t5 = side_body(5, vec![]);
+    t5.header_commitment[10] = 2;
+    let (t5, _) = l.accept_block(b4, t5).unwrap();
+    let mut t6 = side_body(6, vec![pay_at1(&l, a, 1, 10, SUITE3_TAG, 3)]);
+    t6.header_commitment[10] = 2;
+    let (t6, _) = l.accept_block(t5, t6).unwrap();
+    l.reorganize_to(t6).unwrap();
+    assert_eq!(l.tip_id(), t6);
+    assert!(l.is_spent(&nul(1)));
+    // Above the retirement height suite 2 is refused on the tip as well.
+    let tip = l.tip_id();
+    assert_eq!(reason(l.accept_block(tip, body(7, vec![pay_at1(&l, a, 2, 11, SUITE2_TAG, 2)]))), PaymentReject::UnknownProofSuite);
+}
