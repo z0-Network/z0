@@ -647,6 +647,8 @@ pub struct Node {
     block_refusals: Vec<Option<Refused>>,
     /// The conflicting finality alarm (`conflict`).
     watch: crate::conflict::ConflictWatch,
+    /// Folds template payments into a root proof when aggregation is active (`aggregation`).
+    root_prover: Option<Arc<dyn crate::aggregation::RootProver>>,
 }
 
 pub struct OpenReport {
@@ -679,7 +681,7 @@ impl Node {
     pub fn open_with(dir: &Path, initial: NetworkParams) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
-        Self::open_checkpointed(dir, params, verifier, None)
+        Self::open_checkpointed(dir, params, verifier, None, None)
     }
 
     /// Open from the checkpoint if it can be used, else by a full replay.
@@ -688,10 +690,11 @@ impl Node {
         params: NetworkParams,
         verifier: Option<Arc<dyn PaymentProofVerifier>>,
         loader: Option<Arc<SuiteLoader>>,
+        root: Option<Arc<crate::aggregation::RootLoader>>,
     ) -> Result<(Self, OpenReport), NodeError> {
         let attempt = |from_checkpoint| {
             let (chain, rewards) = (params.chain(), issuance(&params)?.into_policy());
-            Self::open_parts(dir, params.clone(), chain, verifier.clone(), loader.as_deref(), rewards, from_checkpoint)
+            Self::open_parts(dir, params.clone(), chain, verifier.clone(), (loader.as_deref(), root.as_deref()), rewards, from_checkpoint)
         };
         match attempt(true) {
             Err(NodeError::Checkpoint(why)) => {
@@ -711,7 +714,7 @@ impl Node {
         verifier: Arc<dyn PaymentProofVerifier>,
     ) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
-        Self::open_checkpointed(dir, params, Some(verifier), None)
+        Self::open_checkpointed(dir, params, Some(verifier), None, None)
     }
 
     /// TEST HOOK (feature `test-hooks`, never in z0d): open with every payment suite's verifier
@@ -720,7 +723,15 @@ impl Node {
     #[cfg(feature = "test-hooks")]
     pub fn open_with_suite_loader(dir: &Path, initial: NetworkParams, loader: Arc<SuiteLoader>) -> Result<(Self, OpenReport), NodeError> {
         let params = Self::load_params(dir, initial)?;
-        Self::open_checkpointed(dir, params, None, Some(loader))
+        Self::open_checkpointed(dir, params, None, Some(loader), None)
+    }
+
+    /// TEST HOOK (feature `test-hooks`, never in z0d): as `open_with_suite_loader`, with the
+    /// root verifier of the aggregation rules made by `root`.
+    #[cfg(feature = "test-hooks")]
+    pub fn open_with_loaders(dir: &Path, initial: NetworkParams, loader: Arc<SuiteLoader>, root: Arc<crate::aggregation::RootLoader>) -> Result<(Self, OpenReport), NodeError> {
+        let params = Self::load_params(dir, initial)?;
+        Self::open_checkpointed(dir, params, None, Some(loader), Some(root))
     }
 
     /// TEST HOOK (feature `test-hooks`, never in z0d): open with overridden ledger chain
@@ -737,7 +748,7 @@ impl Node {
         let params = Self::load_params(dir, initial)?;
         let verifier = configured_verifier(&params, dir)?;
         checkpoint::remove(dir);
-        Self::open_parts(dir, params, chain, verifier, None, rewards, false)
+        Self::open_parts(dir, params, chain, verifier, (None, None), rewards, false)
     }
 
     fn load_params(dir: &Path, initial: NetworkParams) -> Result<NetworkParams, NodeError> {
@@ -758,7 +769,7 @@ impl Node {
         params: NetworkParams,
         chain_params: ChainParams,
         verifier: Option<Arc<dyn PaymentProofVerifier>>,
-        loader: Option<&SuiteLoader>,
+        (loader, root): (Option<&SuiteLoader>, Option<&crate::aggregation::RootLoader>),
         rewards: Box<dyn RewardPolicy>,
         from_checkpoint: bool,
     ) -> Result<(Self, OpenReport), NodeError> {
@@ -799,6 +810,16 @@ impl Node {
                 });
             }
             chain.set_payment_suites(registry).map_err(|e| NodeError::Params(format!("{e:?}")))?;
+        }
+        // Aggregated payments: refused unless the network has rules and this node a verifier
+        // for their root.
+        if let Some(pins) = params.aggregation_pins().map_err(NodeError::Params)? {
+            let verifier = match root {
+                Some(load) => load(&pins),
+                None => crate::aggregation::root_verifier(&pins, dir)?,
+            };
+            let rules = crate::aggregation::rules(&pins, &suites, verifier)?;
+            chain.set_aggregation(Some(rules)).map_err(|e| NodeError::Params(format!("aggregation: {e:?}")))?;
         }
         // Every stake verifier is wrapped so that admission verifies proofs outside the node
         // lock (`stake_gate`); block connection verifies inline.
@@ -942,6 +963,7 @@ impl Node {
             feeds: HashMap::new(),
             block_refusals: Vec::new(),
             watch: crate::conflict::ConflictWatch::open(dir),
+            root_prover: None,
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -1243,6 +1265,25 @@ impl Node {
             .collect()
     }
 
+    /// Set the root prover templates fold payments with while aggregation is active.
+    pub fn set_root_prover(&mut self, prover: Option<Arc<dyn crate::aggregation::RootProver>>) {
+        self.root_prover = prover;
+    }
+
+    /// A template's payments for the block at `height`, folded under one root when the
+    /// rules are active and a prover is set; else as given.
+    fn fold_payments(&self, height: u64, payments: Vec<z0_ledger::PaymentTx>) -> (Vec<z0_ledger::PaymentTx>, Option<z0_ledger::aggregate::AggregateSection>) {
+        let Some(prover) = &self.root_prover else { return (payments, None) };
+        match crate::aggregation::fold(self.chain.ledger(), height, prover.as_ref(), &payments) {
+            Ok(Some((folded, section))) => (folded, Some(section)),
+            Ok(None) => (payments, None),
+            Err(e) => {
+                eprintln!("z0d: payments of block {height} not aggregated: {e}");
+                (payments, None)
+            }
+        }
+    }
+
     /// Mempool payments and stake transactions for the next block (fee descending).
     fn select_txs(&self) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>) {
         let payments = self.mempool.select(self.chain.ledger());
@@ -1294,7 +1335,8 @@ impl Node {
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate: None };
+        let (payments, aggregate) = self.fold_payments(height, payments);
+        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate };
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
         let relay = self.relay_batches(time);

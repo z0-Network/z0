@@ -1362,9 +1362,9 @@ impl Ledger {
         Ok(())
     }
 
-    /// The aggregation rules: `(root suite, activation, sunset)`.
-    pub fn aggregation(&self) -> Option<(u16, u64, Option<u64>)> {
-        self.aggregation.as_ref().map(|a| (a.root_suite, a.activation_height, a.sunset_height))
+    /// The aggregation rules (`set_aggregation`).
+    pub fn aggregation_rules(&self) -> Option<&aggregate::AggregationRules> {
+        self.aggregation.as_ref()
     }
 
     /// Registered suites: `(suite, protocol_version, activation, sunset)`.

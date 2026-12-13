@@ -1060,7 +1060,21 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                     "active_next": s.active_at(next),
                 }));
             }
-            Ok(json!({ "next_height": next, "suites": suites }))
+            // The ledger's rules decide; the pins only name the root key package.
+            let aggregation = n.chain().ledger().aggregation_rules().zip(n.params().aggregation_pins().ok().flatten()).map(|(r, pins)| {
+                json!({
+                    "root_suite": r.root_suite,
+                    "name": pins.name,
+                    "kind": pins.kind,
+                    "activation_height": r.activation_height,
+                    "sunset_height": r.sunset_height,
+                    "max_root_proof_bytes": r.max_root_proof_bytes,
+                    "manifest_sha3_512": pins.manifest_sha3_512.trim().to_ascii_lowercase(),
+                    "leaves": r.leaves.iter().map(|l| l.suite).collect::<Vec<_>>(),
+                    "active_next": r.active_at(next),
+                })
+            });
+            Ok(json!({ "next_height": next, "suites": suites, "aggregation": aggregation }))
         }
         Some("getblocks") => get_blocks_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
         Some("getheaders") => get_headers_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),

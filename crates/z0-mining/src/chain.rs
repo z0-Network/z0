@@ -575,6 +575,11 @@ impl Chain {
         self.ledger.set_payment_suites(suites)
     }
 
+    /// Aggregated payments, before the first block (see `Ledger::set_aggregation`).
+    pub fn set_aggregation(&mut self, rules: Option<z0_ledger::aggregate::AggregationRules>) -> Result<(), LedgerError> {
+        self.ledger.set_aggregation(rules)
+    }
+
     /// Stake proof suites >= 2 (AG-1), before the first block (see `Ledger::set_stake_suites`).
     pub fn set_stake_suites(&mut self, suites: Vec<z0_ledger::StakeSuite>) -> Result<(), LedgerError> {
         self.ledger.set_stake_suites(suites)

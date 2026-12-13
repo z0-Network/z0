@@ -348,6 +348,22 @@ pub mod rules {
     /// Payment suite forks of main and test: none yet.
     pub const PAYMENT_FORKS: [PaymentForkRule; 0] = [];
 
+    /// The aggregation rule of main and test: the root suite, its key packages, its
+    /// activation height and size cap, and the leaf suites the root key covers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AggregationRule {
+        pub root_suite: u16,
+        pub kind: &'static str,
+        pub main: SuitePackage,
+        pub test: SuitePackage,
+        pub activation_height: u64,
+        pub max_root_proof_bytes: u64,
+        pub leaves: &'static [u16],
+    }
+
+    /// Aggregation on main and test: not scheduled yet.
+    pub const AGGREGATION: Option<AggregationRule> = None;
+
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.
     pub const FORK_FLOOR: u64 = 10_000;
@@ -401,6 +417,30 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
 /// The compiled payment suite forks of main or test as fork pins (none for dev networks).
 pub fn fork_pins(profile: Profile) -> Vec<crate::params::PaymentSuiteFork> {
     fork_pins_of(profile, &rules::PAYMENT_FORKS)
+}
+
+/// The compiled aggregation rule of main or test as pins (none for dev networks).
+pub fn aggregation_pins(profile: Profile) -> Option<crate::params::AggregationPins> {
+    aggregation_pins_of(profile, rules::AGGREGATION.as_ref()?)
+}
+
+fn aggregation_pins_of(profile: Profile, a: &rules::AggregationRule) -> Option<crate::params::AggregationPins> {
+    let package = match profile {
+        Profile::Main => a.main,
+        Profile::Test => a.test,
+        Profile::Dev => return None,
+    };
+    Some(crate::params::AggregationPins {
+        root_suite: a.root_suite,
+        name: package.name.into(),
+        kind: a.kind.into(),
+        activation_height: a.activation_height,
+        sunset_height: None,
+        max_root_proof_bytes: a.max_root_proof_bytes,
+        leaves: a.leaves.to_vec(),
+        keys: package.keys.into(),
+        manifest_sha3_512: package.manifest_sha3_512.into(),
+    })
 }
 
 /// The startup checks of a fork table against the suites of main or test, and the floor:
@@ -698,6 +738,21 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         if let Err(e) = check_fork_table(profile, &rules::PAYMENT_FORKS, rules::FORK_FLOOR) {
             return fail(e);
         }
+        if params.aggregation.is_some() {
+            return fail("aggregation: main and test use the rule compiled into z0d; remove `aggregation`".into());
+        }
+    }
+    match params.aggregation_pins() {
+        Ok(Some(a)) => {
+            if let Err(e) = a.check() {
+                return fail(e);
+            }
+            if !dev && a.activation_height <= rules::FORK_FLOOR {
+                return fail(format!("aggregation: activation_height must be above {}", rules::FORK_FLOOR));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => return fail(e),
     }
     let (ss, sk) = rules::STAKE_SUITE;
     let sk = if upstream { rules::UPSTREAM_STAKE_KIND } else { sk };

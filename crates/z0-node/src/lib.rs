@@ -28,6 +28,7 @@
 //!   Dandelion++-style ([`dandelion`]); outbound peers can go through a SOCKS5 proxy such as
 //!   Tor ([`socks`]). [`config`]: optional `z0d.json` (peers, pins, proxy).
 
+pub mod aggregation;
 pub mod anchoring;
 pub mod checkpoint;
 pub mod compact;

@@ -50,6 +50,10 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
         h.update(b"payment-forks");
         h.update(serde_json::to_vec(&forks).unwrap_or_default());
     }
+    if let Some(a) = params.aggregation_pins().ok().flatten() {
+        h.update(b"aggregation");
+        h.update(serde_json::to_vec(&a).unwrap_or_default());
+    }
     h.finalize().into()
 }
 

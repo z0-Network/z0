@@ -81,6 +81,11 @@ pub struct NetworkParams {
     /// validation tag, so a fork never changes what statements bind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub payment_forks: Vec<PaymentSuiteFork>,
+    /// Aggregated payments: one root proof per block for payments of the listed leaf suites,
+    /// from a height. Absent = refused. Main and test use the profile's compiled rule
+    /// (`profile::rules::AGGREGATION`); not part of the validation tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregation: Option<AggregationPins>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
@@ -558,6 +563,50 @@ impl PaymentSuitePins {
     }
 }
 
+/// The aggregation rules of a network: the root suite, its key package, its window and the
+/// leaf suites its key covers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregationPins {
+    pub root_suite: u16,
+    pub name: String,
+    pub kind: String,
+    pub activation_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sunset_height: Option<u64>,
+    pub max_root_proof_bytes: u64,
+    /// Payment suites the root key verifies; each one's leaf key is its pinned manifest.
+    pub leaves: Vec<u16>,
+    /// Directory of the root key package; relative paths are under the data directory.
+    pub keys: String,
+    pub manifest_sha3_512: String,
+}
+
+impl AggregationPins {
+    pub fn check(&self) -> Result<(), String> {
+        let who = format!("aggregation[root suite {}]", self.root_suite);
+        if self.root_suite < 2 || z0_ledger::aggregate::is_aggregated(self.root_suite) {
+            return Err(format!("{who}: root suite ids are 2 to {}", z0_ledger::aggregate::AGGREGATED - 1));
+        }
+        if self.kind.trim().is_empty() || self.name.trim().is_empty() {
+            return Err(format!("{who}: name and kind are required"));
+        }
+        if self.activation_height == 0 || self.sunset_height.is_some_and(|s| s <= self.activation_height) {
+            return Err(format!("{who}: activation_height above 0 and below sunset_height"));
+        }
+        if self.max_root_proof_bytes == 0 || self.max_root_proof_bytes > z0_ledger::aggregate::MAX_ROOT_PROOF_BYTES as u64 {
+            return Err(format!("{who}: max_root_proof_bytes must be 1 to {}", z0_ledger::aggregate::MAX_ROOT_PROOF_BYTES));
+        }
+        if self.leaves.is_empty() || self.leaves.iter().enumerate().any(|(i, l)| *l < 2 || self.leaves[..i].contains(l)) {
+            return Err(format!("{who}: leaves must list payment suites from 2 on, each once"));
+        }
+        let d = self.manifest_sha3_512.trim();
+        if d.len() != 128 || !d.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("{who}: manifest_sha3_512 must be 128 hex characters"));
+        }
+        Ok(())
+    }
+}
+
 /// Pins of an OpenVM program (the old suite 1 verifiers). Parsed only so that a network.json
 /// that still has them is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +636,7 @@ impl NetworkParams {
             payments: None,
             payment_suites: vec![],
             payment_forks: vec![],
+            aggregation: None,
             dev_stake_native: false,
             staking_proofs: None,
             stake_suites: vec![],
@@ -615,6 +665,15 @@ impl NetworkParams {
         Ok(match crate::profile::Profile::of(self)? {
             p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::fork_pins(p),
             crate::profile::Profile::Dev => self.payment_forks.clone(),
+        })
+    }
+
+    /// The aggregation pins in force: the profile's compiled rule on main and test, else the
+    /// file's.
+    pub fn aggregation_pins(&self) -> Result<Option<AggregationPins>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::aggregation_pins(p),
+            crate::profile::Profile::Dev => self.aggregation.clone(),
         })
     }
 
@@ -845,6 +904,7 @@ impl NetworkParams {
         if let serde_json::Value::Object(m) = &mut v {
             m.remove("protocol");
             m.remove("payment_forks");
+            m.remove("aggregation");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);
