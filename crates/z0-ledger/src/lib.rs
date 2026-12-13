@@ -1342,11 +1342,21 @@ impl Ledger {
             .map(|s| s.verifier.as_ref())
     }
 
-    /// Set the aggregation rules (fork.md section 2). Only before the first block is stored,
-    /// like the payment suites.
+    /// Set the aggregation rules. Only before the first block is stored, like the payment
+    /// suites; every leaf suite the rules list must be registered, once.
     pub fn set_aggregation(&mut self, rules: Option<aggregate::AggregationRules>) -> Result<(), LedgerError> {
         if self.chain.len() != 1 || self.blocks.len() != 1 {
             return Err(LedgerError::AggregationLocked);
+        }
+        if let Some(r) = &rules {
+            for (i, leaf) in r.leaves.iter().enumerate() {
+                if r.leaves[..i].iter().any(|l| l.suite == leaf.suite) || !self.suites.iter().any(|s| s.suite == leaf.suite) {
+                    return Err(LedgerError::InvalidPaymentSuites(format!("aggregation: leaf suite {} is not a registered suite, or listed twice", leaf.suite)));
+                }
+            }
+            if r.leaves.is_empty() || aggregate::is_aggregated(r.root_suite) {
+                return Err(LedgerError::InvalidPaymentSuites("aggregation: no leaf suites, or a flagged root suite".into()));
+            }
         }
         self.aggregation = rules;
         Ok(())
@@ -2121,7 +2131,24 @@ impl Ledger {
         let mut outputs: Vec<(Digest64, u32)> = Vec::new();
         let mut fees: u128 = 0;
         let mut registrations = registry::RegistryStage::default();
-        let (mut aggregated, mut plain) = (Vec::new(), Vec::new());
+        // The section rules first: they cost no proof verification.
+        let (mut flagged, mut plain) = (Vec::new(), Vec::new());
+        for (index, tx) in body.payments.iter().enumerate() {
+            let statement = held.digest.payments[index].statement;
+            if !aggregate::is_aggregated(tx.proof_suite) {
+                plain.push(statement);
+                continue;
+            }
+            let reject = |reason| LedgerError::Payment { index, reason };
+            let leaf = aggregate::leaf_suite(tx.proof_suite).ok_or_else(|| reject(PaymentReject::Aggregated(aggregate::AggregateReject::ReservedLeafSuite)))?;
+            if !tx.proof.is_empty() {
+                return Err(reject(PaymentReject::Aggregated(aggregate::AggregateReject::ProofPresent)));
+            }
+            self.payment_verifier(self.params.protocol_version, leaf, height).ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
+            flagged.push((leaf, statement));
+        }
+        let needs_root = aggregate::check_section(self.aggregation.as_ref(), height, body.aggregate.as_ref(), &flagged, &plain).map_err(LedgerError::Aggregate)?;
+        let mut aggregated = Vec::new();
         for (index, tx) in body.payments.iter().enumerate() {
             let reject = |reason| LedgerError::Payment { index, reason };
             if tx.statement.len() > MAX_STATEMENT_BYTES {
@@ -2160,37 +2187,31 @@ impl Ledger {
                 .context_at(statement.anchor, tx.reference_height)
                 .ok_or(LedgerError::Internal("reference height above parent"))?;
             let digests = &held.digest.payments[index];
-            if aggregate::is_aggregated(tx.proof_suite) {
-                // Checked by the block's root proof below; the leaf suite must be active here.
-                let leaf = aggregate::leaf_suite(tx.proof_suite).ok_or_else(|| reject(PaymentReject::Aggregated(aggregate::AggregateReject::ReservedLeafSuite)))?;
-                if !tx.proof.is_empty() {
-                    return Err(reject(PaymentReject::Aggregated(aggregate::AggregateReject::ProofPresent)));
-                }
-                self.payment_verifier(statement.protocol_version, leaf, height).ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
-                aggregated.push(aggregate::Entry { leaf_suite: leaf, statement: digests.statement, context });
+            if let Some(leaf) = aggregate::leaf_suite(tx.proof_suite) {
+                // Attested by the block's root proof below.
+                let leaf_key = *self.aggregation.as_ref().and_then(|r| r.leaf_key(leaf)).ok_or(LedgerError::Internal("leaf suite checked without rules"))?;
+                aggregated.push(aggregate::Entry { leaf_suite: leaf, leaf_key, statement: digests.statement, context });
             } else {
-            plain.push(digests.statement);
-            let fact = proof_fact_suite(&digests.statement, &digests.proof, &context, tx.proof_suite);
-            let known = self.proof_facts.contains(&fact);
-            let verifier = self
-                .payment_verifier(statement.protocol_version, tx.proof_suite, height)
-                .ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
-            if !known {
-                verifier
-                    .verify_hashed(&tx.statement, &tx.proof, (&digests.statement, &digests.proof), &context)
-                    .map_err(|e| reject(PaymentReject::Proof(e)))?;
-                self.proof_facts.insert(fact);
-            }
+                let fact = proof_fact_suite(&digests.statement, &digests.proof, &context, tx.proof_suite);
+                let known = self.proof_facts.contains(&fact);
+                let verifier = self
+                    .payment_verifier(statement.protocol_version, tx.proof_suite, height)
+                    .ok_or_else(|| reject(PaymentReject::UnknownProofSuite))?;
+                if !known {
+                    verifier
+                        .verify_hashed(&tx.statement, &tx.proof, (&digests.statement, &digests.proof), &context)
+                        .map_err(|e| reject(PaymentReject::Proof(e)))?;
+                    self.proof_facts.insert(fact);
+                }
             }
             fees += u128::from(statement.native_fee.atomic());
             staged_nullifiers.extend_from_slice(&statement.input_nullifiers);
             outputs.extend(statement.outputs.iter().map(|o| (o.commitment, statement.protocol_version)));
         }
-        if let Some(digest) =
-            aggregate::check(self.aggregation.as_ref(), &self.params, height, body.aggregate.as_ref(), &aggregated, &plain).map_err(LedgerError::Aggregate)?
-        {
+        if needs_root {
             let (section, rules) = (body.aggregate.as_ref().zip(held.digest.aggregate.as_ref()), self.aggregation.as_ref());
             let ((section, section_digest), rules) = section.zip(rules).ok_or(LedgerError::Internal("aggregate checked without a section"))?;
+            let digest = aggregate::statement_digest(&self.params, section.root_suite, &aggregated);
             let fact = aggregate::root_fact(&digest, section_digest);
             if !self.proof_facts.contains(&fact) {
                 rules.verifier.verify(&digest, section.count, &section.root_proof).map_err(|e| LedgerError::Aggregate(aggregate::AggregateReject::Root(e)))?;
@@ -2444,7 +2465,7 @@ pub fn block_id_of_digest(parent: &BlockId, height: u64, body: &BodyDigest) -> B
     // Aggregate section: absent from every block without aggregated payments.
     if let Some(a) = &body.aggregate {
         fields.push(b"payment-aggregate.v1".to_vec());
-        fields.push(vec![aggregate::SECTION_VERSION]);
+        fields.push(vec![a.version]);
         fields.push(a.root_suite.to_be_bytes().to_vec());
         fields.push(a.count.to_be_bytes().to_vec());
         fields.push(a.proof.to_vec());

@@ -54,6 +54,7 @@ const MAX_RECORD_BYTES: u64 = 1 + 64 + 64 + 4 + 64 * crate::MAX_BLOCK_REWARD_COM
     + (crate::MAX_BLOCK_REWARD_OPENINGS - MAX_BLOCK_REWARD_OUTPUTS) as u64 * (4 + crate::issuance::CLAIM_OPENING_BYTES as u64)
     + 4 + MAX_BLOCK_STAKE_TXS as u64 * (1 + 8 + MAX_ANY_STAKE_STATEMENT_BYTES as u64 + 8 + MAX_STAKE_PROOF_BYTES as u64 + 8)
     + 2 * (8 + 6 * MAX_BLOCK_STAKE_TXS as u64)
+    + 4 + crate::aggregate::SECTION_OVERHEAD as u64 + crate::aggregate::MAX_ROOT_PROOF_BYTES as u64
     + 64;
 
 #[derive(Debug)]
@@ -384,7 +385,8 @@ const AGGREGATE_MARKER: u32 = u32::MAX - 2;
 /// Reads the aggregate section (canonical: known version, a count equal to the number of
 /// aggregated payments, a nonempty root proof within the decoding cap).
 fn read_aggregate(r: &mut Reader<'_>, payments: &[PaymentTx]) -> Option<crate::aggregate::AggregateSection> {
-    if r.take(1)?[0] != crate::aggregate::SECTION_VERSION {
+    let version = r.take(1)?[0];
+    if version != crate::aggregate::SECTION_VERSION {
         return None;
     }
     let root_suite = u16::from_be_bytes(r.take(2)?.try_into().ok()?);
@@ -397,7 +399,7 @@ fn read_aggregate(r: &mut Reader<'_>, payments: &[PaymentTx]) -> Option<crate::a
     if len == 0 || len > crate::aggregate::MAX_ROOT_PROOF_BYTES {
         return None;
     }
-    Some(crate::aggregate::AggregateSection { root_suite, count, root_proof: r.take(len)?.to_vec() })
+    Some(crate::aggregate::AggregateSection { version, root_suite, count, root_proof: r.take(len)?.to_vec() })
 }
 
 /// Reads the optional stake-suite section into `stake` (canonical: nonempty, strictly

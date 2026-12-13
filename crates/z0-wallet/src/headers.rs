@@ -158,6 +158,7 @@ fn aggregate_digest(v: &Value) -> Result<Option<z0_ledger::aggregate::AggregateD
     let bad = || WalletError::Format("getheaders: aggregate".into());
     let num = |f: &str| a.get(f).and_then(Value::as_u64).ok_or_else(bad);
     Ok(Some(z0_ledger::aggregate::AggregateDigest {
+        version: u8::try_from(num("version")?).map_err(|_| bad())?,
         root_suite: u16::try_from(num("root_suite")?).map_err(|_| bad())?,
         count: u32::try_from(num("count")?).map_err(|_| bad())?,
         proof: a.get("proof").and_then(Value::as_str).and_then(|s| hex::decode(s).ok()).and_then(|b| b.try_into().ok()).ok_or_else(bad)?,

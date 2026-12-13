@@ -208,7 +208,7 @@ pub fn body_root_of_digest(body: &BodyDigest, anchors: Option<&[u8; 64]>) -> [u8
     // Aggregate section: absent from every block without aggregated payments.
     if let Some(a) = &body.aggregate {
         h.update(b"z0.mining.payment-aggregate.v1");
-        h.update([z0_ledger::aggregate::SECTION_VERSION]);
+        h.update([a.version]);
         h.update(a.root_suite.to_le_bytes());
         h.update(a.count.to_le_bytes());
         h.update(a.proof);

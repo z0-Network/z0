@@ -6,10 +6,12 @@ mod suite_fixture;
 
 use sha3::{Digest, Sha3_512};
 use suite_fixture::*;
-use z0_ledger::aggregate::{self, AggregateReject, AggregateSection, AggregationRules, Entry, RootProofVerifier, AGGREGATED};
+use z0_ledger::aggregate::{self, AggregateReject, AggregateSection, AggregationRules, Entry, LeafKey, RootProofVerifier, AGGREGATED, SECTION_VERSION};
 use z0_ledger::{block_id, decode_body, encode_body, BlockBody, Ledger, LedgerError, PaymentReject, PaymentSuite, PaymentTx};
 
 const SUITE2_TAG: &[u8] = b"z0.ledger.test-proof.suite-2";
+const SUITE3_TAG: &[u8] = b"z0.ledger.test-proof.suite-3";
+const KEY2: [u8; 64] = [0x22; 64];
 const ROOT_SUITE: u16 = 9;
 const MAX_ROOT: usize = 1000;
 const ACTIVATION: u64 = 3;
@@ -30,10 +32,17 @@ impl RootProofVerifier for StubRoot {
 }
 
 fn rules(activation: u64) -> AggregationRules {
-    AggregationRules { root_suite: ROOT_SUITE, activation_height: activation, sunset_height: None, max_root_proof_bytes: MAX_ROOT, verifier: Box::new(StubRoot) }
+    AggregationRules {
+        root_suite: ROOT_SUITE,
+        activation_height: activation,
+        sunset_height: None,
+        max_root_proof_bytes: MAX_ROOT,
+        leaves: vec![LeafKey { suite: 2, key: KEY2 }],
+        verifier: Box::new(StubRoot),
+    }
 }
 
-/// Suites 1 and 2 (suite 2 until `sunset`), aggregation from `activation` (`None`: no rules),
+/// Suites 1, 2 (until `sunset`) and 3, aggregation of suite 2 from `activation` (`None`: no rules),
 /// block 1 with rewards, finalized; then empty blocks up to `tip`.
 fn setup(aggregation: Option<u64>, sunset: Option<u64>, tip: u64) -> (Ledger, [u8; 64]) {
     let mut l = Ledger::new(params(), [0; 64], Box::new(BoundVerifier(SUITE1_TAG)), Box::new(AcceptRewards));
@@ -41,6 +50,7 @@ fn setup(aggregation: Option<u64>, sunset: Option<u64>, tip: u64) -> (Ledger, [u
     l.set_payment_suites(vec![
         PaymentSuite { suite: 1, protocol_version: PROTOCOL, activation_height: 0, sunset_height: None, verifier: Box::new(BoundVerifier(SUITE1_TAG)) },
         PaymentSuite { suite: 2, protocol_version: PROTOCOL, activation_height: 0, sunset_height: sunset, verifier: Box::new(BoundVerifier(SUITE2_TAG)) },
+        PaymentSuite { suite: 3, protocol_version: PROTOCOL, activation_height: 0, sunset_height: None, verifier: Box::new(BoundVerifier(SUITE3_TAG)) },
     ])
     .unwrap();
     l.set_aggregation(aggregation.map(rules)).unwrap();
@@ -81,9 +91,13 @@ fn sorted(mut txs: Vec<PaymentTx>) -> Vec<PaymentTx> {
 
 /// The section a producer makes for `txs` (in the given order).
 fn section(l: &Ledger, a: [u8; 64], txs: &[PaymentTx]) -> AggregateSection {
-    let entries: Vec<Entry> = txs.iter().map(|t| Entry { leaf_suite: 2, statement: digest_of(&t.statement), context: l.context_at(a, 1).unwrap() }).collect();
+    section_with(txs, |t| Entry { leaf_suite: 2, leaf_key: KEY2, statement: digest_of(&t.statement), context: l.context_at(a, 1).unwrap() })
+}
+
+fn section_with(txs: &[PaymentTx], entry: impl Fn(&PaymentTx) -> Entry) -> AggregateSection {
+    let entries: Vec<Entry> = txs.iter().map(entry).collect();
     let d = aggregate::statement_digest(&params(), ROOT_SUITE, &entries);
-    AggregateSection { root_suite: ROOT_SUITE, count: txs.len() as u32, root_proof: stub_root(&d, txs.len() as u32) }
+    AggregateSection { version: SECTION_VERSION, root_suite: ROOT_SUITE, count: txs.len() as u32, root_proof: stub_root(&d, txs.len() as u32) }
 }
 
 fn agg_reason(r: Result<impl std::fmt::Debug, LedgerError>) -> AggregateReject {
@@ -205,10 +219,11 @@ fn order_duplicates_and_digest_mismatch_are_refused() {
     s.count = 2;
     assert!(matches!(agg_reason(try_block(txs.clone(), s)), AggregateReject::Root(_)), "count matches, digest does not");
     // a root made against another context (another reference height)
-    let mut other = section(&l0, a, &txs);
-    let entries: Vec<Entry> = txs.iter().map(|t| Entry { leaf_suite: 2, statement: digest_of(&t.statement), context: l0.context_at(a, 2).unwrap() }).collect();
-    other.root_proof = stub_root(&aggregate::statement_digest(&params(), ROOT_SUITE, &entries), 2);
+    let other = section_with(&txs, |t| Entry { leaf_suite: 2, leaf_key: KEY2, statement: digest_of(&t.statement), context: l0.context_at(a, 2).unwrap() });
     assert!(matches!(agg_reason(try_block(txs.clone(), other)), AggregateReject::Root(_)));
+    // a root made for another leaf key of the same suite
+    let other = section_with(&txs, |t| Entry { leaf_suite: 2, leaf_key: [0x33; 64], statement: digest_of(&t.statement), context: l0.context_at(a, 1).unwrap() });
+    assert!(matches!(agg_reason(try_block(txs.clone(), other)), AggregateReject::Root(_)), "leaf key bound into the digest");
     // the right root is accepted
     try_block(txs.clone(), section(&l0, a, &txs)).unwrap();
 }
@@ -224,6 +239,9 @@ fn section_rules() {
     };
     assert_eq!(agg_reason(run(txs.clone(), None)), AggregateReject::MissingSection);
     assert_eq!(agg_reason(run(vec![plain(&l0, a, 2, 11)], Some(section(&l0, a, &txs)))), AggregateReject::UnexpectedSection);
+    let mut s = section(&l0, a, &txs);
+    s.version = 2;
+    assert_eq!(agg_reason(run(txs.clone(), Some(s))), AggregateReject::UnknownVersion);
     let mut s = section(&l0, a, &txs);
     s.root_suite = ROOT_SUITE + 1;
     assert_eq!(agg_reason(run(txs.clone(), Some(s))), AggregateReject::WrongRootSuite);
@@ -286,4 +304,40 @@ fn reconnecting_after_a_reorganization_needs_no_second_root_check() {
     let (b5, _) = l.accept_block(b4, b5).unwrap();
     l.reorganize_to(b5).unwrap();
     assert!(l.is_spent(&nul(1)), "the aggregated block reconnects");
+}
+
+#[test]
+fn only_the_leaf_suites_of_the_root_key_aggregate() {
+    let (l0, a) = setup(Some(ACTIVATION), None, 2);
+    // suite 3 is active but the root key does not cover it
+    let tx = PaymentTx { proof_suite: AGGREGATED | 3, ..aggregated(a, 1, 10) };
+    let s = section_with(std::slice::from_ref(&tx), |t| Entry { leaf_suite: 3, leaf_key: KEY2, statement: digest_of(&t.statement), context: l0.context_at(a, 1).unwrap() });
+    let (mut l, _) = setup(Some(ACTIVATION), None, 2);
+    let tip = l.tip_id();
+    assert_eq!(agg_reason(l.accept_block(tip, body(3, vec![tx], Some(s)))), AggregateReject::LeafNotCovered);
+    // the rules may only list registered suites, each once
+    let fresh = || {
+        let mut l = Ledger::new(params(), [0; 64], Box::new(BoundVerifier(SUITE1_TAG)), Box::new(AcceptRewards));
+        l.set_payment_suites(vec![PaymentSuite { suite: 2, protocol_version: PROTOCOL, activation_height: 0, sunset_height: None, verifier: Box::new(BoundVerifier(SUITE2_TAG)) }]).unwrap();
+        l
+    };
+    let with = |leaves: Vec<LeafKey>| AggregationRules { leaves, ..rules(ACTIVATION) };
+    assert!(fresh().set_aggregation(Some(with(vec![LeafKey { suite: 4, key: KEY2 }]))).is_err(), "unregistered leaf");
+    assert!(fresh().set_aggregation(Some(with(vec![LeafKey { suite: 2, key: KEY2 }, LeafKey { suite: 2, key: [1; 64] }]))).is_err(), "listed twice");
+    assert!(fresh().set_aggregation(Some(with(vec![]))).is_err(), "no leaves");
+    fresh().set_aggregation(Some(rules(ACTIVATION))).unwrap();
+}
+
+#[test]
+fn section_rules_run_before_any_plain_proof() {
+    let (l0, a) = setup(Some(ACTIVATION), None, 2);
+    let txs = vec![aggregated(a, 1, 10)];
+    let mut bad = plain(&l0, a, 2, 11);
+    bad.proof[0] ^= 1;
+    let mut s = section(&l0, a, &txs);
+    s.root_suite = ROOT_SUITE + 1;
+    let (mut l, _) = setup(Some(ACTIVATION), None, 2);
+    let tip = l.tip_id();
+    // the plain proof comes first in the block and is invalid; the cheap section rule decides
+    assert_eq!(agg_reason(l.accept_block(tip, body(3, vec![bad, txs[0].clone()], Some(s)))), AggregateReject::WrongRootSuite);
 }
