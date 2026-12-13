@@ -3,7 +3,9 @@
 //! verifier recomputes that hash). Configuration, `getpaymentsuites`, template folding, block
 //! acceptance, compact relay to a second node, restart, and a node without a root verifier.
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_512};
@@ -129,10 +131,22 @@ fn seal_for(t: &TemplateInfo) -> Seal {
     }))
 }
 
+/// A template once the root of its selection is proved (roots are proved off the node lock:
+/// the first template starts the root, a later one carries it).
+fn settled_template(node: &Mutex<Node>, time: u64) -> TemplateInfo {
+    node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
+    let start = Instant::now();
+    while node.lock().unwrap().root_proof_pending() {
+        assert!(start.elapsed() < Duration::from_secs(20), "root not proved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap()
+}
+
 /// Mine the node's own template at height `h`; the block as stored.
 fn mine(node: &Mutex<Node>, h: u64) -> (TemplateInfo, StoredBlock) {
     let time = T0 + 60 * h;
-    let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
+    let t = settled_template(node, time);
     let seal = seal_for(&t);
     let stored = StoredBlock { header: t.header.to_bytes().to_vec(), seal: seal.to_bytes(), body: Node::encode_body(&t.body) };
     let r = node.lock().unwrap().submit(&stored.header, &stored.seal, &stored.body, time).unwrap();
@@ -187,6 +201,7 @@ fn a_node_with_aggregation_rules_needs_a_root_verifier() {
     // Rules whose leaves are not configured suites, or that do not check, refuse too.
     assert!(open_dir(&dir("badleaf"), params(Some(AggregationPins { leaves: vec![3], ..pins() }))).err().unwrap().contains("leaf suite 3"));
     assert!(open_dir(&dir("badpins"), params(Some(AggregationPins { activation_height: 0, ..pins() }))).is_err());
+    assert!(open_dir(&dir("rootid"), params(Some(AggregationPins { root_suite: 2, ..pins() }))).err().unwrap().contains("payment suite id"));
     // Without rules, nothing changes: no root needed, no aggregation object.
     let plain = Mutex::new(open_dir(&dir("none"), params(None)).unwrap());
     assert_eq!(aggregation_rpc(&plain), Value::Null);
@@ -219,7 +234,7 @@ fn templates_fold_payments_from_the_activation_height() {
     assert_eq!(aggregation_rpc(&node)["active_next"], true);
     // One covered payment is not worth a root.
     submit(&node, 3).unwrap();
-    let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", T0 + 180).unwrap();
+    let t = settled_template(&node, T0 + 180);
     assert_eq!(t.body.aggregate, None);
     // Three are folded: empty proofs, canonical order, one section; the block is accepted and
     // every input spent.
@@ -296,4 +311,66 @@ fn a_restart_replays_aggregated_blocks() {
     // Without the rules the stored aggregated block no longer replays.
     std::fs::write(d.join("network.json"), serde_json::to_vec_pretty(&params(None)).unwrap()).unwrap();
     assert!(open_dir(&d, params(None)).is_err());
+}
+
+/// Counts its calls and fails or panics on demand.
+struct Counting {
+    calls: AtomicUsize,
+    mode: u8,
+}
+
+impl RootProver for Counting {
+    fn prove(&self, digest: &Digest64, leaves: &[Leaf<'_>]) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.mode {
+            1 => Err("no root today".into()),
+            2 => panic!("prover bug"),
+            _ => StubProver.prove(digest, leaves),
+        }
+    }
+}
+
+fn node_with(tag: &str, mode: u8) -> (Mutex<Node>, Arc<Counting>) {
+    let prover = Arc::new(Counting { calls: AtomicUsize::new(0), mode });
+    let mut n = open_dir(&dir(tag), params(Some(pins()))).unwrap();
+    n.set_root_prover(Some(prover.clone()));
+    (Mutex::new(n), prover)
+}
+
+#[test]
+fn roots_are_proved_once_per_selection_and_tip() {
+    let (node, prover) = node_with("cache", 0);
+    for h in 1..ACTIVATION {
+        mine(&node, h);
+    }
+    submit(&node, 1).unwrap();
+    submit(&node, 2).unwrap();
+    for _ in 0..5 {
+        assert!(settled_template(&node, T0 + 180).body.aggregate.is_some());
+    }
+    assert_eq!(prover.calls.load(Ordering::SeqCst), 1, "polling templates reuse the root");
+    // Another selection is another root.
+    submit(&node, 3).unwrap();
+    assert_eq!(settled_template(&node, T0 + 180).body.aggregate.unwrap().count, 3);
+    assert_eq!(prover.calls.load(Ordering::SeqCst), 2);
+    // The node is never locked while a root is proved: templates answer meanwhile.
+    mine(&node, ACTIVATION);
+}
+
+#[test]
+fn a_failing_or_panicking_prover_leaves_plain_payments_and_a_working_node() {
+    for mode in [1, 2] {
+        let (node, prover) = node_with(&format!("bad{mode}"), mode);
+        for h in 1..ACTIVATION {
+            mine(&node, h);
+        }
+        submit(&node, 1).unwrap();
+        submit(&node, 2).unwrap();
+        let (t, _) = mine(&node, ACTIVATION);
+        assert_eq!(t.body.aggregate, None, "mode {mode}");
+        assert_eq!(t.body.payments.iter().filter(|p| p.proof_suite == 2).count(), 2);
+        assert_eq!(prover.calls.load(Ordering::SeqCst), 1, "a failed root is not tried again on the same tip");
+        assert!(!node.is_poisoned());
+        assert!(node.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
+    }
 }

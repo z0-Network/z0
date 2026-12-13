@@ -844,3 +844,27 @@ fn main_with_a_placeholder_refuses_to_start() {
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&keys);
 }
+
+/// Main and test take aggregation from the release only: a genesis file carrying it is refused.
+#[test]
+fn main_and_test_refuse_aggregation_in_their_genesis_file() {
+    for p in [Profile::Main, Profile::Test] {
+        let keys = dir(&format!("aggregation-keys-{}", p.name()));
+        let good = profile::genesis_params(p, &main_options(p, &keys)).unwrap();
+        profile::check(&good).unwrap();
+        let mut q = good.clone();
+        q.aggregation = Some(z0_node::params::AggregationPins {
+            root_suite: 9,
+            name: "ROOT".into(),
+            kind: "root".into(),
+            activation_height: profile::rules::FORK_FLOOR + 1,
+            sunset_height: None,
+            max_root_proof_bytes: 1 << 20,
+            leaves: vec![2],
+            keys: "root".into(),
+            manifest_sha3_512: "cd".repeat(64),
+        });
+        let e = profile::check(&q).unwrap_err();
+        assert!(e.contains("aggregation"), "{e}");
+    }
+}

@@ -3,7 +3,7 @@
 
 use z0_ledger::stake::{StakeKind, StakeTx};
 use z0_ledger::{encode_block_body, BlockBody, BlockLimits, PaymentTx, DEFAULT_PROOF_SUITE, DEFAULT_STAKE_PROOF_SUITE};
-use z0_node::node::{fit_block_bytes, TEMPLATE_REWARD_RESERVE};
+use z0_node::node::{fit_block_bytes, fit_block_bytes_with, TEMPLATE_REWARD_RESERVE};
 use z0_node::params::NetworkParams;
 use z0_node::profile::{block_limits, rules, ProfilePins};
 
@@ -94,4 +94,17 @@ fn real_pqzk_proofs_fit_the_limits() {
         "largest payment proof {max_pay} B, stake proof {max_stake} B; a block holds {} of the largest payments",
         (rules::MAX_BLOCK_BYTES - TEMPLATE_REWARD_RESERVE) / (max_pay + 400)
     );
+}
+
+#[test]
+fn a_template_is_fitted_with_its_aggregate_section() {
+    let payments = vec![pay(1, 4000), pay(2, 1000)];
+    let max = TEMPLATE_REWARD_RESERVE + size(&payments, &[]) + 64;
+    let limits = BlockLimits { max_block_bytes: Some(max), ..Default::default() };
+    let section = |n: usize| z0_ledger::aggregate::AggregateSection { version: z0_ledger::aggregate::SECTION_VERSION, root_suite: 9, count: 2, root_proof: vec![1; n] };
+    // Without a section, or with a small one, both fit; a large section leaves room for less.
+    assert_eq!(fit_block_bytes_with(&limits, payments.clone(), vec![], None).0.len(), 2);
+    assert_eq!(fit_block_bytes_with(&limits, payments.clone(), vec![], Some(&section(16))).0.len(), 2);
+    let (p, _) = fit_block_bytes_with(&limits, payments, vec![], Some(&section(2000)));
+    assert_eq!(p.iter().map(|t| t.statement[0]).collect::<Vec<_>>(), vec![2]);
 }

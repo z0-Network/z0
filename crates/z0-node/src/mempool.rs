@@ -457,6 +457,12 @@ impl Mempool {
     /// Payments for a block on top of the ledger tip: still valid, disjoint nullifiers, within
     /// the block payment limit and the template byte budget; fee descending, then arrival.
     pub fn select(&self, ledger: &Ledger) -> Vec<PaymentTx> {
+        self.select_counting(ledger, |_| false)
+    }
+
+    /// As `select`, counting the payments `folded` names by their statements alone: their
+    /// proofs leave the block under a root proof.
+    pub fn select_counting(&self, ledger: &Ledger, folded: impl Fn(&PaymentTx) -> bool) -> Vec<PaymentTx> {
         let mut out = Vec::new();
         let mut used = HashSet::new();
         let mut used_outputs: HashSet<Digest64> = HashSet::new();
@@ -470,7 +476,8 @@ impl Mempool {
             if self.embargoed.contains(id) || e.handles.len() > registrations_left {
                 continue;
             }
-            if bytes + e.bytes() > self.limits.template_bytes
+            let size = if folded(&e.tx) { e.tx.statement.len() } else { e.bytes() };
+            if bytes + size > self.limits.template_bytes
                 || !still_valid(ledger, e)
                 || e.nullifiers.iter().any(|n| used.contains(n))
             {
@@ -487,7 +494,7 @@ impl Mempool {
             used_outputs.extend(outs);
             registrations_left -= e.handles.len();
             used.extend(e.nullifiers.iter().copied());
-            bytes += e.bytes();
+            bytes += size;
             out.push(e.tx.clone());
         }
         out
@@ -769,6 +776,19 @@ mod tests {
         let picked = pool.select(&l);
         assert_eq!(picked.len(), 1);
         assert_eq!(PaymentStatement::from_bytes(&picked[0].statement).unwrap().native_fee.atomic(), 7);
+    }
+
+    #[test]
+    fn folded_payments_are_counted_without_their_proofs() {
+        let l = ledger();
+        let mut pool = Mempool::new(MempoolLimits::default());
+        admit(&mut pool, &l, &[1], 1).unwrap();
+        admit(&mut pool, &l, &[2], 7).unwrap();
+        pool.limits.template_bytes = pool.bytes() - 1;
+        assert_eq!(pool.select(&l).len(), 1);
+        // Without proofs both statements fit the same budget.
+        assert_eq!(pool.select_counting(&l, |_| true).len(), 2);
+        assert_eq!(pool.select_counting(&l, |_| false), pool.select(&l));
     }
 
     #[test]

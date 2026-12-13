@@ -647,8 +647,8 @@ pub struct Node {
     block_refusals: Vec<Option<Refused>>,
     /// The conflicting finality alarm (`conflict`).
     watch: crate::conflict::ConflictWatch,
-    /// Folds template payments into a root proof when aggregation is active (`aggregation`).
-    root_prover: Option<Arc<dyn crate::aggregation::RootProver>>,
+    /// Proves the roots templates fold payments under while aggregation is active.
+    root_worker: Option<crate::aggregation::RootWorker>,
 }
 
 pub struct OpenReport {
@@ -963,7 +963,7 @@ impl Node {
             feeds: HashMap::new(),
             block_refusals: Vec::new(),
             watch: crate::conflict::ConflictWatch::open(dir),
-            root_prover: None,
+            root_worker: None,
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -1157,7 +1157,7 @@ impl Node {
             }
         };
         // Fees go to the miner: pick the transactions first, then pay share + their fees.
-        let (payments, stake) = self.select_txs();
+        let (payments, stake, aggregate) = self.select_for_block(height);
         let fees = self.chain.ledger().miner_fees(&payments, &stake);
         let (reward_outputs, reward_openings) = issuance(&self.params)?
             .rewards_for_budget_with_payouts(height, &budget, fees, &miner, &split, &credited, &tip)
@@ -1171,7 +1171,7 @@ impl Node {
             rewards.0.extend(outputs);
             rewards.1.extend(openings);
         }
-        let mut t = self.template_parts(family, rewards, payments, stake, declared, now)?;
+        let mut t = self.template_parts(family, rewards, (payments, aggregate), stake, declared, now)?;
         t.skipped = skipped;
         Ok(t)
     }
@@ -1265,35 +1265,49 @@ impl Node {
             .collect()
     }
 
-    /// Set the root prover templates fold payments with while aggregation is active.
+    /// Set the root prover templates fold payments with while aggregation is active. Roots are
+    /// proved on the prover's own thread, never under the node lock.
     pub fn set_root_prover(&mut self, prover: Option<Arc<dyn crate::aggregation::RootProver>>) {
-        self.root_prover = prover;
+        self.root_worker = prover.map(crate::aggregation::RootWorker::new);
     }
 
-    /// A template's payments for the block at `height`, folded under one root when the
-    /// rules are active and a prover is set; else as given.
-    fn fold_payments(&self, height: u64, payments: Vec<z0_ledger::PaymentTx>) -> (Vec<z0_ledger::PaymentTx>, Option<z0_ledger::aggregate::AggregateSection>) {
-        let Some(prover) = &self.root_prover else { return (payments, None) };
-        match crate::aggregation::fold(self.chain.ledger(), height, prover.as_ref(), &payments) {
-            Ok(Some((folded, section))) => (folded, Some(section)),
-            Ok(None) => (payments, None),
-            Err(e) => {
-                eprintln!("z0d: payments of block {height} not aggregated: {e}");
-                (payments, None)
-            }
-        }
+    /// Whether a root for a template is being proved.
+    pub fn root_proof_pending(&self) -> bool {
+        self.root_worker.as_ref().is_some_and(|w| w.busy())
     }
 
     /// Mempool payments and stake transactions for the next block (fee descending).
     fn select_txs(&self) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>) {
         let payments = self.mempool.select(self.chain.ledger());
-        let taken = payments
-            .iter()
-            .filter_map(|p| z0_relation::PaymentStatement::from_bytes(&p.statement).ok())
-            .flat_map(|s| s.input_nullifiers)
-            .collect();
-        let stake = self.stake_pool.select_with(self.chain.ledger(), &taken, self.vote_pool.batches());
+        let stake = self.stake_pool.select_with(self.chain.ledger(), &nullifiers_of(&payments), self.vote_pool.batches());
         fit_block_bytes(self.chain.ledger().block_limits(), payments, stake)
+    }
+
+    /// The transactions of the block at `height`: folded under one root when the rules are
+    /// active and the root of the selection is ready, else plain.
+    fn select_for_block(&self, height: u64) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>, Option<z0_ledger::aggregate::AggregateSection>) {
+        if let Some(folded) = self.select_folded(height) {
+            return folded;
+        }
+        let (payments, stake) = self.select_txs();
+        (payments, stake, None)
+    }
+
+    fn select_folded(&self, height: u64) -> Option<(Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>, Option<z0_ledger::aggregate::AggregateSection>)> {
+        let worker = self.root_worker.as_ref()?;
+        let ledger = self.chain.ledger();
+        let rules = ledger.aggregation_rules().filter(|r| r.active_at(height))?;
+        // Covered payments are selected without their proofs: folding frees that space.
+        let candidates = self.mempool.select_counting(ledger, |tx| rules.leaf_key(tx.proof_suite).is_some());
+        let plan = crate::aggregation::plan(ledger, height, &candidates)?;
+        let root_proof = worker.root(&ledger.tip_id(), &plan)?;
+        let (payments, section) = plan.apply(root_proof);
+        let stake = self.stake_pool.select_with(ledger, &nullifiers_of(&payments), self.vote_pool.batches());
+        // Fitted again with the real section; the root covers exactly its payments, so if one
+        // of them no longer fits the block is mined plain.
+        let (payments, stake) = fit_block_bytes_with(ledger.block_limits(), payments, stake, Some(&section));
+        let kept = payments.iter().filter(|p| z0_ledger::aggregate::is_aggregated(p.proof_suite)).count();
+        (kept == section.count as usize).then_some((payments, stake, Some(section)))
     }
 
     /// TEST HOOK (feature `test-hooks`): a template with the given reward outputs and
@@ -1316,15 +1330,15 @@ impl Node {
         (reward_outputs, reward_openings): (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
-        let (payments, stake) = self.select_txs();
-        self.template_parts(family, (reward_outputs, reward_openings), payments, stake, &[], now)
+        let (payments, stake, aggregate) = self.select_for_block(self.height() + 1);
+        self.template_parts(family, (reward_outputs, reward_openings), (payments, aggregate), stake, &[], now)
     }
 
     fn template_parts(
         &self,
         family: ProofFamily,
         (reward_outputs, reward_openings): (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
-        payments: Vec<z0_ledger::PaymentTx>,
+        (payments, aggregate): (Vec<z0_ledger::PaymentTx>, Option<z0_ledger::aggregate::AggregateSection>),
         stake: Vec<z0_ledger::stake::StakeTx>,
         declared: &[(u8, u8)],
         now: u64,
@@ -1335,7 +1349,6 @@ impl Node {
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
-        let (payments, aggregate) = self.fold_payments(height, payments);
         let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate };
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
@@ -2038,8 +2051,18 @@ pub fn fit_block_bytes(
     payments: Vec<z0_ledger::PaymentTx>,
     stake: Vec<z0_ledger::stake::StakeTx>,
 ) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>) {
+    fit_block_bytes_with(limits, payments, stake, None)
+}
+
+/// As [`fit_block_bytes`], for a block that also carries `aggregate`.
+pub fn fit_block_bytes_with(
+    limits: &z0_ledger::BlockLimits,
+    payments: Vec<z0_ledger::PaymentTx>,
+    stake: Vec<z0_ledger::stake::StakeTx>,
+    aggregate: Option<&z0_ledger::aggregate::AggregateSection>,
+) -> (Vec<z0_ledger::PaymentTx>, Vec<z0_ledger::stake::StakeTx>) {
     let Some(max) = limits.max_block_bytes else { return (payments, stake) };
-    let body = |p: Vec<z0_ledger::PaymentTx>| BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p, reward_openings: vec![], aggregate: None };
+    let body = |p: Vec<z0_ledger::PaymentTx>| BlockBody { header_commitment: [0; 64], reward_outputs: vec![], payments: p, reward_openings: vec![], aggregate: aggregate.cloned() };
     let base = z0_ledger::encode_block_body(&body(vec![]), &[]).len();
     let budget = max.saturating_sub(TEMPLATE_REWARD_RESERVE);
     let mut used = base;
@@ -2061,6 +2084,10 @@ pub fn fit_block_bytes(
         }
     }
     (kept_p, kept_s)
+}
+
+fn nullifiers_of(payments: &[z0_ledger::PaymentTx]) -> HashSet<z0_relation::Digest64> {
+    payments.iter().filter_map(|p| z0_relation::PaymentStatement::from_bytes(&p.statement).ok()).flat_map(|s| s.input_nullifiers).collect()
 }
 
 /// Why a payout address cannot be named in a block.
