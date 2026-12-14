@@ -123,8 +123,9 @@ fn payments_cross_the_suite_fork() {
     let d2n = prover(&exe, 3, "pa2-d2n-pqzk", &keys3, &d);
     for cfg in [&d2, &d2n] {
         cfg.check().unwrap();
-        check_suite(cfg, &mut InProcess(&node)).expect("the wallet's manifest is the node's");
     }
+    check_suite(&d2, &mut InProcess(&node)).expect("the wallet's manifest is the node's");
+    assert!(check_suite(&d2n, &mut InProcess(&node)).is_err(), "suite 3 is not offered before its activation height");
     let binding = |pk: &[u8]| z0_wallet::prover::owner_binding(&exe, "pa2-d2-pqzk", pk);
     let make = |path: &Path| {
         let form = z0_wallet::CapabilityForm::V3(Some(("pa2-d2-pqzk", &binding)));
@@ -150,6 +151,7 @@ fn payments_cross_the_suite_fork() {
 
     // The overlap [ACTIVATION, RETIREMENT): both suites, each with its own proofs only.
     c.mine_to(ACTIVATION - 1);
+    check_suite(&c.d2n, &mut InProcess(c.node)).expect("suite 3 is offered for the activation block");
     let p2 = c.prepare();
     let n2 = c.proof(&p2, 3);
     c.refused(&p2, &n2, 2, "a suite 3 proof under suite 2");
