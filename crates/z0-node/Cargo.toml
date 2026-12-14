@@ -115,3 +115,7 @@ required-features = ["pqzk", "test-hooks"]
 name = "wallet_send_pa2_pqzk"
 path = "tests/wallet_send_pa2.rs"
 required-features = ["pqzk"]
+
+[[test]]
+name = "suite_fork_pqzk"
+required-features = ["pqzk"]
