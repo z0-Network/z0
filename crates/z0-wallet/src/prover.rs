@@ -480,6 +480,8 @@ struct Pa2Server {
     lines: mpsc::Receiver<String>,
     /// `params_id` of its ready line.
     params_id: String,
+    /// `backend` of its ready line (`cuda` or `cpu`).
+    backend: String,
     /// Shapes whose proving keys it has loaded ahead (`warm 1x2`).
     warmed: Vec<&'static str>,
 }
@@ -499,6 +501,34 @@ impl Pa2Server {
     fn is_running(&mut self) -> bool {
         self.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)))
     }
+}
+
+/// Provers whose CUDA build died during a proof or before it was ready: with device `auto` they
+/// prove on the CPU for the rest of the session.
+static GPU_FAILED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn gpu_failed(exe: &Path) -> bool {
+    GPU_FAILED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e == exe)
+}
+
+fn set_gpu_failed(exe: &Path) {
+    let mut failed = GPU_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if !failed.iter().any(|e| e == exe) {
+        failed.push(exe.to_path_buf());
+    }
+}
+
+/// The `--device` the server gets: the configured one, or `cpu` once the GPU failed under `auto`.
+fn device_arg(cfg: &ProverConfig, p: &Pa2Config) -> Option<String> {
+    match cfg.device.as_deref() {
+        None | Some("auto") if gpu_failed(&p.exe) => Some("cpu".into()),
+        _ => cfg.device.clone(),
+    }
+}
+
+/// Whether a failed GPU may be retried on the CPU: not when the user asked for the GPU only.
+fn cpu_retry(cfg: &ProverConfig, p: &Pa2Config) -> bool {
+    matches!(cfg.device.as_deref(), None | Some("auto")) && !gpu_failed(&p.exe)
 }
 
 /// Stop the payment-air prover server, if one runs (wallet shutdown, settings change).
@@ -585,6 +615,7 @@ fn wait_ready(server: &mut Pa2Server, what: &str, within: Duration, progress: &m
                     continue;
                 }
                 server.params_id = v.get("params_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                server.backend = v.get("backend").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 return match v.get("backend").and_then(|b| b.as_str()) {
                     Some("cpu") => Ok(()),
                     Some("cuda") if v.get("zeroize_on_free").and_then(|z| z.as_bool()) == Some(true) => Ok(()),
@@ -720,7 +751,7 @@ fn spawn_pa2_server(
         .arg(p.manifest_sha3_512.trim())
         .arg("--cache")
         .arg(&p.cache)
-        .args(cfg.device.iter().flat_map(|d| ["--device", d.as_str()]))
+        .args(device_arg(cfg, p).iter().flat_map(|d| ["--device", d.as_str()]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -733,7 +764,7 @@ fn spawn_pa2_server(
             return Err(WalletError::Format("pa2-prover: no pipes".into()));
         }
     };
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new(), warmed: Vec::new() };
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, "pa2-prover serve", Duration::from_secs(PA2_READY_SECS), progress, cancel, started)?;
     Ok(server)
 }
@@ -762,7 +793,7 @@ fn connect_pa2_server(cfg: &ProverConfig, p: &Pa2Config, address: &str, progress
     let stream = stream.ok_or_else(|| bad(last))?;
     let _ = stream.set_nodelay(true);
     let reader = stream.try_clone().map_err(|e| bad(e.to_string()))?;
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new(), warmed: Vec::new() };
+    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, &format!("remote prover {address}"), within, progress, cancel, started)?;
     Ok(server)
 }
@@ -822,16 +853,38 @@ fn request_proof(server: &mut Pa2Server, dev_net: Zeroizing<Vec<u8>>, limit: Opt
 }
 
 /// One proof on the local server kept in `held` (started on first use, restarted when the
-/// configuration changed or it died).
+/// configuration changed or it died). Under device `auto`, a CUDA server that dies before it is
+/// ready or during the proof is replaced by a CPU one, which proves the same input.
 fn prove_local(held: &mut Option<Pa2Server>, cfg: &ProverConfig, p: &Pa2Config, dev_net: Zeroizing<Vec<u8>>, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>, WalletError> {
     let key = (p.clone(), cfg.nice, cfg.device.clone());
     if held.as_mut().is_some_and(|s| s.key != key || !s.is_running()) {
         *held = None;
     }
     if held.is_none() {
-        *held = Some(start_pa2_server(cfg, p, progress, cancel, started)?);
+        let server = match start_pa2_server(cfg, p, progress, cancel, started) {
+            Err(e) if cpu_retry(cfg, p) && !cancel.load(Ordering::Relaxed) && e.to_string().contains("exited before it was ready") => {
+                set_gpu_failed(&p.exe);
+                start_pa2_server(cfg, p, progress, cancel, started)?
+            }
+            r => r?,
+        };
+        *held = Some(server);
     }
     let Some(server) = held.as_mut() else { unreachable!("started above") };
+    let again = (server.backend == "cuda" && cpu_retry(cfg, p)).then(|| dev_net.clone());
+    let first = request_proof(server, dev_net, None, progress, cancel, started);
+    let (e, gone) = match first {
+        Ok(proof) => return Ok(proof),
+        Err(f) => f,
+    };
+    if gone {
+        *held = None;
+    }
+    let Some(dev_net) = again.filter(|_| gone && !cancel.load(Ordering::Relaxed)) else { return Err(e) };
+    set_gpu_failed(&p.exe);
+    let elapsed = started.elapsed();
+    progress(&ProveProgress { elapsed, estimate: 0.0, last_line: "pa2-prover: the graphics card failed, proving on the CPU".into() });
+    let server = held.insert(start_pa2_server(cfg, p, progress, cancel, started)?);
     request_proof(server, dev_net, None, progress, cancel, started).map_err(|(e, gone)| {
         if gone {
             *held = None;
@@ -1392,6 +1445,95 @@ mod tests {
         assert!(check_suite(&cfg(&ok), &mut node(None)).unwrap_err().to_string().contains("params_id"));
         assert!(check_suite(&cfg(&unsafe_gpu), &mut node(Some("p1"))).unwrap_err().to_string().contains("does not zero freed device memory"));
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "work directories removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A CUDA server that dies during a proof or before it is ready: under device `auto` the
+    /// same input is proved by a CPU server (`--device cpu`), and later proofs go there too; with
+    /// device `gpu` the failure is the proof's.
+    #[cfg(unix)]
+    #[test]
+    fn a_dying_gpu_prover_falls_back_to_the_cpu() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-pa2-gpu-fall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "").unwrap();
+        // serves on the CPU with --device cpu; otherwise on the "GPU", which dies as `gpu_dies` says
+        let script = |name: &str, gpu_dies: &str| {
+            let p = d.join(name);
+            let body = format!(
+                r#"#!/bin/sh
+if [ "$1" = info ]; then echo '{{"backend":"cuda","zeroize_on_free":true,"params_id":"p1"}}'; exit 0; fi
+echo "$*" >> "$0.args"
+case "$*" in *"--device cpu"*) b=cpu ;; *) b=cuda ;; esac
+if [ $b = cuda ] && [ {gpu_dies} = early ]; then exit 3; fi
+echo "{{\"ready\":true,\"backend\":\"$b\",\"zeroize_on_free\":true,\"params_id\":\"p1\"}}"
+while read -r cmd hex; do
+  echo '{{"phase":"prove","elapsed_s":0.1}}'
+  if [ $b = cuda ]; then exit 4; fi
+  echo "{{\"proof\":\"$hex\"}}"
+done
+"#
+            );
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let cfg = |p: &Path, device: Option<&str>| ProverConfig {
+            nice: None,
+            device: device.map(String::from),
+            ..ProverConfig::pa2(Pa2Config { exe: p.into(), suite: 2, kind: "pa2-d2n-pqzk".into(), keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache") })
+        };
+        let args = |p: &Path| std::fs::read_to_string(p.with_extension("sh.args")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+        let no = AtomicBool::new(false);
+
+        // all scripts first: a script still open for writing while another test forks is busy
+        let (mid, only, early, early_gpu) = (script("mid.sh", "late"), script("only.sh", "late"), script("early.sh", "early"), script("early-gpu.sh", "early"));
+        let refusing = d.join("refusing.sh");
+        std::fs::write(&refusing, "#!/bin/sh\nif [ \"$1\" = info ]; then echo '{\"backend\":\"cuda\",\"zeroize_on_free\":true,\"params_id\":\"p1\"}'; exit 0; fi\necho \"$*\" >> \"$0.args\"\necho '{\"ready\":true,\"backend\":\"cuda\",\"zeroize_on_free\":true,\"params_id\":\"p1\"}'\nwhile read -r cmd hex; do echo '{\"error\":\"shape 9x9 is not in the pinned manifest\"}'; done\n").unwrap();
+        std::fs::set_permissions(&refusing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+
+        // dies during the proof
+        let mut held = None;
+        let mut lines = Vec::new();
+        let proof = |held: &mut Option<Pa2Server>, c: &ProverConfig, b: u8, lines: &mut Vec<String>| {
+            let p = c.pa2.clone().unwrap();
+            prove_local(held, c, &p, Zeroizing::new(vec![b]), &mut |e| lines.push(e.last_line.clone()), &no, Instant::now())
+        };
+        assert_eq!(proof(&mut held, &cfg(&mid, None), 0xab, &mut lines).unwrap(), vec![0xab], "the CPU proves the same input");
+        assert!(lines.iter().any(|l| l.contains("graphics card failed")), "{lines:?}");
+        let a = args(&mid);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(!a[0].contains("--device") && a[1].contains("--device cpu"), "{a:?}");
+        assert_eq!(held.as_ref().map(|s| s.backend.as_str()), Some("cpu"));
+        assert_eq!(proof(&mut held, &cfg(&mid, None), 0xcd, &mut lines).unwrap(), vec![0xcd]);
+        drop(held.take());
+        assert_eq!(proof(&mut held, &cfg(&mid, Some("auto")), 0xef, &mut lines).unwrap(), vec![0xef]);
+        assert!(args(&mid)[2].contains("--device cpu"), "the session stays on the CPU: {:?}", args(&mid));
+        drop(held.take());
+
+        // device gpu: no retry
+        let e = proof(&mut held, &cfg(&only, Some("gpu")), 0xab, &mut lines).unwrap_err().to_string();
+        assert!(e.contains("exited during the proof"), "{e}");
+        assert!(held.is_none());
+        assert_eq!(args(&only).len(), 1, "no CPU server under --device gpu");
+
+        // dies before it is ready
+        assert_eq!(proof(&mut held, &cfg(&early, None), 0x12, &mut lines).unwrap(), vec![0x12]);
+        let a = args(&early);
+        assert!(a.len() == 2 && a[1].contains("--device cpu"), "{a:?}");
+        drop(held.take());
+        let e = proof(&mut held, &cfg(&early_gpu, Some("gpu")), 0x12, &mut lines).unwrap_err().to_string();
+        assert!(e.contains("exited before it was ready"), "{e}");
+
+        // a proof error of a working GPU server is the proof's, and the GPU stays in use
+        let e = proof(&mut held, &cfg(&refusing, None), 0x12, &mut lines).unwrap_err().to_string();
+        assert!(e.contains("not in the pinned manifest"), "{e}");
+        assert!(!gpu_failed(&refusing));
+        assert_eq!(args(&refusing).len(), 1);
+        drop(held);
         let _ = std::fs::remove_dir_all(&d);
     }
 
