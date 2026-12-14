@@ -753,7 +753,7 @@ fn pinned_mainnet_keys_prove_and_verify_every_statement() {
         path: wpath.clone(),
         cfg: pa2(&exe, &pa2_keys, &cache.join("pa2"), &work),
         other: opt("Z0_PA2_TEST_KEYS").map(|k| (pa2(&exe, &k, &cache.join("pa2-other"), &work), same_file(&k, &pa2_keys, "vk_1x2.bin"))),
-        verifier: payment_air_zk::suite::SuiteVerifier::load(&pa2_keys, &pin(&pa2_keys), payment_air_zk::payment::KeyMode::D2, 20).unwrap(),
+        verifier: payment_air_zk::suite::SuiteVerifier::load(&pa2_keys, &pin(&pa2_keys), payment_air_zk::payment::KeyMode::D2).unwrap(),
         payout: other.clone(),
     };
     z0_wallet::check_suite(&pays.cfg, &mut InProcess(&node)).expect("the wallet's manifest is the node's");

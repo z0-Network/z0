@@ -445,7 +445,7 @@ fn attestation_wire_size() {
     let proof = keys.prove(built.traces).expect("proves");
     let prove_s = t.elapsed().as_secs_f64();
     let full = encode_proof(&proof);
-    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None).unwrap();
+    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None, payment_air::wire::Encoding::Pruned).unwrap();
     let bytes = v.inner.encode(&proof).unwrap();
     let mut sv = stake_air::verifier::StakeVerifier::default();
     sv.attestation = Some(v);

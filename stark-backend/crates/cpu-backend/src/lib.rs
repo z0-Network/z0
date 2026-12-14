@@ -34,3 +34,6 @@ pub use error::CpuProverError;
 /// z0 fork: packed paths for the PQ inner hasher (Poseidon2-BabyBear-24).
 #[cfg(feature = "pq128")]
 mod p24;
+/// z0 fork: run-time check of the packed arithmetic of this build.
+#[cfg(feature = "pq128")]
+pub mod self_check;

@@ -565,7 +565,7 @@ fn bond_create_wire_size() {
     let proof = keys.prove(built.traces).expect("proves");
     let prove_s = t.elapsed().as_secs_f64();
     let full = encode_proof(&proof);
-    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None).unwrap();
+    let with_rows = payment_air::wire::encode(&v.inner.engine, &keys.vk, &proof, None, payment_air::wire::Encoding::Pruned).unwrap();
     let bytes = v.inner.encode(&proof).unwrap();
     let mut sv = stake_air::verifier::StakeVerifier::with_params(stake_params());
     sv.create.push(v);
@@ -607,4 +607,10 @@ fn setup_airs_have_the_preprocessed_traces_of_a_creation() {
         assert_eq!(setup.len(), built.airs.len());
         assert!(preprocessed(&setup) == preprocessed(&built.airs), "{n} inputs {mode:?}");
     }
+}
+
+#[test]
+#[should_panic(expected = "stake suites have no d2n key mode")]
+fn d2n_key_mode_refused() {
+    stake_air::create::create_program_m(1, stake_air::create::NOTE_V3, KeyMode::D2N);
 }

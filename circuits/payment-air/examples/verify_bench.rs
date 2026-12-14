@@ -1,6 +1,6 @@
 //! Standalone node-side verification time of a payment proof (what every node pays per payment):
 //!
-//!   verify_bench <v1|d2> <keys dir> <manifest sha3-512> <input> <proof file> [repeats]
+//!   verify_bench <v1|d2|d2n> <keys dir> <manifest sha3-512> <input> <proof file> [repeats]
 //!
 //! Loads the pinned suite keys (`SuiteVerifier`, as the node), then times `verify` (decode +
 //! statement binding + STARK verification) `repeats` times and prints one JSON line. The first
@@ -20,7 +20,7 @@ use payment_air::{
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 6 {
-        eprintln!("usage: verify_bench <v1|d2> <keys dir> <manifest> <input> <proof> [repeats]");
+        eprintln!("usage: verify_bench <v1|d2|d2n> <keys dir> <manifest> <input> <proof> [repeats]");
         std::process::exit(2);
     }
     if std::env::var("VERIFY_TRACE").as_deref() == Ok("1") {
@@ -31,11 +31,19 @@ fn main() {
             .with_writer(std::io::stderr)
             .init();
     }
-    let mode = if a[1] == "d2" { KeyMode::D2 } else { KeyMode::V1 };
+    let mode = match a[1].as_str() {
+        "v1" => KeyMode::V1,
+        "d2" => KeyMode::D2,
+        "d2n" => KeyMode::D2N,
+        m => {
+            eprintln!("unknown key mode {m} (v1, d2 or d2n)");
+            std::process::exit(2);
+        }
+    };
     let repeats: usize = a.get(6).map(|r| r.parse().unwrap()).unwrap_or(3);
     let t = Instant::now();
     let cache = std::env::var_os("PREP_CACHE").map(std::path::PathBuf::from);
-    let v = SuiteVerifier::load_cached(std::path::Path::new(&a[2]), &a[3], mode, 20, cache.as_deref()).expect("suite keys");
+    let v = SuiteVerifier::load_cached(std::path::Path::new(&a[2]), &a[3], mode, cache.as_deref()).expect("suite keys");
     let load_s = t.elapsed().as_secs_f64();
     let input = std::fs::read(&a[4]).expect("input");
     let fields = parse_transport_input(&input).expect("input");

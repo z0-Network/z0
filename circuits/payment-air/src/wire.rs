@@ -4,7 +4,9 @@
 //! the shape's AIRs and evaluates the traces) and without the public values
 //! (rebuilt from the statement) and without the query indices (sampled by the verifier), field
 //! elements packed at 31 bits (engine feature
-//! `packed-proof`). The upstream build has none of this and carries the engine's plain encoding.
+//! `packed-proof`). Suite `pa2-d2n-pqzk` sends the same content in the engine's dense form:
+//! varint length words and one stream of field elements in base-p blocks. The upstream build has
+//! none of this and carries the engine's plain encoding.
 
 use openvm_stark_backend::proof::Proof;
 
@@ -19,9 +21,30 @@ pub struct WireProof {
 
 pub use imp::{decode, encode, prep_tree, prep_tree_cached, verify, Prep};
 
+/// Byte form of the proofs of a suite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding {
+    /// the launch form: 4-byte length words, elements packed at 31 bits run by run
+    #[default]
+    Pruned,
+    /// varint length words, one base-p element stream (`pa2-d2n-pqzk`)
+    Dense,
+}
+
+impl Encoding {
+    /// The byte form of the suites of key mode `mode`.
+    pub fn of(mode: crate::payment::KeyMode) -> Self {
+        match mode {
+            crate::payment::KeyMode::D2N => Encoding::Dense,
+            _ => Encoding::Pruned,
+        }
+    }
+}
+
 #[cfg(feature = "pqzk")]
 mod imp {
     use openvm_stark_backend::{
+        dense_wire::{self, Layout},
         keygen::types::MultiStarkVerifyingKey,
         proof::Proof,
         pruned_paths,
@@ -29,7 +52,7 @@ mod imp {
         AirRef, StarkEngine, StarkProtocolConfig,
     };
 
-    use super::WireProof;
+    use super::{Encoding, WireProof};
     use crate::{Engine, F, SC};
 
     /// The shared preprocessed commitment of a key, rebuilt by the verifier.
@@ -51,20 +74,40 @@ mod imp {
         crate::prep_cache::load_or_build(engine, vk, airs, cache)
     }
 
-    /// Wire bytes of a proof that verifies under `vk`.
+    /// Wire bytes in the form `enc` of a proof that verifies under `vk`.
     pub fn encode(
         engine: &Engine,
         vk: &MultiStarkVerifyingKey<SC>,
         proof: &Proof<SC>,
         prep: Option<&Prep>,
+        enc: Encoding,
     ) -> Result<Vec<u8>, String> {
         let queries = verify_queries(engine.config(), vk, proof, &mut engine.initial_transcript())
             .map_err(|e| format!("verifier: {e}"))?;
-        pruned_paths::encode(proof, engine.config().hasher(), &queries, prep).map_err(|e| e.to_string())
+        let bytes = pruned_paths::encode(proof, engine.config().hasher(), &queries, prep).map_err(|e| e.to_string())?;
+        match enc {
+            Encoding::Pruned => Ok(bytes),
+            Encoding::Dense => dense_wire::compress(&bytes, Layout::P24_D10, prep.is_some()).map_err(|e| e.to_string()),
+        }
     }
 
-    /// The proof of `bytes` with the public values the verifier rebuilt from the statement.
-    pub fn decode(_engine: &Engine, bytes: &[u8], public_values: Vec<Vec<F>>, prep: Option<&Prep>) -> Result<WireProof, String> {
+    /// The proof of `bytes` (form `enc`) with the public values the verifier rebuilt from the
+    /// statement.
+    pub fn decode(
+        _engine: &Engine,
+        bytes: &[u8],
+        public_values: Vec<Vec<F>>,
+        prep: Option<&Prep>,
+        enc: Encoding,
+    ) -> Result<WireProof, String> {
+        let expanded;
+        let bytes = match enc {
+            Encoding::Pruned => bytes,
+            Encoding::Dense => {
+                expanded = dense_wire::expand(bytes, Layout::P24_D10, prep.is_some()).map_err(|e| e.to_string())?;
+                &expanded
+            }
+        };
         let (proof, openings) = pruned_paths::decode::<SC>(bytes, public_values, prep).map_err(|e| e.to_string())?;
         Ok(WireProof { proof, openings })
     }
@@ -100,7 +143,7 @@ mod imp {
         AirRef, StarkEngine,
     };
 
-    use super::WireProof;
+    use super::{Encoding, WireProof};
     use crate::{Engine, F, SC};
 
     /// The upstream build sends every opening.
@@ -119,17 +162,25 @@ mod imp {
         Ok(None)
     }
 
+    /// The upstream build has one byte form.
     pub fn encode(
         engine: &Engine,
         vk: &MultiStarkVerifyingKey<SC>,
         proof: &Proof<SC>,
         _prep: Option<&Prep>,
+        _enc: Encoding,
     ) -> Result<Vec<u8>, String> {
         engine.verify(vk, proof).map_err(|e| format!("verifier: {e}"))?;
         proof.encode_to_vec().map_err(|e| e.to_string())
     }
 
-    pub fn decode(_engine: &Engine, bytes: &[u8], _public_values: Vec<Vec<F>>, _prep: Option<&Prep>) -> Result<WireProof, String> {
+    pub fn decode(
+        _engine: &Engine,
+        bytes: &[u8],
+        _public_values: Vec<Vec<F>>,
+        _prep: Option<&Prep>,
+        _enc: Encoding,
+    ) -> Result<WireProof, String> {
         Ok(WireProof { proof: Proof::<SC>::decode_from_bytes(bytes).map_err(|e| e.to_string())? })
     }
 

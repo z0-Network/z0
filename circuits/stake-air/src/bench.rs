@@ -36,7 +36,7 @@ impl Workload {
     /// Verification against the expected public values with a verifying key (from keygen of `airs`).
     pub fn verify(&self, engine: Engine, vk: &MultiStarkVerifyingKey<SC>, proof: &Proof<SC>) -> Result<(), String> {
         let (_, names) = shape_airs(&self.program);
-        let v = ShapeVerifier { engine, vk: vk.clone(), program: self.program.clone(), names, extra_airs: self.n_extra, prep: None };
+        let v = ShapeVerifier { engine, vk: vk.clone(), program: self.program.clone(), names, extra_airs: self.n_extra, prep: None, encoding: Default::default() };
         v.verify(proof, &self.expected).map_err(|e| format!("{e:?}"))
     }
 }

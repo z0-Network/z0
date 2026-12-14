@@ -38,10 +38,14 @@ pub const MANIFEST: &str = "manifest.txt";
 #[cfg(not(feature = "pqzk"))]
 pub const KINDS: [(&str, crate::payment::KeyMode); 2] = [("pa2-v1", crate::payment::KeyMode::V1), ("pa2-d2", crate::payment::KeyMode::D2)];
 /// The payment suite kinds this build proves and verifies (network.json `payment_suites[].kind`):
-/// the zero-knowledge `pa2-v1-pqzk` / `pa2-d2-pqzk`.
+/// the zero-knowledge `pa2-v1-pqzk` / `pa2-d2-pqzk`, and `pa2-d2n-pqzk` (d2 binding, circuit
+/// revision 2).
 #[cfg(feature = "pqzk")]
-pub const KINDS: [(&str, crate::payment::KeyMode); 2] =
-    [("pa2-v1-pqzk", crate::payment::KeyMode::V1), ("pa2-d2-pqzk", crate::payment::KeyMode::D2)];
+pub const KINDS: [(&str, crate::payment::KeyMode); 3] = [
+    ("pa2-v1-pqzk", crate::payment::KeyMode::V1),
+    ("pa2-d2-pqzk", crate::payment::KeyMode::D2),
+    ("pa2-d2n-pqzk", crate::payment::KeyMode::D2N),
+];
 
 /// The key binding of a suite kind of this build (`None`: a kind of another build or unknown).
 pub fn kind_mode(kind: &str) -> Option<crate::payment::KeyMode> {
@@ -59,7 +63,7 @@ impl ShapeVerifier {
         if total < names.len() {
             return Err(format!("verifying key has {total} AIRs, the program alone has {}", names.len()));
         }
-        Ok(Self { engine, extra_airs: total - names.len(), vk, program, names, prep: None })
+        Ok(Self { engine, extra_airs: total - names.len(), vk, program, names, prep: None, encoding: Default::default() })
     }
 }
 
@@ -102,7 +106,9 @@ impl PaymentVerifier {
             return Err(format!("note version {note_version} is not supported"));
         }
         let (program, ids) = payment_program_v(mode, shape, note_version);
-        let inner = ShapeVerifier::from_vk(engine, program, vk)?.with_prep_cached(|| setup_airs(mode, shape, note_version), cache)?;
+        let inner = ShapeVerifier::from_vk(engine, program, vk)?
+            .with_prep_cached(|| setup_airs(mode, shape, note_version), cache)?
+            .with_encoding(crate::wire::Encoding::of(mode));
         Ok(Self { inner, ids, maturity })
     }
 }
@@ -220,7 +226,6 @@ pub struct SuiteVerifier {
     /// against its chain's note version
     pub note_version: u16,
     shapes: HashMap<Shape, LazyVerifier>,
-    log_stacked_height: usize,
     /// where the preprocessed commitments are cached, one file per shape
     cache: Option<PathBuf>,
     /// one shape is built at a time (the build peaks at about 1.5 GB)
@@ -229,15 +234,16 @@ pub struct SuiteVerifier {
 
 impl SuiteVerifier {
     /// Load `dir` (manifest + key files); refuses unless `SHA3-512(manifest) == manifest_sha3_512`
-    /// and every key file matches its manifest digest.
-    pub fn load(dir: &Path, manifest_sha3_512: &str, mode: KeyMode, log_stacked_height: usize) -> Result<Self, String> {
-        Self::load_cached(dir, manifest_sha3_512, mode, log_stacked_height, None)
+    /// and every key file matches its manifest digest. Each shape is verified with its own key's
+    /// parameters ([`crate::stacked_height_of`]).
+    pub fn load(dir: &Path, manifest_sha3_512: &str, mode: KeyMode) -> Result<Self, String> {
+        Self::load_cached(dir, manifest_sha3_512, mode, None)
     }
 
     /// [`Self::load`] with the preprocessed commitments cached in `cache` (pqzk build), in a
     /// directory per manifest. Keys are read and checked here; a shape's verifier is built when
     /// the shape is first used (or by [`Self::build_all`]).
-    pub fn load_cached(dir: &Path, manifest_sha3_512: &str, mode: KeyMode, log_stacked_height: usize, cache: Option<&Path>) -> Result<Self, String> {
+    pub fn load_cached(dir: &Path, manifest_sha3_512: &str, mode: KeyMode, cache: Option<&Path>) -> Result<Self, String> {
         let mut shapes = HashMap::new();
         let Manifest { maturity, note_version, entries } = read_suite_manifest(dir, manifest_sha3_512)?;
         for (shape, digest, file) in entries {
@@ -253,7 +259,7 @@ impl SuiteVerifier {
         }
         let pin = manifest_sha3_512.trim().to_ascii_lowercase();
         let cache = cache.map(|c| c.join(format!("pa2-{}", &pin[..32.min(pin.len())])));
-        Ok(Self { mode, maturity, note_version, shapes, log_stacked_height, cache, building: Mutex::new(()) })
+        Ok(Self { mode, maturity, note_version, shapes, cache, building: Mutex::new(()) })
     }
 
     /// The shapes this suite has keys for.
@@ -268,7 +274,7 @@ impl SuiteVerifier {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
             let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
-            let engine = crate::engine(self.log_stacked_height);
+            let engine = crate::engine_for(&vk)?;
             PaymentVerifier::from_vk_cached(engine, self.mode, shape, vk, self.maturity, self.note_version, path.as_deref())
         });
         built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))

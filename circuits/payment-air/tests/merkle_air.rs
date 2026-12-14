@@ -209,3 +209,67 @@ fn origin_tampered_index_bit_rejected() {
     n.index_bits[1] = !n.index_bits[1];
     assert!(!accepted(&p, &n, |_| {}));
 }
+
+// ---- circuit revision 2: node bytes as expressions, multiplicities preprocessed ----
+
+fn narrow(mut p: payment_air::program::Program) -> payment_air::program::Program {
+    p.narrow = true;
+    p
+}
+
+#[test]
+fn narrow_membership_and_origin_match_relation() {
+    let c = membership_case(7);
+    let (p, ids) = membership(DEPTH);
+    let p = narrow(p);
+    let w = membership_witness(&ids, c.chain, c.commitment, c.index, &c.siblings, c.anchor);
+    let n = evaluate(&p, &w);
+    assert_eq!(&n.vals[ids.root as usize][..64], &c.anchor[..]);
+    assert!(accepted(&p, &n, |_| {}));
+    let c = origin_case(11, 10);
+    let (p, ids) = origin(DEPTH);
+    let p = narrow(p);
+    let w = origin_witness(&ids, c.chain, &c.record, c.index, c.count, &c.siblings, c.root);
+    assert!(accepted(&p, &evaluate(&p, &w), |_| {}));
+}
+
+#[test]
+fn narrow_membership_negatives_rejected() {
+    let c = membership_case(8);
+    let (p, ids) = membership(DEPTH);
+    let p = narrow(p);
+    let w = membership_witness(&ids, c.chain, c.commitment, c.index ^ (1 << 5), &c.siblings, c.anchor);
+    assert!(!accepted(&p, &evaluate(&p, &w), |_| {}), "flipped direction");
+    let mut sibs = c.siblings.clone();
+    sibs[2][60] ^= 1;
+    let w = membership_witness(&ids, c.chain, c.commitment, c.index, &sibs, c.anchor);
+    assert!(!accepted(&p, &evaluate(&p, &w), |_| {}), "wrong sibling");
+    let w = membership_witness(&ids, c.chain, c.commitment, c.index, &c.siblings, c.anchor);
+    let n = evaluate(&p, &w);
+    for col in [0usize, 1 + 3, 1 + 64 + 9] {
+        assert!(!accepted(&p, &n, |b| {
+            let k = air_index(b, "merkle");
+            let t = &mut b.traces[k].0;
+            let at = 9 * t.width + col;
+            t.values[at] = if col == 0 { F::ONE - t.values[at] } else { t.values[at] + F::ONE };
+        }), "merkle cell {col}");
+    }
+    assert!(!accepted(&p, &n, |b| {
+        let k = air_index(b, "blob");
+        let t = &mut b.traces[k].0;
+        t.values[5] += F::from_u32(256);
+    }), "blob byte out of range");
+}
+
+#[test]
+fn narrow_origin_negatives_rejected() {
+    let c = origin_case(5, 3);
+    let (p, ids) = origin(DEPTH);
+    let p = narrow(p);
+    let w = origin_witness(&ids, c.chain, &c.record, c.index, 3, &c.siblings, c.root);
+    assert!(!accepted(&p, &evaluate(&p, &w), |_| {}), "index not below count");
+    let w = origin_witness(&ids, c.chain, &c.record, c.index, c.count, &c.siblings, c.root);
+    let mut n = evaluate(&p, &w);
+    n.index_bits[1] = !n.index_bits[1];
+    assert!(!accepted(&p, &n, |_| {}), "comparator bit");
+}

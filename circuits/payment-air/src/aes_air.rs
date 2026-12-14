@@ -362,6 +362,263 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for GhashAir {
 }
 
 // ------------------------------------------------------------------------------------------
+// Narrow GHASH (circuit revision 2): one multiply `(X xor B) * H` over four rows, 32 bits of
+// `Y = X xor B` per row by Horner, from the high coefficients down:
+// `acc' = acc * x^32 + sum_q y_(127 - 32 t - q) x^(31 - q) H` (mod the GCM polynomial), so after
+// row 3 `acc = Y * H`. Each output bit is the parity of a sum of at most 165 bits, written as
+// `2 Q + S` with `Q < 2^7`. `H` is held per envelope and `X` per block. The constraints that
+// read the next row hold on the wrap too: row 0 starts an envelope, where `acc`, `X` and `H`
+// do not depend on the row before.
+//
+// Preprocessed `[real, env_start, blk_start, env_last, sel[4], blk_h, blk_j0, tag_obj, tag_off,
+// src[4 x 5]]`; `src` is the block byte `15 - 4 t - r` of row `t` as `(is_const, val, look, obj, off)`.
+const NG_S: usize = 0;
+const NG_Q: usize = 128;
+const NG_H: usize = 256;
+const NG_X: usize = 384;
+const NG_B: usize = 512;
+const NG_Y: usize = 544;
+const NG_E: usize = 576;
+const NG_TAG: usize = 592;
+const NG_TM: usize = 608;
+pub const NG_WIDTH: usize = 624;
+pub const NG_PREP: usize = 32;
+
+/// For each output bit, the input bits k whose `x^j e_k` (mod the GCM polynomial) has it.
+fn shift_sets(j: usize) -> Vec<Vec<usize>> {
+    let mut sets = vec![vec![]; 128];
+    for k in 0..128 {
+        let e = k + j;
+        if e < 128 {
+            sets[e].push(k);
+        } else {
+            for d in [0, 1, 2, 7] {
+                sets[e - 128 + d].push(k);
+            }
+        }
+    }
+    sets
+}
+
+#[derive(Clone, Debug)]
+pub struct NarrowGhashAir {
+    pub prep: Prep,
+    acc: Vec<Vec<usize>>,
+    mul: Vec<Vec<Vec<usize>>>,
+}
+base_air!(NarrowGhashAir, NG_WIDTH);
+
+impl NarrowGhashAir {
+    pub fn new(prep: Prep) -> Self {
+        Self { prep, acc: shift_sets(32), mul: (0..32).map(|q| shift_sets(31 - q)).collect() }
+    }
+}
+
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for NarrowGhashAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let pn = rows_of::<AB>(&builder.preprocessed(), 1);
+        let main = builder.main();
+        let m = rows_of::<AB>(&main, 0);
+        let n = rows_of::<AB>(&main, 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let one = AB::Expr::ONE;
+        let (real, env_start, env_last) = (p[0].clone(), p[1].clone(), p[3].clone());
+        let bb = LookupBus::new(BYTE_BUS);
+        let rb = range_bus();
+        for r in 0..4 {
+            let q = 12 + 5 * r;
+            let byte = (0..8).fold(AB::Expr::ZERO, |a, s| a + m[NG_B + 8 * r + s].clone() * c(1 << s));
+            builder.assert_zero(p[q].clone() * (byte.clone() - p[q + 1].clone()));
+            bb.lookup_key(builder, [p[q + 3].clone(), p[q + 4].clone(), byte], p[q + 2].clone());
+        }
+        for q in 0..32 {
+            let b = m[NG_B + q].clone();
+            builder.assert_bool(b.clone());
+            let x = (0..4).fold(AB::Expr::ZERO, |a, t| a + p[4 + t].clone() * m[NG_X + 127 - 32 * t - q].clone());
+            builder.assert_eq(m[NG_Y + q].clone(), x.clone() + b.clone() - x * b * c(2));
+        }
+        let new_env = one.clone() - pn[1].clone();
+        let cont = one.clone() - pn[2].clone();
+        let new_blk = pn[2].clone() - pn[1].clone();
+        for i in 0..128 {
+            builder.assert_bool(m[NG_S + i].clone());
+            builder.assert_bool(m[NG_H + i].clone());
+            builder.assert_bool(m[NG_X + i].clone());
+            builder.assert_zero(env_start.clone() * m[NG_X + i].clone());
+            builder.assert_zero(new_env.clone() * (n[NG_H + i].clone() - m[NG_H + i].clone()));
+            builder.assert_zero(cont.clone() * (n[NG_X + i].clone() - m[NG_X + i].clone()));
+            builder.assert_zero(new_blk.clone() * (n[NG_X + i].clone() - m[NG_S + i].clone()));
+        }
+        for o in 0..128 {
+            let acc = self.acc[o].iter().fold(AB::Expr::ZERO, |a, &k| a + m[NG_S + k].clone());
+            let prod = (0..32).fold(AB::Expr::ZERO, |a, q| {
+                let h = self.mul[q][o].iter().fold(AB::Expr::ZERO, |a, &k| a + n[NG_H + k].clone());
+                a + n[NG_Y + q].clone() * h
+            });
+            builder.assert_eq(cont.clone() * acc + prod, n[NG_Q + o].clone() * c(2) + n[NG_S + o].clone());
+            rb.range_check(m[NG_Q + o].clone(), 7).eval(builder, real.clone());
+        }
+        for j in 0..16 {
+            let z = bits_to_byte(&m[NG_S + 8 * j..NG_S + 8 * j + 8]);
+            xor_lookup(builder, m[NG_E + j].clone(), z, m[NG_TAG + j].clone(), env_last.clone());
+            builder.assert_zero(m[NG_TM + j].clone() * (one.clone() - env_last.clone()));
+            bb.add_key_with_lookups(builder, [p[10].clone(), p[11].clone() + c(j as u64), m[NG_TAG + j].clone()], m[NG_TM + j].clone());
+        }
+        let hb: Vec<AB::Expr> =
+            std::iter::once(p[8].clone()).chain((0..16).map(|j| bits_to_byte(&m[NG_H + 8 * j..NG_H + 8 * j + 8]))).collect();
+        PermutationCheckBus::new(AESOUT_BUS).receive(builder, hb, env_start);
+        let eb: Vec<AB::Expr> = std::iter::once(p[9].clone()).chain((0..16).map(|j| m[NG_E + j].clone())).collect();
+        PermutationCheckBus::new(AESOUT_BUS).receive(builder, eb, env_last);
+    }
+}
+
+fn coeff_bits(v: &[u8; 16]) -> Vec<u8> {
+    (0..128).map(|i| (v[i / 8] >> (7 - i % 8)) & 1).collect()
+}
+
+/// Rows of the narrow GHASH AIR, one envelope at a time.
+struct NarrowGhash {
+    prep: Prep,
+    rows: Vec<F>,
+    acc: Vec<Vec<usize>>,
+    mul: Vec<Vec<Vec<usize>>>,
+    state: (Vec<u8>, Vec<u8>, Vec<u8>),
+}
+
+impl NarrowGhash {
+    fn new() -> Self {
+        let z = vec![0u8; 128];
+        Self {
+            prep: Prep::new(NG_PREP),
+            rows: vec![],
+            acc: shift_sets(32),
+            mul: (0..32).map(|q| shift_sets(31 - q)).collect(),
+            state: (z.clone(), z.clone(), z),
+        }
+    }
+
+    /// One row: `acc` (the previous row's S, zero at a block start), `y` the 32 bits of this
+    /// row. Returns the new S and pushes the row.
+    fn step(&mut self, acc: Option<&[u8]>, y: &[u8], b: &[u8], x: &[u8], h: &[u8], rc: Option<&VariableRangeCheckerChip>) -> Vec<u8> {
+        let mut row = vec![F::ZERO; NG_WIDTH];
+        let mut s = vec![0u8; 128];
+        for o in 0..128 {
+            let mut sum: u32 = acc.map_or(0, |a| self.acc[o].iter().map(|&k| a[k] as u32).sum());
+            for q in 0..32 {
+                if y[q] == 1 {
+                    sum += self.mul[q][o].iter().map(|&k| h[k] as u32).sum::<u32>();
+                }
+            }
+            s[o] = (sum & 1) as u8;
+            row[NG_S + o] = F::from_u32(sum & 1);
+            row[NG_Q + o] = F::from_u32(sum / 2);
+            if let Some(rc) = rc {
+                rc.add_count(sum / 2, 7);
+            }
+        }
+        for i in 0..128 {
+            row[NG_H + i] = F::from_u8(h[i]);
+            row[NG_X + i] = F::from_u8(x[i]);
+        }
+        for q in 0..32 {
+            row[NG_B + q] = F::from_u8(b[q]);
+            row[NG_Y + q] = F::from_u8(y[q]);
+        }
+        self.rows.extend(row);
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn envelope(
+        &mut self,
+        s: &GcmSpec,
+        aad: &[u8],
+        aad_src: &[Option<(ObjId, usize)>],
+        ct: &[u8],
+        h_blk: [u8; 16],
+        e_j0: [u8; 16],
+        (blk_h, blk_j0): (u32, u32),
+        byte_mult: &dyn Fn(u32, usize) -> u32,
+        rc: &VariableRangeCheckerChip,
+        bit: &BitwiseOperationLookupChip<8>,
+    ) {
+        let blocks = ghash_blocks(aad, ct);
+        let n_aad = aad.len().div_ceil(16);
+        let n_ct = ct.len().div_ceil(16);
+        let h = coeff_bits(&h_blk);
+        let mut x = [0u8; 16];
+        let mut last_x = vec![];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let last_blk = bi + 1 == blocks.len();
+            let xb = coeff_bits(&x);
+            last_x = xb.clone();
+            let y: [u8; 16] = std::array::from_fn(|k| x[k] ^ blk[k]);
+            let yb = coeff_bits(&y);
+            let mut acc: Option<Vec<u8>> = None;
+            for t in 0..4 {
+                let env_last = last_blk && t == 3;
+                let mut prow = vec![1, (bi == 0 && t == 0) as u32, (t == 0) as u32, env_last as u32];
+                prow.extend((0..4).map(|u| (u == t) as u32));
+                prow.extend([blk_h, blk_j0, s.ct_obj, s.pt_len as u32]);
+                let mut bbits = vec![0u8; 32];
+                for r in 0..4 {
+                    let j = 15 - 4 * t - r;
+                    let src = if bi < n_aad {
+                        let pos = 16 * bi + j;
+                        match aad_src.get(pos) {
+                            Some(Some((o, off))) => [0, 0, 1, *o, *off as u32],
+                            Some(None) => [1, aad[pos] as u32, 0, 0, 0],
+                            None => [1, 0, 0, 0, 0],
+                        }
+                    } else if bi < n_aad + n_ct {
+                        let pos = 16 * (bi - n_aad) + j;
+                        if pos < ct.len() { [0, 0, 1, s.ct_obj, pos as u32] } else { [1, 0, 0, 0, 0] }
+                    } else {
+                        [1, blk[j] as u32, 0, 0, 0]
+                    };
+                    prow.extend(src);
+                    for v in 0..8 {
+                        bbits[8 * r + v] = (blk[j] >> v) & 1;
+                    }
+                }
+                self.prep.push(&prow);
+                let ychunk: Vec<u8> = (0..32).map(|q| yb[127 - 32 * t - q]).collect();
+                let next = self.step(acc.as_deref(), &ychunk, &bbits, &xb, &h, Some(rc));
+                if env_last {
+                    let z = gf_mul(&y, &h_blk);
+                    let at = self.rows.len() - NG_WIDTH;
+                    for j in 0..16 {
+                        let tag = e_j0[j] ^ z[j];
+                        self.rows[at + NG_E + j] = F::from_u8(e_j0[j]);
+                        self.rows[at + NG_TAG + j] = F::from_u8(tag);
+                        self.rows[at + NG_TM + j] = F::from_u32(byte_mult(s.ct_obj, s.pt_len + j));
+                        bit.request_xor(e_j0[j] as u32, z[j] as u32);
+                    }
+                }
+                acc = Some(next);
+            }
+            let z = gf_mul(&y, &h_blk);
+            debug_assert_eq!(acc.as_deref(), Some(&coeff_bits(&z)[..]));
+            x = z;
+        }
+        self.state = (coeff_bits(&x), last_x, h);
+    }
+
+    /// Padding rows keep multiplying by x^32 (no block, no lookups, no output).
+    fn finish(mut self) -> (AirRef<SC>, RowMajorMatrix<F>) {
+        let height = self.prep.height().next_power_of_two();
+        let (mut acc, x, h) = self.state.clone();
+        let zero = vec![0u8; 32];
+        while self.rows.len() / NG_WIDTH < height {
+            acc = self.step(Some(&acc), &zero, &zero, &x, &h, None);
+        }
+        let prep = self.prep.padded();
+        (Arc::new(NarrowGhashAir::new(prep)), RowMajorMatrix::new(self.rows, NG_WIDTH))
+    }
+}
+
+// ------------------------------------------------------------------------------------------
 /// One envelope: key object (32 bytes at `key_off`), nonce object (12), plaintext object,
 /// AAD segments, and the external ciphertext||tag object it produces.
 #[derive(Clone, Debug)]
@@ -418,11 +675,31 @@ pub fn build_gcm_airs(
     byte_mult: &dyn Fn(u32, usize) -> u32,
     rc: &VariableRangeCheckerChip,
 ) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
+    build_gcm_airs_with(specs, vals, byte_mult, rc, None)
+}
+
+/// [`build_gcm_airs`] with the XOR lookups counted in `xor` if given (the table is then the
+/// caller's, and GHASH takes the narrow layout of circuit revision 2), else in a table of their own.
+pub fn build_gcm_airs_with(
+    specs: &[GcmSpec],
+    vals: &[Vec<u8>],
+    byte_mult: &dyn Fn(u32, usize) -> u32,
+    rc: &VariableRangeCheckerChip,
+    xor: Option<&BitwiseOperationLookupChip<8>>,
+) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
     let sb = sbox_table();
-    let bit = BitwiseOperationLookupChip::<8>::new(xor_bus());
+    let own;
+    let bit = match xor {
+        Some(x) => x,
+        None => {
+            own = BitwiseOperationLookupChip::<8>::new(xor_bus());
+            &own
+        }
+    };
     let mut sbox_cnt = vec![0u32; 256];
     let mut kw_cnt: HashMap<(usize, usize, usize), u32> = HashMap::new();
     let sets = reduction_sets();
+    let mut ng = xor.map(|_| NarrowGhash::new());
 
     let mut ke_prep = Prep::new(10);
     let mut ke_rows: Vec<[F; KE_WIDTH]> = vec![];
@@ -599,6 +876,11 @@ pub fn build_gcm_airs(
             gc_rows.push(row);
         }
         blk_id += inputs.len() as u32;
+        if let Some(ng) = ng.as_mut() {
+            let (aad, aad_src) = resolve(&s.aad, vals);
+            ng.envelope(s, &aad, &aad_src, &ct, h_blk, e_j0, (blk_h, blk_j0), byte_mult, rc, bit);
+            continue;
+        }
         // ---- GHASH rows ----
         let (aad, aad_src) = resolve(&s.aad, vals);
         let blocks = ghash_blocks(&aad, &ct);
@@ -684,7 +966,7 @@ pub fn build_gcm_airs(
         gh_last = (x, h_blk);
     }
     // GHASH padding rows continue the chain with zero blocks (valid rows, no lookups, no output)
-    {
+    if ng.is_none() {
         let h = gh_prep.height().next_power_of_two();
         let (mut x, hb) = gh_last;
         let bits_of = |v: &[u8; 16]| -> Vec<u8> { (0..128).map(|i| (v[i / 8] >> (7 - i % 8)) & 1).collect() };
@@ -749,18 +1031,33 @@ pub fn build_gcm_airs(
     let (p3, t3) = pad(gc_prep, gc_rows.iter().flat_map(|r| r.iter().copied()).collect(), GC_WIDTH);
     airs.push(Arc::new(GcmCtrAir { prep: p3 }));
     traces.push((t3, vec![]));
-    let (p4, t4) = pad(gh_prep, gh_rows.into_iter().flatten().collect(), GH_WIDTH);
-    airs.push(Arc::new(GhashAir { prep: p4, sets }));
-    traces.push((t4, vec![]));
-    let bt = bit.generate_trace::<F>();
-    airs.push(Arc::new(BitwiseOperationLookupAir::<8>::new(xor_bus())));
-    traces.push((bt, vec![]));
+    if let Some(ng) = ng {
+        let (a, t) = ng.finish();
+        airs.push(a);
+        traces.push((t, vec![]));
+    } else {
+        let (p4, t4) = pad(gh_prep, gh_rows.into_iter().flatten().collect(), GH_WIDTH);
+        airs.push(Arc::new(GhashAir { prep: p4, sets }));
+        traces.push((t4, vec![]));
+    }
+    if xor.is_none() {
+        airs.push(Arc::new(BitwiseOperationLookupAir::<8>::new(xor_bus())));
+        traces.push((bit.generate_trace::<F>(), vec![]));
+    }
     (airs, traces)
 }
 
 /// Standalone check: `cases` = (key, nonce, aad, plaintext, expected ciphertext || tag).
 pub fn build_gcm_check(
     cases: &[([u8; 32], [u8; 12], Vec<u8>, Vec<u8>, Vec<u8>)],
+) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
+    build_gcm_check_v(cases, false)
+}
+
+/// [`build_gcm_check`], with the narrow GHASH (and a shared XOR table) if `narrow`.
+pub fn build_gcm_check_v(
+    cases: &[([u8; 32], [u8; 12], Vec<u8>, Vec<u8>, Vec<u8>)],
+    narrow: bool,
 ) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
     use crate::program::{build, evaluate, Witness};
     let mut p = Program::new();
@@ -799,10 +1096,15 @@ pub fn build_gcm_check(
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
     let rc = VariableRangeCheckerChip::new(range_bus());
-    let (a, t) = build_gcm_airs(&specs, &nat.vals, &mult, &rc);
+    let shared = narrow.then(|| BitwiseOperationLookupChip::<8>::new(xor_bus()));
+    let (a, t) = build_gcm_airs_with(&specs, &nat.vals, &mult, &rc, shared.as_ref());
     let (mut airs, mut traces) = (built.airs, built.traces);
     airs.extend(a);
     traces.extend(t);
+    if let Some(x) = shared {
+        airs.push(Arc::new(BitwiseOperationLookupAir::<8>::new(xor_bus())));
+        traces.push((x.generate_trace::<F>(), vec![]));
+    }
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
     (airs, traces)

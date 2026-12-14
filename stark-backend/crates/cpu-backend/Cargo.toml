@@ -53,7 +53,7 @@ metrics = ["openvm-stark-backend/metrics"]
 # z0 fork, ZK milestone 1: hiding (salted) Merkle commitments; see openvm-stark-backend.
 hiding-merkle = ["openvm-stark-backend/hiding-merkle"]
 # z0 fork, ZK milestone 2: see openvm-stark-backend (enables the PQ suite in tests/pq128_suite.rs).
-pq128 = ["openvm-stark-backend/pq128"]
+pq128 = ["openvm-stark-backend/pq128", "p3-baby-bear/z0-pq-ext"]
 # z0 fork, ZK milestone 3.4: see openvm-stark-backend.
 zk = ["openvm-stark-backend/zk", "pq128", "hiding-merkle"]
 # z0 fork, M5: shared preprocessed commitment (see openvm-stark-backend).

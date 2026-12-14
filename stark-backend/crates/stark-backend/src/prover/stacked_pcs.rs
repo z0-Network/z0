@@ -663,7 +663,15 @@ where
         let query_stride = num_leaves / rows_per_query;
         #[cfg(feature = "hiding-merkle")]
         let (salts, salt_width) = salts.unwrap_or_default();
-        let row_hashes: Vec<_> = (0..num_leaves)
+        #[cfg(feature = "hiding-merkle")]
+        let (n_salt, salt_at) = (salt_width, |r: usize, j: usize| salts[(r % query_stride) * salt_width + j]);
+        #[cfg(not(feature = "hiding-merkle"))]
+        let (n_salt, salt_at) = (0, |_: usize, _: usize| EF::ZERO);
+        #[cfg(feature = "pq128")]
+        let fast = p24_fast::rows(hasher, &matrix, num_leaves, n_salt, &salt_at);
+        #[cfg(not(feature = "pq128"))]
+        let fast = None::<Vec<H::Digest>>;
+        let row_hashes: Vec<_> = fast.unwrap_or_else(|| (0..num_leaves)
             .into_par_iter()
             .map(|r| {
                 #[allow(unused_mut)]
@@ -679,23 +687,18 @@ where
                 }
                 hasher.hash_slice(&hash_input)
             })
-            .collect();
+            .collect());
 
         let mut query_digest_layer = row_hashes;
         // For the first log2(rows_per_query) layers, we hash in `query_stride` pairs and don't
         // need to store the digest layers
         for _ in 0..log2_strict_usize(rows_per_query) {
             let prev_layer = query_digest_layer;
-            query_digest_layer = (0..prev_layer.len() / 2)
-                .into_par_iter()
-                .map(|i| {
-                    let x = i / query_stride;
-                    let y = i % query_stride;
-                    let left = prev_layer[2 * x * query_stride + y];
-                    let right = prev_layer[(2 * x + 1) * query_stride + y];
-                    hasher.compress(left, right)
-                })
-                .collect();
+            query_digest_layer = compress_layer(hasher, prev_layer.len() / 2, |i| {
+                let x = i / query_stride;
+                let y = i % query_stride;
+                (prev_layer[2 * x * query_stride + y], prev_layer[(2 * x + 1) * query_stride + y])
+            });
         }
 
         let mut digest_layers = vec![query_digest_layer];
@@ -708,10 +711,7 @@ where
             let prev_layer = digest_layers
                 .last()
                 .ok_or(StackedPcsError::MerkleTreeNoRoot)?;
-            let layer: Vec<_> = prev_layer
-                .par_chunks_exact(2)
-                .map(|pair| hasher.compress(pair[0], pair[1]))
-                .collect();
+            let layer = compress_layer(hasher, prev_layer.len() / 2, |i| (prev_layer[2 * i], prev_layer[2 * i + 1]));
             digest_layers.push(layer);
         }
 
@@ -783,6 +783,89 @@ where
 
     fn row_iter(matrix: &ColMajorMatrix<EF>, index: usize) -> impl Iterator<Item = EF> + '_ {
         (0..matrix.width()).map(move |c| matrix.get(index, c).copied().unwrap_or(EF::ZERO))
+    }
+}
+
+/// One Merkle layer: `pair(i)` compressed for every `i < n`.
+fn compress_layer<H: MerkleHasher>(
+    hasher: &H,
+    n: usize,
+    pair: impl Fn(usize) -> (H::Digest, H::Digest) + Sync,
+) -> Vec<H::Digest> {
+    #[cfg(feature = "pq128")]
+    if let Some(layer) = p24_fast::compress(hasher, n, &pair) {
+        return layer;
+    }
+    (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (left, right) = pair(i);
+            hasher.compress(left, right)
+        })
+        .collect()
+}
+
+/// z0 fork: rows and nodes of a P24 tree on the run-time selected SIMD sponge. Engages only
+/// when the hasher is `P24MerkleHasher` and a SIMD level passed its self test; the digests are
+/// the scalar ones.
+#[cfg(feature = "pq128")]
+mod p24_fast {
+    use std::any::Any;
+
+    use p3_baby_bear::BabyBear;
+    use p3_field::{ExtensionField, Field};
+
+    use crate::{
+        hasher::MerkleHasher,
+        hasher_p24::{P24Digest, P24MerkleHasher},
+        hasher_p24_simd::{self as simd, Level},
+        prover::{ColMajorMatrix, MatrixDimensions, MatrixView},
+    };
+
+    fn level<H: MerkleHasher>(hasher: &H) -> Option<Level> {
+        (hasher as &dyn Any).downcast_ref::<P24MerkleHasher>()?;
+        Some(simd::level()).filter(|&l| l != Level::Off)
+    }
+
+    fn base<F: Field>(x: F) -> BabyBear {
+        *(&x as &dyn Any).downcast_ref::<BabyBear>().expect("P24 leaves are BabyBear")
+    }
+
+    fn digest<D: 'static>(d: &D) -> P24Digest {
+        *(d as &dyn Any).downcast_ref::<P24Digest>().expect("P24 digests")
+    }
+
+    fn back<D: 'static>(v: Vec<P24Digest>) -> Vec<D> {
+        *(Box::new(v) as Box<dyn Any>).downcast::<Vec<D>>().expect("P24 digests")
+    }
+
+    pub(super) fn rows<H: MerkleHasher, EF: ExtensionField<H::F>>(
+        hasher: &H,
+        matrix: &ColMajorMatrix<EF>,
+        n: usize,
+        n_salt: usize,
+        salt: &(impl Fn(usize, usize) -> EF + Sync),
+    ) -> Option<Vec<H::Digest>> {
+        let level = level(hasher)?;
+        let (d, w) = (EF::DIMENSION, matrix.width());
+        let elem = |r: usize, k: usize| {
+            let c = k / d;
+            let e = if c < w { matrix.get(r, c).copied().unwrap_or(EF::ZERO) } else { salt(r, c - w) };
+            base(e.as_basis_coefficients_slice()[k % d])
+        };
+        Some(back(simd::hash_rows(level, n, (w + n_salt) * d, elem)))
+    }
+
+    pub(super) fn compress<H: MerkleHasher>(
+        hasher: &H,
+        n: usize,
+        pair: &(impl Fn(usize) -> (H::Digest, H::Digest) + Sync),
+    ) -> Option<Vec<H::Digest>> {
+        let level = level(hasher).filter(|_| n > 0)?;
+        Some(back(simd::compress(level, n, |i| {
+            let (l, r) = pair(i);
+            (digest(&l), digest(&r))
+        })))
     }
 }
 
@@ -858,5 +941,57 @@ mod tests {
             .map(F::from_u32)
             .collect_vec()
         );
+    }
+
+    /// The P24 tree built at the SIMD level picked for this process (`Z0_P24_SIMD`) equals the
+    /// one-row-at-a-time scalar tree, with and without salts, over the base field and an extension.
+    #[cfg(all(feature = "pq128", feature = "hiding-merkle"))]
+    #[test]
+    fn p24_tree_matches_the_scalar_tree() {
+        use p3_field::{extension::BinomialExtensionField, BasedVectorSpace};
+
+        use crate::hasher_p24::p24_merkle_hasher;
+
+        fn check<EF: ExtensionField<F>>(width: usize, height: usize, rows_per_query: usize, salt_width: usize) {
+            let h = p24_merkle_hasher();
+            let mut x = 0x2545_f491u32;
+            let mut next = || {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                EF::from_basis_coefficients_fn(|i| F::from_u32(x.rotate_left(i as u32 * 7) % 0x7800_0001))
+            };
+            let m = ColMajorMatrix::new((0..width * height).map(|_| next()).collect_vec(), width);
+            let leaves = height.next_power_of_two();
+            let stride = leaves / rows_per_query;
+            let salts = (0..stride * salt_width).map(|_| next()).collect_vec();
+            let row = |r: usize| {
+                let mut v = (0..width)
+                    .flat_map(|c| m.get(r, c).copied().unwrap_or(EF::ZERO).as_basis_coefficients_slice().to_vec())
+                    .collect_vec();
+                for s in &salts[(r % stride) * salt_width..(r % stride + 1) * salt_width] {
+                    v.extend_from_slice(s.as_basis_coefficients_slice());
+                }
+                h.hash_slice(&v)
+            };
+            let mut layer = (0..leaves).map(row).collect_vec();
+            for _ in 0..log2_strict_usize(rows_per_query) {
+                layer = (0..layer.len() / 2)
+                    .map(|i| h.compress(layer[2 * (i / stride) * stride + i % stride], layer[(2 * (i / stride) + 1) * stride + i % stride]))
+                    .collect_vec();
+            }
+            let mut want = vec![layer];
+            while want.last().unwrap().len() > 1 {
+                let l = want.last().unwrap();
+                want.push(l.chunks_exact(2).map(|p| h.compress(p[0], p[1])).collect_vec());
+            }
+            let salted = (salt_width > 0).then(|| (salts.clone(), salt_width));
+            let tree = MerkleTree::new_with_salts(&h, m, rows_per_query, salted).unwrap();
+            assert!(tree.digest_layers == want, "width {width} height {height} salts {salt_width}");
+        }
+        check::<F>(5, 32, 4, 0);
+        check::<F>(11, 64, 2, 3);
+        check::<BinomialExtensionField<F, 4>>(3, 64, 8, 2);
+        check::<BinomialExtensionField<F, 4>>(1, 16, 1, 0);
     }
 }

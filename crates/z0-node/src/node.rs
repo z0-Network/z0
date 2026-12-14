@@ -328,7 +328,7 @@ macro_rules! payment_air_suite {
                 NodeError::Params(format!("payment_suites[suite {}]: this z0d's `{}` build does not verify kind `{}`; refusing to start", pins.suite, $feature, pins.kind))
             })?;
             let keys = dir.join(&pins.keys);
-            let v = $krate::suite::SuiteVerifier::load_cached(&keys, &pins.manifest_sha3_512, mode, 20, Some(&dir.join(VERIFIER_CACHE)))
+            let v = $krate::suite::SuiteVerifier::load_cached(&keys, &pins.manifest_sha3_512, mode, Some(&dir.join(VERIFIER_CACHE)))
                 .map_err(|e| NodeError::Params(format!("payment_suites[suite {}] {}: {e}; refusing to start", pins.suite, keys.display())))?;
             if v.maturity != maturity {
                 return Err(NodeError::Params(format!(

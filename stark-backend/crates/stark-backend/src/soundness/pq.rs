@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use p3_util::log2_ceil_usize;
 
-use super::{base_field_order, challenge_field_bits, SoundnessCalculator};
+use super::{base_field_order, challenge_field_bits, GapBound, SoundnessCalculator};
 use crate::{keygen::types::MultiStarkVerifyingKey, StarkProtocolConfig, SystemParams};
 
 /// Number of quantum (or classical) oracle queries the attacker may make, as `log2(T)`.
@@ -268,6 +268,28 @@ impl PqEstimate {
         workload: PqWorkload,
         target: PqTarget,
     ) -> Self {
+        Self::estimate_with_bound(
+            GapBound::Bchks25,
+            params,
+            base_field_order,
+            extension_degree,
+            hash,
+            workload,
+            target,
+        )
+    }
+
+    /// [`Self::estimate`] with the list-decoding terms taken from `bound` (the default is
+    /// [`GapBound::Bchks25`]; [`GapBound::Bciks20`] gives the figure on refereed bounds).
+    pub fn estimate_with_bound(
+        bound: GapBound,
+        params: &SystemParams,
+        base_field_order: f64,
+        extension_degree: usize,
+        hash: PqHashSpec,
+        workload: PqWorkload,
+        target: PqTarget,
+    ) -> Self {
         let challenge_bits = extension_degree as f64 * base_field_order.log2();
         let mut failures =
             Self::input_failures(extension_degree, challenge_bits, &hash, &workload, target);
@@ -312,7 +334,8 @@ impl PqEstimate {
         }
         let calc = if failures.is_empty() {
             let p0 = without_grinding(params);
-            Some(SoundnessCalculator::calculate(
+            Some(SoundnessCalculator::calculate_with_bound(
+                bound,
                 &p0,
                 base_field_order,
                 challenge_bits,
@@ -345,6 +368,16 @@ impl PqEstimate {
     /// without constraints counts as one constraint, which only makes the bound more conservative;
     /// the upstream function rejects constraint-free circuits).
     pub fn estimate_for_vk<SC: StarkProtocolConfig>(
+        vk: &MultiStarkVerifyingKey<SC>,
+        hash: PqHashSpec,
+        target: PqTarget,
+    ) -> Self {
+        Self::estimate_for_vk_with_bound(GapBound::Bchks25, vk, hash, target)
+    }
+
+    /// [`Self::estimate_for_vk`] with the list-decoding terms taken from `bound`.
+    pub fn estimate_for_vk_with_bound<SC: StarkProtocolConfig>(
+        bound: GapBound,
         vk: &MultiStarkVerifyingKey<SC>,
         hash: PqHashSpec,
         target: PqTarget,
@@ -389,7 +422,8 @@ impl PqEstimate {
             num_stacked_columns: params.w_stack.max(2),
             n_logup: from_limit.min(from_shape),
         };
-        let est = Self::estimate(
+        let est = Self::estimate_with_bound(
+            bound,
             params,
             base_field_order::<SC>(),
             SC::D_EF,

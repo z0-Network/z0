@@ -999,6 +999,16 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         self.prove_gkr_with(ts, n, |ts, masks| prove_zk_gkr_steps_owned::<SC, TS>(ts, masks, leaves))
     }
 
+    /// [`Self::prove_gkr`] on the leaves as columns of the even and odd leaves.
+    pub fn prove_gkr_cols<TS: FiatShamirTranscript<SC>>(
+        &mut self,
+        ts: &mut TS,
+        cols: crate::zk::gkr::LeafCols<SC::F, SC::EF>,
+    ) -> Result<Vec<SC::EF>, String> {
+        let n = 2 * cols.half();
+        self.prove_gkr_with(ts, n, |ts, masks| crate::zk::gkr::prove_zk_gkr_steps_cols::<SC, TS>(ts, masks, cols))
+    }
+
     /// [`Self::prove_gkr`] with device-supplied ZK-GKR steps (e.g. a GPU implementation of
     /// [`prove_zk_gkr_steps`] on its own copy of the `num_leaves` leaves). `steps` receives
     /// the transcript and the proof's ZK-GKR masks and must run exactly the transcript operations

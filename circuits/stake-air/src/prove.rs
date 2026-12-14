@@ -44,7 +44,7 @@ impl Keys {
     /// A shape verifier with this verifying key (the AIR names come from the program).
     pub fn shape_verifier(&self, engine: Engine, program: &Program, n_extra: usize) -> ShapeVerifier {
         let (_, names) = shape_airs(program);
-        ShapeVerifier { engine, vk: self.vk.clone(), program: program.clone(), names, extra_airs: n_extra, prep: None }
+        ShapeVerifier { engine, vk: self.vk.clone(), program: program.clone(), names, extra_airs: n_extra, prep: None, encoding: Default::default() }
     }
 }
 

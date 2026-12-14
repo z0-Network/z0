@@ -117,6 +117,8 @@ pub struct ShapeVerifier {
     pub extra_airs: usize,
     /// the key's preprocessed commitment, rebuilt: proofs on the wire then leave out its openings
     pub prep: Option<crate::wire::Prep>,
+    /// byte form of the proofs on the wire
+    pub encoding: crate::wire::Encoding,
 }
 
 impl ShapeVerifier {
@@ -126,7 +128,7 @@ impl ShapeVerifier {
         let extra_airs = extra.len();
         airs.extend(extra);
         let (_pk, vk) = crate::keygen(&engine, &airs);
-        Self { engine, vk, program, names, extra_airs, prep: None }
+        Self { engine, vk, program, names, extra_airs, prep: None, encoding: Default::default() }
     }
 
     /// Rebuilds the preprocessed commitment of the key from `airs`, all AIRs of the key in order;
@@ -134,6 +136,12 @@ impl ShapeVerifier {
     pub fn with_prep(mut self, airs: &[AirRef<SC>]) -> Result<Self, String> {
         self.prep = crate::wire::prep_tree(&self.engine, &self.vk, airs)?;
         Ok(self)
+    }
+
+    /// Proofs on the wire in the byte form `encoding`.
+    pub fn with_encoding(mut self, encoding: crate::wire::Encoding) -> Self {
+        self.encoding = encoding;
+        self
     }
 
     /// [`Self::with_prep`] through the cache file `cache` when there is one (pqzk build, see
@@ -159,7 +167,7 @@ impl ShapeVerifier {
     /// [`Self::verify`] for proof bytes off the wire.
     pub fn verify_bytes(&self, bytes: &[u8], statement: &ExpectedStatement) -> Result<(), VerifyError> {
         let public_values = expected_public_values(&self.program, &self.names, self.extra_airs, statement)?;
-        let wire = crate::wire::decode(&self.engine, bytes, public_values, self.prep.as_ref())
+        let wire = crate::wire::decode(&self.engine, bytes, public_values, self.prep.as_ref(), self.encoding)
             .map_err(|e| VerifyError::Proof(format!("proof decode: {e}")))?;
         self.check_statement(&wire.proof, statement)?;
         crate::wire::verify(&self.engine, &self.vk, &wire, self.prep.as_ref()).map_err(VerifyError::Proof)
@@ -167,7 +175,7 @@ impl ShapeVerifier {
 
     /// Wire bytes of a proof that verifies under this key.
     pub fn encode(&self, proof: &Proof<SC>) -> Result<Vec<u8>, String> {
-        crate::wire::encode(&self.engine, &self.vk, proof, self.prep.as_ref())
+        crate::wire::encode(&self.engine, &self.vk, proof, self.prep.as_ref(), self.encoding)
     }
 
     fn check_statement(&self, proof: &Proof<SC>, statement: &ExpectedStatement) -> Result<(), VerifyError> {

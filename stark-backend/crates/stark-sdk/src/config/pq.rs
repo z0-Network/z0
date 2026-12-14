@@ -44,7 +44,10 @@ use openvm_stark_backend::{
     },
     proof::Proof,
     prover::{Coordinator, CpuColMajorBackend, ReferenceDevice},
-    soundness::pq::{PqBelowTarget, PqEstimate, PqHashSpec, PqTarget, PqWorkload},
+    soundness::{
+        pq::{PqBelowTarget, PqEstimate, PqHashSpec, PqTarget, PqWorkload},
+        GapBound,
+    },
     transcript::duplex_sponge,
     verifier::{verify, VerifierError},
     FiatShamirTranscript, StarkEngine, StarkProtocolConfig, SystemParams, WhirProximityStrategy,
@@ -1116,6 +1119,84 @@ pub fn pq_app_params_fold2_list(log_stacked_height: usize, m: usize) -> Result<S
     );
     let w = PqWorkload::app_family(&p);
     checked_params::<Pq128InnerConfig>(p, w, target)
+}
+
+/// Stacked columns the ZK layer may add to the common main on top of `w_stack` (the mask
+/// columns and `R_1`, `R_2`, `R_w`); the WHIR batching term of [`pq_app_params_tuned`] counts them.
+pub const PQ_ZK_COLS_BOUND: usize = 16;
+
+/// A WHIR parameter choice for a suite candidate: stacked height, rate, folding factor, final
+/// polynomial, the multiplicity of the initial round (with the initial batching) and of the later
+/// rounds (0 for unique decoding), and the stacked width bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhirTuning {
+    pub log_stacked_height: usize,
+    pub log_blowup: usize,
+    pub k: usize,
+    pub log_final_poly_len: usize,
+    pub first: usize,
+    pub rest: usize,
+    pub w_stack: usize,
+}
+
+impl WhirTuning {
+    /// The launch preset `pq_app_params_fold2_list(20, 4)` in this form.
+    pub const LAUNCH: Self = Self {
+        log_stacked_height: 20,
+        log_blowup: PQ_INNER_LOG_BLOWUP,
+        k: PQ_FOLD2_K_WHIR,
+        log_final_poly_len: PQ_WHIR_MAX_LOG_FINAL_POLY_LEN,
+        first: PQ_LIST_M,
+        rest: PQ_LIST_M,
+        w_stack: 2048,
+    };
+}
+
+/// Workload of [`pq_app_params_tuned`]: the app family with the batching width raised by the
+/// ZK columns.
+pub fn tuned_workload(params: &SystemParams) -> PqWorkload {
+    let mut w = PqWorkload::app_family(params);
+    w.num_stacked_columns = params.w_stack + PQ_ZK_COLS_BOUND;
+    w
+}
+
+/// z0 fork: app preset for suite candidates, M-QROM 128 with zero grinding, every WHIR round with
+/// at least 261 query bits in its own regime. The estimator's list-decoding terms are those of the
+/// launch preset (BCHKS25); [`refereed_estimate`] gives the figure on refereed bounds.
+pub fn pq_app_params_tuned(t: WhirTuning) -> Result<SystemParams, PqBelowTarget> {
+    let l_skip = 4;
+    let target = PqTarget::QROM_128;
+    let p = SystemParams::new(
+        t.log_blowup,
+        l_skip,
+        t.log_stacked_height.saturating_sub(l_skip),
+        t.w_stack,
+        t.log_final_poly_len,
+        0, // folding pow
+        0, // mu pow
+        WhirProximityStrategy::PerRound { first: t.first, rest: t.rest },
+        target.required_rbr_bits().ceil() as usize + 1,
+        pq_logup(),
+        3,
+        0, // query pow
+        t.k,
+    );
+    let w = tuned_workload(&p);
+    checked_params::<Pq128InnerConfig>(p, w, target)
+}
+
+/// The estimate of `params` under refereed proximity-gap bounds (unique decoding as before, list
+/// decoding by [`GapBound::Bciks20`]), with the workload of [`pq_app_params_tuned`].
+pub fn refereed_estimate(params: &SystemParams) -> PqEstimate {
+    PqEstimate::estimate_with_bound(
+        GapBound::Bciks20,
+        params,
+        F::ORDER_U32 as f64,
+        Pq128InnerConfig::D_EF,
+        Pq128InnerConfig::hash_spec(),
+        tuned_workload(params),
+        PqTarget::QROM_128,
+    )
 }
 
 /// Query bits of every WHIR round of `params` (unique decoding or the round's regime), round 0

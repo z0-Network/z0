@@ -58,7 +58,6 @@ pub struct Prover {
     pub manifest_sha3_512: String,
     pub mode: KeyMode,
     pub cache: PathBuf,
-    pub log_stacked_height: usize,
 }
 
 /// Cells x bytes-per-cell estimate of the peak memory of a shape (CPU prover, measured:
@@ -80,6 +79,14 @@ fn zero_fields(f: &mut TransportFields) {
     }
 }
 
+/// The shape of a payment input (the parsed copy is zeroed).
+fn input_shape(input: &[u8]) -> Result<Shape, String> {
+    let mut fields = parse_transport_input(input).ok_or("the input is not a supported payment input")?;
+    let shape = fields.shape();
+    zero_fields(&mut fields);
+    Ok(shape)
+}
+
 impl Prover {
     pub fn pk_path(&self, shape: Shape) -> PathBuf {
         self.cache.join(format!("pk2_{}x{}.bin", shape.n_in, shape.n_out))
@@ -97,6 +104,24 @@ impl Prover {
             .find(|(s, _, _)| *s == shape)
             .map(|(_, d, _)| d)
             .ok_or_else(|| format!("shape {}x{} is not in the pinned manifest", shape.n_in, shape.n_out))
+    }
+
+    /// The pinned verifying key of `shape` (its file must match its manifest line).
+    pub fn pinned_vk(&self, shape: Shape) -> Result<openvm_stark_backend::keygen::types::MultiStarkVerifyingKey<SC>, String> {
+        let (_, digest, file) = manifest_entries(&self.keys, &self.manifest_sha3_512)?
+            .into_iter()
+            .find(|(s, _, _)| *s == shape)
+            .ok_or_else(|| format!("shape {}x{} is not in the pinned manifest", shape.n_in, shape.n_out))?;
+        let bytes = std::fs::read(self.keys.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+        if sha3_hex(&bytes) != digest {
+            return Err(format!("key file {file} differs from its manifest digest"));
+        }
+        crate::suite::decode_vk(&bytes)
+    }
+
+    /// The CPU engine of `shape`: the parameters of its pinned key ([`crate::stacked_height_of`]).
+    pub fn shape_engine(&self, shape: Shape) -> Result<crate::Engine, String> {
+        crate::engine_for(&self.pinned_vk(shape)?)
     }
 
     /// The proving key of `shape` for `airs` (the shape's AIRs, witness-independent): from the
@@ -135,7 +160,7 @@ impl Prover {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&sum);
         progress(Progress { phase: "keygen", elapsed_s: started.elapsed().as_secs_f64() });
-        let (mut pk, vk) = crate::keygen(&crate::engine(self.log_stacked_height), airs);
+        let (mut pk, vk) = crate::keygen(&self.shape_engine(shape)?, airs);
         if sha3_hex(&encode_vk(&vk)) != want {
             return Err("the generated verifying key differs from the pinned manifest (other build or parameters)".into());
         }
@@ -153,8 +178,47 @@ impl Prover {
     /// Prove input `input` against `ctx` (CPU engine). Returns the encoded proof,
     /// already verified with the pinned suite keys.
     pub fn prove(&self, input: &[u8], ctx: &TransportContext, progress: &mut dyn FnMut(Progress)) -> Result<Vec<u8>, String> {
-        let engine = crate::engine(self.log_stacked_height);
+        let engine = self.shape_engine(input_shape(input)?)?;
         self.prove_on(&engine, &mut |_, t| t, input, ctx, progress)
+    }
+
+    /// [`Self::serve`] on the CPU, with the engine of each shape's pinned key. Unless `hold_key`,
+    /// a proof frees its key when done and the next one reads it again from the cache (checked
+    /// against its recorded digest and the manifest on every read); a `warm` key is held until
+    /// the next proof.
+    pub fn serve_cpu(
+        &self,
+        ready_line: &str,
+        hold_key: bool,
+        input: &mut dyn std::io::BufRead,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), String> {
+        let keep = std::cell::RefCell::new(None);
+        let engine = std::cell::RefCell::new(None::<(Shape, crate::Engine)>);
+        let engine_of = |shape: Shape| -> Result<std::cell::RefMut<'_, crate::Engine>, String> {
+            let mut e = engine.borrow_mut();
+            if e.as_ref().is_none_or(|(s, _)| *s != shape) {
+                *e = Some((shape, self.shape_engine(shape)?));
+            }
+            Ok(std::cell::RefMut::map(e, |e| &mut e.as_mut().unwrap().1))
+        };
+        self.serve_with(
+            ready_line,
+            input,
+            out,
+            &mut |bytes, ctx, shape, progress| {
+                let e = engine_of(shape)?;
+                let proof = self.prove_with(&*e, &mut |_, t| t, bytes, ctx, progress, &mut keep.borrow_mut());
+                if !hold_key {
+                    *keep.borrow_mut() = None;
+                }
+                proof
+            },
+            &mut |shape, progress| {
+                let e = engine_of(shape)?;
+                self.warm_with(&*e, &mut |_, t| t, shape, progress, &mut keep.borrow_mut())
+            },
+        )
     }
 
     /// As [`Self::prove`] on any engine of this configuration (CPU or CUDA). `upload` turns each
@@ -280,6 +344,9 @@ impl Prover {
         }
         if keep.is_none() {
             let pk = self.proving_key(shape, airs, progress, started)?;
+            if engine.params() != &pk.params {
+                return Err(format!("the engine's parameters differ from the pinned key of shape {}x{}", shape.n_in, shape.n_out));
+            }
             progress(Progress { phase: "preprocessed", elapsed_s: started.elapsed().as_secs_f64() });
             let d_pk = device_proving_key(engine, upload, &pk, airs)?;
             // the pk's verifying key matched the manifest line: verify exactly as the node will,
@@ -287,11 +354,12 @@ impl Prover {
             let name = format!("prep_{}x{}.bin", shape.n_in, shape.n_out);
             self.seed(&name);
             let prep = self.cache.join(name);
+            let vk = pk.get_vk();
             let verifier = crate::payment::PaymentVerifier::from_vk_cached(
-                crate::engine(self.log_stacked_height),
+                crate::engine_for(&vk)?,
                 self.mode,
                 shape,
-                pk.get_vk(),
+                vk,
                 maturity,
                 note_version,
                 Some(&prep),
@@ -438,7 +506,7 @@ impl Prover {
 
     /// Verify with the pinned keys of this suite (what the node will do).
     pub fn self_check(&self, statement: &[u8], proof: &[u8], ctx: &TransportContext) -> Result<(), String> {
-        let v = SuiteVerifier::load(&self.keys, &self.manifest_sha3_512, self.mode, self.log_stacked_height)?;
+        let v = SuiteVerifier::load(&self.keys, &self.manifest_sha3_512, self.mode)?;
         v.verify(statement, proof, ctx).map_err(|e| format!("self-check: {e}"))
     }
 }
@@ -592,7 +660,7 @@ pub fn owner_binding(mode: KeyMode, pk: &[u8]) -> Result<[u8; 64], String> {
     }
     Ok(match mode {
         KeyMode::V1 => Sha3_512::digest(pk).into(),
-        KeyMode::D2 => crate::mldsa::D2Key::from_pk(pk).binding(),
+        KeyMode::D2 | KeyMode::D2N => crate::mldsa::D2Key::from_pk(pk).binding(),
     })
 }
 

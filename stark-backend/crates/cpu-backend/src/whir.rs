@@ -237,9 +237,11 @@ where
         let mut zs = Vec::with_capacity(num_queries);
         let mut round0_rows = Vec::new();
         if whir_round == 0 {
+            let _span = tracing::info_span!("whir_round0_rows").entered();
             for (mat, tree) in committed_mats {
                 assert_eq!(tree.codeword_height(), 1 << log_rs_domain_size);
-                round0_rows.push(tree.opened_rows_of(mat, &query_indices)?.into_iter());
+                let (rows, proofs) = tree.opened_rows_and_proofs(mat, &query_indices)?;
+                round0_rows.push(rows.into_iter().zip(proofs));
             }
         }
         if !is_last_round {
@@ -258,10 +260,9 @@ where
                 for com_idx in 0..committed_mats.len() {
                     debug_assert_eq!(initial_round_merkle_proofs[com_idx].len(), query_idx);
                     let tree = &committed_mats[com_idx].1;
-                    let opened_rows = round0_rows[com_idx].next().expect("one row set per query");
+                    let (opened_rows, proof) = round0_rows[com_idx].next().expect("one row set per query");
                     initial_round_opened_rows[com_idx].push(opened_rows);
                     debug_assert_eq!(tree.proof_depth(), depth);
-                    let proof = tree.query_merkle_proof(index)?;
                     debug_assert_eq!(proof.len(), depth);
                     initial_round_merkle_proofs[com_idx].push(proof);
                     #[cfg(feature = "hiding-merkle")]

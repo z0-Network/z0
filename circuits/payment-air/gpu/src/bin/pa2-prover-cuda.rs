@@ -7,9 +7,11 @@
 //!
 //! ```text
 //! pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu]
-//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu]
+//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] [--hold-key]
 //! pa2-prover info
 //! ```
+//!
+//! `--hold-key` keeps the CPU proving key between proofs; the GPU path always keeps its device key.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -91,7 +93,6 @@ fn prover(args: &[String]) -> Result<Prover, String> {
         manifest_sha3_512: arg(args, "--manifest")?,
         mode,
         cache: PathBuf::from(arg(args, "--cache")?),
-        log_stacked_height: 20,
     })
 }
 
@@ -144,7 +145,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         None if args.iter().any(|a| a == "--cpu") => "cpu".into(),
         None => "auto".into(),
     };
-    let cpu_engine = payment_air::engine(20);
+    let hold_key = args.iter().any(|a| a == "--hold-key");
     let cpu_ready = |why: Option<&str>| {
         let why = why.map(|w| format!(",\"gpu_error\":{}", json_str(w))).unwrap_or_default();
         format!(
@@ -154,7 +155,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         )
     };
     if device == "cpu" {
-        return p.serve(&cpu_engine, &mut |_, t| t, &cpu_ready(None), &mut stdin, &mut stdout);
+        return p.serve_cpu(&cpu_ready(None), hold_key, &mut stdin, &mut stdout);
     }
     if device != "auto" && device != "gpu" {
         return Err(format!("unknown --device {device} (auto, gpu or cpu)"));
@@ -168,7 +169,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     };
     let engine = match started {
         Ok(e) => e,
-        Err(e) if auto => return p.serve(&cpu_engine, &mut |_, t| t, &cpu_ready(Some(&e)), &mut stdin, &mut stdout),
+        Err(e) if auto => return p.serve_cpu(&cpu_ready(Some(&e)), hold_key, &mut stdin, &mut stdout),
         Err(e) => return Err(format!("{e}; refusing to serve on the GPU")),
     };
     let total = gpu_total_bytes();
@@ -179,8 +180,16 @@ fn serve(args: &[String]) -> Result<(), String> {
     );
     let (gpu_keep, cpu_keep) = (RefCell::new(None), RefCell::new(None));
     let gpu_on = Cell::new(true);
-    // `gpu` always tries the GPU (a failure becomes a clear error); `auto` only when it fits
-    let use_gpu = |shape| gpu_on.get() && (!auto || payment_air::gpu_peak_bytes(shape) <= total);
+    // `gpu` always tries the GPU (a failure becomes a clear error); `auto` only when it fits and
+    // the shape's key has the GPU engine's parameters
+    let gpu_params_of = RefCell::new(std::collections::HashMap::new());
+    let gpu_params = |shape: Shape| {
+        *gpu_params_of
+            .borrow_mut()
+            .entry(shape)
+            .or_insert_with(|| p.pinned_vk(shape).is_ok_and(|vk| vk.inner.params == *engine.params()))
+    };
+    let use_gpu = |shape| gpu_on.get() && (!auto || (payment_air::gpu_peak_bytes(shape) <= total && gpu_params(shape)));
     let prove = &mut |bytes: &[u8], ctx: &z0_relation::TransportContext, shape: Shape, progress: &mut dyn FnMut(payment_air::prover::Progress)| {
         let need = payment_air::gpu_peak_bytes(shape);
         if use_gpu(shape) {
@@ -216,7 +225,11 @@ fn serve(args: &[String]) -> Result<(), String> {
         }
         progress(payment_air::prover::Progress { phase: "cpu_fallback", elapsed_s: 0.0 });
         *gpu_keep.borrow_mut() = None;
-        p.prove_with(&cpu_engine, &mut |_, t| t, bytes, ctx, &mut *progress, &mut cpu_keep.borrow_mut())
+        let proof = p.prove_with(&p.shape_engine(shape)?, &mut |_, t| t, bytes, ctx, &mut *progress, &mut cpu_keep.borrow_mut());
+        if !hold_key {
+            *cpu_keep.borrow_mut() = None;
+        }
+        proof
     };
     let warm = &mut |shape: Shape, progress: &mut dyn FnMut(payment_air::prover::Progress)| {
         if use_gpu(shape) {
@@ -230,7 +243,7 @@ fn serve(args: &[String]) -> Result<(), String> {
                 _ => *gpu_keep.borrow_mut() = None,
             }
         }
-        p.warm_with(&cpu_engine, &mut |_, t| t, shape, progress, &mut cpu_keep.borrow_mut())
+        p.warm_with(&p.shape_engine(shape)?, &mut |_, t| t, shape, progress, &mut cpu_keep.borrow_mut())
     };
     p.serve_with(&ready, &mut stdin, &mut stdout, prove, warm)
 }
@@ -250,8 +263,10 @@ fn oom_test(args: &[String]) -> Result<(), String> {
     }
     let input_path = PathBuf::from(arg(args, "--input")?);
     let mut input = std::fs::read(&input_path).map_err(|e| format!("{}: {e}", input_path.display()))?;
-    let ctx = parse_transport_input(&input).ok_or("the input is not a supported payment input")?.context.clone();
-    let engine = GpuEngine::new(payment_air::params(20));
+    let fields = parse_transport_input(&input).ok_or("the input is not a supported payment input")?;
+    let (ctx, shape) = (fields.context.clone(), fields.shape());
+    drop(fields);
+    let engine = GpuEngine::new(p.pinned_vk(shape)?.inner.params);
     let reserve_mib: usize = match arg(args, "--reserve-mib") {
         Ok(v) => v.parse().map_err(|_| "--reserve-mib: a number of MiB")?,
         Err(_) => 0,
@@ -358,10 +373,12 @@ fn same(args: &[String]) -> Result<(), String> {
     let p = prover(args)?;
     let input_path = PathBuf::from(arg(args, "--input")?);
     let input = std::fs::read(&input_path).map_err(|e| format!("{}: {e}", input_path.display()))?;
-    let ctx = parse_transport_input(&input).ok_or("the input is not a supported payment input")?.context.clone();
+    let fields = parse_transport_input(&input).ok_or("the input is not a supported payment input")?;
+    let (ctx, shape) = (fields.context.clone(), fields.shape());
+    drop(fields);
     let seed: u64 = arg(args, "--seed").ok().and_then(|s| s.parse().ok()).unwrap_or(7);
-    let engine = GpuEngine::new(payment_air::params(20));
-    let cpu_engine = payment_air::engine(20);
+    let engine = GpuEngine::new(p.pinned_vk(shape)?.inner.params);
+    let cpu_engine = p.shape_engine(shape)?;
     let (mut gk, mut ck) = (None, None);
     let mut times = vec![];
     let mut run = |gpu: bool| -> Result<Vec<u8>, String> {
@@ -414,7 +431,7 @@ fn prove(args: &[String]) -> Result<(), String> {
             if !zeroize_ok()? {
                 return Err("this CUDA build does not zero freed device memory; refusing to prove".to_string());
             }
-            let engine = GpuEngine::new(payment_air::params(20));
+            let engine = GpuEngine::new(p.pinned_vk(shape)?.inner.params);
             p.prove_on(
                 &engine,
                 &mut gpu_upload,

@@ -64,6 +64,18 @@ pub struct WhirSoundnessCalculator {
     pub gamma_batching_bits: f64,
 }
 
+/// The proximity-gap theorem behind the list-decoding terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GapBound {
+    /// [BCHKS25] Theorem 4.6 with the Lemma 3.1 degrees: `O(n)` exceptional points up to the
+    /// Johnson radius. Not refereed.
+    Bchks25,
+    /// [BCIKS20] Theorem 5.1 (J. ACM 2023), mutual correlated agreement for every polynomial
+    /// generator by [BCGM26] (CCC 2026): at most `(m + 1/2)^7 n^2 / (3 rho^{3/2})` exceptional
+    /// points per unit of generator degree, `m >= 3`. Refereed.
+    Bciks20,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProximityGapSecurity {
     pub log2_err: f64,
@@ -100,7 +112,38 @@ impl SoundnessCalculator {
         num_stacked_columns: usize,
         n_logup: usize,
     ) -> Self {
-        let init_prox_gap = Self::whir_proximity_gap_security(
+        Self::calculate_with_bound(
+            GapBound::Bchks25,
+            params,
+            base_field_order,
+            challenge_field_bits,
+            max_num_constraints_per_air,
+            num_airs,
+            max_constraint_degree,
+            max_log_trace_height,
+            num_trace_columns,
+            num_stacked_columns,
+            n_logup,
+        )
+    }
+
+    /// [`Self::calculate`] with the list-decoding terms taken from `bound`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calculate_with_bound(
+        bound: GapBound,
+        params: &SystemParams,
+        base_field_order: f64,
+        challenge_field_bits: f64,
+        max_num_constraints_per_air: usize,
+        num_airs: usize,
+        max_constraint_degree: usize,
+        max_log_trace_height: usize,
+        num_trace_columns: usize,
+        num_stacked_columns: usize,
+        n_logup: usize,
+    ) -> Self {
+        let init_prox_gap = Self::whir_proximity_gap_security_with(
+            bound,
             params.whir.proximity.initial_round(),
             challenge_field_bits,
             params.log_stacked_height(),
@@ -149,6 +192,7 @@ impl SoundnessCalculator {
         );
 
         let (whir_bits, whir_details) = Self::calculate_whir_soundness(
+            bound,
             params,
             base_field_order,
             challenge_field_bits,
@@ -353,6 +397,7 @@ impl SoundnessCalculator {
     /// 3. **Shift/final error** (query sampling + γ batching)
     /// 5. **Initial μ batching**
     fn calculate_whir_soundness(
+        bound: GapBound,
         params: &SystemParams,
         base_field_order: f64,
         challenge_field_bits: f64,
@@ -376,7 +421,8 @@ impl SoundnessCalculator {
             num_stacked_columns >= 2,
             "WHIR requires at least 2 stacked columns for μ batching"
         );
-        let mu_security = Self::whir_proximity_gap_security(
+        let mu_security = Self::whir_proximity_gap_security_with(
+            bound,
             proximity.initial_round(),
             challenge_field_bits,
             log_stacked_height,
@@ -401,7 +447,8 @@ impl SoundnessCalculator {
             for _ in 0..k_whir {
                 current_log_degree -= 1;
 
-                let prox_gaps = Self::whir_proximity_gap_security(
+                let prox_gaps = Self::whir_proximity_gap_security_with(
+                    bound,
                     proximity_regime,
                     challenge_field_bits,
                     current_log_degree,
@@ -450,7 +497,8 @@ impl SoundnessCalculator {
 
             // ε_shift and ε_out reference m_i, ℓ_{i,0} where `i = round + 1` refers to the *next*
             // round.
-            let next_log2_list_size = Self::whir_proximity_gap_security(
+            let next_log2_list_size = Self::whir_proximity_gap_security_with(
+                bound,
                 proximity.in_round(round + 1),
                 challenge_field_bits,
                 current_log_degree,
@@ -538,6 +586,25 @@ impl SoundnessCalculator {
         log_inv_rate: usize,
         batch_size: usize,
     ) -> ProximityGapSecurity {
+        Self::whir_proximity_gap_security_with(
+            GapBound::Bchks25,
+            proximity_regime,
+            challenge_field_bits,
+            log_degree,
+            log_inv_rate,
+            batch_size,
+        )
+    }
+
+    /// [`Self::whir_proximity_gap_security`] with the list-decoding term taken from `bound`.
+    pub fn whir_proximity_gap_security_with(
+        bound: GapBound,
+        proximity_regime: ProximityRegime,
+        challenge_field_bits: f64,
+        log_degree: usize,
+        log_inv_rate: usize,
+        batch_size: usize,
+    ) -> ProximityGapSecurity {
         debug_assert!(batch_size > 1, "batch_size must be > 1 for err*");
         match proximity_regime {
             ProximityRegime::UniqueDecoding => {
@@ -551,8 +618,10 @@ impl SoundnessCalculator {
                 }
             }
             ProximityRegime::ListDecoding { m } => {
-                let (log2_a, log2_list_size) =
-                    Self::log2_a_bound_bchks25(log_degree, log_inv_rate, m);
+                let (log2_a, log2_list_size) = match bound {
+                    GapBound::Bchks25 => Self::log2_a_bound_bchks25(log_degree, log_inv_rate, m),
+                    GapBound::Bciks20 => Self::log2_a_bound_bciks20(log_degree, log_inv_rate, m),
+                };
                 // Haböck global mutual correlated agreement: error ∝ (ℓ - 1) * a / |F|.
                 let log2_err = challenge_field_bits - ((batch_size - 1) as f64).log2() - log2_a;
                 ProximityGapSecurity {
@@ -690,12 +759,7 @@ impl SoundnessCalculator {
             m,
             _gamma,
         ) {
-            debug_assert!(degrees.d_x > 0 && degrees.d_y > 0 && degrees.d_z > 0);
-            return (
-                (degrees.d_x as f64).log2(),
-                (degrees.d_y as f64).log2(),
-                (degrees.d_z as f64).log2(),
-            );
+            return degrees.log2_real();
         }
 
         Self::bchks25_reference_log2_degrees(log_degree, log_inv_rate, m)
@@ -792,6 +856,18 @@ impl SoundnessCalculator {
         let a = log2_a_real.exp2();
         let a_bound = a.ceil().max(1.0);
         (a_bound.log2(), log2_list_size)
+    }
+
+    /// `log2` of the [BCIKS20] Theorem 5.1 threshold `(m + 1/2)^7 n^2 / (3 rho^{3/2})` at the
+    /// radius `1 - sqrt(rho) (1 + 1/(2m))`, and `log2` of the list size `(m + 1/2) / sqrt(rho)`.
+    /// The theorem takes `m >= 3`; a smaller `m` is charged as 3.
+    fn log2_a_bound_bciks20(log_degree: usize, log_inv_rate: usize, m: usize) -> (f64, f64) {
+        let m_bar = m.max(3) as f64 + 0.5;
+        let log2_n = (log_degree + log_inv_rate) as f64;
+        let log2_rho = -(log_inv_rate as f64);
+        let log2_a = 7.0 * m_bar.log2() - 3.0_f64.log2() - 1.5 * log2_rho + 2.0 * log2_n;
+        let a_bound = log2_a.exp2().ceil().max(1.0);
+        (a_bound.log2(), m_bar.log2() - 0.5 * log2_rho)
     }
 
     /// Computes WHIR sumcheck security bits for a sub-round.
@@ -1166,6 +1242,109 @@ mod tests {
         let valid = SoundnessCalculator::log2_a_bound_bchks25(12, 2, 1);
         assert!(valid.0.is_finite() && valid.1.is_finite());
     }
+
+    fn list_params(proximity: WhirProximityStrategy) -> SystemParams {
+        let mut p = test_params();
+        p.whir.proximity = proximity;
+        p
+    }
+
+    fn calc(bound: GapBound, p: &SystemParams) -> SoundnessCalculator {
+        SoundnessCalculator::calculate_with_bound(
+            bound,
+            p,
+            base_field_order(),
+            challenge_field_bits(),
+            1000,
+            50,
+            4,
+            24,
+            200,
+            10,
+            15,
+        )
+    }
+
+    #[test]
+    fn default_bound_is_bchks25() {
+        for px in [
+            WhirProximityStrategy::UniqueDecoding,
+            WhirProximityStrategy::ListDecoding { m: 4 },
+            WhirProximityStrategy::PerRound { first: 3, rest: 8 },
+        ] {
+            let p = list_params(px);
+            let a = SoundnessCalculator::calculate(
+                &p,
+                base_field_order(),
+                challenge_field_bits(),
+                1000,
+                50,
+                4,
+                24,
+                200,
+                10,
+                15,
+            );
+            let b = calc(GapBound::Bchks25, &p);
+            assert_eq!(a.total_bits.to_bits(), b.total_bits.to_bits());
+            assert_eq!(a.whir_bits.to_bits(), b.whir_bits.to_bits());
+            assert_eq!(a.logup_bits.to_bits(), b.logup_bits.to_bits());
+        }
+    }
+
+    #[test]
+    fn per_round_equals_uniform_strategies() {
+        let same = |a: WhirProximityStrategy, b: WhirProximityStrategy| {
+            for bound in [GapBound::Bchks25, GapBound::Bciks20] {
+                let (x, y) = (calc(bound, &list_params(a)), calc(bound, &list_params(b)));
+                assert_eq!(x.total_bits.to_bits(), y.total_bits.to_bits());
+            }
+        };
+        same(
+            WhirProximityStrategy::PerRound { first: 4, rest: 4 },
+            WhirProximityStrategy::ListDecoding { m: 4 },
+        );
+        same(
+            WhirProximityStrategy::PerRound { first: 0, rest: 0 },
+            WhirProximityStrategy::UniqueDecoding,
+        );
+        same(
+            WhirProximityStrategy::PerRound { first: 0, rest: 2 },
+            WhirProximityStrategy::SplitUniqueList { m: 2, list_start_round: 1 },
+        );
+        let px = WhirProximityStrategy::PerRound { first: 3, rest: 8 };
+        assert_eq!(px.in_round(0), ProximityRegime::ListDecoding { m: 3 });
+        assert_eq!(px.in_round(1), ProximityRegime::ListDecoding { m: 8 });
+        assert_eq!(px.in_round(4), ProximityRegime::ListDecoding { m: 8 });
+    }
+
+    #[test]
+    fn bciks20_threshold() {
+        // (4.5^7 / (3 * (1/4)^{3/2})) * (2^22)^2 at m = 4, rate 1/4, n = 2^22.
+        let (log2_a, log2_l) = SoundnessCalculator::log2_a_bound_bciks20(20, 2, 4);
+        let expected = 7.0 * 4.5_f64.log2() - 3.0_f64.log2() + 3.0 + 44.0;
+        assert!((log2_a - expected).abs() < 1e-6, "{log2_a} vs {expected}");
+        assert!((log2_l - (4.5_f64.log2() + 1.0)).abs() < 1e-9);
+        // m below 3 is charged as 3
+        assert_eq!(
+            SoundnessCalculator::log2_a_bound_bciks20(20, 2, 2),
+            SoundnessCalculator::log2_a_bound_bciks20(20, 2, 3)
+        );
+        // n^2 against n: the refereed bound is never the smaller one
+        for (ld, lr, m) in [(20, 2, 4), (18, 3, 6), (10, 6, 3)] {
+            assert!(
+                SoundnessCalculator::log2_a_bound_bciks20(ld, lr, m).0
+                    > SoundnessCalculator::log2_a_bound_bchks25(ld, lr, m).0
+            );
+        }
+    }
+
+    #[test]
+    fn unique_decoding_terms_do_not_depend_on_the_bound() {
+        let p = list_params(WhirProximityStrategy::UniqueDecoding);
+        let (a, b) = (calc(GapBound::Bchks25, &p), calc(GapBound::Bciks20, &p));
+        assert_eq!(a.total_bits.to_bits(), b.total_bits.to_bits());
+    }
 }
 
 /// The D_X, D_Y, D_Z given in [BCHKS25] Lemma 3.1 are not optimal (as noted by the authors) and `m
@@ -1190,6 +1369,17 @@ mod bchks25_brute_force_params {
         // Integer index representation for Z-degree support:
         // `j + h < D_Z` is represented as `0 <= h <= d_z - j`, so `d_z = ceil(D_Z) - 1`.
         pub d_z: u128,
+    }
+
+    impl Bchks25Degrees {
+        /// Equation (13) takes the real degrees `D = d + 1`, not the index bounds.
+        pub fn log2_real(&self) -> (f64, f64, f64) {
+            (
+                ((self.d_x + 1) as f64).log2(),
+                ((self.d_y + 1) as f64).log2(),
+                ((self.d_z + 1) as f64).log2(),
+            )
+        }
     }
 
     /// We find optimal parameters `D_X, D_Y, D_Z` that minimize Equation (13) in BCHKS25 **and**
@@ -1257,7 +1447,7 @@ mod bchks25_brute_force_params {
             let Some(d_x_base) = k.checked_mul(d_y) else {
                 continue;
             };
-            if (d_x_base as f64) >= max_d_x_for_gamma {
+            if ((d_x_base + 1) as f64) > max_d_x_for_gamma {
                 continue;
             }
 
@@ -1305,7 +1495,7 @@ mod bchks25_brute_force_params {
             d_x_candidates.dedup();
 
             for d_x in d_x_candidates {
-                if d_x < d_x_base || (d_x as f64) >= max_d_x_for_gamma {
+                if d_x < d_x_base || ((d_x + 1) as f64) > max_d_x_for_gamma {
                     continue;
                 }
 
@@ -1313,9 +1503,8 @@ mod bchks25_brute_force_params {
                     continue;
                 };
 
-                let log2_d_x = (d_x as f64).log2();
-                let log2_d_y = (d_y as f64).log2();
-                let log2_d_z = (d_z as f64).log2();
+                let (log2_d_x, log2_d_y, log2_d_z) =
+                    Bchks25Degrees { d_x, d_y, d_z }.log2_real();
                 let log2_a = SoundnessCalculator::bchks25_log2_a_from_log2_degrees(
                     log2_d_x,
                     log2_d_y,
@@ -1543,7 +1732,7 @@ mod bchks25_brute_force_params {
         assert!(degrees.d_y >= m_u.saturating_sub(1));
         let max_d_x_for_gamma = (1.0 - gamma) * (m as f64) * (n as f64);
         assert!(degrees.d_x >= k * degrees.d_y);
-        assert!((degrees.d_x as f64) < max_d_x_for_gamma);
+        assert!(((degrees.d_x + 1) as f64) <= max_d_x_for_gamma);
         let d_z_floor = bchks25_dz_eq9_index_lower_bound(log_inv_rate, m)
             .expect("d_z floor should be representable");
         assert!(degrees.d_z >= degrees.d_y.max(d_z_floor));
@@ -1558,6 +1747,41 @@ mod bchks25_brute_force_params {
             let prev_eqs =
                 bchks25_num_eqs_eq11(n, m_u, degrees.d_z - 1).expect("eqs should fit in u128");
             assert!(prev_vars <= prev_eqs);
+        }
+    }
+
+    #[test]
+    fn test_bchks25_optimized_bound_is_pinned() {
+        let (log2_a, _) = SoundnessCalculator::log2_a_bound_bchks25(20, 2, 4);
+        let reference = {
+            let (dx, dy, dz) = SoundnessCalculator::bchks25_reference_log2_degrees(20, 2, 4);
+            let gamma = 1.0 - 0.5 - 0.5 / 8.0;
+            let agree = ((gamma * (1u64 << 22) as f64).ceil() + 1.0).log2();
+            SoundnessCalculator::bchks25_log2_a_from_log2_degrees(dx, dy, dz, agree)
+        };
+        assert!((log2_a - 34.41877499683447).abs() < 1e-9, "{log2_a} vs reference {reference}");
+        assert!(log2_a <= reference.ceil());
+    }
+
+    #[test]
+    fn test_bchks25_optimizer_scores_real_degrees() {
+        for (log_degree, log_inv_rate, m) in [(20, 2, 4), (19, 3, 6), (14, 5, 1)] {
+            let sqrt_rho = (-(log_inv_rate as f64)).exp2().sqrt();
+            let gamma = 1.0 - sqrt_rho - sqrt_rho / (2.0 * m as f64);
+            let (deg, log2_a) =
+                bchks25_optimal_degrees_bruteforce(log_degree, log_inv_rate, m, gamma).unwrap();
+            let n = (1_u128 << (log_degree + log_inv_rate)) as f64;
+            let agree = ((gamma * n).ceil() + 1.0).log2();
+            let (dx, dy, dz) = deg.log2_real();
+            let want = SoundnessCalculator::bchks25_log2_a_from_log2_degrees(dx, dy, dz, agree);
+            assert_eq!(log2_a, want);
+            let index_only = SoundnessCalculator::bchks25_log2_a_from_log2_degrees(
+                (deg.d_x as f64).log2(),
+                (deg.d_y as f64).log2(),
+                (deg.d_z as f64).log2(),
+                agree,
+            );
+            assert!(log2_a > index_only);
         }
     }
 

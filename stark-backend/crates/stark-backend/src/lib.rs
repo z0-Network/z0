@@ -22,6 +22,9 @@ pub mod compact_paths;
 mod decode;
 /// z0 fork: proof encoding without the Merkle siblings a verifier computes itself.
 pub mod pruned_paths;
+/// z0 fork: varint words and base-p blocks over the pruned encoding.
+#[cfg(feature = "zk")]
+pub mod dense_wire;
 /// Copy of Plonky3's DFT module without parallelism (Rayon) for faster single-threaded execution.
 /// Used by the prover **only**.
 pub mod dft;
@@ -31,6 +34,9 @@ pub mod hasher;
 #[cfg(feature = "pq128")]
 #[path = "hasher_p24.rs"]
 pub mod hasher_p24;
+/// z0 fork: the P24 sponge on SIMD lanes chosen at run time.
+#[cfg(feature = "pq128")]
+pub mod hasher_p24_simd;
 /// z0 fork: hiding (salted) Merkle commitments.
 #[cfg(feature = "hiding-merkle")]
 pub mod hiding;

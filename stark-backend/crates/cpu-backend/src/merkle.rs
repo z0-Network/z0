@@ -6,7 +6,7 @@
 
 use openvm_stark_backend::{
     hasher::MerkleHasher,
-    prover::{error::StackedPcsError, ColMajorMatrix, MatrixDimensions},
+    prover::{error::StackedPcsError, poly::Mle, ColMajorMatrix, MatrixDimensions},
 };
 use p3_baby_bear::BabyBear;
 use p3_dft::TwoAdicSubgroupDft;
@@ -34,6 +34,9 @@ pub struct CpuMerkleTree<F, Digest> {
     pub(crate) salts: Vec<F>,
     /// The codeword is not kept: opened rows are recomputed from the committed evaluations.
     pub(crate) recompute: Option<Recompute>,
+    /// The lowest `pruned` digest layers are not kept (left empty): they join the leaves of
+    /// `2^pruned` consecutive query indices and are rebuilt from the opened rows when queried.
+    pub(crate) pruned: usize,
 }
 
 /// Low-degree extension parameters of a tree that does not keep its codeword.
@@ -70,6 +73,7 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
             rows_per_query,
             salts: Vec::new(),
             recompute: None,
+            pruned: 0,
         }
     }
 
@@ -95,11 +99,6 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
         }
     }
 
-    /// Returns a reference to the digest layers.
-    pub fn digest_layers(&self) -> &Vec<Vec<Digest>> {
-        &self.digest_layers
-    }
-
     /// Number of rows batched into each Merkle leaf.
     pub fn rows_per_query(&self) -> usize {
         self.rows_per_query
@@ -107,7 +106,7 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
 
     /// Number of distinct query indices (= number of entries in the bottom digest layer).
     pub fn query_stride(&self) -> usize {
-        self.digest_layers[0].len()
+        self.digest_layers[self.pruned].len() << self.pruned
     }
 
     /// Depth of a Merkle proof (number of sibling digests).
@@ -176,6 +175,7 @@ impl<F, Digest: Clone> CpuMerkleTree<F, Digest> {
 
     /// Returns the Merkle authentication path for the given `query_idx`.
     pub fn query_merkle_proof(&self, query_idx: usize) -> Result<Vec<Digest>, StackedPcsError> {
+        assert_eq!(self.pruned, 0, "a pruned tree opens through opened_rows_and_proofs");
         let stride = self.query_stride();
         if query_idx >= stride {
             return Err(StackedPcsError::MerkleTreeQueryOutOfBounds {
@@ -253,17 +253,102 @@ impl<F: TwoAdicField + Ord + 'static, Digest> CpuMerkleTree<F, Digest> {
             let coeffs = coeff_chunk(cols, height, &twiddles);
             let n = coeffs.width;
             lde_cosets(&coeffs, rc.log_blowup, |c| indices.iter().any(|&i| i % blowup == c), |c, piece| {
-                for (rows, &i) in out.iter_mut().zip(indices) {
+                out.par_iter_mut().zip(indices).for_each(|(rows, &i)| {
                     if i % blowup == c {
                         for (t, row) in rows.iter_mut().enumerate() {
                             let k = (i + t * query_stride) / blowup;
                             row.extend_from_slice(&piece.values[k * n..(k + 1) * n]);
                         }
                     }
-                }
+                });
             });
         }
         Ok(out)
+    }
+
+    /// The opened rows and the Merkle path of each query index, in order. A pruned tree opens
+    /// every index of each queried block of `2^pruned` and rebuilds the block's lowest layers.
+    pub fn opened_rows_and_proofs(
+        &self,
+        evals: &ColMajorMatrix<F>,
+        indices: &[usize],
+    ) -> Result<(Vec<Vec<Vec<F>>>, Vec<Vec<Digest>>), StackedPcsError>
+    where
+        Digest: Clone + Send + Sync + 'static,
+    {
+        if self.pruned == 0 {
+            let rows = self.opened_rows_of(evals, indices)?;
+            let proofs = indices.iter().map(|&i| self.query_merkle_proof(i)).collect::<Result<_, _>>()?;
+            return Ok((rows, proofs));
+        }
+        let block = 1usize << self.pruned;
+        let mut wide: Vec<usize> = indices.iter().flat_map(|&i| (i & !(block - 1))..(i | (block - 1)) + 1).collect();
+        wide.sort_unstable();
+        wide.dedup();
+        let rows = self.opened_rows_of(evals, &wide)?;
+        let leaves: Vec<Digest> = wide.par_iter().zip(&rows).map(|(&j, r)| self.pruned_leaf(j, r)).collect();
+        let at = |j: usize| wide.binary_search(&j).expect("every index of a queried block is opened");
+        let mut out = Vec::with_capacity(indices.len());
+        let mut proofs = Vec::with_capacity(indices.len());
+        for &i in indices {
+            let base = i & !(block - 1);
+            let mut level: Vec<Digest> = (base..base + block).map(|j| leaves[at(j)].clone()).collect();
+            let mut proof = Vec::with_capacity(self.proof_depth());
+            let mut idx = i - base;
+            while level.len() > 1 {
+                proof.push(level[idx ^ 1].clone());
+                level = level.chunks(2).map(|p| self.pruned_node(&p[0], &p[1])).collect();
+                idx >>= 1;
+            }
+            let mut idx = i >> self.pruned;
+            for layer in &self.digest_layers[self.pruned..self.proof_depth()] {
+                proof.push(layer[idx ^ 1].clone());
+                idx >>= 1;
+            }
+            out.push(rows[at(i)].clone());
+            proofs.push(proof);
+        }
+        Ok((out, proofs))
+    }
+
+    /// The leaf of query index `j` from its opened rows (pruned trees are P24 trees).
+    fn pruned_leaf(&self, j: usize, rows: &[Vec<F>]) -> Digest
+    where
+        Digest: 'static,
+    {
+        #[cfg(feature = "pq128")]
+        {
+            assert!(crate::p24::is_digest_p24::<F, Digest>());
+            let bb = |v: &[F]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<BabyBear>(), v.len()) };
+            let w = self.salt_width();
+            let rows: Vec<&[BabyBear]> = rows.iter().map(|r| bb(r)).collect();
+            let d = crate::p24::group_leaf_p24(&rows, bb(&self.salts[j * w..(j + 1) * w]));
+            unsafe { std::mem::transmute_copy::<crate::p24::D16, Digest>(&d) }
+        }
+        #[cfg(not(feature = "pq128"))]
+        {
+            let _ = (j, rows);
+            unreachable!("only P24 trees are pruned")
+        }
+    }
+
+    fn pruned_node(&self, a: &Digest, b: &Digest) -> Digest
+    where
+        Digest: 'static,
+    {
+        #[cfg(feature = "pq128")]
+        {
+            assert!(crate::p24::is_digest_p24::<F, Digest>());
+            let (a, b) = unsafe {
+                (std::mem::transmute_copy::<Digest, crate::p24::D16>(a), std::mem::transmute_copy::<Digest, crate::p24::D16>(b))
+            };
+            unsafe { std::mem::transmute_copy::<crate::p24::D16, Digest>(&crate::p24::compress_p24(&a, &b)) }
+        }
+        #[cfg(not(feature = "pq128"))]
+        {
+            let _ = (a, b);
+            unreachable!("only P24 trees are pruned")
+        }
     }
 }
 
@@ -284,18 +369,28 @@ fn coeff_matrix<F: TwoAdicField>(l_skip: usize, evals: &ColMajorMatrix<F>) -> Ro
     RowMajorMatrix::new(values, width)
 }
 
-const COEFF_COLS: usize = 16;
+const COEFF_COLS: usize = 32;
 
-/// Row-major coefficients of the columns `cols` (column-major, each `height` long).
+/// Row-major coefficients of the columns `cols` (column-major, each `height` long), as
+/// [`eval_to_coeff_cpu`] gives them, made one block of `2^l_skip` rows at a time.
 fn coeff_chunk<F: TwoAdicField>(cols: &[F], height: usize, twiddles: &DftTwiddles<F>) -> RowMajorMatrix<F> {
-    let coeffs: Vec<Vec<F>> = cols.par_chunks_exact(height).map(|col| eval_to_coeff_cpu(col, twiddles)).collect();
-    let n = coeffs.len();
+    let n = cols.len() / height;
+    let s = twiddles.size();
+    assert_eq!(height % s, 0);
     let mut values = F::zero_vec(height * n);
-    values.par_chunks_exact_mut(n).enumerate().for_each(|(i, row)| {
-        for (j, col) in coeffs.iter().enumerate() {
-            row[j] = col[i];
-        }
-    });
+    values.par_chunks_exact_mut(s * n).enumerate().for_each_init(
+        || F::zero_vec(s),
+        |buf, (b, rows)| {
+            for j in 0..n {
+                buf.copy_from_slice(&cols[j * height + b * s..j * height + (b + 1) * s]);
+                twiddles.idft_inplace(buf);
+                Mle::coeffs_to_evals_inplace(buf);
+                for (i, &v) in buf.iter().enumerate() {
+                    rows[i * n + j] = v;
+                }
+            }
+        },
+    );
     RowMajorMatrix::new(values, n)
 }
 
@@ -346,30 +441,59 @@ where
         let (salts, salt_width) = sample_group_salts::<F, F>(query_stride, salt_elems)?;
         let bb_salts: &[BabyBear] =
             unsafe { std::slice::from_raw_parts(salts.as_ptr().cast::<BabyBear>(), salts.len()) };
-        let coeffs = coeff_matrix(l_skip, eval_matrix);
         let mut leaves = vec![[<BabyBear as p3_field::PrimeCharacteristicRing>::ZERO; 16]; query_stride];
-        lde_cosets(&coeffs, log_blowup, |_| true, |c, piece| {
-            let vals: &[BabyBear] = unsafe {
-                std::slice::from_raw_parts(piece.values.as_ptr().cast::<BabyBear>(), piece.values.len())
-            };
-            let rows = crate::p24::hash_rows_packed_p24(vals, width, height, height, bb_salts, salt_width, |k| {
-                (k * blowup + c) % query_stride
-            });
-            drop(piece);
-            for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
-                leaves[g * blowup + c] = d;
+        if height % <<BabyBear as p3_field::Field>::Packing as p3_field::PackedValue>::WIDTH == 0 {
+            // one coset and a few columns at a time; the coefficients are recomputed per coset
+            use p3_dft::Radix2DitParallel;
+            use p3_matrix::Matrix as _;
+            let twiddles = DftTwiddles::new(l_skip);
+            let omega = F::two_adic_generator(log2_strict_usize(height) + log_blowup);
+            let dft = Radix2DitParallel::<F>::default();
+            for c in 0..blowup {
+                let mut sponges = crate::p24::RowSponges::new(height);
+                for cols in eval_matrix.values.chunks(height * COEFF_COLS) {
+                    let coeffs = coeff_chunk(cols, height, &twiddles);
+                    let n = coeffs.width;
+                    let piece = dft.coset_dft_batch(coeffs, omega.exp_u64(c as u64)).to_row_major_matrix();
+                    let vals: &[BabyBear] = unsafe {
+                        std::slice::from_raw_parts(piece.values.as_ptr().cast::<BabyBear>(), piece.values.len())
+                    };
+                    sponges.absorb(vals, n);
+                }
+                let rows = sponges.finish(bb_salts, salt_width, |k| (k * blowup + c) % query_stride);
+                for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
+                    leaves[g * blowup + c] = d;
+                }
             }
-        });
-        drop(coeffs);
-        let layers = crate::p24::upper_layers_p24(leaves)
+        } else {
+            let coeffs = coeff_matrix(l_skip, eval_matrix);
+            lde_cosets(&coeffs, log_blowup, |_| true, |c, piece| {
+                let vals: &[BabyBear] = unsafe {
+                    std::slice::from_raw_parts(piece.values.as_ptr().cast::<BabyBear>(), piece.values.len())
+                };
+                let rows = crate::p24::hash_rows_packed_p24(vals, width, height, height, bb_salts, salt_width, |k| {
+                    (k * blowup + c) % query_stride
+                });
+                drop(piece);
+                for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
+                    leaves[g * blowup + c] = d;
+                }
+            });
+        }
+        let mut layers: Vec<Vec<H::Digest>> = crate::p24::upper_layers_p24(leaves)
             .into_iter()
             .map(|l| unsafe { reinterpret_vec(l) })
             .collect();
+        // the cosets of one row position are consecutive leaves, so a query's opened rows give the
+        // lowest `log_blowup` layers of its block back
+        let pruned = if layers.len() > log_blowup + 1 { log_blowup } else { 0 };
+        layers.iter_mut().take(pruned).for_each(|l| *l = Vec::new());
         let mut tree = unsafe {
             CpuMerkleTree::from_raw_parts(RowMajorMatrix::new(Vec::new(), width), layers, rows_per_query)
                 .with_salts(salts)
         };
         tree.recompute = Some(Recompute { l_skip, log_blowup });
+        tree.pruned = pruned;
         return Ok(tree);
     }
     rs_encode_and_merkle_cpu(hasher, l_skip, log_blowup, eval_matrix, rows_per_query, salt_elems)
@@ -847,7 +971,7 @@ mod tests {
 
         assert_eq!(tree.rows_per_query(), 1);
         assert_eq!(tree.backing_matrix().width, 3);
-        assert_eq!(tree.digest_layers().len(), 2);
+        assert_eq!(tree.digest_layers.len(), 2);
         assert_eq!(tree.query_stride(), 2);
         assert_eq!(tree.proof_depth(), 1);
     }

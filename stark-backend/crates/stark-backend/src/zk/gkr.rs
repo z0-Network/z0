@@ -164,9 +164,85 @@ pub enum ZkGkrError {
 
 /// Columns of one masked sumcheck: values on the hypercube plus, per column, the coefficient `a`
 /// of the round-0 term `X (1 - X) a` (the vanishing mask of a masked column in the first variable).
-struct MaskedCols<EF> {
-    cols: Vec<Vec<EF>>,
+struct MaskedCols<F, EF> {
+    cols: Vec<Col<F, EF>>,
     quad: Vec<EF>,
+}
+
+/// A sumcheck column; a base-field one becomes an extension one at its first fold.
+/// `Pairs(e, beta)` is the column `e[y >> 1]` times 1 or `beta` by the low bit of `y`.
+enum Col<F, EF> {
+    Base(Vec<F>),
+    Ext(Vec<EF>),
+    Pairs(Vec<EF>, EF),
+}
+
+impl<F: Field, EF: ExtensionField<F>> Col<F, EF> {
+    fn len(&self) -> usize {
+        match self {
+            Col::Base(v) => v.len(),
+            Col::Ext(v) => v.len(),
+            Col::Pairs(e, _) => 2 * e.len(),
+        }
+    }
+
+    fn at(&self, i: usize) -> EF {
+        match self {
+            Col::Base(v) => v[i].into(),
+            Col::Ext(v) => v[i],
+            Col::Pairs(e, beta) => if i & 1 == 0 { e[i >> 1] } else { *beta * e[i >> 1] },
+        }
+    }
+
+    /// `(t1, t1 - t0)` of the pair `y`.
+    #[inline]
+    fn step(&self, y: usize) -> (EF, EF) {
+        match self {
+            Col::Base(v) => (v[2 * y + 1].into(), (v[2 * y + 1] - v[2 * y]).into()),
+            Col::Ext(v) => (v[2 * y + 1], v[2 * y + 1] - v[2 * y]),
+            Col::Pairs(e, beta) => {
+                let t1 = *beta * e[y];
+                (t1, t1 - e[y])
+            }
+        }
+    }
+
+    fn fold(&self, r: EF, shift: EF) -> Vec<EF> {
+        match self {
+            Col::Base(v) => v.par_chunks_exact(2).map(|t| r * (t[1] - t[0]) + t[0] + shift).collect(),
+            Col::Ext(v) => v.par_chunks_exact(2).map(|t| t[0] + (t[1] - t[0]) * r + shift).collect(),
+            Col::Pairs(e, beta) => e.par_iter().map(|&t0| t0 + (*beta * t0 - t0) * r + shift).collect(),
+        }
+    }
+}
+
+/// The leaf layer as columns of the even and odd leaves: numerators in the base field.
+pub struct LeafCols<F, EF> {
+    pub p: [Vec<F>; 2],
+    pub q: [Vec<EF>; 2],
+}
+
+impl<F: Field, EF: ExtensionField<F>> LeafCols<F, EF> {
+    pub fn half(&self) -> usize {
+        self.q[0].len()
+    }
+
+    #[inline]
+    fn pair(&self, y: usize) -> Frac<EF> {
+        let (p, q) = (&self.p, &self.q);
+        Frac::new(q[1][y] * p[0][y] + q[0][y] * p[1][y], q[0][y] * q[1][y])
+    }
+
+    /// The leaves in order.
+    pub fn into_fracs(self) -> Vec<Frac<EF>> {
+        let Self { p: [p0, p1], q: [q0, q1] } = self;
+        (0..2 * q0.len())
+            .map(|i| match i & 1 {
+                0 => Frac::new(p0[i >> 1].into(), q0[i >> 1]),
+                _ => Frac::new(p1[i >> 1].into(), q1[i >> 1]),
+            })
+            .collect()
+    }
 }
 
 /// Most columns of a step (the layer step: two eq tables and four child columns).
@@ -177,8 +253,8 @@ const MAX_DEG: usize = 5;
 /// Values of the round polynomial at `1..=degree` (summed over the half-cube). Allocation-free:
 /// the linear extension is stepped by additions (`t(x + 1) = t(x) + (t1 - t0)`) and the round-0
 /// terms `x (1 - x) a` are precomputed per `x` (M3.4 perf; same values as the generic evaluator).
-fn round_values<EF: Field>(
-    mc: &MaskedCols<EF>,
+fn round_values<F: Field, EF: ExtensionField<F>>(
+    mc: &MaskedCols<F, EF>,
     first_round: bool,
     degree: usize,
     combiner: &(impl Fn(&[EF]) -> EF + Sync),
@@ -202,9 +278,7 @@ fn round_values<EF: Field>(
             let mut cur = [EF::ZERO; MAX_COLS];
             let mut diff = [EF::ZERO; MAX_COLS];
             for i in 0..m {
-                let (t0, t1) = (mc.cols[i][2 * y], mc.cols[i][2 * y + 1]);
-                cur[i] = t1;
-                diff[i] = t1 - t0;
+                (cur[i], diff[i]) = mc.cols[i].step(y);
             }
             let mut out = [EF::ZERO; MAX_DEG];
             for x in 1..=degree {
@@ -237,13 +311,10 @@ fn round_values<EF: Field>(
     sum[..degree].to_vec()
 }
 
-fn fold_cols<EF: Field>(mc: &mut MaskedCols<EF>, first_round: bool, r: EF) {
+fn fold_cols<F: Field, EF: ExtensionField<F>>(mc: &mut MaskedCols<F, EF>, first_round: bool, r: EF) {
     for (c, &a) in mc.cols.iter_mut().zip(&mc.quad) {
         let shift = if first_round { r * (EF::ONE - r) * a } else { EF::ZERO };
-        *c = c
-            .par_chunks_exact(2)
-            .map(|t| t[0] + (t[1] - t[0]) * r + shift)
-            .collect();
+        *c = Col::Ext(c.fold(r, shift));
     }
 }
 
@@ -252,7 +323,7 @@ fn fold_cols<EF: Field>(mc: &mut MaskedCols<EF>, first_round: bool, r: EF) {
 #[allow(clippy::too_many_arguments)]
 fn prove_step<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
     ts: &mut TS,
-    mut mc: MaskedCols<SC::EF>,
+    mut mc: MaskedCols<SC::F, SC::EF>,
     degree: usize,
     combiner: impl Fn(&[SC::EF]) -> SC::EF + Sync,
     k: SC::EF,
@@ -281,7 +352,7 @@ fn prove_step<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
         fold_cols(&mut mc, t == 0, rt);
         r.push(rt);
     }
-    let claims: Vec<SC::EF> = revealed.iter().map(|&i| mc.cols[i][0]).collect();
+    let claims: Vec<SC::EF> = revealed.iter().map(|&i| mc.cols[i].at(0)).collect();
     let mask_eval = gstar.eval(&r);
     for &v in &claims {
         ts.observe_ext(v);
@@ -366,21 +437,69 @@ fn functional<EF: Field>(
 
 /// The fraction tree: `layers[l]` holds the `2^l` nodes of layer `l`, the leaves last. Each step
 /// takes the layer it reads, so a layer is freed once used.
-struct FracTree<EF> {
+struct FracTree<F, EF> {
     layers: Vec<Vec<Frac<EF>>>,
+    /// The leaves as columns, when given that way. The leaf entry of `layers` and those of the
+    /// lowest layers are then empty: they are summed from the leaves when their step comes.
+    leaf_cols: Option<LeafCols<F, EF>>,
 }
 
-impl<EF: Field> FracTree<EF> {
+/// Layers above the leaves left to be summed from the leaves when used.
+const LAZY_LAYERS: usize = 2;
+
+impl<F: Field, EF: ExtensionField<F>> FracTree<F, EF> {
     fn root(&self) -> Frac<EF> {
         self.layers[0][0]
     }
 
+    fn leaf_layer(&self) -> usize {
+        self.layers.len() - 1
+    }
+
+    /// Node `i` of `layer`, summed from the leaf columns.
+    fn node_from_leaves(&self, layer: usize, i: usize) -> Frac<EF> {
+        let leaves = self.leaf_cols.as_ref().unwrap();
+        let s = 1usize << (self.leaf_layer() - layer - 1);
+        (i * s..(i + 1) * s).map(|y| leaves.pair(y)).reduce(|a, b| a + b).unwrap()
+    }
+
     fn take(&mut self, layer: usize) -> Vec<Frac<EF>> {
+        if self.leaf_cols.is_some() && self.layers[layer].is_empty() {
+            if layer == self.leaf_layer() {
+                return self.leaf_cols.take().unwrap().into_fracs();
+            }
+            return (0..1usize << layer).into_par_iter().map(|i| self.node_from_leaves(layer, i)).collect();
+        }
         std::mem::take(&mut self.layers[layer])
+    }
+
+    /// The columns `[p, p, q, q]` of the even and odd entries of `layer`, which is freed.
+    fn take_cols(&mut self, layer: usize) -> [Col<F, EF>; 4] {
+        if self.leaf_cols.is_some() && self.layers[layer].is_empty() {
+            if layer == self.leaf_layer() {
+                let LeafCols { p: [p0, p1], q: [q0, q1] } = self.leaf_cols.take().unwrap();
+                return [Col::Base(p0), Col::Base(p1), Col::Ext(q0), Col::Ext(q1)];
+            }
+            let half = 1usize << (layer - 1);
+            let mut cols: [Vec<EF>; 4] = std::array::from_fn(|_| EF::zero_vec(half));
+            let [p0, p1, q0, q1] = &mut cols;
+            p0.par_iter_mut().zip(p1.par_iter_mut()).zip(q0.par_iter_mut()).zip(q1.par_iter_mut()).enumerate().for_each(
+                |(y, (((p0, p1), q0), q1))| {
+                    let (e, o) = (self.node_from_leaves(layer, 2 * y), self.node_from_leaves(layer, 2 * y + 1));
+                    (*p0, *p1, *q0, *q1) = (e.p, o.p, e.q, o.q);
+                },
+            );
+            return cols.map(Col::Ext);
+        }
+        let child = std::mem::take(&mut self.layers[layer]);
+        let half = child.len() / 2;
+        let col_p = |b: usize| Col::Ext((0..half).into_par_iter().map(|y| child[2 * y + b].p).collect());
+        let col_q = |b: usize| Col::Ext((0..half).into_par_iter().map(|y| child[2 * y + b].q).collect());
+        [col_p(0), col_p(1), col_q(0), col_q(1)]
     }
 }
 
-fn build_tree<EF: Field>(leaves: Vec<Frac<EF>>) -> FracTree<EF> {
+fn build_tree<F: Field, EF: ExtensionField<F>>(leaves: Vec<Frac<EF>>) -> FracTree<F, EF> {
     let r = leaves.len().trailing_zeros() as usize;
     let mut layers = vec![leaves];
     for _ in 0..r {
@@ -389,7 +508,20 @@ fn build_tree<EF: Field>(leaves: Vec<Frac<EF>>) -> FracTree<EF> {
         layers.push(lo);
     }
     layers.reverse();
-    FracTree { layers }
+    FracTree { layers, leaf_cols: None }
+}
+
+/// The tree over the leaf columns, keeping neither the leaves nor the lowest layers.
+fn build_tree_from_cols<F: Field, EF: ExtensionField<F>>(cols: LeafCols<F, EF>) -> FracTree<F, EF> {
+    let leaf = 1 + cols.half().trailing_zeros() as usize;
+    // the lowest layer kept; layer 1 at least, which the root step reads
+    let low = leaf.saturating_sub(1 + LAZY_LAYERS).max(1).min(leaf - 1);
+    let mut tree = FracTree { layers: vec![Vec::new(); leaf + 1], leaf_cols: Some(cols) };
+    let base: Vec<Frac<EF>> = (0..1usize << low).into_par_iter().map(|i| tree.node_from_leaves(low, i)).collect();
+    for (l, layer) in build_tree::<F, EF>(base).layers.into_iter().enumerate() {
+        tree.layers[l] = layer;
+    }
+    tree
 }
 
 /// Batched claim, its secret-offset coefficients on `(ap0, ap1, aq0, aq1)` of the claimed layer,
@@ -440,7 +572,7 @@ where
     let num_layers = leaves.len().trailing_zeros() as usize;
     assert!(num_layers >= 1 && leaves.len() == 1 << num_layers);
     assert_eq!(masks.num_layers(), num_layers);
-    let tree = build_tree(leaves.to_vec());
+    let tree = build_tree::<SC::F, _>(leaves.to_vec());
     if tree.root().p != SC::EF::ZERO {
         return Err(ZkGkrError::NonZeroRootSum);
     }
@@ -488,7 +620,31 @@ where
     let num_layers = leaves.len().trailing_zeros() as usize;
     assert!(num_layers >= 1 && leaves.len() == 1 << num_layers);
     assert_eq!(masks.num_layers(), num_layers);
-    let tree = build_tree(leaves);
+    let tree = build_tree::<SC::F, _>(leaves);
+    if tree.root().p != SC::EF::ZERO {
+        return Err(ZkGkrError::NonZeroRootSum);
+    }
+    Ok(prove_zk_gkr_steps_on_tree::<SC, TS>(ts, masks, tree))
+}
+
+/// [`prove_zk_gkr_steps_owned`] on the leaf layer given as columns of the even and odd leaves
+/// (`cols.p[b][y]` the numerator of leaf `2 y + b`): the leaf step reads them as they are, with no
+/// second copy of the leaves.
+#[allow(clippy::type_complexity)]
+pub fn prove_zk_gkr_steps_cols<SC, TS>(
+    ts: &mut TS,
+    masks: &ZkGkrMasks<SC::EF>,
+    cols: LeafCols<SC::F, SC::EF>,
+) -> Result<(Vec<ZkGkrStep<SC::EF>>, Vec<LinearClaim<SC::EF>>, ZkGkrOutput<SC::EF>), ZkGkrError>
+where
+    SC: StarkProtocolConfig,
+    TS: FiatShamirTranscript<SC>,
+{
+    let half = cols.half();
+    assert!(half >= 1 && half.is_power_of_two() && cols.p.iter().all(|c| c.len() == half) && cols.q[1].len() == half);
+    let num_layers = 1 + half.trailing_zeros() as usize;
+    assert_eq!(masks.num_layers(), num_layers);
+    let tree = build_tree_from_cols(cols);
     if tree.root().p != SC::EF::ZERO {
         return Err(ZkGkrError::NonZeroRootSum);
     }
@@ -504,7 +660,7 @@ pub fn leaf_mask_offset(num_layers: usize) -> usize {
 fn prove_zk_gkr_steps_on_tree<SC, TS>(
     ts: &mut TS,
     masks: &ZkGkrMasks<SC::EF>,
-    mut tree: FracTree<SC::EF>,
+    mut tree: FracTree<SC::F, SC::EF>,
 ) -> (Vec<ZkGkrStep<SC::EF>>, Vec<LinearClaim<SC::EF>>, ZkGkrOutput<SC::EF>)
 where
     SC: StarkProtocolConfig,
@@ -517,7 +673,7 @@ where
     // Root step: 0 = sum_b P'_1(b) Q'_1(1 - b).
     let l1 = tree.take(1);
     let mc = MaskedCols {
-        cols: vec![vec![l1[0].p, l1[1].p], vec![l1[1].q, l1[0].q]],
+        cols: vec![Col::Ext(vec![l1[0].p, l1[1].p]), Col::Ext(vec![l1[1].q, l1[0].q])],
         quad: vec![masks.ap[0][0], masks.aq[0][0]],
     };
     let (step, r0, _rho, _) = prove_step::<SC, TS>(
@@ -543,22 +699,14 @@ where
         let (_c, k_coeffs, points) = layer_claim(l, &prev_r, &claims, lambda, beta);
         let (ap, aq) = (masks.ap[l - 1], masks.aq[l - 1]);
         let k = k_coeffs[0] * ap[0] + k_coeffs[1] * ap[1] + k_coeffs[2] * aq[0] + k_coeffs[3] * aq[1];
-        let child = tree.take(l + 1);
-        let half = 1usize << l;
-        let col_p = |b: usize| (0..half).into_par_iter().map(|y| child[2 * y + b].p).collect::<Vec<_>>();
-        let col_q = |b: usize| (0..half).into_par_iter().map(|y| child[2 * y + b].q).collect::<Vec<_>>();
-        let fracs = [col_p(0), col_p(1), col_q(0), col_q(1)];
-        drop(child);
+        let fracs = tree.take_cols(l + 1);
+        debug_assert_eq!(fracs[0].len(), 1usize << l);
         // Above layer 1 both eq tables are the same one: one column serves both.
         let mut cols = if l == 1 {
-            vec![evals_eq_hypercube(&points[0]), evals_eq_hypercube(&points[1])]
+            vec![Col::Ext(evals_eq_hypercube(&points[0])), Col::Ext(evals_eq_hypercube(&points[1]))]
         } else {
             // eq((0, r), y) + beta eq((1, r), y) = eq(r, y >> 1) * (1 or beta by the low bit).
-            let er = evals_eq_hypercube(&prev_r);
-            vec![(0..1usize << l)
-                .into_par_iter()
-                .map(|y| if y & 1 == 0 { er[y >> 1] } else { beta * er[y >> 1] })
-                .collect()]
+            vec![Col::Pairs(evals_eq_hypercube(&prev_r), beta)]
         };
         let o = cols.len();
         cols.extend(fracs);

@@ -26,8 +26,8 @@ fn pinned_suite_verifies_and_refuses() {
     let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
     std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
     let pin = sha3_hex(manifest.as_bytes());
-    assert!(SuiteVerifier::load(&dir, &"0".repeat(128), KeyMode::D2, 20).is_err(), "wrong manifest pin");
-    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).expect("suite loads");
+    assert!(SuiteVerifier::load(&dir, &"0".repeat(128), KeyMode::D2).is_err(), "wrong manifest pin");
+    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2).expect("suite loads");
     let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap();
     let proof = s.shape(Shape::new(1, 2).unwrap()).unwrap().encode(&proof).unwrap();
     s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
@@ -40,7 +40,37 @@ fn pinned_suite_verifies_and_refuses() {
     assert!(s.verify(&c.fields.statement, &proof, &c.fields.context).unwrap_err().contains("no pinned key"), "shape outside the manifest");
     // a key file that differs from its manifest digest
     std::fs::write(dir.join("vk_1x2.bin"), &bytes[..bytes.len() - 1]).unwrap();
-    assert!(SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).is_err());
+    assert!(SuiteVerifier::load(&dir, &pin, KeyMode::D2).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shape_key_sets_stacked_height() {
+    // a suite may size each shape: the shape's key carries its stacked height, which must be one
+    // of the build's presets
+    let dir = std::env::temp_dir().join(format!("pa2-suite-h-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = Keys::generate(1, 2);
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&keys, 54, true, o);
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2).unwrap();
+    let (_, vk) = payment_air::keygen(&engine(19), &built.airs);
+    assert_eq!(payment_air::stacked_height_of(&vk), Ok(19));
+    let mut off = vk.clone();
+    off.inner.params.max_constraint_degree += 1;
+    assert!(payment_air::stacked_height_of(&off).is_err(), "parameters other than the preset");
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
+    let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let s = SuiteVerifier::load(&dir, &sha3_hex(manifest.as_bytes()), KeyMode::D2).expect("suite loads");
+    let proof = prove_raw(&engine(19), built.airs, built.traces).unwrap();
+    let proof = s.shape(Shape::new(1, 2).unwrap()).unwrap().encode(&proof).unwrap();
+    s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
+    let mut bad = proof.clone();
+    let k = bad.len() / 3;
+    bad[k] ^= 1;
+    assert!(s.verify(&a.fields.statement, &bad, &a.fields.context).is_err(), "tampered proof");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -97,9 +127,9 @@ fn pinned_suite_of_note_version_3() {
     let manifest = format!("note 3\n{line}");
     std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
     let pin = sha3_hex(manifest.as_bytes());
-    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2, 20).expect("suite loads");
+    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2).expect("suite loads");
     assert_eq!(s.note_version, 3);
-    let p = Prover { keys: dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::D2, cache, log_stacked_height: 20 };
+    let p = Prover { keys: dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::D2, cache };
     let proof = p.prove(&encode(&a.fields), &a.fields.context, &mut |_| {}).expect("the prover proves version 3 notes");
     s.verify(&a.fields.statement, &proof, &a.fields.context).expect("valid payment verifies");
     // the prover of this suite refuses an input with version 2 openings
@@ -109,7 +139,7 @@ fn pinned_suite_of_note_version_3() {
     assert!(s.verify(&b.fields.statement, &proof, &b.fields.context).is_err());
     // the same key file under a manifest without the line is a version 2 suite: it takes neither
     std::fs::write(dir.join(MANIFEST), &line).unwrap();
-    if let Ok(s2) = SuiteVerifier::load(&dir, &sha3_hex(line.as_bytes()), KeyMode::D2, 20) {
+    if let Ok(s2) = SuiteVerifier::load(&dir, &sha3_hex(line.as_bytes()), KeyMode::D2) {
         assert_eq!(s2.note_version, 2);
         assert!(s2.verify(&a.fields.statement, &proof, &a.fields.context).is_err());
     }
@@ -135,7 +165,7 @@ fn cached_commitments_are_checked_and_rebuilt() {
     let file = cache.join(format!("pa2-{}", &pin[..32])).join("prep_1x2.bin");
     let proof = prove_raw(&engine(20), built.airs, built.traces).unwrap();
 
-    let load = || SuiteVerifier::load_cached(&dir, &pin, KeyMode::D2, 20, Some(&cache)).expect("suite loads");
+    let load = || SuiteVerifier::load_cached(&dir, &pin, KeyMode::D2, Some(&cache)).expect("suite loads");
     let s = load();
     assert!(!file.exists(), "nothing is built before a shape is used");
     let wire = s.shape(Shape::new(1, 2).unwrap()).unwrap().encode(&proof).unwrap();

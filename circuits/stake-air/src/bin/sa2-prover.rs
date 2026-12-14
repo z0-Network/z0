@@ -111,6 +111,11 @@ fn binding(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(feature = "pqzk")]
+    if matches!(args.get(1).map(String::as_str), Some("prove" | "info")) && !payment_air::arith_self_check() {
+        println!("{{\"error\":{}}}", json_str("this build fails its arithmetic self-check on this CPU"));
+        std::process::exit(1);
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("prove") => prove(&args),
         Some("binding") => binding(&args),

@@ -45,12 +45,24 @@ pub fn differential(v: &PaymentVerifier, label: &str, f: &TransportFields, ctx: 
 
 /// d2: `edit` applied to both twins; the oracle decides the v1 twin, the d2 circuit the d2 one.
 pub fn twin_differential(v: &PaymentVerifier, label: &str, v1: &TransportFields, d2: &TransportFields, edit: impl Fn(&mut TransportFields, &mut TransportContext)) -> bool {
+    twin_differential_in(KeyMode::D2, v, label, v1, d2, edit)
+}
+
+/// [`twin_differential`] with the d2 twin proven in `mode` (d2 or its circuit revision 2).
+pub fn twin_differential_in(
+    mode: KeyMode,
+    v: &PaymentVerifier,
+    label: &str,
+    v1: &TransportFields,
+    d2: &TransportFields,
+    edit: impl Fn(&mut TransportFields, &mut TransportContext),
+) -> bool {
     let (mut a, mut b) = (v1.clone(), d2.clone());
     let (mut ca, mut cb) = (a.context.clone(), b.context.clone());
     edit(&mut a, &mut ca);
     edit(&mut b, &mut cb);
     let oracle = evaluate_transport_payment(&encode(&a), &ca);
-    let circuit = circuit_accepts(v, &encode(&b), &cb, KeyMode::D2);
+    let circuit = circuit_accepts(v, &encode(&b), &cb, mode);
     report(label, &oracle, &circuit);
     assert_eq!(oracle.is_ok(), circuit.is_ok(), "{label}: oracle (v1 twin) and d2 circuit disagree");
     oracle.is_ok()

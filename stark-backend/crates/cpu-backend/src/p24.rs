@@ -7,22 +7,41 @@
 //! (`P24Sponge::hash_generic` / `hash_pair`), instantiated with the packed type, so the packed and
 //! scalar results are identical by construction; `check_matches_scalar` additionally compares one
 //! output against the configured hasher before a tree is used.
+//!
+//! In a build without SIMD target features `P` has one lane; there the rows and nodes go through
+//! the run-time selected AVX2 / AVX-512 sponge of `hasher_p24_simd` when the CPU has it.
 
 use openvm_stark_backend::{
     hasher::MerkleHasher,
-    hasher_p24::{P24MerkleHasher, P24Sponge, P24_DIGEST_SIZE},
+    hasher_p24::{P24MerkleHasher, P24Sponge, P24_DIGEST_SIZE, P24_RATE, P24_WIDTH},
 };
 use p3_baby_bear::{default_babybear_poseidon2_24, BabyBear};
 use p3_field::{Field, PackedValue, PrimeCharacteristicRing};
 use p3_maybe_rayon::prelude::*;
+use openvm_stark_backend::p3_symmetric::Permutation;
 use p3_util::log2_strict_usize;
 
+use openvm_stark_backend::hasher_p24_simd::{self as simd, Level};
+
 type P = <BabyBear as Field>::Packing;
-type D16 = [BabyBear; P24_DIGEST_SIZE];
+pub(crate) type D16 = [BabyBear; P24_DIGEST_SIZE];
 
 /// True iff `H` is exactly the PQ inner hasher.
 pub(crate) fn is_p24<H: 'static>() -> bool {
     std::any::TypeId::of::<H>() == std::any::TypeId::of::<P24MerkleHasher>()
+}
+
+/// True iff `F` and `D` are the field and digest of the PQ inner hasher.
+pub(crate) fn is_digest_p24<F: 'static, D: 'static>() -> bool {
+    std::any::TypeId::of::<F>() == std::any::TypeId::of::<BabyBear>() && std::any::TypeId::of::<D>() == std::any::TypeId::of::<D16>()
+}
+
+fn simd_level() -> Level {
+    if P::WIDTH == 1 {
+        simd::level()
+    } else {
+        Level::Off
+    }
 }
 
 fn leaf_sponge() -> P24Sponge {
@@ -31,6 +50,19 @@ fn leaf_sponge() -> P24Sponge {
 
 fn node_sponge() -> P24Sponge {
     P24Sponge::new(default_babybear_poseidon2_24(), P24Sponge::NODE_TAG)
+}
+
+/// The leaf of one query group: its rows hashed with the group's salt and joined as in
+/// [`group_digests_p24`].
+pub(crate) fn group_leaf_p24(rows: &[&[BabyBear]], salt: &[BabyBear]) -> D16 {
+    let sponge = leaf_sponge();
+    let hashes: Vec<D16> = rows.iter().map(|r| sponge.hash_generic(r.iter().chain(salt).copied())).collect();
+    let n = hashes.len();
+    group_digests_p24(hashes, n)[0]
+}
+
+pub(crate) fn compress_p24(a: &D16, b: &D16) -> D16 {
+    node_sponge().hash_pair(a, b)
 }
 
 /// Panics if the configured hasher is not the default-constant P24 hasher this module assumes.
@@ -54,9 +86,20 @@ pub(crate) fn hash_rows_packed_p24(
     salt_width: usize,
     salt_group: impl Fn(usize) -> usize + Sync,
 ) -> Vec<D16> {
-    let sponge = leaf_sponge();
-    let pack_width = P::WIDTH;
-    let mut digests = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; num_leaves];
+    let _span = tracing::info_span!("p24_rows").entered();
+    hash_rows_at(simd_level(), rm_vals, width, codeword_height, num_leaves, salts, salt_width, salt_group)
+}
+
+fn hash_rows_at(
+    level: Level,
+    rm_vals: &[BabyBear],
+    width: usize,
+    codeword_height: usize,
+    num_leaves: usize,
+    salts: &[BabyBear],
+    salt_width: usize,
+    salt_group: impl Fn(usize) -> usize + Sync,
+) -> Vec<D16> {
     let elem = |row: usize, col: usize| -> BabyBear {
         if col >= width {
             salts[salt_group(row) * salt_width + (col - width)]
@@ -66,6 +109,12 @@ pub(crate) fn hash_rows_packed_p24(
             BabyBear::ZERO
         }
     };
+    if level != Level::Off {
+        return simd::hash_rows(level, num_leaves, width + salt_width, elem);
+    }
+    let sponge = leaf_sponge();
+    let pack_width = P::WIDTH;
+    let mut digests = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; num_leaves];
     digests
         .par_chunks_mut(pack_width)
         .enumerate()
@@ -91,6 +140,19 @@ pub(crate) fn hash_rows_packed_p24(
 }
 
 fn compress_layer(sponge: &P24Sponge, n: usize, pair: impl Fn(usize) -> (D16, D16) + Sync) -> Vec<D16> {
+    let _span = tracing::info_span!("p24_nodes").entered();
+    compress_layer_at(simd_level(), sponge, n, pair)
+}
+
+fn compress_layer_at(
+    level: Level,
+    sponge: &P24Sponge,
+    n: usize,
+    pair: impl Fn(usize) -> (D16, D16) + Sync,
+) -> Vec<D16> {
+    if level != Level::Off && n > 0 {
+        return simd::compress(level, n, pair);
+    }
     let pack_width = P::WIDTH;
     let mut out = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; n];
     out.par_chunks_mut(pack_width)
@@ -117,6 +179,93 @@ fn compress_layer(sponge: &P24Sponge, n: usize, pair: impl Fn(usize) -> (D16, D1
             }
         });
     out
+}
+
+/// The leaf sponges of `rows` rows absorbed a few columns at a time: after absorbing all columns
+/// and then the salts, the digests equal [`hash_rows_packed_p24`] on the whole rows.
+pub(crate) struct RowSponges {
+    sponge: P24Sponge,
+    states: Vec<[P; P24_WIDTH]>,
+    lanes: Option<simd::RowStates>,
+    rows: usize,
+    absorbed: usize,
+}
+
+impl RowSponges {
+    pub(crate) fn new(rows: usize) -> Self {
+        Self::at(simd_level(), rows)
+    }
+
+    fn at(level: Level, rows: usize) -> Self {
+        assert_eq!(rows % P::WIDTH, 0);
+        let sponge = leaf_sponge();
+        if level != Level::Off {
+            let lanes = Some(simd::RowStates::new(level, rows, P24Sponge::LEAF_TAG));
+            return Self { sponge, states: Vec::new(), lanes, rows, absorbed: 0 };
+        }
+        let mut init = [P::ZERO; P24_WIDTH];
+        init[P24_WIDTH - 1] = P::from_u32(P24Sponge::LEAF_TAG);
+        Self { sponge, states: vec![init; rows / P::WIDTH], lanes: None, rows, absorbed: 0 }
+    }
+
+    /// Absorbs the `n` columns of the row-major `vals`; all but the last call need `n` a multiple
+    /// of the rate.
+    pub(crate) fn absorb(&mut self, vals: &[BabyBear], n: usize) {
+        assert_eq!(self.absorbed % P24_RATE, 0);
+        assert_eq!(vals.len(), n * self.rows);
+        if let Some(lanes) = &mut self.lanes {
+            lanes.absorb(n, |r, c| vals[r * n + c]);
+            self.absorbed += n;
+            return;
+        }
+        let perm = self.sponge.perm();
+        self.states.par_iter_mut().zip(vals.par_chunks_exact(n * P::WIDTH)).for_each(|(state, rows)| {
+            for col in 0..n {
+                state[col % P24_RATE] = P::from_fn(|lane| rows[lane * n + col]);
+                if col % P24_RATE == P24_RATE - 1 {
+                    perm.permute_mut(state);
+                }
+            }
+        });
+        self.absorbed += n;
+    }
+
+    /// Absorbs `salts[salt_group(r)]` (`salt_width` elements) into row `r` and returns the digests.
+    pub(crate) fn finish(
+        mut self,
+        salts: &[BabyBear],
+        salt_width: usize,
+        salt_group: impl Fn(usize) -> usize + Sync,
+    ) -> Vec<D16> {
+        if let Some(mut lanes) = self.lanes.take() {
+            lanes.absorb(salt_width, |r, s| salts[salt_group(r) * salt_width + s]);
+            return lanes.finish();
+        }
+        let start = self.absorbed % P24_RATE;
+        let total = self.absorbed + salt_width;
+        let perm = self.sponge.perm();
+        self.states.par_iter_mut().enumerate().for_each(|(chunk, state)| {
+            for s in 0..salt_width {
+                let idx = (start + s) % P24_RATE;
+                state[idx] = P::from_fn(|lane| salts[salt_group(chunk * P::WIDTH + lane) * salt_width + s]);
+                if idx == P24_RATE - 1 {
+                    perm.permute_mut(state);
+                }
+            }
+            if total % P24_RATE != 0 {
+                perm.permute_mut(state);
+            }
+        });
+        let mut digests = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; self.states.len() * P::WIDTH];
+        digests.par_chunks_exact_mut(P::WIDTH).zip(&self.states).for_each(|(out, state)| {
+            for (lane, d) in out.iter_mut().enumerate() {
+                for k in 0..P24_DIGEST_SIZE {
+                    d[k] = state[k].as_slice()[lane];
+                }
+            }
+        });
+        digests
+    }
 }
 
 /// Packed Merkle digest layers; same layout as `merkle::build_digest_layers_scalar`.
@@ -151,4 +300,55 @@ pub(crate) fn upper_layers_p24(leaves: Vec<D16>) -> Vec<Vec<D16>> {
         layers.push(next);
     }
     layers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(n: usize, seed: u32) -> Vec<BabyBear> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                BabyBear::from_u32(x % 0x7800_0001)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn simd_levels_hash_the_same_rows_and_nodes() {
+        let (width, height, salt_width) = (13, 300, 3);
+        let vals = field(width * height, 7);
+        let salts = field(salt_width * 37, 11);
+        let rows = |l| hash_rows_at(l, &vals, width, height, 320, &salts, salt_width, |k| k % 37);
+        let want = rows(Level::Off);
+        let nodes = |l| compress_layer_at(l, &node_sponge(), want.len() / 2, |i| (want[2 * i], want[2 * i + 1]));
+        let want_nodes = nodes(Level::Off);
+        assert_eq!(want_nodes[3], node_sponge().hash_pair(&want[6], &want[7]));
+        for l in simd::available() {
+            assert!(l == Level::Off || simd::self_test(l), "{l:?} self test");
+            assert!(rows(l) == want, "rows differ at {l:?}");
+            assert!(nodes(l) == want_nodes, "nodes differ at {l:?}");
+        }
+    }
+
+    #[test]
+    fn row_sponges_match_whole_rows_at_every_level() {
+        let (width, height, salt_width) = (21, 64, 3);
+        let vals = field(width * height, 5);
+        let salts = field(salt_width * 16, 9);
+        let want = hash_rows_at(Level::Off, &vals, width, height, height, &salts, salt_width, |k| k % 16);
+        for l in simd::available() {
+            let mut sp = RowSponges::at(l, height);
+            for (start, n) in [(0, 8), (8, 8), (16, 5)] {
+                let chunk: Vec<BabyBear> =
+                    (0..height).flat_map(|r| vals[r * width + start..r * width + start + n].to_vec()).collect();
+                sp.absorb(&chunk, n);
+            }
+            assert!(sp.finish(&salts, salt_width, |k| k % 16) == want, "row sponges differ at {l:?}");
+        }
+    }
 }

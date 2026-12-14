@@ -27,7 +27,7 @@ fn cached_keys_bound_to_the_manifest() {
     let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&vkb));
     std::fs::write(keys_dir.join(MANIFEST), &manifest).unwrap();
     let pin = sha3_hex(manifest.as_bytes());
-    let p = Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: cache.clone(), log_stacked_height: 20 };
+    let p = Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: cache.clone() };
     let mut phases = vec![];
     let proof = p.prove(&encode(&a.fields), &a.fields.context, &mut |e| phases.push(e.phase)).expect("first proof (keygen)");
     assert!(phases.contains(&"keygen"), "first use generates the proving key: {phases:?}");
@@ -36,7 +36,7 @@ fn cached_keys_bound_to_the_manifest() {
     // a format-1 file (full preprocessed prover data) is deleted when seen
     let legacy = cache.join("pk_1x2.bin");
     std::fs::write(&legacy, b"format 1").unwrap();
-    let suite = SuiteVerifier::load(&keys_dir, &pin, KeyMode::V1, 20).unwrap();
+    let suite = SuiteVerifier::load(&keys_dir, &pin, KeyMode::V1).unwrap();
     suite.verify(&a.fields.statement, &proof, &a.fields.context).expect("node-side verification");
     // second payment: cache hit
     let b = build(&keys, 62, false, o);
@@ -57,10 +57,10 @@ fn cached_keys_bound_to_the_manifest() {
     suite.verify(&a.fields.statement, &proof, &a.fields.context).unwrap();
     assert!(phases.contains(&"keygen"), "a damaged cache is rebuilt: {phases:?}");
     // wrong pin, shape outside the manifest, other context
-    let bad = Prover { manifest_sha3_512: "ab".repeat(64), ..Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: cache.clone(), log_stacked_height: 20 } };
+    let bad = Prover { manifest_sha3_512: "ab".repeat(64), ..Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: cache.clone() } };
     assert!(bad.prove(&encode(&a.fields), &a.fields.context, &mut |_| {}).is_err());
     // an empty cache path (the working directory) is refused, not silently used
-    let no_cache = Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: "".into(), log_stacked_height: 20 };
+    let no_cache = Prover { keys: keys_dir.clone(), manifest_sha3_512: pin.clone(), mode: KeyMode::V1, cache: "".into() };
     assert!(no_cache.prove(&encode(&a.fields), &a.fields.context, &mut |_| {}).unwrap_err().contains("cache"));
     let c = build(&Keys::generate(2, 2), 63, false, o);
     assert!(p.prove(&encode(&c.fields), &c.fields.context, &mut |_| {}).unwrap_err().contains("not in the pinned manifest"));
@@ -110,6 +110,18 @@ prove {}
     assert!(!after.contains("\"preprocessed\"") && !after.contains("keygen"), "the warmed key is used: {after}");
     let proof = unhex(lines[proved].strip_prefix("{\"proof\":\"").unwrap().strip_suffix("\"}").unwrap());
     suite.verify(&b.fields.statement, &proof, &b.fields.context).expect("proof after warm verifies");
+    // serve_cpu without holding the key: every proof reads it again from the cache
+    let requests = format!("prove {}\nprove {}\n", hex(&encode(&a.fields)), hex(&encode(&b.fields)));
+    let mut out = Vec::new();
+    p.serve_cpu("{\"ready\":true}", false, &mut std::io::Cursor::new(requests), &mut out).expect("ends at end of input");
+    let out = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let answers: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with("{\"proof\"")).map(|(i, _)| i).collect();
+    assert_eq!(answers.len(), 2, "{out:.2000}");
+    let second = lines[answers[0] + 1..answers[1]].join(" ");
+    assert!(second.contains("\"preprocessed\"") && !second.contains("keygen"), "the key is read again from the cache: {second}");
+    let proof = unhex(lines[answers[1]].strip_prefix("{\"proof\":\"").unwrap().strip_suffix("\"}").unwrap());
+    suite.verify(&b.fields.statement, &proof, &b.fields.context).expect("served proof verifies");
     // a protocol error ends the server; a changed pin is refused before `ready`
     assert!(p.serve(&engine, &mut |_, t| t, "r", &mut std::io::Cursor::new("hello\n"), &mut Vec::new()).is_err());
     assert!(bad.serve(&engine, &mut |_, t| t, "r", &mut std::io::Cursor::new(""), &mut Vec::new()).is_err());

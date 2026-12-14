@@ -18,7 +18,7 @@ use openvm_stark_backend::{
     air_builders::symbolic::{
         symbolic_expression::SymbolicEvaluator,
         symbolic_variable::{Entry, SymbolicVariable},
-        SymbolicConstraints, SymbolicExpressionDag, SymbolicExpressionNode,
+        SymbolicConstraints, SymbolicConstraintsDag, SymbolicExpressionDag, SymbolicExpressionNode,
     },
     calculate_n_logup,
     dft::Radix2BowersSerial,
@@ -153,73 +153,78 @@ fn extract_and_dft_blocks<F: TwoAdicField>(
     (sels_cosets, mat_cosets)
 }
 
-/// Fold PLE evaluations directly from row-major data, avoiding the O(n*m) transpose.
-///
-/// Barycentric interpolation: for each column j,
-///   result[j] = scaling_factor * sum_i (col_scale[i] * mat[row_i, j])
-///
-/// Since rows are contiguous in row-major layout, this is a weighted sum of rows
-/// — extremely cache-friendly compared to column-major interpolation.
+/// Barycentric weights of the PLE fold at `r`: `omega^i / (r - omega^i)` per row of a coset and
+/// the factor `(r^N - 1) / N`, `N = 2^l_skip`.
+struct PleWeights<EF> {
+    col_scale: Vec<EF>,
+    scaling: EF,
+}
+
+impl<EF: Field> PleWeights<EF> {
+    fn new<F>(l_skip: usize, r: EF) -> Self
+    where
+        F: TwoAdicField,
+        EF: ExtensionField<F>,
+    {
+        let omega_pows: Vec<F> = F::two_adic_generator(l_skip).powers().take(1 << l_skip).collect_vec();
+        let denoms: Vec<EF> = omega_pows.iter().map(|&x| r - EF::from(x)).collect_vec();
+        let inv_denoms = batch_multiplicative_inverse(&denoms);
+        let col_scale = omega_pows.iter().zip(&inv_denoms).map(|(&sg, &inv)| inv * sg).collect_vec();
+        let scaling = (r.exp_power_of_2(l_skip) - EF::ONE) * EF::from_usize(1 << l_skip).inverse();
+        Self { col_scale, scaling }
+    }
+}
+
+/// Row `x` of the PLE fold of `rm` (read one row down when `is_rot`), plus `shifts` per column.
+fn ple_row<F: Field, EF: ExtensionField<F>>(
+    l_skip: usize,
+    rm: &RowMajorMatrix<F>,
+    is_rot: bool,
+    w: &PleWeights<EF>,
+    x: usize,
+    shifts: &[EF],
+    out: &mut [EF],
+) {
+    let width = rm.width;
+    let height = rm.values.len() / width;
+    out.fill(EF::ZERO);
+    for (z, &c) in w.col_scale.iter().enumerate() {
+        let row_idx = ((x << l_skip) + z + usize::from(is_rot)) % height;
+        let row = &rm.values[row_idx * width..][..width];
+        for (o, &val) in out.iter_mut().zip(row) {
+            *o += c * val;
+        }
+    }
+    for o in out.iter_mut() {
+        *o *= w.scaling;
+    }
+    for (o, &s) in out.iter_mut().zip(shifts) {
+        *o += s;
+    }
+}
+
+/// Fold PLE evaluations directly from row-major data: each output row is a weighted sum of
+/// `2^l_skip` contiguous input rows (barycentric interpolation at `r`).
 fn fold_ple_evals_rowmajor<F, EF>(
     l_skip: usize,
     rm: &RowMajorMatrix<F>,
     is_rot: bool,
     r: EF,
+    shifts: &[EF],
 ) -> RowMajorMatrix<EF>
 where
     F: TwoAdicField,
     EF: ExtensionField<F> + TwoAdicField,
 {
-    let height = rm.values.len() / rm.width;
     let width = rm.width;
-    let lifted_height = height.max(1 << l_skip);
-    let skip_sz = 1usize << l_skip;
-    let new_height = lifted_height >> l_skip;
-    let offset = usize::from(is_rot);
-
-    // Precompute barycentric weights (same as in p3-interpolation)
-    let omega = F::two_adic_generator(l_skip);
-    let omega_pows: Vec<F> = omega.powers().take(skip_sz).collect_vec();
-    let denoms: Vec<EF> = omega_pows
-        .iter()
-        .map(|&x_i| r - EF::from(x_i))
-        .collect_vec();
-    let inv_denoms = batch_multiplicative_inverse(&denoms);
-
-    // col_scale[i] = omega^i / (r - omega^i)
-    let col_scale: Vec<EF> = omega_pows
-        .iter()
-        .zip(&inv_denoms)
-        .map(|(&sg, &diff_inv)| diff_inv * sg)
-        .collect_vec();
-
-    // scaling_factor = (r^N - 1) / N where N = 2^l_skip
-    let r_pow_n = r.exp_power_of_2(l_skip);
-    let scaling_factor = (r_pow_n - EF::ONE) * EF::from_usize(skip_sz).inverse();
-
-    // Output is row-major: values[x * width + col] for each (x, col)
-    let values: Vec<EF> = (0..new_height)
-        .into_par_iter()
-        .flat_map(|x| {
-            // For this x-point, compute weighted sum of 2^l_skip rows
-            let mut result = vec![EF::ZERO; width];
-            for z in 0..skip_sz {
-                let row_idx = ((x << l_skip) + z + offset) % height;
-                let row_start = row_idx * width;
-                let row = &rm.values[row_start..row_start + width];
-                let w = col_scale[z];
-                for (j, &val) in row.iter().enumerate() {
-                    result[j] += w * val;
-                }
-            }
-            // Apply scaling factor
-            for v in &mut result {
-                *v *= scaling_factor;
-            }
-            result
-        })
-        .collect();
-
+    let height = rm.values.len() / width;
+    let new_height = height.max(1 << l_skip) >> l_skip;
+    let w = PleWeights::new::<F>(l_skip, r);
+    let mut values = EF::zero_vec(new_height * width);
+    values
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(x, out)| ple_row(l_skip, rm, is_rot, &w, x, shifts, out));
     RowMajorMatrix::new(values, width)
 }
 
@@ -804,35 +809,6 @@ where
             })
             .collect()
     }
-
-    /// Build row_parts from row-major matrices for a given row index.
-    /// This is the performance-critical row-major access pattern:
-    /// each row is contiguous in memory.
-    fn build_row_parts(
-        mats: &[(&RowMajorMatrix<SC::F>, bool)],
-        row_idx: usize,
-        height: usize,
-    ) -> Vec<Vec<SC::F>> {
-        let is_first = SC::F::from_bool(row_idx == 0);
-        let is_transition = SC::F::from_bool(row_idx != height - 1);
-        let is_last = SC::F::from_bool(row_idx == height - 1);
-
-        let mut row_parts = Vec::with_capacity(mats.len() + 1);
-        row_parts.push(vec![is_first, is_transition, is_last]);
-
-        for &(mat, is_rot) in mats {
-            let mat_height = mat.values.len() / mat.width;
-            let idx = if is_rot {
-                (row_idx + 1) % mat_height
-            } else {
-                row_idx % mat_height
-            };
-            let start = idx * mat.width;
-            // Contiguous row access — the key cache locality optimization
-            row_parts.push(mat.values[start..start + mat.width].to_vec());
-        }
-        row_parts
-    }
 }
 
 // ============================================================================
@@ -860,6 +836,11 @@ pub(crate) struct LogupZerocheckRowMajor<'a, SC: StarkProtocolConfig> {
     sels_per_trace_base: Vec<RowMajorMatrix<SC::F>>,
     pub mat_evals_per_trace: Vec<Vec<RowMajorMatrix<SC::EF>>>,
     pub sels_per_trace: Vec<RowMajorMatrix<SC::EF>>,
+    /// Traces whose PLE fold is not kept: round 1 reads it a block at a time from the trace,
+    /// and its fold at `r_1` is the first one stored. Empty for the others.
+    ple_base: Vec<Vec<(&'a RowMajorMatrix<SC::F>, bool)>>,
+    ple_shifts: Vec<Vec<Vec<SC::EF>>>,
+    ple_weights: Option<PleWeights<SC::EF>>,
     pub(crate) zerocheck_tilde_evals: Vec<SC::EF>,
     pub(crate) logup_tilde_evals: Vec<[SC::EF; 2]>,
 
@@ -1025,6 +1006,9 @@ where
             eq_3b_per_trace: vec![],
             mat_evals_per_trace: vec![],
             sels_per_trace: vec![],
+            ple_base: vec![],
+            ple_shifts: vec![],
+            ple_weights: None,
             zerocheck_tilde_evals,
             logup_tilde_evals,
             prev_s_eval: SC::EF::ZERO,
@@ -1213,39 +1197,39 @@ where
     /// Fold PLE evaluations using randomness r_0.
     /// Reads directly from row-major matrices via barycentric interpolation,
     /// avoiding the O(n*m) transpose to col-major (saves ~3s for keccakf).
-    pub fn fold_ple_evals(&mut self, ctx: &ProvingContext<CpuBackend<SC>>, r_0: SC::EF) {
+    pub fn fold_ple_evals(&mut self, ctx: &'a ProvingContext<CpuBackend<SC>>, r_0: SC::EF) {
         let l_skip = self.l_skip;
-        self.mat_evals_per_trace = self
-            .eval_helpers
+        let shifts: Vec<Vec<Vec<SC::EF>>> = (0..ctx.per_trace.len()).map(|t| self.zk_shifts(t, r_0)).collect();
+        let base: Vec<_> = self.eval_helpers.iter().zip(&ctx.per_trace).collect();
+        self.mat_evals_per_trace = base
             .par_iter()
-            .zip(ctx.per_trace.par_iter())
-            .map(|(helper, (_, trace_ctx))| {
-                let rm_mats = helper.view_mats_rowmaj(trace_ctx);
-                rm_mats
+            .zip(&self.n_per_trace)
+            .zip(&shifts)
+            .map(|((&(helper, (_, trace_ctx)), &n), shifts)| {
+                if n >= 1 {
+                    return Vec::new();
+                }
+                helper
+                    .view_mats_rowmaj(trace_ctx)
                     .into_iter()
-                    .map(|(rm, is_rot)| fold_ple_evals_rowmajor(l_skip, rm, is_rot, r_0))
+                    .enumerate()
+                    .map(|(m, (rm, is_rot))| {
+                        let s = shifts.get(m).map_or(&[][..], |s| &s[..]);
+                        fold_ple_evals_rowmajor(l_skip, rm, is_rot, r_0, s)
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        // z0 fork, feature `zk` (M3.5): the blinded columns are shifted by `Z_D(r_0) B(r_0)`.
-        #[cfg(feature = "zk")]
-        for (mats, blind) in self.mat_evals_per_trace.iter_mut().zip(&self.zk_blind) {
-            for (mat, cols) in mats.iter_mut().zip(blind) {
-                let w = mat.width;
-                let shifts: Vec<SC::EF> = cols
-                    .iter()
-                    .map(|c| openvm_stark_backend::zk::protocol::blind_value_at(l_skip, c, r_0))
-                    .collect();
-                for row in mat.values.chunks_mut(w) {
-                    for (v, &sft) in row.iter_mut().zip(&shifts) {
-                        *v += sft;
-                    }
-                }
-            }
-        }
+        self.ple_base = base
+            .iter()
+            .zip(&self.n_per_trace)
+            .map(|(&(helper, (_, trace_ctx)), &n)| if n >= 1 { helper.view_mats_rowmaj(trace_ctx) } else { Vec::new() })
+            .collect();
+        self.ple_shifts = shifts;
+        self.ple_weights = Some(PleWeights::new::<SC::F>(l_skip, r_0));
         self.sels_per_trace = take(&mut self.sels_per_trace_base)
             .iter()
-            .map(|rm| fold_ple_evals_rowmajor(l_skip, rm, false, r_0))
+            .map(|rm| fold_ple_evals_rowmajor(l_skip, rm, false, r_0, &[]))
             .collect();
         let eq_r0 = eval_eq_uni(l_skip, self.xi[0], r_0);
         let eq_sharp_r0 = eval_eq_sharp_uni(&self.omega_skip_pows, &self.xi[..l_skip], r_0);
@@ -1258,18 +1242,138 @@ where
         });
     }
 
+    /// z0 fork, feature `zk` (M3.5): per view matrix of trace `t`, the shift `Z_D(r_0) B(r_0)`
+    /// of each blinded column.
+    fn zk_shifts(&self, t: usize, r_0: SC::EF) -> Vec<Vec<SC::EF>> {
+        #[cfg(feature = "zk")]
+        if let Some(blind) = self.zk_blind.get(t) {
+            return blind
+                .iter()
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| openvm_stark_backend::zk::protocol::blind_value_at(self.l_skip, c, r_0))
+                        .collect()
+                })
+                .collect();
+        }
+        let _ = (t, r_0);
+        Vec::new()
+    }
+
+    /// Round-1 values `[zerocheck, numerator, denominator]` of trace `t` from its unstored PLE
+    /// fold, made a block of rows at a time.
+    fn ple_round1(&self, t: usize) -> [Vec<SC::EF>; 3] {
+        const BLOCK: usize = 64;
+        let (l_skip, sp_deg) = (self.l_skip, self.constraint_degree);
+        let (lambda_pows, beta_pows) = (&self.lambda_pows, &self.beta_pows);
+        let helper = &self.eval_helpers[t];
+        let eq_3bs = &self.eq_3b_per_trace[t];
+        let w = self.ple_weights.as_ref().unwrap();
+        let (base, shifts) = (&self.ple_base[t], &self.ple_shifts[t]);
+        let sels = &self.sels_per_trace[t];
+        let height = 1usize << self.n_per_trace[t];
+        let eq_xi = &self.eq_xi_per_trace[t][height / 2 - 1..];
+        let block = BLOCK.min(height);
+        (0..height / block)
+            .into_par_iter()
+            .map(|k| {
+                let rows = k * block..(k + 1) * block;
+                let sel = RowMajorMatrix::new(
+                    sels.values[rows.start * sels.width..rows.end * sels.width].to_vec(),
+                    sels.width,
+                );
+                let mats: Vec<RowMajorMatrix<SC::EF>> = base
+                    .iter()
+                    .enumerate()
+                    .map(|(m, &(rm, is_rot))| {
+                        let s = shifts.get(m).map_or(&[][..], |s| &s[..]);
+                        let mut values = SC::EF::zero_vec(block * rm.width);
+                        for (out, x) in values.chunks_mut(rm.width).zip(rows.clone()) {
+                            ple_row(l_skip, rm, is_rot, w, x, s, out);
+                        }
+                        RowMajorMatrix::new(values, rm.width)
+                    })
+                    .collect();
+                let parts: Vec<&RowMajorMatrix<SC::EF>> = iter::once(&sel).chain(mats.iter()).collect();
+                let y0 = k * block / 2;
+                crate::row_major_ops::sumcheck_round_poly_evals_rm::<_, _, 3>(
+                    log2_strict_usize(block),
+                    sp_deg,
+                    &parts,
+                    |_x, y, row_parts| {
+                        let eq = eq_xi[y0 + y];
+                        let zc = eq * helper.acc_constraints(row_parts, lambda_pows);
+                        if helper.interactions.is_empty() {
+                            return [zc, SC::EF::ZERO, SC::EF::ZERO];
+                        }
+                        let [numer, denom] = helper.acc_interactions(row_parts, beta_pows, eq_3bs);
+                        [zc, eq * numer, eq * denom]
+                    },
+                )
+            })
+            .reduce(
+                || std::array::from_fn(|_| SC::EF::zero_vec(sp_deg)),
+                |mut a, b| {
+                    for (u, v) in a.iter_mut().zip(b) {
+                        for (x, y) in u.iter_mut().zip(v) {
+                            *x += y;
+                        }
+                    }
+                    a
+                },
+            )
+    }
+
+    /// The matrices of trace `t` after round 1: its PLE fold folded at `r`, made from the trace.
+    fn ple_fold1(&self, t: usize, r: SC::EF) -> Vec<RowMajorMatrix<SC::EF>> {
+        const BLOCK: usize = 32;
+        let l_skip = self.l_skip;
+        let w = self.ple_weights.as_ref().unwrap();
+        let half = 1usize << (self.n_per_trace[t] - 1);
+        let one_minus_r = SC::EF::ONE - r;
+        self.ple_base[t]
+            .iter()
+            .enumerate()
+            .map(|(m, &(rm, is_rot))| {
+                let width = rm.width;
+                let s = self.ple_shifts[t].get(m).map_or(&[][..], |s| &s[..]);
+                let mut values = SC::EF::zero_vec(half * width);
+                values.par_chunks_mut(BLOCK * width).enumerate().for_each(|(k, out)| {
+                    let mut rows = SC::EF::zero_vec(2 * width);
+                    for (y, o) in out.chunks_mut(width).enumerate() {
+                        let x = 2 * (k * BLOCK + y);
+                        let (r0, r1) = rows.split_at_mut(width);
+                        ple_row(l_skip, rm, is_rot, w, x, s, r0);
+                        ple_row(l_skip, rm, is_rot, w, x + 1, s, r1);
+                        for ((v, &a), &b) in o.iter_mut().zip(&*r0).zip(&*r1) {
+                            *v = a * one_minus_r + b * r;
+                        }
+                    }
+                });
+                RowMajorMatrix::new(values, width)
+            })
+            .collect()
+    }
+
     /// After PLE folding, operates on small RowMajorMatrix<EF> via RM sumcheck.
     pub fn sumcheck_polys_eval(&mut self, round: usize, r_prev: SC::EF) -> Vec<Vec<SC::EF>> {
         let sp_deg = self.constraint_degree;
+        let lazy: Vec<Option<[Vec<SC::EF>; 3]>> = (0..self.n_per_trace.len())
+            .map(|t| (round == 1 && self.ple_base.get(t).is_some_and(|b| !b.is_empty())).then(|| self.ple_round1(t)))
+            .collect();
         let sp_zerocheck_evals: Vec<Vec<SC::EF>> = izip!(
             &self.eval_helpers,
             &mut self.zerocheck_tilde_evals,
             &self.n_per_trace,
             &self.mat_evals_per_trace,
             &self.sels_per_trace,
-            &self.eq_xi_per_trace
+            &self.eq_xi_per_trace,
+            &lazy
         )
-        .map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree)| {
+        .map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree, lazy)| {
+            if let Some([zc, ..]) = lazy {
+                return zc.clone();
+            }
             let n_lift = n.max(0) as usize;
             if round > n_lift {
                 if round == n_lift + 1 {
@@ -1312,15 +1416,19 @@ where
             &self.mat_evals_per_trace,
             &self.sels_per_trace,
             &self.eq_xi_per_trace,
-            &self.eq_3b_per_trace
+            &self.eq_3b_per_trace,
+            &lazy
         )
-        .flat_map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree, eq_3bs)| {
+        .flat_map(|(helper, tilde_eval, &n, mats, sels, eq_xi_tree, eq_3bs, lazy)| {
             if helper.interactions.is_empty() {
                 return [vec![SC::EF::ZERO; sp_deg], vec![SC::EF::ZERO; sp_deg]];
             }
             let n_lift = n.max(0) as usize;
             let norm_factor_denom = 1 << (-n).max(0);
             let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
+            if let Some([_, numer, denom]) = lazy {
+                return [numer.iter().map(|&p| p * norm_factor).collect(), denom.clone()];
+            }
             if round > n_lift {
                 if round == n_lift + 1 {
                     // Height is 1 — extract single row as Vec
@@ -1371,10 +1479,17 @@ where
     }
 
     pub fn fold_mle_evals(&mut self, round: usize, r_round: SC::EF) {
-        self.mat_evals_per_trace = take(&mut self.mat_evals_per_trace)
+        let mats = take(&mut self.mat_evals_per_trace)
             .into_iter()
-            .map(|mats| crate::row_major_ops::batch_fold_mle_evals_rm(mats, r_round))
+            .enumerate()
+            .map(|(t, mats)| match self.ple_base.get(t) {
+                Some(b) if !b.is_empty() => self.ple_fold1(t, r_round),
+                _ => crate::row_major_ops::batch_fold_mle_evals_rm(mats, r_round),
+            })
             .collect_vec();
+        self.mat_evals_per_trace = mats;
+        self.ple_base.clear();
+        self.ple_shifts.clear();
         self.sels_per_trace =
             crate::row_major_ops::batch_fold_mle_evals_rm(take(&mut self.sels_per_trace), r_round);
         self.eq_xi_per_trace.par_iter_mut().for_each(|eq| {
@@ -1430,6 +1545,212 @@ where
 // ============================================================================
 // prove_zerocheck_and_logup
 // ============================================================================
+
+/// The DAG nodes the interactions of `dag` read, in topological order.
+fn interaction_nodes<F>(dag: &SymbolicConstraintsDag<F>) -> Vec<usize> {
+    let nodes = &dag.constraints.nodes;
+    let mut used = vec![false; nodes.len()];
+    for i in &dag.interactions {
+        for &k in i.message.iter().chain([&i.count]) {
+            used[k] = true;
+        }
+    }
+    for k in (0..nodes.len()).rev() {
+        if !used[k] {
+            continue;
+        }
+        match nodes[k] {
+            SymbolicExpressionNode::Add { left_idx, right_idx, .. }
+            | SymbolicExpressionNode::Sub { left_idx, right_idx, .. }
+            | SymbolicExpressionNode::Mul { left_idx, right_idx, .. } => {
+                used[left_idx] = true;
+                used[right_idx] = true;
+            }
+            SymbolicExpressionNode::Neg { idx, .. } => used[idx] = true,
+            _ => {}
+        }
+    }
+    (0..nodes.len()).filter(|&k| used[k]).collect()
+}
+
+/// `(numerator, denominator)` of every interaction of a trace on row `i`, evaluating only the DAG
+/// nodes in `needed` (the same values as [`RowMajorEvalHelper::eval_interactions`]).
+fn eval_interactions_at_row<SC>(
+    helper: &RowMajorEvalHelper<'_, SC>,
+    dag: &SymbolicConstraintsDag<SC::F>,
+    needed: &[usize],
+    trace_ctx: &AirProvingContext<CpuBackend<SC>>,
+    i: usize,
+    beta_pows: &[SC::EF],
+    buf: &mut Vec<SC::F>,
+) -> Vec<(SC::F, SC::EF)>
+where
+    SC: StarkProtocolConfig,
+    SC::F: TwoAdicField,
+    SC::EF: TwoAdicField + ExtensionField<SC::F>,
+    CpuBackend<SC>: ProverBackend<Val = SC::F, Matrix = RowMajorMatrix<SC::F>>,
+{
+    let height = MatrixDimensions::height(&trace_ctx.common_main);
+    let at = |m: &RowMajorMatrix<SC::F>, offset: usize, col: usize| {
+        let h = m.values.len() / m.width;
+        m.values[((i + offset) % h) * m.width + col]
+    };
+    let nodes = &dag.constraints.nodes;
+    buf.resize(nodes.len(), SC::F::ZERO);
+    for &k in needed {
+        buf[k] = match nodes[k] {
+            SymbolicExpressionNode::Variable(ref v) => match v.entry {
+                Entry::Preprocessed { offset } => at(helper.preprocessed_trace.unwrap(), offset, v.index),
+                Entry::Main { part_index, offset } => match trace_ctx.cached_mains.get(part_index) {
+                    Some(cd) => at(&cd.trace, offset, v.index),
+                    None => at(&trace_ctx.common_main, offset, v.index),
+                },
+                Entry::Public => helper.public_values[v.index],
+                Entry::Challenge => unreachable!("challenge not supported"),
+            },
+            SymbolicExpressionNode::Constant(c) => c,
+            SymbolicExpressionNode::Add { left_idx, right_idx, .. } => buf[left_idx] + buf[right_idx],
+            SymbolicExpressionNode::Sub { left_idx, right_idx, .. } => buf[left_idx] - buf[right_idx],
+            SymbolicExpressionNode::Mul { left_idx, right_idx, .. } => buf[left_idx] * buf[right_idx],
+            SymbolicExpressionNode::Neg { idx, .. } => -buf[idx],
+            SymbolicExpressionNode::IsFirstRow => SC::F::from_bool(i == 0),
+            SymbolicExpressionNode::IsLastRow => SC::F::from_bool(i == height - 1),
+            SymbolicExpressionNode::IsTransition => SC::F::from_bool(i != height - 1),
+        };
+    }
+    dag.interactions
+        .iter()
+        .map(|it| {
+            let b = SC::F::from_u32(it.bus_index as u32 + 1);
+            let len = it.message.len();
+            assert!(len <= beta_pows.len());
+            let denom = zip(&it.message, beta_pows)
+                .fold(beta_pows[len] * b, |h, (&k, &beta)| h + beta * buf[k]);
+            (buf[it.count], denom)
+        })
+        .collect()
+}
+
+/// The LogUp input layer of GKR as columns of its even and odd leaves, numerators `p` in the
+/// base field. Leaf `row_idx + i` of an interaction's slice holds that interaction on row `i` of
+/// its trace (repeated for a trace lower than `2^l_skip`, the numerator scaled to match), `q`
+/// offset by `alpha`; padding leaves are `(0, alpha)`. Each interaction writes straight into its
+/// own part of the columns, a block of rows at a time.
+#[allow(clippy::type_complexity)]
+fn gkr_leaf_cols<SC>(
+    prover: &LogupZerocheckRowMajor<'_, SC>,
+    mpk: &DeviceMultiStarkProvingKey<CpuBackend<SC>>,
+    ctx: &ProvingContext<CpuBackend<SC>>,
+    log_leaves: usize,
+    alpha: SC::EF,
+) -> ([Vec<SC::F>; 2], [Vec<SC::EF>; 2])
+where
+    SC: StarkProtocolConfig,
+    SC::F: TwoAdicField,
+    SC::EF: TwoAdicField + ExtensionField<SC::F>,
+    CpuBackend<SC>: ProverBackend<Val = SC::F, Matrix = RowMajorMatrix<SC::F>>,
+{
+    const BLOCK: usize = 1 << 12;
+    type Parts<'b, F, E> = ([&'b mut [F]; 2], [&'b mut [E]; 2]);
+    let half = 1usize << (log_leaves - 1);
+    let mut p_cols = [SC::F::zero_vec(half), SC::F::zero_vec(half)];
+    let mut q_cols = [vec![alpha; half], vec![alpha; half]];
+    let mut spans: Vec<(usize, usize, usize, usize)> = prover
+        .interactions_layout
+        .sorted_cols
+        .iter()
+        .map(|&(t, j, s)| {
+            assert_eq!(s.col_idx, 0);
+            assert_eq!(1 << s.log_height(), s.len(0));
+            (s.row_idx, s.len(0), t, j)
+        })
+        .collect();
+    spans.sort_unstable();
+    fn cut<'b, T>(rest: &mut [&'b mut [T]; 2], skip: usize, len: usize) -> [&'b mut [T]; 2] {
+        std::array::from_fn(|k| {
+            let (_, tail) = std::mem::take(&mut rest[k]).split_at_mut(skip);
+            let (part, tail) = tail.split_at_mut(len);
+            rest[k] = tail;
+            part
+        })
+    }
+    let mut per_trace: Vec<Vec<(usize, Parts<'_, SC::F, SC::EF>)>> =
+        (0..ctx.per_trace.len()).map(|_| Vec::new()).collect();
+    {
+        let mut rest_p = p_cols.each_mut().map(|c| c.as_mut_slice());
+        let mut rest_q = q_cols.each_mut().map(|c| c.as_mut_slice());
+        let mut at = 0;
+        for (start, len, t, j) in spans {
+            assert!(start % 2 == 0 && len % 2 == 0 && start >= at);
+            let (skip, n) = ((start - at) / 2, len / 2);
+            per_trace[t].push((j, (cut(&mut rest_p, skip, n), cut(&mut rest_q, skip, n))));
+            at = start + len;
+        }
+    }
+    per_trace.into_par_iter().enumerate().for_each(|(trace_idx, mut slices)| {
+        if slices.is_empty() {
+            return;
+        }
+        let helper = &prover.eval_helpers[trace_idx];
+        let trace_ctx = &ctx.per_trace[trace_idx].1;
+        let height = MatrixDimensions::height(&trace_ctx.common_main);
+        let norms: Vec<SC::F> = slices
+            .iter()
+            .map(|(_, (s, _))| {
+                assert_eq!((2 * s[0].len()) % height, 0);
+                SC::F::from_usize(2 * s[0].len() / height).inverse()
+            })
+            .collect();
+        let dag = &mpk.per_air[ctx.per_trace[trace_idx].0].vk.symbolic_constraints;
+        let needed = interaction_nodes(dag);
+        let leaf = |i: usize, buf: &mut Vec<SC::F>| {
+            eval_interactions_at_row::<SC>(helper, dag, &needed, trace_ctx, i, &prover.beta_pows, buf)
+        };
+        if height == 1 {
+            let evals_at_z = leaf(0, &mut Vec::new());
+            for ((j, (sp, sq)), &norm) in slices.iter_mut().zip(&norms) {
+                let (numer, denom) = evals_at_z[*j];
+                let (p, q) = (numer * norm, denom + alpha);
+                sp.iter_mut().for_each(|c| c.fill(p));
+                sq.iter_mut().for_each(|c| c.fill(q));
+            }
+            return;
+        }
+        let block = BLOCK.min(height);
+        let mut blocks: Vec<Vec<(usize, Parts<'_, SC::F, SC::EF>)>> =
+            (0..height / block).map(|_| Vec::with_capacity(slices.len())).collect();
+        for (j, (sp, sq)) in slices.iter_mut() {
+            let [a, b] = sp.each_mut().map(|x| x[..height / 2].chunks_mut(block / 2));
+            let [c, d] = sq.each_mut().map(|x| x[..height / 2].chunks_mut(block / 2));
+            for (k, (((a, b), c), d)) in a.zip(b).zip(c).zip(d).enumerate() {
+                blocks[k].push((*j, ([a, b], [c, d])));
+            }
+        }
+        blocks.into_par_iter().enumerate().for_each(|(k, mut out)| {
+            let mut buf = Vec::new();
+            for r in 0..block {
+                let evals_at_z = leaf(k * block + r, &mut buf);
+                let (w, y) = (r & 1, r >> 1);
+                for ((j, (sp, sq)), &norm) in out.iter_mut().zip(&norms) {
+                    let (numer, denom) = evals_at_z[*j];
+                    sp[w][y] = numer * norm;
+                    sq[w][y] = denom + alpha;
+                }
+            }
+        });
+        // a trace lower than 2^l_skip is lifted: its leaves repeat
+        fn repeat<T: Copy>(col: &mut [T], height: usize) {
+            for k in 1..2 * col.len() / height {
+                col.copy_within(0..height / 2, k * height / 2);
+            }
+        }
+        for (_, (sp, sq)) in slices.iter_mut() {
+            sp.iter_mut().for_each(|c| repeat(c, height));
+            sq.iter_mut().for_each(|c| repeat(c, height));
+        }
+    });
+    (p_cols, q_cols)
+}
 
 #[instrument(level = "info", skip_all)]
 pub fn prove_zerocheck_and_logup<SC: StarkProtocolConfig, TS>(
@@ -1501,72 +1822,39 @@ where
 
     // GKR: compute logup input layer using row-major access
     let has_interactions = !prover.interactions_layout.sorted_cols.is_empty();
-    let gkr_input_evals = if !has_interactions {
-        vec![]
+    let gkr_input_span = info_span!("prover.gkr_input", phase = "prover").entered();
+    let gkr_input_cols = if !has_interactions {
+        ([vec![], vec![]], [vec![], vec![]])
     } else {
-        // Per trace: row-major interaction evaluations using contiguous row access
-        let unstacked_interaction_evals = prover
-            .eval_helpers
-            .par_iter()
-            .enumerate()
-            .map(|(trace_idx, helper)| {
-                let trace_ctx = &ctx.per_trace[trace_idx].1;
-                let mats = helper.view_mats_rowmaj(trace_ctx);
-                let height = MatrixDimensions::height(&trace_ctx.common_main);
-                (0..height)
-                    .into_par_iter()
-                    .map(|i| {
-                        // Build row_parts from contiguous row-major memory
-                        let row_parts = RowMajorEvalHelper::<SC>::build_row_parts(&mats, i, height);
-                        helper.eval_interactions(&row_parts, &prover.beta_pows)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let mut evals = vec![Frac::default(); 1 << (l_skip + n_logup)];
-        for (trace_idx, interaction_idx, s) in
-            prover.interactions_layout.sorted_cols.iter().copied()
-        {
-            let pq_evals = &unstacked_interaction_evals[trace_idx];
-            let height = pq_evals.len();
-            debug_assert_eq!(s.col_idx, 0);
-            debug_assert_eq!(1 << s.log_height(), s.len(0));
-            debug_assert_eq!(s.len(0) % height, 0);
-            let norm_factor_denom = s.len(0) / height;
-            let norm_factor = SC::F::from_usize(norm_factor_denom).inverse();
-            evals[s.row_idx..s.row_idx + s.len(0)]
-                .chunks_exact_mut(height)
-                .for_each(|evals| {
-                    evals
-                        .par_iter_mut()
-                        .zip(pq_evals)
-                        .for_each(|(pq_eval, evals_at_z)| {
-                            let (mut numer, denom) = evals_at_z[interaction_idx];
-                            numer *= norm_factor;
-                            *pq_eval = Frac::new(numer.into(), denom);
-                        });
-                });
-        }
-        evals.par_iter_mut().for_each(|frac| frac.q += alpha_logup);
-        evals
+        gkr_leaf_cols(&prover, mpk, ctx, l_skip + n_logup, alpha_logup)
     };
+    drop(gkr_input_span);
 
     // z0 fork, feature `zk`: ZK-GKR on the same leaves (plan 13.10 item 3).
+    let gkr_span = info_span!("prover.gkr", phase = "prover").entered();
     let (gkr_claims, mut xi) = match zk.as_deref_mut() {
         #[cfg(feature = "zk")]
         Some(zk) => {
             let xi = zk
-                .prove_gkr_owned(transcript, gkr_input_evals)
+                .prove_gkr_cols(transcript, openvm_stark_backend::zk::gkr::LeafCols { p: gkr_input_cols.0, q: gkr_input_cols.1 })
                 .map_err(LogupZerocheckError::Zk)?;
             (None, xi)
         }
         _ => {
+            let ([p0, p1], [q0, q1]) = gkr_input_cols;
+            let gkr_input_evals: Vec<Frac<SC::EF>> = (0..2 * q0.len())
+                .map(|i| match i & 1 {
+                    0 => Frac::new(p0[i >> 1].into(), q0[i >> 1]),
+                    _ => Frac::new(p1[i >> 1].into(), q1[i >> 1]),
+                })
+                .collect();
             let (frac_sum_proof, xi) =
                 fractional_sumcheck::<SC, _>(transcript, &gkr_input_evals, true)?;
             drop(gkr_input_evals);
             (Some(frac_sum_proof), xi)
         }
     };
+    drop(gkr_span);
 
     let n_global = max(n_max, n_logup);
     debug!(%n_global);
@@ -1591,7 +1879,8 @@ where
         }
         None => 0,
     };
-    let sp_0_polys = prover.sumcheck_uni_round0_polys(ctx, lambda);
+    let sp_0_polys = info_span!("prover.batch_constraints.round0", phase = "prover")
+        .in_scope(|| prover.sumcheck_uni_round0_polys(ctx, lambda));
     let sp_0_deg = sumcheck_round0_deg(l_skip, constraint_degree);
     let s_deg = constraint_degree + 1;
     let s_0_deg = sumcheck_round0_deg(l_skip, s_deg);
@@ -1720,7 +2009,7 @@ where
     prover.prev_s_eval = s_0_poly.eval_at_point(r_0);
     debug!("s_0(r_0) = {}", prover.prev_s_eval);
 
-    prover.fold_ple_evals(ctx, r_0);
+    info_span!("prover.batch_constraints.fold_ple", phase = "prover").in_scope(|| prover.fold_ple_evals(ctx, r_0));
 
     // MLE rounds
     let _mle_rounds_span =

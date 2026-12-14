@@ -215,6 +215,11 @@ pub enum WhirProximityStrategy {
     /// where `m = ceil(sqrt(\rho) / 2 \eta), \eta = 1 - sqrt(\rho) - \delta, where \delta is the
     /// proximity radius.
     ListDecoding { m: usize },
+    /// The initial WHIR round (with the initial batching) at multiplicity `first`, every later
+    /// round at `rest`, both as in `ListDecoding`; a multiplicity of 0 selects unique decoding
+    /// for those rounds. Later rounds work on shorter codes, so they leave room for a larger
+    /// multiplicity under the same proximity-gap bound.
+    PerRound { first: usize, rest: usize },
 }
 
 impl WhirProximityStrategy {
@@ -236,6 +241,14 @@ impl WhirProximityStrategy {
                 }
             }
             Self::ListDecoding { m } => ProximityRegime::ListDecoding { m },
+            Self::PerRound { first, rest } => {
+                let m = if whir_round == 0 { first } else { rest };
+                if m == 0 {
+                    ProximityRegime::UniqueDecoding
+                } else {
+                    ProximityRegime::ListDecoding { m }
+                }
+            }
         }
     }
 }

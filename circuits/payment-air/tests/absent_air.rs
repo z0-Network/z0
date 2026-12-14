@@ -126,7 +126,7 @@ fn prove_without(e: &Engine, pk: &openvm_stark_backend::keygen::types::MultiStar
 fn shape_verifier(p: &Program, vk: openvm_stark_backend::keygen::types::MultiStarkVerifyingKey<SC>) -> ShapeVerifier {
     let (_, names) = shape_airs(p);
     let extra_airs = vk.inner.per_air.len() - names.len();
-    ShapeVerifier { engine: engine(20), vk, program: p.clone(), names, extra_airs, prep: None }
+    ShapeVerifier { engine: engine(20), vk, program: p.clone(), names, extra_airs, prep: None, encoding: Default::default() }
 }
 
 /// A minting proof (1 atom in, 1,000,000 out, fee 0, ConservationAir and its byte lookups left

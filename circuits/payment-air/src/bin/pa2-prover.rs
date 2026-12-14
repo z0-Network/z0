@@ -29,12 +29,16 @@
 //! `info` prints the build (`backend`, `zeroize_on_free`, `params_id`) as one JSON line; a GPU
 //! build reports `"backend":"cuda"` and must report `"zeroize_on_free":true` (DESIGN 17.3).
 //!
-//! On a CPU with AVX2, builds beside it take over (the release ships all three; each is
+//! On a CPU with AVX2, builds beside it take over (the release ships them all; each is
 //! optional): `pa2-prover-cuda` gets `serve` and `info` when its own `info` reports a usable
 //! device that zeroes freed memory (`--device gpu`: always, and it refuses clearly when it cannot
-//! prove); `pa2-prover-avx2`, the same program with AVX2 field arithmetic, gets everything else.
-//! All of them make the same proofs. Both other builds are made with AVX2, so without it this
-//! build proves.
+//! prove); `pa2-prover-avx512` (built for x86-64-v4) on a CPU with AVX-512, else
+//! `pa2-prover-avx2`, the same program with that field arithmetic, gets everything else when its
+//! `info` passes. All of them make the same proofs. The other builds are made with AVX2, so
+//! without it this build proves.
+//!
+//! Every CPU build checks its packed arithmetic against a fixed digest before `prove`, `serve`
+//! and `info`, and refuses with an error when it differs.
 
 use std::path::PathBuf;
 
@@ -95,7 +99,6 @@ fn prover(args: &[String]) -> Result<Prover, String> {
         manifest_sha3_512: arg(args, "--manifest")?,
         mode,
         cache: PathBuf::from(arg(args, "--cache")?),
-        log_stacked_height: 20,
     };
     Ok(p)
 }
@@ -109,8 +112,8 @@ fn serve(args: &[String]) -> Result<(), String> {
         Some(d) => return Err(format!("unknown --device {d} (auto, gpu or cpu)")),
     }
     let ready = format!("{{\"ready\":true,\"backend\":\"cpu\",\"device\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":{}}}", json_str(PARAMS_ID));
-    let engine = payment_air::engine(p.log_stacked_height);
-    p.serve(&engine, &mut |_, t| t, &ready, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
+    let hold_key = args.iter().any(|a| a == "--hold-key");
+    p.serve_cpu(&ready, hold_key, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
 }
 
 fn prove(args: &[String]) -> Result<(), String> {
@@ -143,6 +146,11 @@ fn zeroize_on_drop(v: Vec<u8>) -> Zeroed {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     builds::route(&args);
+    #[cfg(feature = "pqzk")]
+    if matches!(args.get(1).map(String::as_str), Some("prove" | "serve" | "info")) && !payment_air::arith_self_check() {
+        println!("{{\"error\":{}}}", json_str("this build fails its arithmetic self-check on this CPU"));
+        std::process::exit(1);
+    }
     let r = match args.get(1).map(String::as_str) {
         Some("prove") => prove(&args),
         Some("serve") => serve(&args),
@@ -155,7 +163,7 @@ fn main() {
             );
             Ok(())
         }
-        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
+        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|cpu] [--hold-key] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
     };
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));
@@ -190,6 +198,15 @@ mod builds {
         (out.status.success() && line.contains("\"backend\":\"cuda\"") && line.contains("\"zeroize_on_free\":true")).then_some(line)
     }
 
+    /// True if the CPU build `exe` passes its self-check here and proves this build's parameters.
+    fn same_cpu_build(exe: &Path) -> bool {
+        let Ok(out) = command(exe).arg("info").stdin(Stdio::null()).stderr(Stdio::null()).output() else { return false };
+        let line = String::from_utf8_lossy(&out.stdout);
+        out.status.success()
+            && line.contains("\"backend\":\"cpu\"")
+            && line.contains(&format!("\"params_id\":{}", super::json_str(super::PARAMS_ID)))
+    }
+
     #[cfg(target_arch = "x86_64")]
     fn avx2() -> bool {
         std::arch::is_x86_feature_detected!("avx2")
@@ -197,6 +214,19 @@ mod builds {
 
     #[cfg(not(target_arch = "x86_64"))]
     fn avx2() -> bool {
+        false
+    }
+
+    /// The x86-64-v4 level the AVX-512 build is made for.
+    #[cfg(target_arch = "x86_64")]
+    fn avx512() -> bool {
+        use std::arch::is_x86_feature_detected as has;
+        has!("avx512f") && has!("avx512bw") && has!("avx512cd") && has!("avx512dq") && has!("avx512vl")
+            && has!("avx2") && has!("fma") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("movbe") && has!("f16c")
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn avx512() -> bool {
         false
     }
 
@@ -209,9 +239,13 @@ mod builds {
         }
         quiet_errors();
         cuda(args);
-        if !cfg!(target_feature = "avx2") {
-            if let Some(exe) = beside("pa2-prover-avx2") {
-                run(command(&exe).args(&args[1..]), "pa2-prover-avx2");
+        let faster = [
+            ("pa2-prover-avx512", avx512() && !cfg!(target_feature = "avx512f")),
+            ("pa2-prover-avx2", !cfg!(target_feature = "avx2")),
+        ];
+        for (name, _) in faster.into_iter().filter(|&(_, f)| f) {
+            if let Some(exe) = beside(name).filter(|e| same_cpu_build(e)) {
+                run(command(&exe).args(&args[1..]), name);
             }
         }
     }

@@ -5,14 +5,22 @@
 //! Objects (`ObjId`, 0 reserved): `Blob` (private bytes), `Public` (public values), `Digest`
 //! (output blocks of a hash instance), `Node` (128-byte ordered Merkle node from a level).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::Ordering, Arc},
+};
 
+use openvm_circuit_primitives::bitwise_op_lookup::{BitwiseOperationLookupAir, BitwiseOperationLookupChip};
 use openvm_stark_backend::{p3_field::PrimeCharacteristicRing, p3_matrix::dense::RowMajorMatrix, AirRef};
 
 use crate::{
     assembler::{AssemblerAir, ASM_HEAD, ASM_PER_BYTE},
     bytes::{BlobAir, DigestBytesAir, EqAir, Prep, PublicBytesAir},
     keccakf::{keccakf_split, keccakf_trace, KeccakfPermAir},
+    narrow::{
+        narrow_sponge_trace, xor_bus, NarrowBlobAir, NarrowDigestBytesAir, NarrowLayout, NarrowMerkleAir,
+        NarrowPublicBytesAir, NarrowSpongeAir, XorChip, NARROW_MERKLE_PREP, NARROW_MERKLE_WIDTH,
+    },
     merkle::{IndexAir, MerkleAir, DIG, INDEX_BITS, MERKLE_WIDTH, M_BIT, M_CUR, M_LEFT, M_MULT_L, M_MULT_R, M_RIGHT, M_SIB},
     sponge::{pad_message, sponge_message, sponge_trace, SpongeAir, SpongeLayout, SpongeRow},
     F, SC,
@@ -85,6 +93,8 @@ pub struct Program {
     pub extra_lookups: Vec<(ObjId, usize, usize)>,
     /// fixed bytes of objects: `(obj, offset, bytes)`
     pub consts: Vec<(ObjId, usize, Vec<u8>)>,
+    /// circuit revision 2: narrow sponge and digest-bytes AIRs (see [`crate::narrow`])
+    pub narrow: bool,
 }
 
 /// `u32` big-endian length frame, as `hash_fields` / `frame` in z0-relation.
@@ -257,6 +267,23 @@ pub struct Built {
     pub names: Vec<String>,
     /// BYTE lookup counts per `(obj, offset)` (for external key providers).
     pub byte_tally: HashMap<(ObjId, usize), u32>,
+    /// Narrow programs: the byte XOR table's counts. Its AIR is the last of the program; AIRs
+    /// added later that use the table count here and refresh that trace ([`Built::xor_trace`]).
+    pub xor: Option<XorChip>,
+}
+
+impl Built {
+    /// The XOR table trace from the counts so far (the counts are kept).
+    pub fn xor_trace(chip: &XorChip) -> RowMajorMatrix<F> {
+        let copy = BitwiseOperationLookupChip::<8>::new(xor_bus());
+        for (a, b) in copy.count_range.iter().zip(&chip.count_range) {
+            a.store(b.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (a, b) in copy.count_xor.iter().zip(&chip.count_xor) {
+            a.store(b.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        copy.generate_trace()
+    }
 }
 
 /// Build all AIRs (with their preprocessed wiring) and traces from native rows.
@@ -307,6 +334,7 @@ pub fn build(p: &Program, n: &Native) -> Built {
     let tally = |o: ObjId, off: usize| F::from_u32(*byte_tally.get(&(o, off)).unwrap_or(&0));
 
     // ---- Keccak-f + sponges ----
+    let xor: Option<XorChip> = p.narrow.then(|| Arc::new(BitwiseOperationLookupChip::<8>::new(xor_bus())));
     let mut pres = vec![];
     let mut ids = vec![];
     let mut sponge_parts = vec![];
@@ -322,11 +350,18 @@ pub fn build(p: &Program, n: &Native) -> Built {
             pres.push(row.pre);
             ids.push(base + i as u32);
         }
+        if let Some(x) = &xor {
+            let layout = NarrowLayout { rate_lanes: *r };
+            let prep = narrow_sponge_prep(p, *r, base);
+            let t = narrow_sponge_trace::<F>(layout, &rows, prep.height(), x);
+            sponge_parts.push((format!("sponge_r{r}"), Arc::new(NarrowSpongeAir { layout, prep }) as AirRef<SC>, t));
+            continue;
+        }
         let mut t = sponge_trace::<F>(layout, &rows);
         for i in 0..t.values.len() / t.width {
             t.values[i * t.width + SpongeLayout::PERM_ID] = F::from_u32(base + i as u32);
         }
-        sponge_parts.push((SpongeAir { layout, id_base: base }, t));
+        sponge_parts.push((format!("sponge_r{r}"), Arc::new(SpongeAir { layout, id_base: base }), t));
     }
     // the permutations are spread over one or two Keccak-f instances (less padding); ids stay
     // unique across instances, so the KECCAK_STATE multiset is unchanged
@@ -337,14 +372,14 @@ pub fn build(p: &Program, n: &Native) -> Built {
         names.push("keccakf".into());
         start += k;
     }
-    for (air, t) in sponge_parts {
-        names.push(format!("sponge_r{}", air.layout.rate_lanes));
-        airs.push(Arc::new(air));
+    for (name, air, t) in sponge_parts {
+        names.push(name);
+        airs.push(air);
         traces.push((t, vec![]));
     }
 
     // ---- assemblers ----
-    for (r, blocks) in &n.asm {
+    for (r, blocks) in n.asm.iter().filter(|_| !p.narrow) {
         let rb = 8 * r;
         let pw = AssemblerAir::prep_width(*r);
         let mut prep = Prep::new(pw);
@@ -398,13 +433,23 @@ pub fn build(p: &Program, n: &Native) -> Built {
     // ---- digest bytes ----
     for (r, _) in &n.sponge {
         let rb = 8 * r;
-        let mut prep = Prep::new(5);
+        let mut prep = Prep::new(if p.narrow { 5 + rb } else { 5 });
         let mut main = Vec::new();
         for (h, spec) in p.hashes.iter().enumerate().filter(|(_, s)| s.rate_lanes == *r) {
             let nabs = spec.absorb_blocks();
             for k in 0..spec.out_blocks {
-                prep.push(&[1, h as u32, (nabs - 1 + k) as u32, spec.out_obj, (k * rb) as u32]);
+                let head = [1, h as u32, (nabs - 1 + k) as u32, spec.out_obj, (k * rb) as u32];
                 let bytes = &n.vals[spec.out_obj as usize][k * rb..(k + 1) * rb];
+                if let Some(x) = &xor {
+                    let mults = (0..rb).map(|i| *byte_tally.get(&(spec.out_obj, k * rb + i)).unwrap_or(&0));
+                    prep.push(&head.into_iter().chain(mults).collect::<Vec<u32>>());
+                    main.extend(bytes.iter().map(|&b| F::from_u8(b)));
+                    for pair in bytes.chunks(2) {
+                        x.request_range(pair[0] as u32, pair[1] as u32);
+                    }
+                    continue;
+                }
+                prep.push(&head);
                 for &b in bytes {
                     for t in 0..8 {
                         main.push(F::from_u8((b >> t) & 1));
@@ -416,14 +461,39 @@ pub fn build(p: &Program, n: &Native) -> Built {
             }
         }
         let prep = prep.padded();
-        main.resize(prep.height() * 9 * rb, F::ZERO);
+        let w = if p.narrow { rb } else { 9 * rb };
+        main.resize(prep.height() * w, F::ZERO);
         names.push(format!("digest_bytes_r{r}"));
-        airs.push(Arc::new(DigestBytesAir { rate_lanes: *r, prep }));
-        traces.push((RowMajorMatrix::new(main, 9 * rb), vec![]));
+        if p.narrow {
+            airs.push(Arc::new(NarrowDigestBytesAir { rate_lanes: *r, prep }));
+        } else {
+            airs.push(Arc::new(DigestBytesAir { rate_lanes: *r, prep }));
+        }
+        traces.push((RowMajorMatrix::new(main, w), vec![]));
     }
 
     // ---- blob ----
-    {
+    if let Some(x) = &xor {
+        let mut prep = Prep::new(4);
+        let mut main = Vec::new();
+        for (o, (kind, len)) in p.objs.iter().enumerate().skip(1) {
+            if matches!(kind, ObjKind::Blob) {
+                for off in 0..*len {
+                    prep.push(&[1, o as u32, off as u32, *byte_tally.get(&(o as ObjId, off)).unwrap_or(&0)]);
+                    let b = n.vals[o][off];
+                    x.request_range(b as u32, 0);
+                    main.push(F::from_u8(b));
+                }
+            }
+        }
+        if prep.height() > 0 {
+            let prep = prep.padded();
+            main.resize(prep.height(), F::ZERO);
+            names.push("blob".into());
+            airs.push(Arc::new(NarrowBlobAir { prep }));
+            traces.push((RowMajorMatrix::new(main, 1), vec![]));
+        }
+    } else {
         let mut prep = Prep::new(3);
         let mut main = Vec::new();
         for (o, (kind, len)) in p.objs.iter().enumerate().skip(1) {
@@ -459,7 +529,14 @@ pub fn build(p: &Program, n: &Native) -> Built {
                 }
             }
         }
-        if !keys.is_empty() {
+        if !keys.is_empty() && p.narrow {
+            names.push("public".into());
+            let mults = keys.iter().map(|&(o, off)| *byte_tally.get(&(o, off as usize)).unwrap_or(&0)).collect();
+            let air = NarrowPublicBytesAir { keys, mults };
+            let h = air.height();
+            airs.push(Arc::new(air));
+            traces.push((RowMajorMatrix::new(vec![F::ZERO; h], 1), vals));
+        } else if !keys.is_empty() {
             names.push("public".into());
             let air = PublicBytesAir { keys };
             let main = air.trace(&vals, &|o, off| tally(o, off as usize));
@@ -469,7 +546,23 @@ pub fn build(p: &Program, n: &Native) -> Built {
     }
 
     // ---- Merkle ----
-    if !p.merkle.is_empty() {
+    if !p.merkle.is_empty() && p.narrow {
+        let mut prep = Prep::new(NARROW_MERKLE_PREP);
+        let mut main = Vec::new();
+        for (i, s) in p.merkle.iter().enumerate() {
+            let mut row = vec![1, s.level, s.cur, s.sib, s.out, u32::from(s.send_bit)];
+            row.extend((0..2 * DIG).map(|k| *byte_tally.get(&(s.out, k)).unwrap_or(&0)));
+            prep.push(&row);
+            main.push(F::from_bool(n.merkle_bits[i]));
+            main.extend(n.vals[s.cur as usize][..DIG].iter().map(|&b| F::from_u8(b)));
+            main.extend(n.vals[s.sib as usize][..DIG].iter().map(|&b| F::from_u8(b)));
+        }
+        let prep = prep.padded();
+        main.resize(prep.height() * NARROW_MERKLE_WIDTH, F::ZERO);
+        names.push("merkle".into());
+        airs.push(Arc::new(NarrowMerkleAir { prep }));
+        traces.push((RowMajorMatrix::new(main, NARROW_MERKLE_WIDTH), vec![]));
+    } else if !p.merkle.is_empty() {
         let mut prep = Prep::new(6);
         let mut main = Vec::new();
         for (i, s) in p.merkle.iter().enumerate() {
@@ -559,7 +652,13 @@ pub fn build(p: &Program, n: &Native) -> Built {
         traces.push((RowMajorMatrix::new(vec![F::ZERO; h], 1), vec![]));
     }
 
-    Built { airs, traces, names, byte_tally }
+    if let Some(x) = &xor {
+        names.push("xor".into());
+        airs.push(Arc::new(BitwiseOperationLookupAir::<8>::new(xor_bus())));
+        traces.push((Built::xor_trace(x), vec![]));
+    }
+
+    Built { airs, traces, names, byte_tally, xor }
 }
 
 /// The AIR names [`build`] gives `p` and `n`, in order, without building any trace.
@@ -568,7 +667,7 @@ pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
     let perms = n.sponge.iter().map(|(_, rows)| rows.len()).sum();
     let mut names: Vec<String> = keccakf_split(perms).iter().map(|_| "keccakf".into()).collect();
     names.extend(n.sponge.iter().map(|(r, _)| format!("sponge_r{r}")));
-    names.extend(n.asm.iter().map(|(r, _)| format!("assembler_r{r}")));
+    names.extend(n.asm.iter().filter(|_| !p.narrow).map(|(r, _)| format!("assembler_r{r}")));
     names.extend(n.sponge.iter().map(|(r, _)| format!("digest_bytes_r{r}")));
     let flags = [
         (has(|k| matches!(k, ObjKind::Blob)), "blob"),
@@ -579,7 +678,65 @@ pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
         (!p.consts.is_empty(), "const"),
     ];
     names.extend(flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()));
+    if p.narrow {
+        names.push("xor".into());
+    }
     names
+}
+
+/// Preprocessed rows of the narrow sponge of rate `r` (see [`NarrowSpongeAir`]), from the
+/// program alone: per hash in step order its absorb blocks, then its squeeze blocks.
+fn narrow_sponge_prep(p: &Program, r: usize, base: u32) -> Prep {
+    let rb = 8 * r;
+    let w = NarrowLayout { rate_lanes: r }.prep_width();
+    let mut prep = Prep::new(w);
+    let mut id = base;
+    for step in &p.steps {
+        let Step::Hash(h) = *step else { continue };
+        let spec = &p.hashes[h];
+        if spec.rate_lanes != r {
+            continue;
+        }
+        let mlen = spec.msg_len();
+        let mut src: Vec<Option<(ObjId, usize)>> = Vec::with_capacity(mlen);
+        for s in &spec.segs {
+            match s {
+                Seg::Const(c) => src.extend(std::iter::repeat_n(None, c.len())),
+                Seg::Obj(o, off, len) => src.extend((0..*len).map(|k| Some((*o, off + k)))),
+            }
+        }
+        let nabs = spec.absorb_blocks();
+        let padded_const = pad_message(&vec![0u8; mlen], rb, spec.domain);
+        for b in 0..nabs + spec.out_blocks - 1 {
+            let mut row = vec![id, 1, (b == 0) as u32, h as u32, b as u32, (b + 1 >= nabs) as u32];
+            for i in 0..rb {
+                let pos = b * rb + i;
+                match src.get(pos).copied().flatten() {
+                    Some((o, off)) if b < nabs => row.extend_from_slice(&[0, 0, 1, o, off as u32]),
+                    _ => {
+                        let c = if b >= nabs {
+                            0
+                        } else if pos < mlen {
+                            resolve_const(&spec.segs, pos)
+                        } else {
+                            padded_const[pos]
+                        };
+                        row.extend_from_slice(&[1, c as u32, 0, 0, 0]);
+                    }
+                }
+            }
+            prep.push(&row);
+            id += 1;
+        }
+    }
+    let height = prep.height().next_power_of_two().max(1);
+    while prep.height() < height {
+        let mut row = vec![0; w];
+        row[NarrowLayout::P_PERM_ID] = id;
+        prep.push(&row);
+        id += 1;
+    }
+    prep
 }
 
 fn resolve_const(segs: &[Seg], pos: usize) -> u8 {

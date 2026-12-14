@@ -1,0 +1,237 @@
+//! Prover time and memory of one payment shape under a chosen parameter set, through the same
+//! steps as the wallet's prover (compact key from a cache, preprocessed rebuild, verifier tree
+//! from a cache, prove, encode, verify from bytes).
+//!
+//! `PA2_STAGE=keygen` writes the key, the input and the verifier tree to `PA2_DIR`, then
+//! `PA2_STAGE=prove` (a fresh process) proves from them and prints one `cost` line. `PA2_SPEC` is
+//! `launch` or `b<log blowup>k<k>h<log height>[l<m>][f<log final len>]`; `PA2_SEED` fixes the
+//! zero-knowledge randomness; `PA2_TRACE=1` prints span timings, `PA2_RSS=<file>` samples the
+//! resident set every 50 ms.
+#![cfg(feature = "pqzk")]
+#[path = "common/fixture.rs"]
+mod fixture;
+
+use std::{path::PathBuf, time::Instant};
+
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+use fixture::{Keys, Opts};
+use openvm_stark_backend::{
+    keygen::types::MultiStarkProvingKey,
+    p3_matrix::Matrix,
+    prover::{AirProvingContext, DeviceDataTransporter, ProvingContext},
+    soundness::pq::{PqEstimate, PqTarget},
+    StarkEngine, SystemParams, WhirProximityStrategy as Px,
+};
+use payment_air::{
+    payment::{build_payment_v, parse_transport_input, KeyMode, PaymentVerifier, Shape},
+    prover::rebuild_preprocessed,
+    Engine, SC,
+};
+
+const MATURITY: u64 = 10_080;
+const NOTE: u16 = 3;
+
+fn spec_params(spec: &str) -> SystemParams {
+    if spec == "launch" {
+        return payment_air::params(20);
+    }
+    let num = |tag: char| -> Option<usize> {
+        let at = spec.find(tag)? + 1;
+        spec[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+    };
+    let px = match num('l') {
+        Some(m) => Px::ListDecoding { m },
+        None => Px::UniqueDecoding,
+    };
+    let h = num('h').unwrap_or(20);
+    let b = openvm_stark_sdk::config::pq::pq_app_params_fold2(h).unwrap();
+    SystemParams::new(
+        num('b').unwrap_or(2),
+        b.l_skip,
+        b.n_stack,
+        b.w_stack,
+        num('f').unwrap_or(10),
+        0,
+        0,
+        px,
+        261,
+        b.logup,
+        b.max_constraint_degree,
+        0,
+        num('k').unwrap_or(2),
+    )
+}
+
+fn status(key: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+        .unwrap_or(0)
+}
+
+fn mark(name: &str) {
+    println!("mem {name} {}", status("VmRSS:"));
+}
+
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+fn sample_rss(path: PathBuf) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let t = Instant::now();
+        loop {
+            let _ = writeln!(f, "{:.3} {}", t.elapsed().as_secs_f64(), status("VmRSS:"));
+            let _ = f.flush();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn shape_cost() {
+    let shape = std::env::var("PA2_SHAPE").unwrap_or_else(|_| "1x2".into());
+    let spec = std::env::var("PA2_SPEC").unwrap_or_else(|_| "launch".into());
+    let stage = std::env::var("PA2_STAGE").unwrap_or_else(|_| "keygen".into());
+    let dir = PathBuf::from(std::env::var("PA2_DIR").unwrap_or_else(|_| format!("/tmp/pa2-cost-{shape}-{spec}")));
+    let (n_in, n_out): (usize, usize) = shape.split_once('x').map(|(i, o)| (i.parse().unwrap(), o.parse().unwrap())).unwrap();
+    let params = spec_params(&spec);
+    if spec == "b2k2h20l4" {
+        assert_eq!(format!("{params:?}"), format!("{:?}", payment_air::params(20)));
+    }
+    if stage == "keygen" {
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = Keys::generate(n_in, n_out);
+        let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+        let a = fixture::build_v(&keys, 61, true, o, MATURITY, fixture::PARENT, NOTE);
+        let built = build_payment_v(&a.fields, &a.fields.context, KeyMode::D2, MATURITY, NOTE).unwrap();
+        let heights: Vec<usize> = built.traces.iter().map(|(t, _)| t.height()).collect();
+        let cells: usize = built.traces.iter().map(|(t, _)| t.values.len().max(t.width << 4)).sum();
+        eprintln!("{shape}: {} AIRs, {cells} main cells, max height {}", built.airs.len(), heights.iter().max().unwrap());
+        let e: Engine = StarkEngine::new(params.clone());
+        let (mut pk, vk) = payment_air::keygen(&e, &built.airs);
+        pk.per_air.iter_mut().for_each(|p| p.preprocessed_data = None);
+        std::fs::write(dir.join("pk.bin"), postcard::to_allocvec(&pk).unwrap()).unwrap();
+        std::fs::write(dir.join("input.bin"), fixture::encode(&a.fields)).unwrap();
+        PaymentVerifier::from_vk_cached(e, KeyMode::D2, a.fields.shape(), vk, MATURITY, NOTE, Some(&dir.join("prep.bin"))).unwrap();
+        return;
+    }
+
+    if std::env::var("PA2_TRACE").as_deref() == Ok("1") {
+        use tracing_subscriber::fmt::{format::FmtSpan, time::Uptime};
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("openvm_stark_backend=info,openvm_cpu_backend=info"))
+            .with_span_events(FmtSpan::CLOSE)
+            .with_timer(Uptime::default())
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    if let Some(path) = std::env::var_os("PA2_RSS") {
+        sample_rss(path.into());
+    }
+    let seed = std::env::var("PA2_SEED").ok().map(|s| s.parse::<u64>().unwrap());
+    openvm_stark_backend::zk::protocol::test_hooks::set_mask_seed(seed);
+    let t0 = Instant::now();
+    let input = std::fs::read(dir.join("input.bin")).unwrap();
+    let fields = parse_transport_input(&input).unwrap();
+    let built = build_payment_v(&fields, &fields.context, KeyMode::D2, MATURITY, NOTE).unwrap();
+    mark("traces");
+    let e: Engine = StarkEngine::new(params.clone());
+    let pk: MultiStarkProvingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("pk.bin")).unwrap()).unwrap();
+    mark("pk_decoded");
+    let mut d_pk = e.device().transport_pk_to_device(&pk);
+    mark("pk_device");
+    rebuild_preprocessed(&e, &mut |_, t| t, &mut d_pk, &built.airs).unwrap();
+    mark("pk_prep");
+    let vk = pk.get_vk();
+    drop(pk);
+    mark("pk_host_dropped");
+    let verifier = PaymentVerifier::from_vk_cached(
+        StarkEngine::new(params.clone()),
+        KeyMode::D2,
+        Shape::new(n_in, n_out).unwrap(),
+        vk.clone(),
+        MATURITY,
+        NOTE,
+        Some(&dir.join("prep.bin")),
+    )
+    .unwrap();
+    mark("verifier");
+    let load_s = t0.elapsed().as_secs_f64();
+    let load_peak = status("VmHWM:");
+    reset_peak();
+
+    let t = Instant::now();
+    let ctx = ProvingContext::new(
+        built
+            .traces
+            .into_iter()
+            .map(|(t, pv)| AirProvingContext::simple(t, pv))
+            .enumerate()
+            .collect::<Vec<(usize, AirProvingContext<_>)>>(),
+    );
+    let proof = e.prove(&d_pk, ctx).expect("proves");
+    let prove_s = t.elapsed().as_secs_f64();
+    let prove_peak = status("VmHWM:");
+    let bytes = verifier.encode(&proof).unwrap();
+    let t = Instant::now();
+    verifier.verify_bytes(&bytes, &fields.statement, &fields.context).expect("verifies from bytes");
+    let verify_s = t.elapsed().as_secs_f64();
+    let mut bad = bytes.clone();
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    assert!(verifier.verify_bytes(&bad, &fields.statement, &fields.context).is_err(), "a flipped byte is refused");
+
+    let est = PqEstimate::estimate_for_vk(&vk, openvm_stark_sdk::config::pq::p24_hash_spec(), PqTarget::QROM_128);
+    let queries: Vec<usize> = vk.inner.params.whir.rounds.iter().map(|r| r.num_queries).collect();
+    let widths: Vec<usize> = proof.whir_proof.initial_round_opened_rows.iter().map(|c| c[0][0].len()).collect();
+    let digest = seed.map(|_| {
+        use sha3::Digest;
+        sha3::Sha3_256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+    });
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    eprintln!(
+        "cost {{\"shape\":\"{shape}\",\"spec\":\"{spec}\",\"bytes\":{},\"load_s\":{load_s:.2},\"prove_s\":{prove_s:.2},\
+         \"verify_s\":{verify_s:.3},\"peak_load_kb\":{load_peak},\"peak_prove_kb\":{prove_peak},\"queries\":{queries:?},\
+         \"widths\":{widths:?},\"rbr\":{:.2},\"security\":{:.2},\"met\":{},\"sha3\":\"{}\",\"threads\":{},\"loadavg\":\"{}\"}}",
+        bytes.len(),
+        est.rbr_bits,
+        est.security_bits,
+        est.meets_target(),
+        digest.unwrap_or_default(),
+        rayon_threads(),
+        load.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
+    );
+}
+
+/// Queries and estimator bits of the parameter sets in `PA2_SPECS` (no proof).
+#[test]
+#[ignore]
+fn spec_estimates() {
+    use openvm_stark_backend::soundness::pq::PqWorkload;
+    use openvm_stark_sdk::config::pq::{estimate, whir_round_query_bits};
+    let specs = std::env::var("PA2_SPECS").unwrap_or_else(|_| "launch".into());
+    for spec in specs.split_whitespace() {
+        let p = spec_params(spec);
+        let est = estimate::<SC>(&p, PqWorkload::app_family(&p), PqTarget::QROM_128);
+        let q: Vec<usize> = p.whir.rounds.iter().map(|r| r.num_queries).collect();
+        let bits: Vec<String> = whir_round_query_bits(&p).iter().map(|b| format!("{b:.1}")).collect();
+        eprintln!(
+            "spec {spec}: queries {q:?} bits [{}] rbr {:.2} security {:.2} met {}",
+            bits.join(", "),
+            est.rbr_bits,
+            est.security_bits,
+            est.meets_target()
+        );
+    }
+}
+
+fn rayon_threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}

@@ -236,6 +236,9 @@ where
         }
         let present = ctx.per_trace.iter().map(|(air_idx, _)| &mpk.per_air[*air_idx].vk).collect_vec();
         let need_rot_per_commit = openvm_stark_backend::keygen::types::rot_columns_per_commit(&present);
+        // the stacked matrices hold every column from here on
+        drop(present);
+        drop(ctx);
         let (stacking_proof, u_prisma) =
             prove_stacked_opening_reduction_with::<SC, _, _, _, StackedReductionCpuNew<SC>>(
                 self,

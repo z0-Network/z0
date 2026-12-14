@@ -13,7 +13,7 @@ mod fixture;
 #[path = "common/cases.rs"]
 mod cases;
 
-use cases::{differential, mutations, twin_differential};
+use cases::{differential, mutations, twin_differential, twin_differential_in};
 use fixture::{build, build_m, build_v, encode, make, Keys, Opts, PARENT};
 use payment_air::{
     checks::{opening, record},
@@ -29,8 +29,7 @@ fn full_payment_differential() {
     let fx = make(1, false, true, 3);
     let built = build_payment(&fx.fields, &fx.fields.context, KeyMode::V1).expect("setup build");
     let v = PaymentVerifier::new(engine(20), &built);
-    std::fs::create_dir_all("bench/fixtures").unwrap();
-    std::fs::write("bench/fixtures/payment_v1.bin", encode(&fx.fields)).unwrap();
+    std::fs::write(fixture("payment_v1.bin"), encode(&fx.fields)).unwrap();
 
     assert!(differential(&v, "valid (reward origin at exact maturity)", &fx.fields, &fx.fields.context, KeyMode::V1));
     let fx2 = make(2, false, false, 0);
@@ -59,26 +58,39 @@ fn v1_two_to_two_differential() {
 
 #[test]
 fn d2_shapes_twin_differential() {
+    d2_twins(KeyMode::D2);
+}
+
+/// The same cases under circuit revision 2 (narrow AIRs): the accept set is unchanged.
+#[test]
+fn d2n_shapes_twin_differential() {
+    d2_twins(KeyMode::D2N);
+}
+
+fn d2_twins(mode: KeyMode) {
+    let twin_differential = |v: &PaymentVerifier, label: &str, a: &TransportFields, b: &TransportFields, e: &dyn Fn(&mut TransportFields, &mut TransportContext)| {
+        twin_differential_in(mode, v, label, a, b, e)
+    };
     for (n_in, n_out) in [(1, 1), (2, 2), (1, 3)] {
         let keys = Keys::generate(n_in, n_out);
         let o = Opts { reward: true, fee: 2, multi_asset: false, skew: 0 };
         let (t1, t2) = (build(&keys, 21, false, o), build(&keys, 21, true, o));
-        let built = build_payment(&t2.fields, &t2.fields.context, KeyMode::D2).expect("d2 build");
+        let built = build_payment(&t2.fields, &t2.fields.context, mode).expect("d2 build");
         let v = PaymentVerifier::new(engine(20), &built);
-        assert!(twin_differential(&v, &format!("d2 {n_in}->{n_out} valid"), &t1.fields, &t2.fields, |_, _| {}));
+        assert!(twin_differential(&v, &format!("d2 {n_in}->{n_out} valid"), &t1.fields, &t2.fields, &|_, _| {}));
         assert!(evaluate_transport_payment(&encode(&t2.fields), &t2.fields.context).is_err(), "the v1 kernel refuses v3 notes");
         let sk = Opts { skew: 1, ..o };
         let (s1, s2) = (build(&keys, 22, false, sk), build(&keys, 22, true, sk));
-        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} conservation"), &s1.fields, &s2.fields, |_, _| {}));
+        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} conservation"), &s1.fields, &s2.fields, &|_, _| {}));
         let last = n_in - 1;
-        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} input {last} signature"), &t1.fields, &t2.fields, |f, _| {
+        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} input {last} signature"), &t1.fields, &t2.fields, &|f, _| {
             f.inputs[last].sig[2000] ^= 1
         }));
-        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} input {last} origin sibling"), &t1.fields, &t2.fields, |f, _| {
+        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} input {last} origin sibling"), &t1.fields, &t2.fields, &|f, _| {
             f.inputs[last].origin_siblings[3][5] ^= 1
         }));
         let lo = n_out - 1;
-        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} output {lo} encryption randomness"), &t1.fields, &t2.fields, |f, _| {
+        assert!(!twin_differential(&v, &format!("d2 {n_in}->{n_out} output {lo} encryption randomness"), &t1.fields, &t2.fields, &|f, _| {
             f.outputs[lo].m[7] ^= 1
         }));
     }
@@ -100,11 +112,45 @@ fn proof_bound_to_statement_and_context() {
     assert!(v.verify(&proof, &a.fields.statement, &ctx).is_err());
 }
 
+/// A 1x2 payment under circuit revision 2 proves and verifies; a proof of the d2 circuit is
+/// refused by the revision 2 verifier and the reverse, in memory and on the wire, where each
+/// suite also refuses the other suite's byte form of its own proof.
+#[test]
+fn d2n_payment_proves() {
+    let fx = make(5, true, false, 3);
+    let built = build_payment(&fx.fields, &fx.fields.context, KeyMode::D2N).expect("d2n build");
+    let v = PaymentVerifier::new(engine(20), &built);
+    let proof = prove_raw(&engine(20), built.airs, built.traces).expect("d2n payment proof");
+    assert!(v.verify(&proof, &fx.fields.statement, &fx.fields.context).is_ok());
+    let old = build_payment(&fx.fields, &fx.fields.context, KeyMode::D2).expect("d2 build");
+    let v_old = PaymentVerifier::new(engine(20), &old);
+    assert!(v_old.verify(&proof, &fx.fields.statement, &fx.fields.context).is_err());
+    let proof_old = prove_raw(&engine(20), old.airs, old.traces).expect("d2 payment proof");
+    assert!(v.verify(&proof_old, &fx.fields.statement, &fx.fields.context).is_err());
+
+    let (st, ctx) = (&fx.fields.statement, &fx.fields.context);
+    let bytes = v.encode(&proof).unwrap();
+    let bytes_old = v_old.encode(&proof_old).unwrap();
+    assert!(v.verify_bytes(&bytes, st, ctx).is_ok());
+    assert!(v_old.verify_bytes(&bytes_old, st, ctx).is_ok());
+    assert!(v.verify_bytes(&bytes_old, st, ctx).is_err(), "launch proof under D2N");
+    assert!(v_old.verify_bytes(&bytes, st, ctx).is_err(), "D2N proof under the launch suite");
+    #[cfg(feature = "pqzk")]
+    {
+        use payment_air::wire::{self, Encoding};
+        let other = |p: &PaymentVerifier, proof: &openvm_stark_backend::proof::Proof<payment_air::SC>, enc: Encoding| {
+            wire::encode(&p.inner.engine, &p.inner.vk, proof, p.inner.prep.as_ref(), enc).unwrap()
+        };
+        assert!(v.verify_bytes(&other(&v, &proof, Encoding::Pruned), st, ctx).is_err());
+        assert!(v_old.verify_bytes(&other(&v_old, &proof_old, Encoding::Dense), st, ctx).is_err());
+    }
+}
+
 #[test]
 fn d2_payment_proves() {
     // v3 note (d2 owner binding): only the d2 circuit; the v1 kernel refuses it (owner key mismatch).
     let fx = make(5, true, false, 3);
-    std::fs::write("bench/fixtures/payment_d2.bin", encode(&fx.fields)).unwrap();
+    std::fs::write(fixture("payment_d2.bin"), encode(&fx.fields)).unwrap();
     let built = build_payment(&fx.fields, &fx.fields.context, KeyMode::D2).expect("d2 build");
     let v = PaymentVerifier::new(engine(20), &built);
     let proof = prove_raw(&engine(20), built.airs, built.traces).expect("d2 payment proof");
@@ -255,4 +301,13 @@ fn note_version_3_differential() {
     assert!(twin_differential(&vd, "version 3 d2 valid", &fx.fields, &d.fields, |_, _| {}));
     assert!(!twin_differential(&vd, "version 3 d2 output 0 tag", &fx.fields, &d.fields, |f, _| f.outputs[0].opening[opening::TAG] ^= 1));
     assert!(!twin_differential(&vd, "version 3 d2 input 0 tag", &fx.fields, &d.fields, |f, _| f.inputs[0].opening[opening::TAG + 1] ^= 1));
+}
+
+/// `bench/fixtures/<name>` under the crate root (the `pqzk/` manifest builds from a subdirectory).
+fn fixture(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = if dir.ends_with("pqzk") { dir.parent().unwrap() } else { dir };
+    let fixtures = root.join("bench/fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    fixtures.join(name)
 }

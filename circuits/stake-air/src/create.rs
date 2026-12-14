@@ -332,9 +332,11 @@ pub fn create_program_v(n_in: usize, note_version: u16) -> (Program, CreateIds) 
 
 /// [`create_program_v`] with the inputs' owner key binding `mode`. [`KeyMode::V1`] is the
 /// program of [`create_program_v`], unchanged; [`KeyMode::D2`] replaces each input's key program
-/// by the d2 binding (as payment-air's input program in d2 key mode).
+/// by the d2 binding (as payment-air's input program in d2 key mode). Stake suites have no
+/// [`KeyMode::D2N`] keys: it panics.
 pub fn create_program_m(n_in: usize, note_version: u16, mode: KeyMode) -> (Program, CreateIds) {
     assert!(note_version == NOTE_V2 || note_version == NOTE_V3, "note version {note_version}");
+    assert!(mode != KeyMode::D2N, "stake suites have no d2n key mode");
     let mut p = Program::new();
     let chain = p.public(32);
     let pv = p.public(4);
@@ -359,7 +361,7 @@ pub fn create_program_m(n_in: usize, note_version: u16, mode: KeyMode) -> (Progr
         let osibs: Vec<ObjId> = (0..DEPTH).map(|_| p.blob(64)).collect();
         let (pk, tr_d2, ca, ct_d2) = match mode {
             KeyMode::V1 => (p.blob(PK_BYTES), 0, 0, 0),
-            KeyMode::D2 => (0, p.blob(64), p.external(64), p.external(64)),
+            KeyMode::D2 | KeyMode::D2N => (0, p.blob(64), p.external(64), p.external(64)),
         };
         p.assert_const(op, opening::ASSET, &NATIVE_ASSET_ID);
         let s = p.framed(commitment_domain(note_version), &[p.whole(op)]);
@@ -406,7 +408,7 @@ pub fn create_program_m(n_in: usize, note_version: u16, mode: KeyMode) -> (Progr
                 let tr = Seg::Obj(v.tr, 0, 64);
                 (Some(v), tr)
             }
-            KeyMode::D2 => {
+            KeyMode::D2 | KeyMode::D2N => {
                 let s = p.framed(D2_BINDING_DOMAIN, &[p.whole(tr_d2), p.whole(ca), p.whole(ct_d2)]);
                 let b = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
                 p.assert_eq(b, 0, op, opening::OWNER_BINDING, 64);
@@ -535,7 +537,7 @@ pub fn build_create_m(f: &CreateFields, expected: &TransportBondCreateContext, p
             KeyMode::V1 => {
                 w.bytes.insert(ii.pk, fi.pk.clone());
             }
-            KeyMode::D2 => {
+            KeyMode::D2 | KeyMode::D2N => {
                 w.bytes.insert(ii.tr_d2, key.tr.to_vec());
                 w.bytes.insert(ii.ca, key.commit_a().to_vec());
                 w.bytes.insert(ii.ct_d2, key.commit_t().to_vec());
@@ -580,7 +582,7 @@ fn assemble(p: Program, ids: CreateIds, nv: &Native, mode: KeyMode, keys: &[D2Ke
             dsa_trs.extend(trs);
             NTT_OUT
         }
-        KeyMode::D2 => {
+        KeyMode::D2 | KeyMode::D2N => {
             let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));

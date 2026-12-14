@@ -22,7 +22,7 @@ use openvm_stark_backend::{p3_matrix::dense::RowMajorMatrix, proof::Proof, AirRe
 use z0_relation::{output_encryption_context, TransportContext, PaymentStatement};
 
 use crate::{
-    aes_air::{build_gcm_airs, register_gcm_lookups, GcmSpec},
+    aes_air::{build_gcm_airs_with, register_gcm_lookups, GcmSpec},
     checks::{build_checks, opening, record, register_checks_v, ChecksSpec},
     d2air::D2_STAGE,
     kem_air::{add_kem_hashes, build_kem_airs, KemObjs, KemOut},
@@ -81,6 +81,16 @@ pub enum KeyMode {
     V1,
     /// owner binding = d2 binding (section 10 of DESIGN.md)
     D2,
+    /// d2 binding, circuit revision 2: the same statement with the narrow sponge and
+    /// digest-bytes AIRs (suite `pa2-d2n-pqzk`, keys of their own)
+    D2N,
+}
+
+impl KeyMode {
+    /// The owner binding is the d2 binding.
+    pub fn d2(self) -> bool {
+        matches!(self, KeyMode::D2 | KeyMode::D2N)
+    }
 }
 
 /// Reward maturity of the suites PA2-V1 / PA2-D2 (blocks; one week at 60 s blocks):
@@ -425,6 +435,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
     let ct_len = envelope_ct(note_version);
     let commitment = commitment_domain(note_version);
     let mut p = Program::new();
+    p.narrow = mode == KeyMode::D2N;
     // ---- public objects (this order is the public-value order) ----
     let chain = p.public(32);
     let pv = p.public(4);
@@ -450,7 +461,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
         let osibs: Vec<ObjId> = (0..DEPTH).map(|_| p.blob(64)).collect();
         let (pk, tr_d2, ca, ct_d2) = match mode {
             KeyMode::V1 => (p.blob(PK_BYTES), 0, 0, 0),
-            KeyMode::D2 => (0, p.blob(64), p.external(64), p.external(64)),
+            KeyMode::D2 | KeyMode::D2N => (0, p.blob(64), p.external(64), p.external(64)),
         };
         let s = p.framed(commitment, &[p.whole(op)]);
         let commit = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
@@ -499,7 +510,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
                 let tr = Seg::Obj(v.tr, 0, 64);
                 (Some(v), tr)
             }
-            KeyMode::D2 => {
+            KeyMode::D2 | KeyMode::D2N => {
                 let s = p.framed(D2_BINDING_DOMAIN, &[p.whole(tr_d2), p.whole(ca), p.whole(ct_d2)]);
                 let b = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
                 p.assert_eq(b, 0, op, opening::OWNER_BINDING, 64);
@@ -605,6 +616,7 @@ pub struct BuiltPayment {
     pub maturity: u64,
     /// the note version of the program
     pub note_version: u16,
+    pub mode: KeyMode,
 }
 
 /// Build the whole payment proof input for the shape of `fields`.
@@ -667,7 +679,7 @@ pub fn build_payment_v(
             KeyMode::V1 => {
                 w.bytes.insert(ii.pk, f.pk.clone());
             }
-            KeyMode::D2 => {
+            KeyMode::D2 | KeyMode::D2N => {
                 w.bytes.insert(ii.tr_d2, key.tr.to_vec());
                 w.bytes.insert(ii.ca, key.commit_a().to_vec());
                 w.bytes.insert(ii.ct_d2, key.commit_t().to_vec());
@@ -729,6 +741,8 @@ fn assemble(
 ) -> BuiltPayment {
     let built = build(&p, nat);
     let n_program_airs = built.airs.len();
+    let xor = built.xor.clone();
+    assert!(xor.is_none() || built.names.last().map(String::as_str) == Some("xor"));
     let tally = built.byte_tally.clone();
     let mult = move |o: u32, off: usize| *tally.get(&(o, off)).unwrap_or(&0);
     let rc = VariableRangeCheckerChip::new(range_bus());
@@ -743,7 +757,7 @@ fn assemble(
             dsa_trs.extend(trs);
             crate::mldsa_air::NTT_OUT
         }
-        KeyMode::D2 => {
+        KeyMode::D2 | KeyMode::D2N => {
             let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));
@@ -772,9 +786,12 @@ fn assemble(
     airs.extend(a);
     traces.extend(t);
     let specs: Vec<GcmSpec> = ids.outs.iter().map(|o| o.gcm.clone()).collect();
-    let (a, t) = build_gcm_airs(&specs, &nat.vals, &mult, &rc);
+    let (a, t) = build_gcm_airs_with(&specs, &nat.vals, &mult, &rc, xor.as_deref());
     airs.extend(a);
     traces.extend(t);
+    if let Some(x) = &xor {
+        traces[n_program_airs - 1] = (crate::program::Built::xor_trace(x), vec![]);
+    }
     let (a, t) = build_checks(&ids.checks, &nat.vals, &rc);
     airs.extend(a);
     traces.extend(t);
@@ -786,7 +803,7 @@ fn assemble(
     traces.push((nt, vec![]));
     traces.push((rc.generate_trace::<F>(), vec![]));
     airs.push(Arc::new(rc.air));
-    BuiltPayment { program: p, ids, airs, traces, n_program_airs, maturity, note_version }
+    BuiltPayment { program: p, ids, airs, traces, n_program_airs, maturity, note_version, mode }
 }
 
 fn resolve_segs(segs: &[Seg], vals: &[Vec<u8>]) -> Vec<u8> {
@@ -820,7 +837,8 @@ impl PaymentVerifier {
         let extra = setup.airs[setup.n_program_airs..].to_vec();
         let inner = ShapeVerifier::new(engine, setup.program.clone(), extra)
             .with_prep(&setup.airs)
-            .expect("the setup build's preprocessed commitment is its key's");
+            .expect("the setup build's preprocessed commitment is its key's")
+            .with_encoding(crate::wire::Encoding::of(setup.mode));
         Self { inner, ids: setup.ids.clone(), maturity: setup.maturity }
     }
 
