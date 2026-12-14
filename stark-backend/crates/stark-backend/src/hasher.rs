@@ -134,3 +134,26 @@ where
         state[..OUT].try_into().unwrap()
     }
 }
+
+/// z0 fork (M5): the hash input of one Merkle leaf, the base-field coefficients of `rows` in
+/// order, followed by the salt of the query (empty for a tree that is not hiding). A row leaf
+/// passes one row, a coset leaf ([`crate::config::MerkleLeaf::Coset`]) the `2^k` opened rows of
+/// the query. Rows have a fixed width and the salt a fixed length per commitment (proof shape),
+/// so the input has one parse.
+pub fn coset_leaf_input<F, T, R>(rows: impl IntoIterator<Item = R>, salt: &[T]) -> Vec<F>
+where
+    F: Field,
+    T: p3_field::ExtensionField<F>,
+    R: AsRef<[T]>,
+{
+    let mut out = Vec::new();
+    for row in rows {
+        for x in row.as_ref() {
+            out.extend_from_slice(x.as_basis_coefficients_slice());
+        }
+    }
+    for x in salt {
+        out.extend_from_slice(x.as_basis_coefficients_slice());
+    }
+    out
+}

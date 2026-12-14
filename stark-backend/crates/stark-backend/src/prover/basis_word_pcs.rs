@@ -13,7 +13,6 @@
 use p3_field::{BasedVectorSpace, PrimeCharacteristicRing, PrimeField64, TwoAdicField};
 
 use crate::{
-    hasher::MerkleHasher,
     poly_common::{
         eval_mle_evals_at_point, eval_mobius_eq_mle, horner_eval,
         interpolate_quadratic_at_012, Squarable,
@@ -444,8 +443,8 @@ where
         let mut values = vec![SC::EF::ZERO; ROWS_PER_QUERY];
         for word in 0..2 {
             let rows = &proof.initial_round_opened_rows[word][query];
-            let leaf_hashes: Vec<_> = rows.iter().map(|row| config.hasher().hash_slice(row)).collect();
-            let digest = config.hasher().tree_compress(leaf_hashes);
+            // The basis words are committed with row leaves (`stacked_commit`).
+            let digest = crate::config::MerkleLeaf::Row.query_digest::<_, SC::F, _>(config.hasher(), rows, &[]);
             merkle_verify(
                 config.hasher(), statement.roots[word], index as u32, digest,
                 &proof.initial_round_merkle_proofs[word][query],

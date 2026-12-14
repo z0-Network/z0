@@ -74,6 +74,7 @@ where
             cfg.k_whir(),
             traces,
             *self.prover_config(),
+            cfg.whir.leaf,
             &self.device_ctx,
         )
     }
@@ -98,6 +99,7 @@ where
             traces,
             *self.prover_config(),
             salt_elems,
+            cfg.whir.leaf,
             &self.device_ctx,
         )
     }
@@ -332,6 +334,7 @@ mod zk_device {
                 &cols,
                 zk.layout().reserve_rows,
                 || zk.reserved_cell(),
+                cfg.whir.leaf,
                 &self.device_ctx,
             )
         }

@@ -55,10 +55,10 @@ fn shape_key_sets_stacked_height() {
     let a = build(&keys, 54, true, o);
     let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2).unwrap();
     let (_, vk) = payment_air::keygen(&engine(19), &built.airs);
-    assert_eq!(payment_air::stacked_height_of(&vk), Ok(19));
+    assert_eq!(payment_air::stacked_height_of(&vk, KeyMode::D2), Ok(19));
     let mut off = vk.clone();
     off.inner.params.max_constraint_degree += 1;
-    assert!(payment_air::stacked_height_of(&off).is_err(), "parameters other than the preset");
+    assert!(payment_air::stacked_height_of(&off, KeyMode::D2).is_err(), "parameters other than the preset");
     let bytes = encode_vk(&vk);
     std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
     let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));

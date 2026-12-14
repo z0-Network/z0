@@ -142,16 +142,18 @@ where
             p.log_blowup,
             p.k_whir(),
             SC::MERKLE_SALT_ELEMS,
+            p.whir.leaf,
             &[&table],
         )
         .expect("mask commitment");
         #[cfg(not(feature = "hiding-merkle"))]
-        let (commit, data) = crate::prover::stacked_pcs::stacked_commit(
+        let (commit, data) = crate::prover::stacked_pcs::stacked_commit_with(
             self.hasher,
             0,
             p.n_stack,
             p.log_blowup,
             p.k_whir(),
+            p.whir.leaf,
             &[&table],
         )
         .expect("mask commitment");

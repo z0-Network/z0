@@ -74,9 +74,25 @@ mod config {
         Some(params(log_stacked_height))
     }
 
+    /// The parameters of a key mode: one set for every mode in this build.
+    pub fn params_for(_mode: crate::payment::KeyMode, log_stacked_height: usize) -> openvm_stark_backend::SystemParams {
+        params(log_stacked_height)
+    }
+
+    /// [`params_for`] as an option, like [`try_params`].
+    pub fn try_params_for(_mode: crate::payment::KeyMode, log_stacked_height: usize) -> Option<openvm_stark_backend::SystemParams> {
+        try_params(log_stacked_height)
+    }
+
     /// Peak GPU memory model (bytes): base + per input + per output, from measurements (see
     /// [`super::gpu_peak_bytes`]).
     pub const GPU_PEAK: (u64, u64, u64) = (2 << 30, 256 << 20, 128 << 20);
+
+    /// The same model for D2N keys in this build.
+    pub fn gpu_peak_d2n(shape: crate::payment::Shape) -> u64 {
+        let (base, per_in, per_out) = GPU_PEAK;
+        base + per_in * shape.n_in as u64 + per_out * shape.n_out as u64
+    }
 
     /// Reward maturity `export_keys` writes by default: the suites' (PA2-V1 / PA2-D2).
     pub const SUITE_MATURITY: u64 = crate::payment::DEV_MATURITY;
@@ -84,7 +100,9 @@ mod config {
 
 #[cfg(feature = "pqzk")]
 mod config {
-    use openvm_stark_sdk::config::pq::{pq_app_params_fold2_list, Pq128InnerConfig, PqCpuEngine, PQ_LIST_M};
+    use openvm_stark_sdk::config::pq::{
+        pq_app_params_fold2_list, pq_app_params_tuned, Pq128InnerConfig, PqCpuEngine, WhirTuning, PQ_LIST_M,
+    };
 
     pub type SC = Pq128InnerConfig;
     pub type Engine = PqCpuEngine<SC>;
@@ -94,6 +112,8 @@ mod config {
     /// `shared-preprocessed` and `compact-proof`), M-QROM 128 app preset with WHIR folding factor
     /// 2 (`-k2`), every WHIR round in the list-decoding regime at multiplicity 4 (`-list4`).
     /// `-m5pre`: the M5 engine format before `coset-as-leaf`.
+    /// The id names the build, not the key mode: suite `pa2-d2n-pqzk` (set a, coset leaves)
+    /// shares it, and its pinned keys carry those parameters ([`crate::stacked_height_of`]).
     pub const PARAMS_ID: &str = "fork-pq128-zk-m5pre-k2-list4";
 
     /// The fork's M-QROM 128 app preset with folding factor 2 and WHIR queries up to the Johnson
@@ -110,6 +130,28 @@ mod config {
         pq_app_params_fold2_list(log_stacked_height, PQ_LIST_M).ok()
     }
 
+    /// The WHIR choice of suite `pa2-d2n-pqzk` (set a): the launch preset with multiplicity 5 in
+    /// round 0 and 16 in the later rounds, stacked width bound 256 (queries 303 180 134 107 89).
+    pub fn d2n_tuning(log_stacked_height: usize) -> WhirTuning {
+        WhirTuning { log_stacked_height, first: 5, rest: 16, w_stack: 256, ..WhirTuning::LAUNCH }
+    }
+
+    /// The parameters of a key mode: the launch preset for V1 and D2; for D2N set a with one
+    /// Merkle leaf per opened coset.
+    pub fn params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> openvm_stark_backend::SystemParams {
+        try_params_for(mode, log_stacked_height).expect("the key mode's preset meets its target")
+    }
+
+    /// [`params_for`], or `None` where the preset misses its target.
+    pub fn try_params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> Option<openvm_stark_backend::SystemParams> {
+        match mode {
+            crate::payment::KeyMode::D2N => pq_app_params_tuned(d2n_tuning(log_stacked_height))
+                .ok()
+                .map(|p| p.with_leaf(openvm_stark_backend::MerkleLeaf::Coset)),
+            _ => try_params(log_stacked_height),
+        }
+    }
+
     /// Peak GPU memory model (bytes): base + per input + per output. Measured on the RTX 4050
     /// (nvidia-smi peak, `serve`, key resident): 1 -> 2 3,361 MiB, 2 -> 2 4,513 MiB (so about
     /// 1.15 GiB per input); 8 -> 8 reached the 6 GiB device limit and proved only with WDDM paging
@@ -118,16 +160,40 @@ mod config {
     /// this puts 1 -> 1 .. 3 -> 2 on the GPU and 3 -> 5, 4 -> 2, 4 -> 4, 8 -> 8 on the CPU.
     pub const GPU_PEAK: (u64, u64, u64) = (1894 << 20, 1178 << 20, 307 << 20);
 
+    /// Peak GPU memory of suite `pa2-d2n-pqzk` (narrow circuits, set a, coset leaves). Measured
+    /// on the RTX 4050 with two outputs: the largest ballast under which the proof still runs,
+    /// bisected to 128 MiB, gives 2,380 / 3,530 / 3,788 / 4,477 MiB for 1 .. 4 inputs (plus
+    /// 128 MiB here); 5 -> 2 does not run in 5,509 MiB. Above 4 inputs: from 6 GiB with the
+    /// launch slope per input. Each output above two: the launch slope per output.
+    pub fn gpu_peak_d2n(shape: crate::payment::Shape) -> u64 {
+        const MIB: [u64; 4] = [2508, 3658, 3916, 4605];
+        let ins = match shape.n_in {
+            n @ 1..=4 => MIB[n - 1] << 20,
+            n => (6 << 30) + (GPU_PEAK.1 * (n as u64 - 5)),
+        };
+        ins + GPU_PEAK.2 * (shape.n_out as u64).saturating_sub(2)
+    }
+
     /// Reward maturity `export_keys` writes by default: the mainnet suite's (one week at 30 s).
     pub const SUITE_MATURITY: u64 = crate::payment::MAINNET_MATURITY;
 }
 
-pub use config::{params, try_params, Engine, EF, PARAMS_ID, SC, SUITE_MATURITY};
+pub use config::{params, params_for, try_params, try_params_for, Engine, EF, PARAMS_ID, SC, SUITE_MATURITY};
+#[cfg(feature = "pqzk")]
+pub use config::d2n_tuning;
 
 /// Peak GPU memory of one proof of `shape` with this build's configuration (the CUDA prover,
 /// log stacked height 20), with a margin: a prover choosing its device (`--device auto`) proves
 /// a shape on the GPU only if this fits the device's memory, else on the CPU.
 pub fn gpu_peak_bytes(shape: payment::Shape) -> u64 {
+    gpu_peak_bytes_for(payment::KeyMode::D2, shape)
+}
+
+/// [`gpu_peak_bytes`] for the keys of `mode`.
+pub fn gpu_peak_bytes_for(mode: payment::KeyMode, shape: payment::Shape) -> u64 {
+    if mode == payment::KeyMode::D2N {
+        return config::gpu_peak_d2n(shape);
+    }
     let (base, per_in, per_out) = config::GPU_PEAK;
     base + per_in * shape.n_in as u64 + per_out * shape.n_out as u64
 }
@@ -138,24 +204,31 @@ pub fn engine(log_stacked_height: usize) -> Engine {
 }
 
 /// The stacked heights a shape's key may have. A suite's key carries its parameters, which must
-/// be this build's preset at one of these heights (the launch suites use 20 for every shape).
+/// be this build's parameters of the key mode at one of these heights (the launch suites use 20
+/// for every shape).
 pub const STACKED_HEIGHTS: std::ops::RangeInclusive<usize> = 17..=22;
 
-/// The stacked height of `vk`, refused unless its parameters are exactly this build's preset at
-/// that height (so a key can never select weaker parameters). The preset is the 128-bit one only
-/// in the pqzk build; elsewhere it is the 100-bit legacy preset.
-pub fn stacked_height_of(vk: &MultiStarkVerifyingKey<SC>) -> Result<usize, String> {
+/// The stacked height of `vk`, a key of `mode`, refused unless its parameters are exactly this
+/// build's parameters of that mode at that height (so a key can never select other parameters).
+/// The launch preset is the 128-bit one only in the pqzk build; elsewhere it is the 100-bit
+/// legacy preset.
+pub fn stacked_height_of(vk: &MultiStarkVerifyingKey<SC>, mode: payment::KeyMode) -> Result<usize, String> {
     let p = &vk.inner.params;
     let h = p.l_skip + p.n_stack;
-    match STACKED_HEIGHTS.contains(&h).then(|| try_params(h)).flatten() {
+    match STACKED_HEIGHTS.contains(&h).then(|| try_params_for(mode, h)).flatten() {
         Some(preset) if preset == *p => Ok(h),
         _ => Err("the verifying key's parameters are not this build's preset".into()),
     }
 }
 
-/// The engine for proofs and verification under `vk` ([`stacked_height_of`]).
-pub fn engine_for(vk: &MultiStarkVerifyingKey<SC>) -> Result<Engine, String> {
-    Ok(engine(stacked_height_of(vk)?))
+/// The engine for proofs and verification under `vk`, a key of `mode` ([`crate::stacked_height_of`]).
+pub fn engine_of(vk: &MultiStarkVerifyingKey<SC>, mode: payment::KeyMode) -> Result<Engine, String> {
+    Ok(engine_for(mode, stacked_height_of(vk, mode)?))
+}
+
+/// The CPU engine of a key mode's parameters ([`params_for`]).
+pub fn engine_for(mode: payment::KeyMode, log_stacked_height: usize) -> Engine {
+    StarkEngine::new(params_for(mode, log_stacked_height))
 }
 
 /// Keys of `airs` with every AIR required, so a proof that leaves one out is refused (upstream

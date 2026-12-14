@@ -4,10 +4,13 @@
 //! (a buffer of 0xA5 freed and reallocated must read back as zeros) and report
 //! `"zeroize_on_free": true` only if the feature is compiled in AND the probe passes; `prove`
 //! refuses to run otherwise. Host copies of the traces are zeroed right after their upload.
+//! `info` reports `"self_check": true` only if the device kernels give the pinned digest
+//! (`openvm_cuda_backend::self_check`) and the CPU arithmetic of this build passes its own;
+//! `serve` and `prove` do not use a GPU that fails it.
 //!
 //! ```text
-//! pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu]
-//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] [--hold-key]
+//! pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu]
+//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] [--hold-key]
 //! pa2-prover info
 //! ```
 //!
@@ -78,6 +81,45 @@ fn zeroize_ok() -> Result<bool, String> {
     Ok(cfg!(feature = "zeroize-on-free") && probe?)
 }
 
+/// The device kernels give the pinned digest on this GPU.
+#[cfg(feature = "pqzk")]
+fn gpu_self_check() -> Result<(), String> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(|| {
+        let ctx = GpuDeviceCtx::for_current_device().map_err(|e| format!("CUDA device: {e:?}"))?;
+        openvm_cuda_backend::self_check::self_check(&ctx)
+    });
+    std::panic::set_hook(hook);
+    r.map_err(|_| "the GPU self-check panicked".to_string())?
+}
+
+#[cfg(not(feature = "pqzk"))]
+fn gpu_self_check() -> Result<(), String> {
+    Ok(())
+}
+
+/// Ready to prove on the GPU: freed memory is zeroed and the device kernels pass their check.
+fn gpu_ok() -> Result<(), String> {
+    if !zeroize_ok()? {
+        return Err("this CUDA build does not zero freed device memory".to_string());
+    }
+    gpu_self_check()
+}
+
+#[cfg(feature = "pqzk")]
+fn cpu_self_check() -> Result<(), String> {
+    match payment_air::arith_self_check() {
+        true => Ok(()),
+        false => Err("this build's CPU arithmetic fails its self-check on this CPU".into()),
+    }
+}
+
+#[cfg(not(feature = "pqzk"))]
+fn cpu_self_check() -> Result<(), String> {
+    Ok(())
+}
+
 fn arg(args: &[String], name: &str) -> Result<String, String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().ok_or_else(|| format!("missing {name}"))
 }
@@ -111,13 +153,13 @@ extern "C" {
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
 }
 
-/// Total memory of the current CUDA device in bytes (0 if the query fails).
-fn gpu_total_bytes() -> u64 {
+/// Free and total memory of the current CUDA device in bytes (0 if the query fails).
+fn gpu_memory() -> (u64, u64) {
     let (mut free, mut total) = (0usize, 0usize);
     // SAFETY: two valid out-pointers; the CUDA runtime is initialised by the zeroize probe.
     match unsafe { cudaMemGetInfo(&mut free, &mut total) } {
-        0 => total as u64,
-        _ => 0,
+        0 => (free as u64, total as u64),
+        _ => (0, 0),
     }
 }
 
@@ -128,9 +170,10 @@ fn gib(b: u64) -> String {
 /// `serve`: the wallet-owned session (stdin/stdout, `Prover::serve_with`).
 ///
 /// `--device auto` (default): each proof runs on the GPU when the measured peak GPU memory of its
-/// shape ([`payment_air::gpu_peak_bytes`]) fits this device, else on the CPU engine in this
-/// process (progress phase `cpu_fallback`). Any GPU failure falls back to the CPU: no usable CUDA
-/// device or a failed zeroize probe at start (the server then reports `"backend":"cpu"`), and a
+/// shape ([`payment_air::gpu_peak_bytes_for`]) fits this device (D2N keys: the memory free at
+/// start), else on the CPU engine in this process (progress phase `cpu_fallback`). Any GPU
+/// failure falls back to the CPU: no usable CUDA device, a failed zeroize probe or device
+/// self-check at start (the server then reports `"backend":"cpu"`), and a
 /// panic or an error once the GPU took over (device key, proof, self-check). A GPU proof refused
 /// by the self-check turns the GPU off for the rest of the session. Every proof handed out has
 /// passed the self-check with the pinned keys, whichever engine made it.
@@ -138,6 +181,7 @@ fn gib(b: u64) -> String {
 /// `--device cpu` (or the older `--cpu`): CPU engine only. The CUDA engine and the last shape's
 /// device key stay resident between proofs; so does the CPU engine's key once used.
 fn serve(args: &[String]) -> Result<(), String> {
+    cpu_self_check()?;
     let p = prover(args)?;
     let (mut stdin, mut stdout) = (std::io::stdin().lock(), std::io::stdout().lock());
     let device = match args.iter().position(|a| a == "--device").and_then(|i| args.get(i + 1)) {
@@ -161,20 +205,24 @@ fn serve(args: &[String]) -> Result<(), String> {
         return Err(format!("unknown --device {device} (auto, gpu or cpu)"));
     }
     let auto = device == "auto";
-    let started = match zeroize_ok() {
-        Ok(true) => std::panic::catch_unwind(|| GpuEngine::new(payment_air::params(20)))
-            .map_err(|_| "the CUDA engine could not start".to_string()),
-        Ok(false) => Err("this CUDA build does not zero freed device memory".to_string()),
-        Err(e) => Err(e),
-    };
+    let started = gpu_ok().and_then(|()| {
+        std::panic::catch_unwind(|| GpuEngine::new(payment_air::params_for(p.mode, 20)))
+            .map_err(|_| "the CUDA engine could not start".to_string())
+    });
     let engine = match started {
         Ok(e) => e,
         Err(e) if auto => return p.serve_cpu(&cpu_ready(Some(&e)), hold_key, &mut stdin, &mut stdout),
         Err(e) => return Err(format!("{e}; refusing to serve on the GPU")),
     };
-    let total = gpu_total_bytes();
+    let (free, total) = gpu_memory();
+    // D2N shapes are sized against the memory free at start (a display may share the device);
+    // D2 keeps the device size it was measured against
+    let budget = match p.mode {
+        payment_air::payment::KeyMode::D2N => free,
+        _ => total,
+    };
     let ready = format!(
-        "{{\"ready\":true,\"backend\":\"cuda\",\"device\":{},\"gpu_total_bytes\":{total},\"zeroize_on_free\":true,\"params_id\":{}}}",
+        "{{\"ready\":true,\"backend\":\"cuda\",\"device\":{},\"gpu_total_bytes\":{total},\"gpu_free_bytes\":{free},\"zeroize_on_free\":true,\"params_id\":{}}}",
         json_str(&device),
         json_str(PARAMS_ID)
     );
@@ -189,9 +237,10 @@ fn serve(args: &[String]) -> Result<(), String> {
             .entry(shape)
             .or_insert_with(|| p.pinned_vk(shape).is_ok_and(|vk| vk.inner.params == *engine.params()))
     };
-    let use_gpu = |shape| gpu_on.get() && (!auto || (payment_air::gpu_peak_bytes(shape) <= total && gpu_params(shape)));
+    let use_gpu =
+        |shape| gpu_on.get() && (!auto || (payment_air::gpu_peak_bytes_for(p.mode, shape) <= budget && gpu_params(shape)));
     let prove = &mut |bytes: &[u8], ctx: &z0_relation::TransportContext, shape: Shape, progress: &mut dyn FnMut(payment_air::prover::Progress)| {
-        let need = payment_air::gpu_peak_bytes(shape);
+        let need = payment_air::gpu_peak_bytes_for(p.mode, shape);
         if use_gpu(shape) {
             let mut reached = "";
             let r = {
@@ -218,8 +267,8 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             if !auto {
                 return Err(format!(
-                    "the GPU prover failed on shape {}x{} ({failure}; it needs about {} under {PARAMS_ID}, this GPU has {}); use --device auto or cpu",
-                    shape.n_in, shape.n_out, gib(need), gib(total)
+                    "the GPU prover failed on shape {}x{} ({failure}; it needs about {} under {PARAMS_ID}, this GPU has {} for it); use --device auto or cpu",
+                    shape.n_in, shape.n_out, gib(need), gib(budget)
                 ));
             }
         }
@@ -258,9 +307,7 @@ fn serve(args: &[String]) -> Result<(), String> {
 /// when they were freed during unwinding, zeroize-on-free). Prints one JSON line.
 fn oom_test(args: &[String]) -> Result<(), String> {
     let p = prover(args)?;
-    if !zeroize_ok()? {
-        return Err("this CUDA build does not zero freed device memory".to_string());
-    }
+    gpu_ok()?;
     let input_path = PathBuf::from(arg(args, "--input")?);
     let mut input = std::fs::read(&input_path).map_err(|e| format!("{}: {e}", input_path.display()))?;
     let fields = parse_transport_input(&input).ok_or("the input is not a supported payment input")?;
@@ -425,12 +472,11 @@ fn prove(args: &[String]) -> Result<(), String> {
         drop(fields);
         println!("{{\"phase\":\"start\",\"elapsed_s\":0,\"shape\":\"{}x{}\",\"backend\":\"cuda\"}}", shape.n_in, shape.n_out);
         let mut progress = |e: payment_air::prover::Progress| println!("{{\"phase\":{},\"elapsed_s\":{:.3}}}", json_str(e.phase), e.elapsed_s);
+        cpu_self_check()?;
         let proof = if args.iter().any(|a| a == "--cpu") {
             p.prove(&input, &ctx, &mut progress)?
         } else {
-            if !zeroize_ok()? {
-                return Err("this CUDA build does not zero freed device memory; refusing to prove".to_string());
-            }
+            gpu_ok().map_err(|e| format!("{e}; refusing to prove"))?;
             let engine = GpuEngine::new(p.pinned_vk(shape)?.inner.params);
             p.prove_on(
                 &engine,
@@ -469,13 +515,14 @@ fn main() {
         #[cfg(feature = "seeded")]
         Some("same") => same(&args),
         Some("info") => zeroize_ok().map(|z| {
+            let checked = z && gpu_self_check().is_ok() && cpu_self_check().is_ok();
             println!(
-                "{{\"name\":\"pa2-prover\",\"version\":{},\"backend\":\"cuda\",\"zeroize_on_free\":{z},\"params_id\":{}}}",
+                "{{\"name\":\"pa2-prover\",\"version\":{},\"backend\":\"cuda\",\"zeroize_on_free\":{z},\"self_check\":{checked},\"params_id\":{}}}",
                 json_str(env!("CARGO_PKG_VERSION")),
                 json_str(PARAMS_ID)
             )
         }),
-        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
+        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
     };
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));

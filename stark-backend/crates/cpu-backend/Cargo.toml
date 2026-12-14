@@ -58,3 +58,4 @@ pq128 = ["openvm-stark-backend/pq128", "p3-baby-bear/z0-pq-ext"]
 zk = ["openvm-stark-backend/zk", "pq128", "hiding-merkle"]
 # z0 fork, M5: shared preprocessed commitment (see openvm-stark-backend).
 shared-preprocessed = ["openvm-stark-backend/shared-preprocessed"]
+# z0 fork, M5: coset leaves (see openvm-stark-backend).

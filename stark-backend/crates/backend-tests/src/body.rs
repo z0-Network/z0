@@ -77,6 +77,7 @@ pub fn proof_shape_verifier_rng_system_params<E: StarkEngine<SC = SC>>() -> eyre
                 m: 3,
                 list_start_round: 1,
             },
+            leaf: openvm_stark_backend::MerkleLeaf::Row,
         };
         let params = SystemParams {
             l_skip,
@@ -1184,6 +1185,7 @@ pub fn whir_test_config(k_whir: usize) -> WhirConfig {
         folding_pow_bits: 1,
         proximity: WhirProximityStrategy::UniqueDecoding, /* not relevant since `rounds` is
                                                            * manually set above */
+        leaf: openvm_stark_backend::MerkleLeaf::Row,
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     prover::{
         error::RefProverError,
         prove_zerocheck_and_logup,
-        stacked_pcs::{stacked_commit, StackedPcsData},
+        stacked_pcs::StackedPcsData,
         stacked_reduction::{prove_stacked_opening_reduction_with, StackedReductionCpu},
         whir::WhirProver,
         ColMajorMatrix, CommittedTraceData, DeviceDataTransporter, DeviceMultiStarkProvingKey,
@@ -86,12 +86,13 @@ where
         &self,
         traces: &[&ColMajorMatrix<SC::F>],
     ) -> Result<(SC::Digest, StackedPcsData<SC::F, SC::Digest>), Self::Error> {
-        Ok(stacked_commit(
+        Ok(crate::prover::stacked_pcs::stacked_commit_with(
             self.config().hasher(),
             self.params().l_skip,
             self.params().n_stack,
             self.params().log_blowup,
             self.params().k_whir(),
+            self.params().whir.leaf,
             traces,
         )?)
     }
@@ -108,6 +109,7 @@ where
             self.params().log_blowup,
             self.params().k_whir(),
             SC::MERKLE_SALT_ELEMS,
+            self.params().whir.leaf,
             traces,
         )?)
     }
@@ -294,6 +296,7 @@ where
             self.params().log_blowup,
             self.params().k_whir(),
             SC::MERKLE_SALT_ELEMS,
+            self.params().whir.leaf,
             traces,
             &cols,
             zk.layout().reserve_rows,

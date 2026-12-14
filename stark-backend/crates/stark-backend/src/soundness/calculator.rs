@@ -1087,6 +1087,7 @@ mod tests {
                 query_phase_pow_bits: 16,
                 folding_pow_bits: 10,
                 proximity: WhirProximityStrategy::UniqueDecoding,
+                leaf: crate::config::MerkleLeaf::Row,
             },
             logup: LogUpSecurityParameters {
                 max_interaction_count: 1 << 20,

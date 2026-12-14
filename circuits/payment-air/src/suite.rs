@@ -274,7 +274,7 @@ impl SuiteVerifier {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
             let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
-            let engine = crate::engine_for(&vk)?;
+            let engine = crate::engine_of(&vk, self.mode)?;
             PaymentVerifier::from_vk_cached(engine, self.mode, shape, vk, self.maturity, self.note_version, path.as_deref())
         });
         built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))

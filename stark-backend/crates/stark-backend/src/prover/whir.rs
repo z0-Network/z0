@@ -225,9 +225,10 @@ where
                 ColMajorMatrix::new(g_rs, 1),
                 1 << k_whir,
                 SC::MERKLE_SALT_ELEMS,
+                whir_params.leaf,
             )?;
             #[cfg(not(feature = "hiding-merkle"))]
-            let g_tree = MerkleTree::new(hasher, ColMajorMatrix::new(g_rs, 1), 1 << k_whir)?;
+            let g_tree = MerkleTree::new(hasher, ColMajorMatrix::new(g_rs, 1), 1 << k_whir, whir_params.leaf)?;
             let g_commit = g_tree.root()?;
             transcript.observe_commit(g_commit);
             codeword_commits.push(g_commit);

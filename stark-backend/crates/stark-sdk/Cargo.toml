@@ -88,6 +88,7 @@ compact-proof = ["openvm-stark-backend/compact-proof"]
 packed-proof = ["pq128"]
 # z0 fork, M5: shared preprocessed commitment (see openvm-stark-backend).
 shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-cpu-backend?/shared-preprocessed"]
+# z0 fork, M5: coset leaves (see openvm-stark-backend).
 parallel = ["openvm-stark-backend/parallel", "openvm-cpu-backend?/parallel"]
 mimalloc = ["openvm-stark-backend/mimalloc"]
 jemalloc = ["openvm-stark-backend/jemalloc"]

@@ -502,6 +502,81 @@ extern "C" int _poseidon2_salted_row_hashes(
     return CHECK_KERNEL();
 }
 
+// Coset leaves: the digest of query group g is one sponge hash of its 2^log_rows_per_query rows
+// g + t * query_stride in order, then its salt (salt_width may be 0). Same sponge as the row
+// leaves, so a group of one row is the row leaf.
+__global__ void poseidon2_coset_hashes_kernel(
+    digest_t *out,    // [query_stride]
+    const Fp *matrix, // [width][height]
+    size_t width,
+    size_t height,
+    size_t query_stride,
+    size_t log_rows_per_query,
+    const Fp *salts, // [query_stride][salt_width]
+    size_t salt_width
+) {
+    const size_t g = size_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (g >= query_stride) {
+        return;
+    }
+    uint32_t used = 0;
+    Fp cells[CELLS];
+#pragma unroll
+    for (int i = 0; i < CELLS; i++) {
+        cells[i] = Fp(0);
+    }
+#ifdef Z0_PQ128
+    cells[CELLS - 1] = Fp(P24_LEAF_TAG);
+#endif
+    const size_t rows = size_t{1} << log_rows_per_query;
+    for (size_t t = 0; t < rows; t++) {
+        const Fp *col0 = matrix + t * query_stride + g;
+        for (size_t col = 0; col < width; col++) {
+            cells[used++] = col0[col * height];
+            if (used == CELLS_RATE) {
+                poseidon2::poseidon2_mix(cells);
+                used = 0;
+            }
+        }
+    }
+    const Fp *salt = salts + g * salt_width;
+    for (size_t i = 0; i < salt_width; i++) {
+        cells[used++] = salt[i];
+        if (used == CELLS_RATE) {
+            poseidon2::poseidon2_mix(cells);
+            used = 0;
+        }
+    }
+    if (used != 0) {
+        poseidon2::poseidon2_mix(cells);
+    }
+#pragma unroll
+    for (int i = 0; i < CELLS_OUT; i++) {
+        out[g].cells[i] = cells[i];
+    }
+}
+
+extern "C" int _poseidon2_coset_hashes(
+    digest_t *out,
+    const Fp *matrix,
+    size_t width,
+    size_t query_stride,
+    size_t log_rows_per_query,
+    const Fp *salts,
+    size_t salt_width,
+    cudaStream_t stream
+) {
+    if (log_rows_per_query > 10 || (salt_width != 0 && salts == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    auto [grid, block] = kernel_launch_params(query_stride, 256);
+    auto height = query_stride << log_rows_per_query;
+    poseidon2_coset_hashes_kernel<<<grid, block, 0, stream>>>(
+        out, matrix, width, height, query_stride, log_rows_per_query, salts, salt_width
+    );
+    return CHECK_KERNEL();
+}
+
 /*
 query[0][0,...layers-1]
 query[1][0,...layers-1]

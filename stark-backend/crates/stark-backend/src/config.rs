@@ -70,6 +70,12 @@ pub struct SystemParams {
 }
 
 impl SystemParams {
+    /// The same parameters with Merkle leaves `leaf` in the WHIR commitments.
+    pub fn with_leaf(mut self, leaf: MerkleLeaf) -> Self {
+        self.whir.leaf = leaf;
+        self
+    }
+
     pub fn logup_pow_bits(&self) -> usize {
         self.logup.pow_bits
     }
@@ -173,7 +179,7 @@ pub struct WhirParams {
     pub mu_pow_bits: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhirConfig {
     /// Constant folding factor. This means that `2^k` terms are folded per round.
     pub k: usize,
@@ -193,6 +199,160 @@ pub struct WhirConfig {
     /// of queries in the `rounds` field. However we store it in `WhirConfig` for security analysis
     /// purposes.
     pub proximity: WhirProximityStrategy,
+    /// z0 fork: what one Merkle leaf of a WHIR commitment holds. Part of the verifying key, so
+    /// it is bound to the transcript through the key's pre-hash.
+    pub leaf: MerkleLeaf,
+}
+
+/// z0 fork: the Merkle leaf of the WHIR commitments of a proof.
+///
+/// `Row`: every opened row is a leaf, `H(row || salt)`, and the `2^k` rows of a query are
+/// compressed pairwise into the query digest (the launch format). `Coset`: the query digest is
+/// one hash of the whole opened coset, `H(row_0 || ... || row_{2^k-1} || salt)`. The opened data
+/// and the paths above the query digest are the same in both.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MerkleLeaf {
+    #[default]
+    Row,
+    Coset,
+}
+
+impl MerkleLeaf {
+    pub fn is_row(&self) -> bool {
+        *self == MerkleLeaf::Row
+    }
+
+    /// The query digest of the opened `rows` of one query and its `salt` (empty for a tree
+    /// that is not hiding).
+    pub fn query_digest<H, T, R>(self, hasher: &H, rows: &[R], salt: &[T]) -> H::Digest
+    where
+        H: MerkleHasher,
+        T: ExtensionField<H::F>,
+        R: AsRef<[T]>,
+    {
+        use crate::hasher::coset_leaf_input;
+        match self {
+            MerkleLeaf::Row => hasher.tree_compress(
+                rows.iter()
+                    .map(|row| hasher.hash_slice(&coset_leaf_input::<H::F, T, _>([row], salt)))
+                    .collect(),
+            ),
+            MerkleLeaf::Coset => hasher.hash_slice(&coset_leaf_input::<H::F, T, _>(rows, salt)),
+        }
+    }
+}
+
+// Keys and proof parameters are hashed and stored as postcard bytes. A `Row` config encodes
+// exactly as the struct did before `leaf` existed, so launch keys keep their bytes and
+// pre-hashes. Any other leaf is written behind a tag that no `k` can take.
+const LEAF_TAG: u64 = u64::MAX;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "WhirConfig")]
+struct WhirConfigFields<R, P> {
+    k: usize,
+    rounds: R,
+    mu_pow_bits: usize,
+    query_phase_pow_bits: usize,
+    folding_pow_bits: usize,
+    proximity: P,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "WhirConfig")]
+struct WhirConfigText {
+    k: usize,
+    rounds: Vec<WhirRoundConfig>,
+    mu_pow_bits: usize,
+    query_phase_pow_bits: usize,
+    folding_pow_bits: usize,
+    proximity: WhirProximityStrategy,
+    #[serde(default, skip_serializing_if = "MerkleLeaf::is_row")]
+    leaf: MerkleLeaf,
+}
+
+impl Serialize for WhirConfig {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        if s.is_human_readable() {
+            return WhirConfigText {
+                k: self.k,
+                rounds: self.rounds.clone(),
+                mu_pow_bits: self.mu_pow_bits,
+                query_phase_pow_bits: self.query_phase_pow_bits,
+                folding_pow_bits: self.folding_pow_bits,
+                proximity: self.proximity,
+                leaf: self.leaf,
+            }
+            .serialize(s);
+        }
+        let fields = WhirConfigFields {
+            k: self.k,
+            rounds: &self.rounds,
+            mu_pow_bits: self.mu_pow_bits,
+            query_phase_pow_bits: self.query_phase_pow_bits,
+            folding_pow_bits: self.folding_pow_bits,
+            proximity: &self.proximity,
+        };
+        if self.leaf.is_row() {
+            return fields.serialize(s);
+        }
+        let mut t = s.serialize_tuple(3)?;
+        t.serialize_element(&LEAF_TAG)?;
+        t.serialize_element(&self.leaf)?;
+        t.serialize_element(&fields)?;
+        t.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for WhirConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        if d.is_human_readable() {
+            let t = WhirConfigText::deserialize(d)?;
+            return Ok(WhirConfig {
+                k: t.k,
+                rounds: t.rounds,
+                mu_pow_bits: t.mu_pow_bits,
+                query_phase_pow_bits: t.query_phase_pow_bits,
+                folding_pow_bits: t.folding_pow_bits,
+                proximity: t.proximity,
+                leaf: t.leaf,
+            });
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WhirConfig;
+            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                f.write_str("a WHIR config")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WhirConfig, A::Error> {
+                let missing = || A::Error::custom("WHIR config too short");
+                let first: u64 = seq.next_element()?.ok_or_else(missing)?;
+                let (leaf, k) = if first == LEAF_TAG {
+                    let leaf: MerkleLeaf = seq.next_element()?.ok_or_else(missing)?;
+                    if leaf.is_row() {
+                        return Err(A::Error::custom("row leaves are written untagged"));
+                    }
+                    (leaf, seq.next_element::<u64>()?.ok_or_else(missing)?)
+                } else {
+                    (MerkleLeaf::Row, first)
+                };
+                Ok(WhirConfig {
+                    k: usize::try_from(k).map_err(|_| A::Error::custom("k out of range"))?,
+                    rounds: seq.next_element()?.ok_or_else(missing)?,
+                    mu_pow_bits: seq.next_element()?.ok_or_else(missing)?,
+                    query_phase_pow_bits: seq.next_element()?.ok_or_else(missing)?,
+                    folding_pow_bits: seq.next_element()?.ok_or_else(missing)?,
+                    proximity: seq.next_element()?.ok_or_else(missing)?,
+                    leaf,
+                })
+            }
+        }
+        // Read as a flat sequence: the tag, if present, is followed by the leaf and the
+        // untagged fields, so at most eight elements.
+        d.deserialize_tuple(8, V)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +498,7 @@ impl WhirConfig {
             query_phase_pow_bits,
             folding_pow_bits: whir_params.folding_pow_bits,
             proximity,
+            leaf: MerkleLeaf::Row,
         }
     }
 

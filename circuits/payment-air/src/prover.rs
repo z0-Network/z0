@@ -121,7 +121,7 @@ impl Prover {
 
     /// The CPU engine of `shape`: the parameters of its pinned key ([`crate::stacked_height_of`]).
     pub fn shape_engine(&self, shape: Shape) -> Result<crate::Engine, String> {
-        crate::engine_for(&self.pinned_vk(shape)?)
+        crate::engine_of(&self.pinned_vk(shape)?, self.mode)
     }
 
     /// The proving key of `shape` for `airs` (the shape's AIRs, witness-independent): from the
@@ -356,7 +356,7 @@ impl Prover {
             let prep = self.cache.join(name);
             let vk = pk.get_vk();
             let verifier = crate::payment::PaymentVerifier::from_vk_cached(
-                crate::engine_for(&vk)?,
+                crate::engine_of(&vk, self.mode)?,
                 self.mode,
                 shape,
                 vk,

@@ -42,6 +42,7 @@ glob.workspace = true
 openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["test-utils"] }
 openvm-backend-tests = { path = "../backend-tests", default-features = false }
 p3-keccak-air.workspace = true
+p3-matrix.workspace = true
 eyre.workspace = true
 test-case.workspace = true
 

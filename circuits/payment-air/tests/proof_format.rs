@@ -115,7 +115,7 @@ fn fold2_payment_proof_verifies_and_changed_proofs_fail() {
     // a changed proof either has no wire encoding or its bytes are refused
     let refused = |p: &Proof<SC>, what: &str| {
         assert!(e.verify(&vk, p).is_err(), "{what}: engine");
-        if let Ok(b) = pruned_paths::encode(p, hasher, &queries, prep) {
+        if let Ok(b) = pruned_paths::encode(p, hasher, e.config().params().whir.leaf, &queries, prep) {
             assert!(s.verify(&a.fields.statement, &b, &a.fields.context).is_err(), "{what}: wire");
         }
     };
@@ -180,14 +180,14 @@ fn fold2_payment_proof_verifies_and_changed_proofs_fail() {
     bad.whir_proof.codeword_merkle_proofs[r].pop();
     bad.whir_proof.codeword_salts[r].pop();
     assert!(
-        pruned_paths::encode(&bad, hasher, &queries, prep)
+        pruned_paths::encode(&bad, hasher, e.config().params().whir.leaf, &queries, prep)
             .map_or(true, |b| s.verify(&a.fields.statement, &b, &a.fields.context).is_err()),
         "one query fewer in the last round"
     );
     // the encoding with full paths is not accepted on the wire
     assert!(s.verify(&a.fields.statement, &body, &a.fields.context).is_err());
     // the same proof with the preprocessed openings in the bytes, and in an earlier revision
-    let with_prep = pruned_paths::encode(&proof, hasher, &queries, None).unwrap();
+    let with_prep = pruned_paths::encode(&proof, hasher, e.config().params().whir.leaf, &queries, None).unwrap();
     assert!(with_prep.len() > bytes.len());
     assert!(s.verify(&a.fields.statement, &with_prep, &a.fields.context).is_err());
     let mut old = bytes.clone();
@@ -196,10 +196,10 @@ fn fold2_payment_proof_verifies_and_changed_proofs_fail() {
     // rows that are not the key's are not encoded
     let mut bad = proof.clone();
     bad.whir_proof.initial_round_opened_rows[1][0][0][0] += F::ONE;
-    assert!(pruned_paths::encode(&bad, hasher, &queries, prep).is_err());
+    assert!(pruned_paths::encode(&bad, hasher, e.config().params().whir.leaf, &queries, prep).is_err());
     // round trip: the bytes decode to the proof
     from_wire(&e, &vk, &bytes, &proof.public_values, prep).expect("verifies from bytes");
-    let (back, _) = pruned_paths::decode::<SC>(&bytes, proof.public_values.clone(), prep).unwrap();
+    let (back, _) = pruned_paths::decode::<SC>(&bytes, proof.public_values.clone(), e.config().params().whir.leaf, prep).unwrap();
     assert_eq!(back.public_values, proof.public_values);
     assert_eq!(back.whir_proof.codeword_opened_values, proof.whir_proof.codeword_opened_values);
     assert_eq!(back.whir_proof.initial_round_opened_rows[0], proof.whir_proof.initial_round_opened_rows[0]);
@@ -222,13 +222,66 @@ fn fold2_payment_proof_verifies_and_changed_proofs_fail() {
     assert!(Proof::<SC>::decode_from_bytes(&body).is_ok());
 }
 
+/// Suite `pa2-d2n-pqzk`: set a with coset leaves. A 1x2 payment verifies from its wire bytes,
+/// changed bytes are refused, and the launch suite does not take them.
+#[test]
+fn d2n_coset_payment_verifies_from_bytes_and_changed_bytes_fail() {
+    let e = payment_air::engine_for(KeyMode::D2N, 20);
+    let params = e.config().params().clone();
+    let queries: Vec<usize> = params.whir.rounds.iter().map(|r| r.num_queries).collect();
+    assert_eq!(queries, [303, 180, 134, 107, 89]);
+    assert_eq!(params.whir.leaf, openvm_stark_backend::MerkleLeaf::Coset);
+    assert_eq!(engine(20).config().params().whir.leaf, openvm_stark_backend::MerkleLeaf::Row);
+
+    let dir = std::env::temp_dir().join(format!("pa2-d2n-format-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let keys = Keys::generate(1, 2);
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&keys, 61, true, o);
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2N).unwrap();
+    let (pk, vk) = payment_air::keygen(&e, &built.airs);
+    let vk_bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &vk_bytes).unwrap();
+    let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&vk_bytes));
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let pin = sha3_hex(manifest.as_bytes());
+    let s = SuiteVerifier::load(&dir, &pin, KeyMode::D2N).expect("suite loads");
+    let sv = s.shape(Shape::new(1, 2).unwrap()).unwrap();
+    let prep = sv.inner.prep.as_ref();
+    assert!(prep.is_some(), "the suite rebuilds the preprocessed commitment");
+
+    let d_pk = e.device().transport_pk_to_device(&pk);
+    let ctx = ProvingContext::new(built.traces.into_iter().map(|(t, pv)| AirProvingContext::simple(t, pv)).enumerate().collect());
+    let proof = e.prove(&d_pk, ctx).expect("proves");
+    let bytes = sv.encode(&proof).unwrap();
+    eprintln!("1x2 d2n set a, coset leaves: {} bytes on the wire", bytes.len());
+    s.verify(&a.fields.statement, &bytes, &a.fields.context).expect("the payment verifies");
+    from_wire(&e, &vk, &bytes, &proof.public_values, prep).expect("verifies from bytes");
+    // the launch engine reads the same bytes as row leaves: refused
+    assert!(from_wire(&engine(20), &vk, &bytes, &proof.public_values, None).is_err());
+    let mut pvs = proof.public_values.clone();
+    pvs.iter_mut().find(|v| !v.is_empty()).unwrap()[0] += F::ONE;
+    assert!(from_wire(&e, &vk, &bytes, &pvs, prep).is_err());
+    for i in 0..96 {
+        let mut b = bytes.clone();
+        let at = 4 + i * (b.len() - 5) / 95;
+        b[at] ^= 1 << (i % 8);
+        assert!(s.verify(&a.fields.statement, &b, &a.fields.context).is_err(), "flipped bit at byte {at}");
+    }
+    assert!(s.verify(&a.fields.statement, &bytes[..bytes.len() - 1], &a.fields.context).is_err());
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(s.verify(&a.fields.statement, &longer, &a.fields.context).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Size and cost of one shape with note version 3, e.g. `PA2_SHAPE=8x2`.
 #[test]
 #[ignore]
 fn fold2_shape_size() {
     let shape = std::env::var("PA2_SHAPE").unwrap_or_else(|_| "2x2".into());
     let (n_in, n_out) = shape.split_once('x').map(|(i, o)| (i.parse().unwrap(), o.parse().unwrap())).unwrap();
-    let e = engine(20);
+    let e = payment_air::engine_for(key_mode(), 20);
     let dir = std::env::temp_dir().join(format!("pa2-shape-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let keys = Keys::generate(n_in, n_out);
@@ -478,7 +531,7 @@ fn breakdown(
 ) -> String {
     let queries =
         openvm_stark_backend::verifier::verify_queries(e.config(), vk, proof, &mut e.initial_transcript()).unwrap();
-    let sibs = pruned_paths::sent_siblings(proof, e.config().hasher(), &queries, prep).unwrap();
+    let sibs = pruned_paths::sent_siblings(proof, e.config().hasher(), e.config().params().whir.leaf, &queries, prep).unwrap();
     let b = |elems: usize| elems * 31 / 8;
     let d = 10;
     let w = &proof.whir_proof;
@@ -617,7 +670,7 @@ fn wire_levers(e: &payment_air::Engine, vk: &MultiStarkVerifyingKey<SC>, proof: 
     let hasher = e.config().hasher();
     let queries =
         openvm_stark_backend::verifier::verify_queries(e.config(), vk, proof, &mut e.initial_transcript()).unwrap();
-    let wire = |p: &Proof<SC>| pruned_paths::encode(p, hasher, &queries, None).unwrap().len() as i64;
+    let wire = |p: &Proof<SC>| pruned_paths::encode(p, hasher, e.config().params().whir.leaf, &queries, None).unwrap().len() as i64;
     let body = |p: &Proof<SC>| {
         let mut s = p.clone();
         let w = &mut s.whir_proof;
@@ -727,7 +780,7 @@ fn fold2_shape_prover() {
         let cells: usize = built.traces.iter().map(|(t, _)| t.values.len().max(t.width << 4)).sum();
         eprintln!("{shape}: {} AIRs, {cells} main cells", built.airs.len());
         std::fs::create_dir_all(&keys_dir).unwrap();
-        let (_, vk) = payment_air::keygen(&engine(20), &built.airs);
+        let (_, vk) = payment_air::keygen(&payment_air::engine_for(key_mode(), 20), &built.airs);
         let vk_bytes = encode_vk(&vk);
         std::fs::write(keys_dir.join("vk.bin"), &vk_bytes).unwrap();
         let manifest = format!("note 3\n{n_in} {n_out} {} vk.bin\n", sha3_hex(&vk_bytes));
@@ -840,7 +893,7 @@ fn wire_budget() {
     let total = pruned.len();
     let queries =
         openvm_stark_backend::verifier::verify_queries(e.config(), &vk, &proof, &mut e.initial_transcript()).unwrap();
-    let sibs = pruned_paths::sent_siblings(&proof, e.config().hasher(), &queries, prep.is_some()).unwrap();
+    let sibs = pruned_paths::sent_siblings(&proof, e.config().hasher(), e.config().params().whir.leaf, &queries, prep.is_some()).unwrap();
 
     let packed = |n: usize| (31 * n).div_ceil(8);
     let enc = |f: &dyn Fn(&mut Vec<u8>)| {
@@ -1064,7 +1117,7 @@ fn dense_form_round_trip_and_refusals() {
     // siblings: the last two trees end the pruned bytes, each as depth, count, digest run
     let queries =
         openvm_stark_backend::verifier::verify_queries(e.config(), vk, &proof, &mut e.initial_transcript()).unwrap();
-    let sent = pruned_paths::sent_siblings(&proof, e.config().hasher(), &queries, prep.is_some()).unwrap();
+    let sent = pruned_paths::sent_siblings(&proof, e.config().hasher(), e.config().params().whir.leaf, &queries, prep.is_some()).unwrap();
     let run = |n: usize| (31 * 16 * n).div_ceil(8);
     let (n1, n0) = (sent[sent.len() - 1], sent[sent.len() - 2]);
     let last = pruned.len() - run(n1);

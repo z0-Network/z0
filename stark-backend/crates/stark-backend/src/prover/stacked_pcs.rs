@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 use crate::{
-    hasher::MerkleHasher,
+    config::MerkleLeaf,
+    hasher::{coset_leaf_input, MerkleHasher},
     prover::{
         col_maj_idx, error::StackedPcsError, poly::eval_to_coeff_rs_message, ColMajorMatrix,
         MatrixDimensions, MatrixView, StridedColMajorMatrixView,
@@ -140,9 +141,27 @@ where
     H::F: TwoAdicField + Ord,
     H::Digest: Copy,
 {
+    stacked_commit_with(hasher, l_skip, n_stack, log_blowup, k_whir, MerkleLeaf::Row, traces)
+}
+
+/// [`stacked_commit`] with Merkle leaves `leaf`.
+#[allow(clippy::type_complexity)]
+pub fn stacked_commit_with<H: MerkleHasher>(
+    hasher: &H,
+    l_skip: usize,
+    n_stack: usize,
+    log_blowup: usize,
+    k_whir: usize,
+    leaf: MerkleLeaf,
+    traces: &[&ColMajorMatrix<H::F>],
+) -> Result<(H::Digest, StackedPcsData<H::F, H::Digest>), StackedPcsError>
+where
+    H::F: TwoAdicField + Ord,
+    H::Digest: Copy,
+{
     let (q_trace, layout) = stacked_matrix(l_skip, n_stack, traces)?;
     let rs_matrix = rs_code_matrix(l_skip, log_blowup, &q_trace)?;
-    let tree = MerkleTree::new(hasher, rs_matrix, 1 << k_whir)?;
+    let tree = MerkleTree::new(hasher, rs_matrix, 1 << k_whir, leaf)?;
     let root = tree.root()?;
     let data = StackedPcsData::new(layout, q_trace, tree);
     Ok((root, data))
@@ -161,6 +180,7 @@ pub fn stacked_commit_hiding<H: MerkleHasher>(
     log_blowup: usize,
     k_whir: usize,
     salt_elems: usize,
+    leaf: MerkleLeaf,
     traces: &[&ColMajorMatrix<H::F>],
 ) -> Result<(H::Digest, StackedPcsData<H::F, H::Digest>), StackedPcsError>
 where
@@ -169,7 +189,7 @@ where
 {
     let (q_trace, layout) = stacked_matrix(l_skip, n_stack, traces)?;
     let rs_matrix = rs_code_matrix(l_skip, log_blowup, &q_trace)?;
-    let tree = MerkleTree::new_hiding(hasher, rs_matrix, 1 << k_whir, salt_elems)?;
+    let tree = MerkleTree::new_hiding(hasher, rs_matrix, 1 << k_whir, salt_elems, leaf)?;
     let root = tree.root()?;
     let data = StackedPcsData::new(layout, q_trace, tree);
     Ok((root, data))
@@ -481,6 +501,7 @@ pub fn stacked_commit_hiding_zk<H: MerkleHasher>(
     log_blowup: usize,
     k_whir: usize,
     salt_elems: usize,
+    leaf: MerkleLeaf,
     traces: &[&ColMajorMatrix<H::F>],
     zk_cols: &[Vec<H::F>],
     reserve_rows: usize,
@@ -492,7 +513,7 @@ where
 {
     let (q_trace, layout) = stacked_matrix_zk(l_skip, n_stack, traces, zk_cols, reserve_rows, fill)?;
     let rs_matrix = rs_code_matrix(l_skip, log_blowup, &q_trace)?;
-    let tree = MerkleTree::new_hiding(hasher, rs_matrix, 1 << k_whir, salt_elems)?;
+    let tree = MerkleTree::new_hiding(hasher, rs_matrix, 1 << k_whir, salt_elems, leaf)?;
     let root = tree.root()?;
     let data = StackedPcsData::new(layout, q_trace, tree);
     Ok((root, data))
@@ -602,11 +623,12 @@ where
         hasher: &H,
         matrix: ColMajorMatrix<EF>,
         rows_per_query: usize,
+        leaf: MerkleLeaf,
     ) -> Result<Self, StackedPcsError>
     where
         EF: ExtensionField<H::F>,
     {
-        Self::new_with_salts(hasher, matrix, rows_per_query, None)
+        Self::new_with_salts(hasher, matrix, rows_per_query, leaf, None)
     }
 
     /// z0 fork: hiding Merkle tree. Every query group gets a fresh CSPRNG salt carrying at least
@@ -618,6 +640,7 @@ where
         matrix: ColMajorMatrix<EF>,
         rows_per_query: usize,
         salt_elems: usize,
+        leaf: MerkleLeaf,
     ) -> Result<Self, StackedPcsError>
     where
         EF: ExtensionField<H::F>,
@@ -630,17 +653,18 @@ where
         let num_leaves = height.next_power_of_two();
         if height == 0 || !rows_per_query.is_power_of_two() || rows_per_query > num_leaves {
             // Let `new_with_salts` report the precise error.
-            return Self::new_with_salts(hasher, matrix, rows_per_query, None);
+            return Self::new_with_salts(hasher, matrix, rows_per_query, leaf, None);
         }
         let width = crate::hiding::salt_width::<H::F, EF>(salt_elems);
         let salts = crate::hiding::sample_salts::<H::F, EF>(num_leaves / rows_per_query, width)?;
-        Self::new_with_salts(hasher, matrix, rows_per_query, Some((salts, width)))
+        Self::new_with_salts(hasher, matrix, rows_per_query, leaf, Some((salts, width)))
     }
 
     fn new_with_salts<H: MerkleHasher<Digest = Digest>>(
         hasher: &H,
         matrix: ColMajorMatrix<EF>,
         rows_per_query: usize,
+        leaf: MerkleLeaf,
         #[allow(unused_variables)] salts: Option<(Vec<EF>, usize)>,
     ) -> Result<Self, StackedPcsError>
     where
@@ -663,36 +687,50 @@ where
         let query_stride = num_leaves / rows_per_query;
         #[cfg(feature = "hiding-merkle")]
         let (salts, salt_width) = salts.unwrap_or_default();
-        #[cfg(feature = "hiding-merkle")]
-        let (n_salt, salt_at) = (salt_width, |r: usize, j: usize| salts[(r % query_stride) * salt_width + j]);
         #[cfg(not(feature = "hiding-merkle"))]
-        let (n_salt, salt_at) = (0, |_: usize, _: usize| EF::ZERO);
-        #[cfg(feature = "pq128")]
-        let fast = p24_fast::rows(hasher, &matrix, num_leaves, n_salt, &salt_at);
-        #[cfg(not(feature = "pq128"))]
-        let fast = None::<Vec<H::Digest>>;
-        let row_hashes: Vec<_> = fast.unwrap_or_else(|| (0..num_leaves)
-            .into_par_iter()
-            .map(|r| {
-                #[allow(unused_mut)]
-                let mut hash_input: Vec<H::F> = Self::row_iter(&matrix, r)
-                    .flat_map(|ef| ef.as_basis_coefficients_slice().to_vec())
+        let (salts, salt_width): (Vec<EF>, usize) = (Vec::new(), 0);
+        let salt = |g: usize| &salts[g * salt_width..(g + 1) * salt_width];
+        // A coset leaf hashes the rows `g + t * query_stride` of query `g` at once; row leaves
+        // are compressed pairwise below.
+        let (row_hashes, rows_per_leaf): (Vec<_>, usize) = match leaf {
+            MerkleLeaf::Coset => {
+                let hashes = (0..query_stride)
+                    .into_par_iter()
+                    .map(|g| {
+                        let rows = (0..rows_per_query)
+                            .map(|t| Self::row_iter(&matrix, t * query_stride + g).collect_vec())
+                            .collect_vec();
+                        hasher.hash_slice(&coset_leaf_input::<H::F, EF, _>(&rows, salt(g)))
+                    })
                     .collect();
-                #[cfg(feature = "hiding-merkle")]
-                {
-                    let g = r % query_stride;
-                    for s in &salts[g * salt_width..(g + 1) * salt_width] {
-                        hash_input.extend_from_slice(s.as_basis_coefficients_slice());
-                    }
-                }
-                hasher.hash_slice(&hash_input)
-            })
-            .collect());
+                (hashes, 1)
+            }
+            MerkleLeaf::Row => {
+                let salt_at = |r: usize, j: usize| salts[(r % query_stride) * salt_width + j];
+                #[cfg(feature = "pq128")]
+                let fast = p24_fast::rows(hasher, &matrix, num_leaves, salt_width, &salt_at);
+                #[cfg(not(feature = "pq128"))]
+                let fast = {
+                    let _ = salt_at;
+                    None::<Vec<H::Digest>>
+                };
+                let hashes = fast.unwrap_or_else(|| {
+                    (0..num_leaves)
+                        .into_par_iter()
+                        .map(|r| {
+                            let row = Self::row_iter(&matrix, r).collect_vec();
+                            hasher.hash_slice(&coset_leaf_input::<H::F, EF, _>([&row], salt(r % query_stride)))
+                        })
+                        .collect()
+                });
+                (hashes, rows_per_query)
+            }
+        };
 
         let mut query_digest_layer = row_hashes;
         // For the first log2(rows_per_query) layers, we hash in `query_stride` pairs and don't
         // need to store the digest layers
-        for _ in 0..log2_strict_usize(rows_per_query) {
+        for _ in 0..log2_strict_usize(rows_per_leaf) {
             let prev_layer = query_digest_layer;
             query_digest_layer = compress_layer(hasher, prev_layer.len() / 2, |i| {
                 let x = i / query_stride;

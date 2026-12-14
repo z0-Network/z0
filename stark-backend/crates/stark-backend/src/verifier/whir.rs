@@ -2,8 +2,6 @@ use core::iter::zip;
 
 use itertools::{izip, Itertools};
 use p3_maybe_rayon::prelude::*;
-#[cfg(not(feature = "hiding-merkle"))]
-use p3_field::BasedVectorSpace;
 use p3_field::{ExtensionField, PrimeCharacteristicRing, TwoAdicField};
 use thiserror::Error;
 use tracing::instrument;
@@ -304,29 +302,14 @@ fn verify_whir_inner<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
                     // - opened_rows_per_query.len() = whir.rounds[0].num_queries
                     // - opened_rows.len() = 2^k_whir
                     let opened_rows = &opened_rows_per_query[query_idx];
-                    #[cfg(not(feature = "hiding-merkle"))]
-                    let _ = commit_idx;
-                    #[cfg(not(feature = "hiding-merkle"))]
-                    let leaf_hashes = opened_rows
-                        .iter()
-                        .map(|opened_row| hasher.hash_slice(opened_row))
-                        .collect_vec();
                     // z0 fork: proof shape pins the salt width per commitment.
                     #[cfg(feature = "hiding-merkle")]
-                    let leaf_hashes = {
-                        let salt = &initial_round_salts[commit_idx][query_idx];
-                        opened_rows
-                            .iter()
-                            .map(|opened_row| {
-                                hasher.hash_slice(
-                                    &crate::hiding::salted_leaf_input::<SC::F, SC::F>(
-                                        opened_row, salt,
-                                    ),
-                                )
-                            })
-                            .collect_vec()
-                    };
-                    let query_digest = hasher.tree_compress(leaf_hashes);
+                    let salt: &[SC::F] = &initial_round_salts[commit_idx][query_idx];
+                    #[cfg(not(feature = "hiding-merkle"))]
+                    let salt: &[SC::F] = &[];
+                    #[cfg(not(feature = "hiding-merkle"))]
+                    let _ = commit_idx;
+                    let query_digest = params.whir.leaf.query_digest(hasher, opened_rows, salt);
                     // Proof shape asserts
                     // - merkle_proofs.len() = whir.rounds[0].num_queries
                     // - merkle_proof.len() = l_skip + n_stack + log_blowup - k_whir =:
@@ -353,27 +336,12 @@ fn verify_whir_inner<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
                 // - codeword_opened_values[whir_round - 1][query_idx].len() = 2^k_whir
                 let opened_values = codeword_opened_values[whir_round - 1][query_idx].clone();
                 let merkle_proof = &codeword_merkle_proofs[whir_round - 1][query_idx];
-                #[cfg(not(feature = "hiding-merkle"))]
-                let leaf_hashes = opened_values
-                    .iter()
-                    .map(|opened_value| {
-                        hasher.hash_slice(opened_value.as_basis_coefficients_slice())
-                    })
-                    .collect_vec();
                 #[cfg(feature = "hiding-merkle")]
-                let leaf_hashes = {
-                    let salt = &codeword_salts[whir_round - 1][query_idx];
-                    opened_values
-                        .iter()
-                        .map(|opened_value| {
-                            hasher.hash_slice(&crate::hiding::salted_leaf_input::<SC::F, SC::EF>(
-                                std::slice::from_ref(opened_value),
-                                salt,
-                            ))
-                        })
-                        .collect_vec()
-                };
-                let query_digest = hasher.tree_compress(leaf_hashes);
+                let salt: &[SC::EF] = &codeword_salts[whir_round - 1][query_idx];
+                #[cfg(not(feature = "hiding-merkle"))]
+                let salt: &[SC::EF] = &[];
+                let rows = opened_values.iter().map(core::slice::from_ref).collect_vec();
+                let query_digest = params.whir.leaf.query_digest(hasher, &rows, salt);
                 // Proof shape asserts `merkle_proof.len() == l_skip + n_stack + log_blowup - k_whir
                 // - round`, which equals `log_rs_domain_size - k_whir` at this point in time
                 merkle_verify(

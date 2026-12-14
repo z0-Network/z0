@@ -184,18 +184,26 @@ mod builds {
     fn command(exe: &Path) -> Command {
         let mut cmd = Command::new(exe);
         cmd.env(ROUTED, "1");
-        // the CUDA memory manager reserves 8 TB of device address space by default, which WDDM refuses
-        if cfg!(windows) && std::env::var_os("VPMM_VA_SIZE").is_none() {
+        // the CUDA memory manager reserves 8 TB of device address space by default, which WDDM
+        // refuses (Windows, and Linux under WSL2 where the GPU is behind /dev/dxg)
+        let wddm = cfg!(windows) || (cfg!(target_os = "linux") && Path::new("/dev/dxg").exists());
+        if wddm && std::env::var_os("VPMM_VA_SIZE").is_none() {
             cmd.env("VPMM_VA_SIZE", (32u64 << 30).to_string());
         }
         cmd
     }
 
-    /// The `info` line of the CUDA build, if it reports a usable device that zeroes freed memory.
+    /// The `info` line of the CUDA build, if it reports a usable device that zeroes freed memory,
+    /// passes its GPU and CPU self-checks and proves this build's parameters.
     fn usable(exe: &Path) -> Option<String> {
         let out = command(exe).arg("info").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && line.contains("\"backend\":\"cuda\"") && line.contains("\"zeroize_on_free\":true")).then_some(line)
+        (out.status.success() && cuda_line_ok(&line)).then_some(line)
+    }
+
+    pub(super) fn cuda_line_ok(line: &str) -> bool {
+        ["\"backend\":\"cuda\"", "\"zeroize_on_free\":true", "\"self_check\":true"].iter().all(|k| line.contains(k))
+            && line.contains(&format!("\"params_id\":{}", super::json_str(super::PARAMS_ID)))
     }
 
     /// True if the CPU build `exe` passes its self-check here and proves this build's parameters.
@@ -366,5 +374,23 @@ mod builds {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_cuda_build_gets_the_witness_only_when_checked() {
+        let line = |z: bool, c: Option<bool>, p: &str| {
+            let c = c.map(|c| format!(",\"self_check\":{c}")).unwrap_or_default();
+            format!("{{\"name\":\"pa2-prover\",\"backend\":\"cuda\",\"zeroize_on_free\":{z}{c},\"params_id\":{}}}", super::json_str(p))
+        };
+        let ok = |l: String| super::builds::cuda_line_ok(&l);
+        assert!(ok(line(true, Some(true), super::PARAMS_ID)));
+        assert!(!ok(line(true, Some(false), super::PARAMS_ID)), "failed device self-check");
+        assert!(!ok(line(true, None, super::PARAMS_ID)), "a build without the self-check");
+        assert!(!ok(line(false, Some(true), super::PARAMS_ID)), "no zeroize-on-free");
+        assert!(!ok(line(true, Some(true), "other-params")), "other parameters");
+        assert!(!ok(line(true, Some(true), super::PARAMS_ID).replace("cuda", "cpu")));
     }
 }

@@ -84,7 +84,9 @@ mod imp {
     ) -> Result<Vec<u8>, String> {
         let queries = verify_queries(engine.config(), vk, proof, &mut engine.initial_transcript())
             .map_err(|e| format!("verifier: {e}"))?;
-        let bytes = pruned_paths::encode(proof, engine.config().hasher(), &queries, prep).map_err(|e| e.to_string())?;
+        let leaf = engine.config().params().whir.leaf;
+        let bytes =
+            pruned_paths::encode(proof, engine.config().hasher(), leaf, &queries, prep).map_err(|e| e.to_string())?;
         match enc {
             Encoding::Pruned => Ok(bytes),
             Encoding::Dense => dense_wire::compress(&bytes, Layout::P24_D10, prep.is_some()).map_err(|e| e.to_string()),
@@ -94,12 +96,13 @@ mod imp {
     /// The proof of `bytes` (form `enc`) with the public values the verifier rebuilt from the
     /// statement.
     pub fn decode(
-        _engine: &Engine,
+        engine: &Engine,
         bytes: &[u8],
         public_values: Vec<Vec<F>>,
         prep: Option<&Prep>,
         enc: Encoding,
     ) -> Result<WireProof, String> {
+        let leaf = engine.config().params().whir.leaf;
         let expanded;
         let bytes = match enc {
             Encoding::Pruned => bytes,
@@ -108,7 +111,7 @@ mod imp {
                 &expanded
             }
         };
-        let (proof, openings) = pruned_paths::decode::<SC>(bytes, public_values, prep).map_err(|e| e.to_string())?;
+        let (proof, openings) = pruned_paths::decode::<SC>(bytes, public_values, leaf, prep).map_err(|e| e.to_string())?;
         Ok(WireProof { proof, openings })
     }
 

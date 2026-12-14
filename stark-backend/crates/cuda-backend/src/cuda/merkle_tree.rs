@@ -59,6 +59,17 @@ extern "C" {
         stream: cudaStream_t,
     ) -> i32;
 
+    fn _poseidon2_coset_hashes(
+        out: *mut Digest,
+        matrix: *const F,
+        width: usize,
+        query_stride: usize,
+        log_rows_per_query: usize,
+        salts: *const F,
+        salt_width: usize,
+        stream: cudaStream_t,
+    ) -> i32;
+
     fn _query_digest_layers(
         d_digest_matrix: *mut F,
         d_layers_ptr: *const u64,
@@ -67,6 +78,43 @@ extern "C" {
         num_layer: u64,
         stream: cudaStream_t,
     ) -> i32;
+}
+
+/// Coset leaves: `out[g]` is one hash of the `2^log_rows_per_query` rows `g + t * query_stride`
+/// of the column-major `matrix`, then `salts[g]` (row-major `query_stride x salt_width`, or
+/// `None` for a tree that is not hiding).
+///
+/// # Safety
+/// As [poseidon2_compressing_row_hashes]; salts, if given, hold query_stride * salt_width elements.
+pub unsafe fn poseidon2_coset_hashes(
+    out: &mut DeviceBuffer<Digest>,
+    matrix: &DeviceBuffer<F>,
+    width: usize,
+    query_stride: usize,
+    log_rows_per_query: usize,
+    salts: Option<(&DeviceBuffer<F>, usize)>,
+    stream: cudaStream_t,
+) -> Result<(), CudaError> {
+    validate_merkle_log_rows_per_query(log_rows_per_query)?;
+    debug_assert!(matrix.len() >= width * (query_stride << log_rows_per_query));
+    debug_assert!(out.len() >= query_stride);
+    let (salt_ptr, salt_width) = match salts {
+        Some((s, w)) if w > 0 => {
+            debug_assert!(s.len() >= query_stride * w);
+            (s.as_ptr(), w)
+        }
+        _ => (std::ptr::null(), 0),
+    };
+    CudaError::from_result(_poseidon2_coset_hashes(
+        out.as_mut_ptr(),
+        matrix.as_ptr(),
+        width,
+        query_stride,
+        log_rows_per_query,
+        salt_ptr,
+        salt_width,
+        stream,
+    ))
 }
 
 /// Computes row hashes of `matrix` of dimensions `width` x `height` using Poseidon2 and then takes

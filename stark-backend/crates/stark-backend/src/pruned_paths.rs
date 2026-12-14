@@ -24,8 +24,6 @@ use std::{
 };
 
 use itertools::Itertools;
-#[cfg(not(feature = "hiding-merkle"))]
-use p3_field::BasedVectorSpace;
 use p3_field::PrimeCharacteristicRing;
 
 use crate::{
@@ -33,7 +31,7 @@ use crate::{
     hasher::MerkleHasher,
     prover::{ColMajorMatrix, MatrixDimensions},
     proof::{MerkleProof, Proof, WhirProof},
-    StarkProtocolConfig,
+    MerkleLeaf, StarkProtocolConfig,
 };
 
 /// Version-word flag of this encoding.
@@ -97,6 +95,7 @@ pub struct PrepTree<SC: StarkProtocolConfig> {
     width: usize,
     height: usize,
     rows_per_query: usize,
+    leaf: MerkleLeaf,
     depth: usize,
     low: usize,
     upper: Vec<Vec<SC::Digest>>,
@@ -204,12 +203,14 @@ where
         }
         let refs = order.iter().map(|&i| &per_trace[i].as_ref().expect("set above").0).collect_vec();
         let p = config.params();
-        let (root, data) = crate::prover::stacked_pcs::stacked_commit(
+        let leaf = p.whir.leaf;
+        let (root, data) = crate::prover::stacked_pcs::stacked_commit_with(
             config.hasher(),
             p.l_skip,
             p.n_stack,
             p.log_blowup,
             p.k_whir(),
+            leaf,
             &refs,
         )
         .map_err(|e| format!("preprocessed commitment: {e:?}"))?;
@@ -235,7 +236,7 @@ where
             .into_iter()
             .map(|t| t.map(|(t, rot)| PrepTrace { width: t.width(), values: Words::Owned(t.values), rot }))
             .collect();
-        Ok(Some(Self { codeword: Words::Owned(codeword), width, height, rows_per_query, depth, low, upper, traces }))
+        Ok(Some(Self { codeword: Words::Owned(codeword), width, height, rows_per_query, leaf, depth, low, upper, traces }))
     }
 
     /// Bytes of the codeword, the stored tree levels and the traces.
@@ -378,7 +379,8 @@ where
         if r.pos != len {
             return Err("cache: trailing bytes".into());
         }
-        Ok(Self { codeword, width, height, rows_per_query, depth, low, upper, traces })
+        let leaf = vk.inner.params.whir.leaf;
+        Ok(Self { codeword, width, height, rows_per_query, leaf, depth, low, upper, traces })
     }
 
     /// Number of column openings of the preprocessed trace of `air`, rotated ones included.
@@ -460,7 +462,7 @@ where
         let group = self.group(index)?;
         let base = group >> self.low << self.low;
         let mut level = (base..base + (1 << self.low))
-            .map(|g| hasher.tree_compress(self.group_rows(g).iter().map(|r| hasher.hash_slice(r)).collect()))
+            .map(|g| self.leaf.query_digest::<_, SC::F, _>(hasher, &self.group_rows(g), &[]))
             .collect_vec();
         let mut path = Vec::with_capacity(self.depth);
         let mut pos = group - base;
@@ -527,49 +529,31 @@ fn walk<H: MerkleHasher>(
     Ok(paths)
 }
 
-fn initial_leaves<SC: StarkProtocolConfig>(hasher: &SC::Hasher, w: &WhirProof<SC>, commit: usize) -> Vec<SC::Digest> {
+fn initial_leaves<SC: StarkProtocolConfig>(hasher: &SC::Hasher, leaf: MerkleLeaf, w: &WhirProof<SC>, commit: usize) -> Vec<SC::Digest> {
     w.initial_round_opened_rows[commit]
         .iter()
         .enumerate()
         .map(|(_query, rows)| {
             #[cfg(feature = "hiding-merkle")]
-            let salt = &w.initial_round_salts[commit][_query];
-            let hashes = rows
-                .iter()
-                .map(|row| {
-                    #[cfg(feature = "hiding-merkle")]
-                    let digest = hasher.hash_slice(&crate::hiding::salted_leaf_input::<SC::F, SC::F>(row, salt));
-                    #[cfg(not(feature = "hiding-merkle"))]
-                    let digest = hasher.hash_slice(row);
-                    digest
-                })
-                .collect_vec();
-            hasher.tree_compress(hashes)
+            let salt: &[SC::F] = &w.initial_round_salts[commit][_query];
+            #[cfg(not(feature = "hiding-merkle"))]
+            let salt: &[SC::F] = &[];
+            leaf.query_digest(hasher, rows, salt)
         })
         .collect()
 }
 
-fn codeword_leaves<SC: StarkProtocolConfig>(hasher: &SC::Hasher, w: &WhirProof<SC>, round: usize) -> Vec<SC::Digest> {
+fn codeword_leaves<SC: StarkProtocolConfig>(hasher: &SC::Hasher, leaf: MerkleLeaf, w: &WhirProof<SC>, round: usize) -> Vec<SC::Digest> {
     w.codeword_opened_values[round]
         .iter()
         .enumerate()
         .map(|(_query, values)| {
             #[cfg(feature = "hiding-merkle")]
-            let salt = &w.codeword_salts[round][_query];
-            let hashes = values
-                .iter()
-                .map(|value| {
-                    #[cfg(feature = "hiding-merkle")]
-                    let digest = hasher.hash_slice(&crate::hiding::salted_leaf_input::<SC::F, SC::EF>(
-                        std::slice::from_ref(value),
-                        salt,
-                    ));
-                    #[cfg(not(feature = "hiding-merkle"))]
-                    let digest = hasher.hash_slice(value.as_basis_coefficients_slice());
-                    digest
-                })
-                .collect_vec();
-            hasher.tree_compress(hashes)
+            let salt: &[SC::EF] = &w.codeword_salts[round][_query];
+            #[cfg(not(feature = "hiding-merkle"))]
+            let salt: &[SC::EF] = &[];
+            let rows = values.iter().map(std::slice::from_ref).collect_vec();
+            leaf.query_digest(hasher, &rows, salt)
         })
         .collect()
 }
@@ -656,6 +640,7 @@ impl<D: Copy> Tree<D> {
 pub fn encode<SC: EncodableConfig>(
     proof: &Proof<SC>,
     hasher: &SC::Hasher,
+    leaf: MerkleLeaf,
     queries: &WhirQueries,
     prep: Option<&PrepTree<SC>>,
 ) -> Result<Vec<u8>>
@@ -705,11 +690,11 @@ where
         if prep.is_some() && commit == PREP_COMMIT {
             continue;
         }
-        let (depth, sent) = prune(hasher, &queries[0], &initial_leaves(hasher, w, commit), paths)?;
+        let (depth, sent) = prune(hasher, &queries[0], &initial_leaves(hasher, leaf, w, commit), paths)?;
         write_tree::<SC, _>(depth, &sent, &mut out)?;
     }
     for (round, paths) in w.codeword_merkle_proofs.iter().enumerate() {
-        let (depth, sent) = prune(hasher, &queries[round + 1], &codeword_leaves(hasher, w, round), paths)?;
+        let (depth, sent) = prune(hasher, &queries[round + 1], &codeword_leaves(hasher, leaf, w, round), paths)?;
         write_tree::<SC, _>(depth, &sent, &mut out)?;
     }
     Ok(out)
@@ -720,6 +705,7 @@ where
 pub fn sent_siblings<SC: StarkProtocolConfig>(
     proof: &Proof<SC>,
     hasher: &SC::Hasher,
+    leaf: MerkleLeaf,
     queries: &WhirQueries,
     prep: bool,
 ) -> Result<Vec<usize>>
@@ -733,11 +719,11 @@ where
     let mut out = Vec::new();
     for (commit, paths) in w.initial_round_merkle_proofs.iter().enumerate() {
         if !(prep && commit == PREP_COMMIT) {
-            out.push(prune(hasher, &queries[0], &initial_leaves(hasher, w, commit), paths)?.1.len());
+            out.push(prune(hasher, &queries[0], &initial_leaves(hasher, leaf, w, commit), paths)?.1.len());
         }
     }
     for (round, paths) in w.codeword_merkle_proofs.iter().enumerate() {
-        out.push(prune(hasher, &queries[round + 1], &codeword_leaves(hasher, w, round), paths)?.1.len());
+        out.push(prune(hasher, &queries[round + 1], &codeword_leaves(hasher, leaf, w, round), paths)?.1.len());
     }
     Ok(out)
 }
@@ -748,6 +734,7 @@ where
 #[derive(Clone, Debug)]
 pub struct Openings<SC: StarkProtocolConfig> {
     prep: bool,
+    leaf: MerkleLeaf,
     initial: Vec<Tree<SC::Digest>>,
     codeword: Vec<Tree<SC::Digest>>,
 }
@@ -779,7 +766,7 @@ where
     ) -> Result<()> {
         if round > 0 {
             let tree = self.codeword.get(round - 1).ok_or_else(|| invalid("pruned paths: round count"))?;
-            let leaves = codeword_leaves(hasher, w, round - 1);
+            let leaves = codeword_leaves(hasher, self.leaf, w, round - 1);
             w.codeword_merkle_proofs[round - 1] = tree.paths(hasher, indices, &leaves)?;
             return Ok(());
         }
@@ -791,7 +778,7 @@ where
                     indices.iter().map(|&i| prep.path(hasher, i)).collect::<Result<_>>()?;
                 continue;
             }
-            let leaves = initial_leaves(hasher, w, commit);
+            let leaves = initial_leaves(hasher, self.leaf, w, commit);
             w.initial_round_merkle_proofs[commit] = tree.paths(hasher, indices, &leaves)?;
         }
         Ok(())
@@ -804,6 +791,7 @@ where
 pub fn decode<SC: DecodableConfig>(
     bytes: &[u8],
     public_values: Vec<Vec<SC::F>>,
+    leaf: MerkleLeaf,
     prep: Option<&PrepTree<SC>>,
 ) -> Result<(Proof<SC>, Openings<SC>)>
 where
@@ -888,5 +876,8 @@ where
     if reader.read(&mut rest)? != 0 {
         return Err(invalid("pruned paths: trailing bytes"));
     }
-    Ok((proof, Openings { prep: prep.is_some(), initial, codeword }))
+    if prep.is_some_and(|p| p.leaf != leaf) {
+        return Err(invalid("pruned paths: preprocessed tree of another leaf mode"));
+    }
+    Ok((proof, Openings { prep: prep.is_some(), leaf, initial, codeword }))
 }

@@ -255,7 +255,7 @@ where
     {
         return Err(UnclaimedTailError::LayoutMismatch("actual RS dimensions"));
     }
-    let tree = MerkleTree::new(config.hasher(), rs_matrix, geometry.rows_per_query)
+    let tree = MerkleTree::new(config.hasher(), rs_matrix, geometry.rows_per_query, params.whir.leaf)
         .map_err(UnclaimedTailError::Native)?;
     let root = tree.root().map_err(UnclaimedTailError::Native)?;
     Ok((root, StackedPcsData::new(layout, matrix, tree)))

@@ -14,6 +14,8 @@ pub mod merkle_tree;
 pub mod monomial;
 pub mod ntt;
 pub mod poly;
+#[cfg(feature = "pq128")]
+pub mod self_check;
 pub mod sponge;
 pub mod stacked_pcs;
 pub mod stacked_reduction;

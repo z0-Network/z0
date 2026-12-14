@@ -369,10 +369,13 @@ where
             }
 
             #[cfg(not(feature = "hiding-merkle"))]
-            let g_tree = MerkleTreeGpu::<F, HS::Digest>::new_with_hash::<HS::MerkleHash>(
+            let g_tree = MerkleTreeGpu::<F, HS::Digest>::new_with_salts::<HS::MerkleHash>(
                 DeviceMatrix::new(Arc::new(g_rs), codeword_height, D_EF),
                 1 << k_whir,
                 true,
+                Vec::new(),
+                0,
+                whir_params.leaf,
                 device_ctx,
             )
             .map_err(WhirProverError::MerkleTree)?;
@@ -383,6 +386,7 @@ where
                 1 << k_whir,
                 true,
                 codeword_salt_elems,
+                whir_params.leaf,
                 device_ctx,
             )
             .map_err(WhirProverError::MerkleTree)?;

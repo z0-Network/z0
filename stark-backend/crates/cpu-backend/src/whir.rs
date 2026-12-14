@@ -16,7 +16,7 @@ use openvm_stark_backend::{
         poly::{evals_mobius_eq_hypercube, Mle},
         ColMajorMatrix, MatrixDimensions,
     },
-    FiatShamirTranscript, StarkProtocolConfig, WhirConfig,
+    FiatShamirTranscript, MerkleLeaf, StarkProtocolConfig, WhirConfig,
 };
 use p3_baby_bear::BabyBear;
 use p3_dft::{Radix2DitParallel, TwoAdicSubgroupDft};
@@ -203,6 +203,7 @@ where
                         g_rs,
                         1 << k_whir,
                         codeword_salt_elems,
+                        whir_params.leaf,
                     )
                 })?;
             let g_commit = g_tree.root()?;
@@ -405,6 +406,7 @@ fn build_ef_merkle_tree_packed<SC>(
     g_rs: Vec<SC::EF>,
     rows_per_query: usize,
     salt_elems: usize,
+    leaf: MerkleLeaf,
 ) -> Result<CpuMerkleTree<SC::EF, SC::Digest>, openvm_stark_backend::prover::error::StackedPcsError>
 where
     SC: StarkProtocolConfig,
@@ -421,8 +423,29 @@ where
     let (salts, salt_width) =
         crate::merkle::sample_group_salts::<SC::F, SC::EF>(query_stride, salt_elems)?;
 
+    // z0 fork (M5): with coset leaves one leaf per query, the whole coset, then the salt.
+    let coset_hashes = (leaf == MerkleLeaf::Coset).then(|| tracing::info_span!("merkle_tree").in_scope(|| {
+        (0..query_stride)
+            .into_par_iter()
+            .map(|g| {
+                let mut input: Vec<SC::F> = Vec::with_capacity((rows_per_query + salt_width) * ef_width);
+                for t in 0..rows_per_query {
+                    let r = t * query_stride + g;
+                    let value = if r < height { g_rs[r] } else { SC::EF::ZERO };
+                    input.extend_from_slice(value.as_basis_coefficients_slice());
+                }
+                for s in &salts[g * salt_width..(g + 1) * salt_width] {
+                    input.extend_from_slice(s.as_basis_coefficients_slice());
+                }
+                hasher.hash_slice(&input)
+            })
+            .collect()
+    }));
+    let rows_per_leaf = if coset_hashes.is_some() { 1 } else { rows_per_query };
     // Phase 1: Leaf hashing — packed SIMD for BabyBear, allocation-free fallback otherwise.
-    let row_hashes: Vec<SC::Digest> = tracing::info_span!("merkle_tree").in_scope(|| {
+    let row_hashes: Vec<SC::Digest> = match coset_hashes {
+        Some(h) => h,
+        None => tracing::info_span!("merkle_tree").in_scope(|| {
         if TypeId::of::<SC::F>() == TypeId::of::<BabyBear>()
             && TypeId::of::<SC::Digest>() == TypeId::of::<[BabyBear; 8]>()
         {
@@ -488,10 +511,11 @@ where
                 || hasher.hash_slice(&openvm_stark_backend_salted_input::<SC>(&zero, salt_of(0))),
             )
         }
-    });
+    }),
+    };
 
     // Phase 2: Build Merkle digest layers using shared helper.
-    let layers = build_digest_layers::<SC::F, SC::Hasher>(row_hashes, rows_per_query, hasher);
+    let layers = build_digest_layers::<SC::F, SC::Hasher>(row_hashes, rows_per_leaf, hasher);
 
     let backing_matrix = p3_matrix::dense::RowMajorMatrix::new(g_rs, 1);
     // SAFETY: layers were just computed as correct Merkle hashes over backing_matrix.

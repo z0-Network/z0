@@ -20,7 +20,7 @@ use crate::{
     },
     proof::CODEC_VERSION,
     prover::{
-        stacked_pcs::{stacked_commit, StackedPcsData},
+        stacked_pcs::{stacked_commit_with, StackedPcsData},
         ColMajorMatrix, MatrixDimensions,
     },
     AirRef, AnyAir, StarkProtocolConfig, SystemParams,
@@ -359,12 +359,13 @@ fn share_preprocessed<SC: StarkProtocolConfig>(
         .map(|&i| pk_per_air[i].preprocessed_data.as_ref().unwrap().mat_view(0).to_matrix())
         .collect();
     let refs: Vec<&ColMajorMatrix<SC::F>> = traces.iter().collect();
-    let (commit, data) = stacked_commit(
+    let (commit, data) = stacked_commit_with(
         config.hasher(),
         params.l_skip,
         params.n_stack,
         params.log_blowup,
         params.k_whir(),
+        params.whir.leaf,
         &refs,
     )
     .expect("shared preprocessed commitment");
@@ -390,12 +391,13 @@ impl<SC: StarkProtocolConfig> PrepKeygenData<SC> {
         let preprocessed_trace = BaseAir::<SC::F>::preprocessed_trace(air);
         let vpdata_opt = preprocessed_trace.map(|trace| {
             let trace = ColMajorMatrix::from_row_major(&trace);
-            let (commit, data) = stacked_commit(
+            let (commit, data) = stacked_commit_with(
                 hasher,
                 params.l_skip,
                 params.n_stack,
                 params.log_blowup,
                 params.k_whir(),
+                params.whir.leaf,
                 &[&trace],
             )
             .unwrap();

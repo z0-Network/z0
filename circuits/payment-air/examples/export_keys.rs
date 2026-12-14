@@ -7,7 +7,6 @@
 #[path = "../tests/common/fixture.rs"]
 mod fixture;
 
-use openvm_stark_backend::StarkEngine;
 use payment_air::{
     payment::{build_payment, KeyMode},
     suite::{encode_vk, maturity_line, note_line, sha3_hex, MANIFEST},
@@ -52,7 +51,7 @@ fn main() {
         let opts = fixture::Opts { reward: false, fee: 1, multi_asset: false, skew: 0 };
         let fx = fixture::build_v(&keys, 7, mode.d2(), opts, 10_080, fixture::PARENT, note);
         let built = build_payment(&fx.fields, &fx.fields.context, mode).expect("setup build");
-        let (_, vk) = payment_air::keygen(&payment_air::engine(h), &built.airs);
+        let (_, vk) = payment_air::keygen(&payment_air::engine_for(mode, h), &built.airs);
         let bytes = encode_vk(&vk);
         let name = format!("vk_{}x{}.bin", n_in, n_out);
         std::fs::write(dir.join(&name), &bytes).unwrap();

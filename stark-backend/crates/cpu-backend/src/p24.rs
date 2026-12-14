@@ -61,6 +61,11 @@ pub(crate) fn group_leaf_p24(rows: &[&[BabyBear]], salt: &[BabyBear]) -> D16 {
     group_digests_p24(hashes, n)[0]
 }
 
+/// A coset leaf: the rows of the query in order, then the salt, in one sponge.
+pub(crate) fn coset_leaf_p24(rows: &[&[BabyBear]], salt: &[BabyBear]) -> D16 {
+    leaf_sponge().hash_generic(rows.iter().flat_map(|r| r.iter()).chain(salt).copied())
+}
+
 pub(crate) fn compress_p24(a: &D16, b: &D16) -> D16 {
     node_sponge().hash_pair(a, b)
 }

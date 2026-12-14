@@ -8,6 +8,7 @@ use openvm_cuda_common::{
 use openvm_stark_backend::{
     p3_util::log2_strict_usize,
     prover::{stacked_pcs::StackedLayout, MatrixDimensions},
+    MerkleLeaf,
 };
 use tracing::instrument;
 
@@ -54,6 +55,7 @@ pub fn stacked_commit<MH: GpuMerkleHash + MerkleTreeConstructor>(
     k_whir: usize,
     traces: &[&DeviceMatrix<F>],
     prover_config: GpuProverConfig,
+    leaf: MerkleLeaf,
     device_ctx: &GpuDeviceCtx,
 ) -> Result<(MH::Digest, StackedPcsDataGpu<F, MH::Digest>), ProverError> {
     let mut mem = MemTracker::start("prover.stacked_commit");
@@ -71,12 +73,23 @@ pub fn stacked_commit<MH: GpuMerkleHash + MerkleTreeConstructor>(
         None
     };
     let rs_matrix = rs_code_matrix(log_blowup, &layout, traces, &opt_stacked_matrix, device_ctx)?;
-    let tree = MerkleTreeGpu::<F, MH::Digest>::new_with_hash::<MH>(
-        rs_matrix,
-        1 << k_whir,
-        prover_config.cache_rs_code_matrix,
-        device_ctx,
-    )?;
+    let tree = match leaf {
+        MerkleLeaf::Row => MerkleTreeGpu::<F, MH::Digest>::new_with_hash::<MH>(
+            rs_matrix,
+            1 << k_whir,
+            prover_config.cache_rs_code_matrix,
+            device_ctx,
+        )?,
+        MerkleLeaf::Coset => MerkleTreeGpu::<F, MH::Digest>::new_with_salts::<MH>(
+            rs_matrix,
+            1 << k_whir,
+            prover_config.cache_rs_code_matrix,
+            Vec::new(),
+            0,
+            leaf,
+            device_ctx,
+        )?,
+    };
     let root = tree.root();
     let data = StackedPcsDataGpu {
         layout,
@@ -101,6 +114,7 @@ pub fn stacked_commit_hiding<MH: GpuMerkleHash>(
     traces: &[&DeviceMatrix<F>],
     prover_config: GpuProverConfig,
     salt_elems: usize,
+    leaf: MerkleLeaf,
     device_ctx: &GpuDeviceCtx,
 ) -> Result<
     (MH::Digest, StackedPcsDataGpu<F, MH::Digest>),
@@ -120,6 +134,7 @@ pub fn stacked_commit_hiding<MH: GpuMerkleHash>(
         1 << k_whir,
         prover_config.cache_rs_code_matrix,
         salt_elems,
+        leaf,
         device_ctx,
     )?;
     let root = tree.root();
@@ -154,6 +169,7 @@ pub fn stacked_commit_zk<MH: GpuMerkleHash>(
     zk_cols: &[Vec<F>],
     reserve_rows: usize,
     mut fill: impl FnMut() -> F,
+    leaf: MerkleLeaf,
     device_ctx: &GpuDeviceCtx,
 ) -> Result<(MH::Digest, StackedPcsDataGpu<F, MH::Digest>), ProverError> {
     let mut mem = MemTracker::start("prover.stacked_commit");
@@ -213,6 +229,7 @@ pub fn stacked_commit_zk<MH: GpuMerkleHash>(
         1 << k_whir,
         true,
         salt_elems,
+        leaf,
         device_ctx,
     )?;
     let root = tree.root();

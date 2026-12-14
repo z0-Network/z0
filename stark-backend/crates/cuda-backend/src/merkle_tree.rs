@@ -7,7 +7,7 @@ use openvm_cuda_common::{
     memory_manager::MemTracker,
     stream::GpuDeviceCtx,
 };
-use openvm_stark_backend::prover::MatrixDimensions;
+use openvm_stark_backend::{prover::MatrixDimensions, MerkleLeaf};
 use p3_util::log2_strict_usize;
 use tracing::{info_span, instrument};
 
@@ -340,9 +340,10 @@ impl MerkleTreeGpu<F, Digest> {
 
 // z0 fork, hiding Merkle: salted base-field trees for any hash scheme with salted row hashing.
 impl<D: Copy + Send + Sync + 'static> MerkleTreeGpu<F, D> {
-    /// z0 fork, hiding Merkle: tree with salted leaves `H(row_r || salts[r mod query_stride])`
-    /// (the CPU `hiding-merkle` construction) for the given salts, row-major
-    /// `query_stride x salt_width` base coefficients. `salt_width = 0` gives the plain tree.
+    /// z0 fork, hiding Merkle: tree with salted leaves (the CPU `hiding-merkle` construction) for
+    /// the given salts, row-major `query_stride x salt_width` base coefficients. Row leaves are
+    /// `H(row_r || salts[r mod query_stride])`, compressed pairwise per query group; a coset leaf
+    /// is one hash of the group's rows and its salt. `salt_width = 0` gives the plain tree.
     #[instrument(name = "merkle_tree", skip_all)]
     pub fn new_with_salts<MH: GpuMerkleHash<Digest = D>>(
         matrix: DeviceMatrix<F>,
@@ -350,9 +351,10 @@ impl<D: Copy + Send + Sync + 'static> MerkleTreeGpu<F, D> {
         cache_backing_matrix: bool,
         salts: Vec<F>,
         salt_width: usize,
+        leaf: MerkleLeaf,
         device_ctx: &GpuDeviceCtx,
     ) -> Result<Self, MerkleTreeError> {
-        if salt_width == 0 {
+        if salt_width == 0 && leaf == MerkleLeaf::Row {
             return Self::new_generic_with_hash::<MH>(
                 matrix,
                 rows_per_query,
@@ -366,21 +368,35 @@ impl<D: Copy + Send + Sync + 'static> MerkleTreeGpu<F, D> {
         let k = validate_merkle_rows_per_query(rows_per_query, height)?;
         let query_stride = height / rows_per_query;
         assert_eq!(salts.len(), query_stride * salt_width, "salt table size");
-        let d_salts = salts.to_device_on(device_ctx)?;
+        let d_salts = match salt_width {
+            0 => None,
+            _ => Some(salts.to_device_on(device_ctx)?),
+        };
         let mut query_digest_layer =
             DeviceBuffer::<D>::with_capacity_on(query_stride, device_ctx);
         // SAFETY: buffers sized above.
         unsafe {
-            MH::compress_rows_salted(
-                &mut query_digest_layer,
-                matrix.buffer(),
-                matrix.width(),
-                query_stride,
-                k,
-                &d_salts,
-                salt_width,
-                device_ctx,
-            )
+            match leaf {
+                MerkleLeaf::Row => MH::compress_rows_salted(
+                    &mut query_digest_layer,
+                    matrix.buffer(),
+                    matrix.width(),
+                    query_stride,
+                    k,
+                    d_salts.as_ref().expect("row leaves here are salted"),
+                    salt_width,
+                    device_ctx,
+                ),
+                MerkleLeaf::Coset => MH::compress_cosets(
+                    &mut query_digest_layer,
+                    matrix.buffer(),
+                    matrix.width(),
+                    query_stride,
+                    k,
+                    d_salts.as_ref().map(|s| (s, salt_width)),
+                    device_ctx,
+                ),
+            }
             .map_err(MerkleTreeError::CompressingRowHashes)?;
         }
         let backing_matrix = cache_backing_matrix.then_some(matrix);
@@ -426,6 +442,7 @@ impl<D: Copy + Send + Sync + 'static> MerkleTreeGpu<F, D> {
         rows_per_query: usize,
         cache_backing_matrix: bool,
         salt_elems: usize,
+        leaf: MerkleLeaf,
         device_ctx: &GpuDeviceCtx,
     ) -> Result<Self, MerkleTreeError>
     where
@@ -453,6 +470,7 @@ impl<D: Copy + Send + Sync + 'static> MerkleTreeGpu<F, D> {
             cache_backing_matrix,
             salts,
             width_t * <T as p3_field::BasedVectorSpace<F>>::DIMENSION,
+            leaf,
             device_ctx,
         )
     }

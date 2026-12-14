@@ -107,6 +107,24 @@ pub trait GpuMerkleHash: Copy + Clone + Send + Sync + 'static {
     ) -> Result<(), CudaError> {
         Err(CudaError::new(1))
     }
+
+    /// Coset leaves: one digest per query group over its `2^log_rows_per_query` rows in order,
+    /// then its salt, if any. Unsupported (error) unless a scheme implements it.
+    ///
+    /// # Safety
+    ///
+    /// As [Self::compress_rows]; salts, if given, hold query_stride * salt_width elements.
+    unsafe fn compress_cosets(
+        _out: &mut DeviceBuffer<Self::Digest>,
+        _matrix: &DeviceBuffer<F>,
+        _width: usize,
+        _query_stride: usize,
+        _log_rows_per_query: usize,
+        _salts: Option<(&DeviceBuffer<F>, usize)>,
+        _device_ctx: &GpuDeviceCtx,
+    ) -> Result<(), CudaError> {
+        Err(CudaError::new(1))
+    }
 }
 
 /// Binding trait that couples a `StarkProtocolConfig`, a Merkle hash scheme,
@@ -212,6 +230,26 @@ impl GpuMerkleHash for Poseidon2MerkleHash {
             log_rows_per_query,
             salts,
             salt_width,
+            device_ctx.stream.as_raw(),
+        )
+    }
+
+    unsafe fn compress_cosets(
+        out: &mut DeviceBuffer<Self::Digest>,
+        matrix: &DeviceBuffer<F>,
+        width: usize,
+        query_stride: usize,
+        log_rows_per_query: usize,
+        salts: Option<(&DeviceBuffer<F>, usize)>,
+        device_ctx: &GpuDeviceCtx,
+    ) -> Result<(), CudaError> {
+        crate::cuda::merkle_tree::poseidon2_coset_hashes(
+            out,
+            matrix,
+            width,
+            query_stride,
+            log_rows_per_query,
+            salts,
             device_ctx.stream.as_raw(),
         )
     }

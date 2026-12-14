@@ -5,6 +5,7 @@
 //! and contiguous row access in query answering.
 
 use openvm_stark_backend::{
+    MerkleLeaf,
     hasher::MerkleHasher,
     prover::{error::StackedPcsError, poly::Mle, ColMajorMatrix, MatrixDimensions},
 };
@@ -37,6 +38,7 @@ pub struct CpuMerkleTree<F, Digest> {
     /// The lowest `pruned` digest layers are not kept (left empty): they join the leaves of
     /// `2^pruned` consecutive query indices and are rebuilt from the opened rows when queried.
     pub(crate) pruned: usize,
+    pub(crate) leaf: MerkleLeaf,
 }
 
 /// Low-degree extension parameters of a tree that does not keep its codeword.
@@ -74,6 +76,7 @@ impl<F, Digest> CpuMerkleTree<F, Digest> {
             salts: Vec::new(),
             recompute: None,
             pruned: 0,
+            leaf: MerkleLeaf::Row,
         }
     }
 
@@ -322,7 +325,11 @@ impl<F: TwoAdicField + Ord + 'static, Digest> CpuMerkleTree<F, Digest> {
             let bb = |v: &[F]| unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<BabyBear>(), v.len()) };
             let w = self.salt_width();
             let rows: Vec<&[BabyBear]> = rows.iter().map(|r| bb(r)).collect();
-            let d = crate::p24::group_leaf_p24(&rows, bb(&self.salts[j * w..(j + 1) * w]));
+            let salt = bb(&self.salts[j * w..(j + 1) * w]);
+            let d = match self.leaf {
+                MerkleLeaf::Row => crate::p24::group_leaf_p24(&rows, salt),
+                MerkleLeaf::Coset => crate::p24::coset_leaf_p24(&rows, salt),
+            };
             unsafe { std::mem::transmute_copy::<crate::p24::D16, Digest>(&d) }
         }
         #[cfg(not(feature = "pq128"))]
@@ -424,6 +431,7 @@ pub(crate) fn rs_commit_lean<F, H>(
     eval_matrix: &ColMajorMatrix<F>,
     rows_per_query: usize,
     salt_elems: usize,
+    leaf: MerkleLeaf,
 ) -> Result<CpuMerkleTree<F, H::Digest>, StackedPcsError>
 where
     F: TwoAdicField + Ord + 'static + p3_field::PrimeField64,
@@ -442,7 +450,7 @@ where
         let bb_salts: &[BabyBear] =
             unsafe { std::slice::from_raw_parts(salts.as_ptr().cast::<BabyBear>(), salts.len()) };
         let mut leaves = vec![[<BabyBear as p3_field::PrimeCharacteristicRing>::ZERO; 16]; query_stride];
-        if height % <<BabyBear as p3_field::Field>::Packing as p3_field::PackedValue>::WIDTH == 0 {
+        if leaf == MerkleLeaf::Row && height % <<BabyBear as p3_field::Field>::Packing as p3_field::PackedValue>::WIDTH == 0 {
             // one coset and a few columns at a time; the coefficients are recomputed per coset
             use p3_dft::Radix2DitParallel;
             use p3_matrix::Matrix as _;
@@ -471,14 +479,40 @@ where
                 let vals: &[BabyBear] = unsafe {
                     std::slice::from_raw_parts(piece.values.as_ptr().cast::<BabyBear>(), piece.values.len())
                 };
-                let rows = crate::p24::hash_rows_packed_p24(vals, width, height, height, bb_salts, salt_width, |k| {
-                    (k * blowup + c) % query_stride
-                });
-                drop(piece);
-                for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
-                    leaves[g * blowup + c] = d;
+                // The rows of query group `g` all lie in coset `g mod blowup`: piece row `k` is
+                // codeword row `k * blowup + c`, and the query stride is a multiple of `blowup`.
+                let groups = query_stride / blowup;
+                match leaf {
+                    MerkleLeaf::Row => {
+                        let rows = crate::p24::hash_rows_packed_p24(vals, width, height, height, bb_salts, salt_width, |k| {
+                            (k * blowup + c) % query_stride
+                        });
+                        for (g, d) in crate::p24::group_digests_p24(rows, rows_per_query).into_iter().enumerate() {
+                            leaves[g * blowup + c] = d;
+                        }
+                    }
+                    MerkleLeaf::Coset => {
+                        let digests: Vec<_> = (0..groups)
+                            .into_par_iter()
+                            .map(|y| {
+                                let g = y * blowup + c;
+                                let mut input = Vec::with_capacity(rows_per_query * width + salt_width);
+                                for t in 0..rows_per_query {
+                                    let k = y + t * groups;
+                                    input.extend_from_slice(&vals[k * width..(k + 1) * width]);
+                                }
+                                input.extend_from_slice(&bb_salts[g * salt_width..(g + 1) * salt_width]);
+                                h.hash_slice(&input)
+                            })
+                            .collect();
+                        for (y, d) in digests.into_iter().enumerate() {
+                            leaves[y * blowup + c] = d;
+                        }
+                    }
                 }
+                drop(piece);
             });
+            drop(coeffs);
         }
         let mut layers: Vec<Vec<H::Digest>> = crate::p24::upper_layers_p24(leaves)
             .into_iter()
@@ -494,9 +528,10 @@ where
         };
         tree.recompute = Some(Recompute { l_skip, log_blowup });
         tree.pruned = pruned;
+        tree.leaf = leaf;
         return Ok(tree);
     }
-    rs_encode_and_merkle_cpu(hasher, l_skip, log_blowup, eval_matrix, rows_per_query, salt_elems)
+    rs_encode_and_merkle_cpu(hasher, l_skip, log_blowup, eval_matrix, rows_per_query, salt_elems, leaf)
 }
 
 /// Reinterpret a `Vec<A>` as `Vec<B>` when both types have identical layout.
@@ -673,6 +708,7 @@ pub(crate) fn rs_encode_and_merkle_cpu<F, H>(
     eval_matrix: &ColMajorMatrix<F>,
     rows_per_query: usize,
     salt_elems: usize,
+    leaf: MerkleLeaf,
 ) -> Result<CpuMerkleTree<F, H::Digest>, StackedPcsError>
 where
     F: TwoAdicField + Ord + 'static + p3_field::PrimeField64,
@@ -727,7 +763,30 @@ where
     let query_stride = num_leaves / rows_per_query;
     let (salts, salt_width) = sample_group_salts::<F, F>(query_stride, salt_elems)?;
     let rm_vals = &rm_result.values;
-    let row_hashes: Vec<H::Digest> = tracing::info_span!("row_hash").in_scope(|| {
+    // z0 fork (M5): with coset leaves one leaf per query, the whole coset (rows
+    // `g + t * query_stride`), then the salt. Scalar hashing.
+    let coset_hashes = (leaf == MerkleLeaf::Coset).then(|| tracing::info_span!("coset_hash").in_scope(|| {
+        (0..query_stride)
+            .into_par_iter()
+            .map(|g| {
+                let mut input: Vec<F> = Vec::with_capacity(rows_per_query * width + salt_width);
+                for t in 0..rows_per_query {
+                    let r = t * query_stride + g;
+                    if r < codeword_height {
+                        input.extend_from_slice(&rm_vals[r * width..(r + 1) * width]);
+                    } else {
+                        input.resize(input.len() + width, F::ZERO);
+                    }
+                }
+                input.extend_from_slice(&salts[g * salt_width..(g + 1) * salt_width]);
+                hasher.hash_slice(&input)
+            })
+            .collect()
+    }));
+    let rows_per_leaf = if coset_hashes.is_some() { 1 } else { rows_per_query };
+    let row_hashes: Vec<H::Digest> = match coset_hashes {
+        Some(h) => h,
+        None => tracing::info_span!("row_hash").in_scope(|| {
         use std::any::TypeId;
         if TypeId::of::<F>() == TypeId::of::<BabyBear>()
             && TypeId::of::<H::Digest>() == TypeId::of::<[BabyBear; 8]>()
@@ -797,11 +856,12 @@ where
                 })
                 .collect()
         }
-    });
+    }),
+    };
 
     // Phase 5: Build Merkle digest layers.
     let digest_layers = tracing::info_span!("digest_layers")
-        .in_scope(|| build_digest_layers::<F, H>(row_hashes, rows_per_query, hasher));
+        .in_scope(|| build_digest_layers::<F, H>(row_hashes, rows_per_leaf, hasher));
 
     // No Phase 6: RowMajor DFT result is stored directly as the backing matrix.
     // This eliminates the O(n*m) transpose to col-major.

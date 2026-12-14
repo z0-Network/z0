@@ -87,6 +87,7 @@ where
             &q_trace,
             1 << params.k_whir(),
             0,
+            params.whir.leaf,
         )?;
         let root = tree.root()?;
         let data = CpuStackedPcsData::new(layout, q_trace, tree);
@@ -118,6 +119,7 @@ where
             &q_trace,
             1 << params.k_whir(),
             SC::MERKLE_SALT_ELEMS,
+            params.whir.leaf,
         )?;
         let root = tree.root()?;
         let data = CpuStackedPcsData::new(layout, q_trace, tree);
@@ -315,6 +317,7 @@ where
             &q_trace,
             1 << params.k_whir(),
             SC::MERKLE_SALT_ELEMS,
+            params.whir.leaf,
         )?;
         let root = tree.root()?;
         Ok((root, CpuStackedPcsData::new(layout, q_trace, tree)))

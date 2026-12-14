@@ -23,6 +23,7 @@ fn params() -> SystemParams {
             query_phase_pow_bits: 0,
             folding_pow_bits: 0,
             proximity: WhirProximityStrategy::UniqueDecoding,
+            leaf: openvm_stark_backend::MerkleLeaf::Row,
         },
         logup: LogUpSecurityParameters {
             max_interaction_count: 1024,
