@@ -149,11 +149,12 @@ pub fn check_stake_suite(c: &Sa2Config, rpc: &mut dyn crate::NodeRpc) -> Result<
     Ok(())
 }
 
-/// The AVX2 build beside the configured prover ([`crate::prover::fast_twin`]) when it proves
+/// The fastest build beside the configured prover ([`crate::prover::fast_twins`]) that proves
 /// the same kind and parameters, else the configured one.
 fn fast_exe(c: &Sa2Config, base: &Sa2Info) -> PathBuf {
-    crate::prover::fast_twin(&c.exe)
-        .filter(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i.params_id == base.params_id && i.kind == base.kind))
+    crate::prover::fast_twins(&c.exe)
+        .into_iter()
+        .find(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i.params_id == base.params_id && i.kind == base.kind))
         .unwrap_or_else(|| c.exe.clone())
 }
 

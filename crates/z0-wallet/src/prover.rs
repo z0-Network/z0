@@ -612,23 +612,40 @@ fn wait_ready(server: &mut Pa2Server, what: &str, within: Duration, progress: &m
     }
 }
 
-/// The AVX2 build shipped beside `exe` (`pa2-prover-avx2`), when this CPU has AVX2. Same
-/// parameters and proofs, about twice as fast as the baseline x86-64 build.
-pub fn fast_twin(exe: &Path) -> Option<PathBuf> {
+/// The faster builds shipped beside `exe` that this CPU can run, fastest first: the AVX-512
+/// build (`pa2-prover-avx512`, made for x86-64-v4) and the AVX2 build (`pa2-prover-avx2`). Same
+/// parameters and proofs as the baseline x86-64 build, and faster.
+pub fn fast_twins(exe: &Path) -> Vec<PathBuf> {
     #[cfg(target_arch = "x86_64")]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
+        use std::arch::is_x86_feature_detected as has;
+        let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else { return Vec::new() };
+        let mut builds = Vec::new();
+        // the AVX-512 build is made for x86-64-v4
+        if has!("avx512f") && has!("avx512bw") && has!("avx512cd") && has!("avx512dq") && has!("avx512vl")
+            && has!("avx2") && has!("fma") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("movbe") && has!("f16c")
+        {
+            builds.push("avx512");
         }
-        let stem = exe.file_stem()?.to_str()?;
-        let twin = exe.with_file_name(format!("{stem}-avx2{}", std::env::consts::EXE_SUFFIX));
-        twin.is_file().then_some(twin)
+        if has!("avx2") {
+            builds.push("avx2");
+        }
+        builds
+            .into_iter()
+            .map(|b| exe.with_file_name(format!("{stem}-{b}{}", std::env::consts::EXE_SUFFIX)))
+            .filter(|t| t.is_file())
+            .collect()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = exe;
-        None
+        Vec::new()
     }
+}
+
+/// The fastest of [`fast_twins`].
+pub fn fast_twin(exe: &Path) -> Option<PathBuf> {
+    fast_twins(exe).into_iter().next()
 }
 
 /// Copy the proving keys shipped with a key package (`<keys>/cache`) into the user's cache, where
@@ -662,8 +679,8 @@ fn start_pa2_server(
     started: Instant,
 ) -> Result<Pa2Server, WalletError> {
     seed_cache(&p.keys.join("cache"), &p.cache);
-    if let Some(twin) = fast_twin(&p.exe) {
-        // the twin gets the witness only if it is a CPU build of the parameters checked with the node
+    for twin in fast_twins(&p.exe) {
+        // a twin gets the witness only if it is a CPU build of the parameters checked with the node
         let same = |i: &Pa2Info| i.backend == "cpu";
         if let (Ok(a), Ok(b)) = (exe_info(&p.exe), exe_info(&twin)) {
             if same(&b) && a.params_id == b.params_id {
@@ -1378,8 +1395,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The AVX2 build beside the configured prover serves when the CPU has AVX2 and the build
-    /// reports the same parameters; otherwise the configured one does.
+    /// The fastest build beside the configured prover that the CPU runs and that reports the
+    /// same parameters serves; otherwise the next one, and last the configured one.
     #[cfg(unix)]
     #[test]
     fn the_avx2_twin_serves_when_the_cpu_has_it() {
@@ -1414,6 +1431,12 @@ mod tests {
         assert_eq!(run(), if avx2 { "pa2-prover-avx2" } else { "pa2-prover" });
         script("pa2-prover-avx2", "p2-other");
         assert_eq!(run(), "pa2-prover", "a twin of other parameters never gets the witness");
+        script("pa2-prover-avx2", "p1");
+        script("pa2-prover-avx512", "p1");
+        let best = |exe: &Path| fast_twin(exe).map_or("pa2-prover".to_string(), |t| t.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(run(), best(&p.exe));
+        script("pa2-prover-avx512", "p2-other");
+        assert_eq!(run(), if avx2 { "pa2-prover-avx2" } else { "pa2-prover" }, "the next build serves when the fastest is of other parameters");
         let _ = std::fs::remove_dir_all(&d);
     }
 

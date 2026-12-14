@@ -13,7 +13,8 @@
 #   z0-<version>-x86_64-windows-gnu.zip      z0d z0-wallet z0-wallet-rpc z0-explorer pa2-prover
 #                                            sa2-prover z0-miner z0-stratum-cpu (.exe)
 #
-# Both also get z0-verify-release when release-tools sits next to project.
+# Both also get z0-verify-release when release-tools sits next to project. pa2-prover and
+# sa2-prover come with -avx2 and -avx512 builds beside them.
 #
 # Inside each archive: bin/, README.md (quickstart: node, exchange wallet RPC, mining),
 # network/README.txt (the main profile: ports, the genesis bundle every node needs), examples/,
@@ -213,6 +214,13 @@ if [ "$BUILD" = 1 ]; then
         if [ "$PROVER" = 1 ]; then
             cargo_build payment-air/pqzk "$triple" -p payment-air --bin pa2-prover
             cargo_build stake-air/pqzk "$triple" --bin sa2-prover
+            # The same provers with AVX2, and for x86-64-v4 (AVX-512); the fastest the CPU has proves.
+            for v in "avx2:-C target-feature=+avx2" "avx512:-C target-cpu=x86-64-v4"; do
+                TARGET_DIR="$TARGET_DIR/${v%%:*}" RUSTFLAGS="$RUSTFLAGS ${v#*:}" \
+                    cargo_build payment-air/pqzk "$triple" -p payment-air --bin pa2-prover
+                TARGET_DIR="$TARGET_DIR/${v%%:*}" RUSTFLAGS="$RUSTFLAGS ${v#*:}" \
+                    cargo_build stake-air/pqzk "$triple" --bin sa2-prover
+            done
         fi
         if [ "$VERIFY" = 1 ]; then
             cargo_build release-tools/z0-verify-release "$triple" --bin z0-verify-release
@@ -250,6 +258,13 @@ for t in $TARGETS; do
     for b in $bins; do
         install -m 0755 "$TARGET_DIR/$triple/release/$b$exe" "$d/bin/$b$exe"
     done
+    if [ "$PROVER" = 1 ]; then
+        for v in avx2 avx512; do
+            for b in pa2-prover sa2-prover; do
+                install -m 0755 "$TARGET_DIR/$v/$triple/release/$b$exe" "$d/bin/$b-$v$exe"
+            done
+        done
+    fi
     sed -e "s/@VERSION@/$VERSION/g" -e "s/@TARGET@/$(label_of "$t")/g" "$HERE/QUICKSTART.md" > "$d/README.md"
     install -m 0644 "$HERE/network-main.txt" "$d/network/README.txt"
     if [ -n "$NETWORK" ]; then

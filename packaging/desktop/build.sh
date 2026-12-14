@@ -7,9 +7,10 @@
 #
 # Output goes to dist/. The archives are complete wallets: besides the GUI they
 # hold the built-in node z0d (features z0-node/pqzk, as packaging/release/build.sh builds it),
-# the payment prover pa2-prover (payment-air pqzk build) with its AVX2 build pa2-prover-avx2 (the
-# wallet uses it on CPUs with AVX2) and its CUDA build pa2-prover-cuda, the stake prover sa2-prover (stake-air pqzk build) with
-# sa2-prover-avx2, and the network bundle the wallet finds next to its executable:
+# the payment prover pa2-prover (payment-air pqzk build) with its AVX2 and AVX-512 builds
+# pa2-prover-avx2 and pa2-prover-avx512 (the wallet runs the fastest one the CPU has) and its CUDA
+# build pa2-prover-cuda, the stake prover sa2-prover (stake-air pqzk build) with sa2-prover-avx2
+# and sa2-prover-avx512, and the network bundle the wallet finds next to its executable:
 #
 #   network/payment-suites/pa2-main/   the PA2-MAIN key package (cache/: its proving keys)
 #   network/stake-suites/sa2-main/     the SA2-MAIN key package (cache/: its proving keys)
@@ -150,6 +151,11 @@ build_tools() {
     # Same source with AVX2 field arithmetic, in its own target directory: about twice as fast.
     (cd "$sib/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
     (cd "$sib/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
+    # And for x86-64-v4 (AVX-512) on the CPUs that have it, not on Intel Macs.
+    if [ "$os" != macos ]; then
+        (cd "$sib/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
+        (cd "$sib/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
+    fi
     if [ "$no_gpu" = 1 ] || [ -n "$pa2_cuda" ] || [ "$os" = macos ]; then return; fi
     (cd "$sib/payment-air/gpu/pqzk" && CUDA_ARCH="${CUDA_ARCH:-75,86,89,120}" RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked --bin pa2-prover-cuda --target "$1")
     pa2_cuda="$tdir/avx2/$1/release/pa2-prover-cuda"
@@ -257,6 +263,8 @@ linux)
     install -m 755 "$r/z0-wallet-gui" "$r/z0d" "$r/pa2-prover" "$r/sa2-prover" "$d/bin/"
     install -m 755 "$tdir/avx2/$t/release/pa2-prover" "$d/bin/pa2-prover-avx2"
     install -m 755 "$tdir/avx2/$t/release/sa2-prover" "$d/bin/sa2-prover-avx2"
+    install -m 755 "$tdir/avx512/$t/release/pa2-prover" "$d/bin/pa2-prover-avx512"
+    install -m 755 "$tdir/avx512/$t/release/sa2-prover" "$d/bin/sa2-prover-avx512"
     stage_cuda "$d/bin/pa2-prover-cuda" '177ELF' Linux
     stage_network "$d/share/z0-wallet/network"
     install -m 644 "$here/z0-wallet.desktop" "$d/share/applications/"
@@ -279,6 +287,8 @@ windows)
     cp "$r/z0d.exe" "$r/pa2-prover.exe" "$r/sa2-prover.exe" "$d/"
     cp "$tdir/avx2/$t/release/pa2-prover.exe" "$d/pa2-prover-avx2.exe"
     cp "$tdir/avx2/$t/release/sa2-prover.exe" "$d/sa2-prover-avx2.exe"
+    cp "$tdir/avx512/$t/release/pa2-prover.exe" "$d/pa2-prover-avx512.exe"
+    cp "$tdir/avx512/$t/release/sa2-prover.exe" "$d/sa2-prover-avx512.exe"
     # The import libraries name their symbols after the build directory.
     x86_64-w64-mingw32-strip "$d"/*.exe
     stage_cuda "$d/pa2-prover-cuda.exe" 'MZ' Windows
