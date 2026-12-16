@@ -446,7 +446,13 @@ fn main() {
     if let Some(n) = net_args.outbound.or(config.outbound) {
         discovery.target_outbound = n.clamp(1, 32);
     }
-    discovery.advertise = match net_args.advertise.or(config.advertise.clone()).as_deref() {
+    // Behind a proxy nothing is advertised, and a name given is not even looked up.
+    let advertise = net_args.advertise.or(config.advertise.clone());
+    if proxied && advertise.as_deref().is_some_and(|a| a != "off" && a != "auto") {
+        eprintln!("z0d: outbound peers go through a proxy: this node does not advertise its address");
+    }
+    discovery.advertise = match advertise.as_deref() {
+        _ if proxied => Advertise::Off,
         None | Some("auto") if listen.ip().is_loopback() => Advertise::Off,
         None | Some("auto") => Advertise::Auto,
         Some("off") => Advertise::Off,
@@ -454,10 +460,6 @@ fn main() {
             std::net::ToSocketAddrs::to_socket_addrs(hp).ok().and_then(|mut a| a.next()).unwrap_or_else(|| fail(format!("--advertise {hp}: not host:port"))),
         ),
     };
-    if proxied && discovery.advertise != Advertise::Off {
-        eprintln!("z0d: outbound peers go through a proxy: this node does not advertise its address");
-        discovery.advertise = Advertise::Off;
-    }
     net.set_discovery(discovery);
     if discovery.enabled {
         net.set_book_path(dir.join(z0_node::addrbook::ADDR_FILE));

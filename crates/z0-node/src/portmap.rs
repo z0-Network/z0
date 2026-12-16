@@ -168,6 +168,11 @@ fn soap(addr: SocketAddrV4, path: &str, service: &str, action: &str, args: &str)
     http(addr, &req)
 }
 
+/// A path the router may name: it goes into a request line as is.
+fn url_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() <= 512 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%?".contains(&b))
+}
+
 fn upnp_map(local: Ipv4Addr, port: u16, lifetime: Duration) -> Option<Mapping> {
     let s = UdpSocket::bind((local, 0)).ok()?;
     let search = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n");
@@ -177,10 +182,13 @@ fn upnp_map(local: Ipv4Addr, port: u16, lifetime: Duration) -> Option<Mapping> {
     while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
         s.set_read_timeout(Some(left)).ok()?;
         let Ok((n, _)) = s.recv_from(&mut buf) else { break };
-        let Some((addr, path)) = ssdp_location(&String::from_utf8_lossy(&buf[..n])).as_deref().and_then(split_url) else { continue };
+        let Some((addr, path)) = ssdp_location(&String::from_utf8_lossy(&buf[..n])).as_deref().and_then(split_url).filter(|(_, p)| url_path(p)) else { continue };
         let Some(desc) = http(addr, &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")) else { continue };
         let Some((service, control)) = control_url(&desc) else { continue };
         let control = if control.starts_with("http://") { split_url(&control).map(|(_, p)| p)? } else { control };
+        if !url_path(&control) {
+            continue;
+        }
         let args = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>z0d</NewPortMappingDescription><NewLeaseDuration>{}</NewLeaseDuration>",
             lifetime.as_secs()
@@ -196,6 +204,15 @@ fn upnp_map(local: Ipv4Addr, port: u16, lifetime: Duration) -> Option<Mapping> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_paths_are_plain_url_paths() {
+        assert!(url_path("/ctl/IPConn"));
+        assert!(url_path("/upnp/control?id=1"));
+        for p in ["ctl", "/a b", "/a\r\nHost: x", "/a\u{0}", "/<x>", "/a\"b"] {
+            assert!(!url_path(p), "{p:?}");
+        }
+    }
 
     #[test]
     fn default_gateway_from_the_route_table() {
