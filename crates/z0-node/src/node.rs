@@ -927,6 +927,12 @@ impl Node {
         let mut leaves_error = None;
         let disk = StoreBodies { index: by_id.clone(), path: path.clone() };
         let mut replayed = 0usize;
+        // A block from the first fork height on that this release refuses was stored by an
+        // older one: it and everything stored after it are dropped and fetched again.
+        let fork_from = params.first_fork_height().map_err(NodeError::Params)?;
+        #[cfg(feature = "test-hooks")]
+        let fork_from = AUX_LOCK_OVERRIDE.with(std::cell::Cell::get).map(|l| l.height).into_iter().chain(fork_from).min();
+        let mut refused: Option<(u64, u64, BlockId, ChainError)> = None;
         // Streamed: one stored block in memory at a time.
         REPLAYING.with(|r| r.set(true));
         let opened = BlockStore::open_from(&path, from, |r, b| {
@@ -935,9 +941,15 @@ impl Node {
             let Opened { header, seal, body, stake, digest } = b;
             let statements = (strip_proofs(&body), stake.iter().map(|t| StakeTx { proof: vec![], ..t.clone() }).collect::<Vec<_>>());
             let seal = BlockSeal::from_bytes(&seal).ok_or(NodeError::BadEncoding("stored seal"))?;
+            let at = (header.height, block_id_of_digest(&header.parent, header.height, &digest));
             // Replay uses the block's own time as "local time": the future-time quarantine is
             // a local policy that already passed when the block was first accepted.
-            let (id, _) = chain.submit_block_digested(&header, &seal, body, stake, digest, header.time).map_err(|error| NodeError::Replay { index, error })?;
+            let (id, _) = chain.submit_block_digested(&header, &seal, body, stake, digest, header.time).map_err(|error| {
+                if fork_from.is_some_and(|f| at.0 >= f) {
+                    refused = Some((r.offset - 8, at.0, at.1, error.clone()));
+                }
+                NodeError::Replay { index, error }
+            })?;
             // Same finality rule as when the block was first accepted. Side bodies stay until
             // the end: every stored block had its parent's body when it was accepted.
             apply_finality(&mut chain);
@@ -953,6 +965,19 @@ impl Node {
             Ok::<(), NodeError>(())
         });
         REPLAYING.with(|r| r.set(false));
+        let opened = match (opened, refused) {
+            (Err(NodeError::Replay { .. }), Some((at, height, id, error))) => {
+                let removed = BlockStore::cut(&path, at).map_err(store_err)?;
+                replayed -= 1;
+                eprintln!(
+                    "z0d: replay: block {height} {} fails the rules of this release ({error:?}); dropping it and {} blocks stored after it, resyncing from peers",
+                    hex::encode(id),
+                    removed.saturating_sub(1)
+                );
+                BlockStore::open_from(&path, at, |_, _| Ok::<(), NodeError>(()))
+            }
+            (r, _) => r,
+        };
         let (store, truncated_tail) = match opened {
             Err(e) if restored.is_some() => return Err(NodeError::Checkpoint(format!("replay after it: {e:?}"))),
             r => r?,

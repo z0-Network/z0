@@ -484,6 +484,27 @@ impl BlockStore {
         Ok((Self { file: Arc::new(file), end: at, reader, unsynced: Arc::default() }, truncated))
     }
 
+    /// Remove the record starting at `at` and every record after it, before the store is
+    /// opened. Returns how many records went. The cut is synced before this returns; a crash
+    /// before that leaves the records in place, to be cut again on the next start.
+    pub fn cut(path: &Path, at: u64) -> io::Result<usize> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let size = file.metadata()?.len();
+        if at < MAGIC.len() as u64 || at > size {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cut outside the block store"));
+        }
+        let mut removed = 0;
+        let mut next = at;
+        let mut len = [0u8; 8];
+        while next + 8 <= size && read_at(&file, &mut len, next).is_ok() {
+            removed += 1;
+            next = next.saturating_add(8 + 64).saturating_add(u64::from_be_bytes(len));
+        }
+        file.set_len(at)?;
+        file.sync_data()?;
+        Ok(removed)
+    }
+
     /// End of the last record (where the next one goes).
     pub fn end(&self) -> u64 {
         self.end
@@ -599,6 +620,21 @@ mod tests {
         assert!(truncated && blocks.len() == 2);
         let rc = store.append(&block(3, 9)).unwrap();
         assert_eq!(store.reader().read(rc).unwrap(), block(3, 9));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cut_removes_a_record_and_every_one_after_it() {
+        let path = std::env::temp_dir().join(format!("z0store-cut-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let refs: Vec<BlockRef> = (1..=4).map(|n| store.append(&block(n, 50 * n as usize)).unwrap()).collect();
+        drop(store);
+        assert_eq!(BlockStore::cut(&path, refs[1].offset - 8).unwrap(), 3);
+        let (mut store, blocks, truncated) = BlockStore::open(&path).unwrap();
+        assert_eq!((blocks, truncated), (vec![block(1, 50)], false));
+        assert_eq!(store.append(&block(5, 1)).unwrap().offset, refs[1].offset);
+        assert!(BlockStore::cut(&path, 1).is_err());
         let _ = std::fs::remove_file(&path);
     }
 

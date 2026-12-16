@@ -8,7 +8,8 @@ use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, Submitted, U320};
 use z0_node::node::TemplateInfo;
-use z0_node::{rpc, Node};
+use z0_node::store::BlockStore;
+use z0_node::{rpc, Node, NodeError};
 
 const T0: u64 = 1_900_000_000;
 
@@ -201,4 +202,58 @@ fn rpc_template_and_submit_round_trip() {
     assert!(rpc::handle(&node, &json!({"method": "submitblock", "params": {"header_hex": "zz"}}))["error"].is_string());
     assert!(rpc::handle(&node, &json!({"method": "getblocktemplate", "params": {"family": "x11"}}))["error"].is_string());
     assert!(rpc::handle(&node, &json!({"method": "nope"}))["error"].is_string());
+}
+
+/// Stores the blocks again with the seal of block `bad` (0-based) taken from the block before
+/// it: same id, but the work no longer matches the header.
+fn store_with_bad_seal(d: &std::path::Path, bad: usize) {
+    let path = d.join("blocks.z0");
+    let (_, mut blocks, _) = BlockStore::open(&path).unwrap();
+    blocks[bad].seal = blocks[bad - 1].seal.clone();
+    std::fs::write(&path, b"").unwrap();
+    let _ = std::fs::remove_file(d.join(z0_node::checkpoint::CHECKPOINT_FILE));
+    let (mut store, _, _) = BlockStore::open(&path).unwrap();
+    for b in &blocks {
+        store.append(b).unwrap();
+    }
+}
+
+#[test]
+fn a_stored_block_refused_from_the_fork_on_is_dropped_with_the_blocks_above_it() {
+    let mut p = test_params(T0);
+    p.aux_lock = Some(z0_node::params::AuxLockPins { height: 4, free_parents: false });
+    let mined = |tag: &str| {
+        let d = dir(tag);
+        let (mut node, _) = Node::open_with(&d, p.clone()).unwrap();
+        for h in 1..=6 {
+            assert_eq!(mine(&mut node, ProofFamily::Sha256dAuxPow, T0 + 60 * h), Submitted::Extended);
+        }
+        let below = node.chain().ledger().block_at(3).unwrap();
+        (d, below)
+    };
+
+    // Block 4 is at the fork height: it and the two above go, the node starts on block 3.
+    let (d, below) = mined("late-upgrade");
+    store_with_bad_seal(&d, 3);
+    let (mut node, report) = Node::open_with(&d, p.clone()).unwrap();
+    assert_eq!((node.height(), node.chain().ledger().tip_id(), report.replayed), (3, below, 3));
+    // Blocks go on from there, and the next start replays to the same tip.
+    assert_eq!(mine(&mut node, ProofFamily::Sha256dAuxPow, T0 + 60 * 4), Submitted::Extended);
+    let tip = node.chain().ledger().tip_id();
+    drop(node);
+    let (_, blocks, truncated) = BlockStore::open(&d.join("blocks.z0")).unwrap();
+    assert_eq!((blocks.len(), truncated), (4, false));
+    let _ = std::fs::remove_file(d.join(z0_node::checkpoint::CHECKPOINT_FILE));
+    let (node, report) = Node::open_with(&d, p.clone()).unwrap();
+    assert_eq!((node.height(), node.chain().ledger().tip_id(), report.replayed), (4, tip, 4));
+
+    // Below the fork height the store is left as it is and the node does not start.
+    let (d, _) = mined("early-damage");
+    store_with_bad_seal(&d, 1);
+    match Node::open_with(&d, p.clone()) {
+        Err(NodeError::Replay { index: 1, .. }) => {}
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("must refuse to start"),
+    }
+    assert_eq!(BlockStore::open(&d.join("blocks.z0")).unwrap().1.len(), 6);
 }

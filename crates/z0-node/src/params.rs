@@ -710,6 +710,13 @@ impl NetworkParams {
         })
     }
 
+    /// The first height a payment suite fork or the merged-mining lock changes the rules at;
+    /// a release older than that rule may have stored blocks from there on that it refuses.
+    pub fn first_fork_height(&self) -> Result<Option<u64>, String> {
+        let forks = self.payment_forks()?.into_iter().map(|f| f.suite.activation_height);
+        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).min())
+    }
+
     /// `payment_suites` with every fork applied: each new suite added, each retired suite's
     /// sunset moved to its retirement height.
     pub fn effective_payment_suites(&self) -> Result<Vec<PaymentSuitePins>, String> {
