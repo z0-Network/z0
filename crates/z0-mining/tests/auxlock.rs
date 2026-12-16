@@ -651,6 +651,8 @@ fn relayed_copies_must_carry_the_seal_the_miner_made() {
     assert!(!swapped.anchors.as_ref().unwrap().is_canonical());
     assert!(matches!(n.c.check_seal(&header, &extra, G + 120), Err(ChainError::Anchor(AnchorError::VacantSlot))));
     assert!(matches!(n.c.check_seal(&header, &swapped, G + 120), Err(ChainError::Anchor(AnchorError::NotCanonical))));
+    // Sync and submitblock connect through submit_block: the same order rule there.
+    assert!(matches!(n.c.submit_block(&header, &swapped, body.clone(), vec![], G + 120), Err(ChainError::Anchor(AnchorError::NotCanonical))));
     // The miner's copy still passes after them, and connects.
     n.c.check_seal(&header, &honest, G + 120).unwrap();
     n.c.submit_block(&header, &honest, body, vec![], G + 120).unwrap();

@@ -1165,22 +1165,23 @@ impl Chain {
     }
 
     /// `check_work` plus the seal rules of `submit_block` (anchors and treasury output): what a
-    /// node checks before it passes an announced block on. The anchor list must also be in its
-    /// canonical form (`AnchorSection::is_canonical`), which the body root does not bind.
-    /// Relayed headers of the section that pass are kept, as `submit_block` keeps them.
+    /// node checks before it passes an announced block on. Relayed headers of the section that
+    /// pass are kept, as `submit_block` keeps them.
     pub fn check_seal(&mut self, header: &ChildHeader, block_seal: &BlockSeal, local_utc: u64) -> Result<(), ChainError> {
         self.check_work(header, block_seal, local_utc)?;
-        if block_seal.anchors.as_ref().is_some_and(|s| !s.is_canonical()) {
-            return Err(ChainError::Anchor(AnchorError::NotCanonical));
-        }
         let parent = self.parent_node(&header.parent)?.clone();
         self.seal_rules(&parent, header, block_seal).map(|_| ())
     }
     /// The seal rules that need the parent's branch but not the body: the relay section (R2),
     /// the anchors (R1, R3-R5) and the treasury output. Returns the relay view after this block.
+    /// The anchor list must be in its canonical form (`AnchorSection::is_canonical`), which the
+    /// body root does not bind.
     fn seal_rules(&mut self, parent: &HeaderNode, header: &ChildHeader, block_seal: &BlockSeal) -> Result<Option<Arc<BranchRelay>>, ChainError> {
         let seal = &block_seal.seal;
         let section = block_seal.anchors.as_ref();
+        if section.is_some_and(|s| !s.is_canonical()) {
+            return Err(ChainError::Anchor(AnchorError::NotCanonical));
+        }
         // The registry in force at this height on the parent's branch (genesis plus applied
         // registry updates; an update of this block activates `delay` blocks later at the
         // earliest), then this block's own updates for its children.
