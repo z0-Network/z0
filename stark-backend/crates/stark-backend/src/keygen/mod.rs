@@ -40,6 +40,8 @@ pub struct MultiStarkKeygenBuilder<SC: StarkProtocolConfig> {
     pub config: SC,
     /// Information for partitioned AIRs.
     partitioned_airs: Vec<AirKeygenBuilder<SC>>,
+    #[cfg(feature = "keccak-gkr")]
+    keccak: Vec<crate::zk::keccak_link::KeccakLink>,
 }
 
 impl<SC: StarkProtocolConfig> MultiStarkKeygenBuilder<SC> {
@@ -47,7 +49,16 @@ impl<SC: StarkProtocolConfig> MultiStarkKeygenBuilder<SC> {
         Self {
             config,
             partitioned_airs: vec![],
+            #[cfg(feature = "keccak-gkr")]
+            keccak: vec![],
         }
+    }
+
+    /// z0 fork, feature `keccak-gkr`: the AIRs whose rows are Keccak-f instances proven by the
+    /// Keccak GKR, in instance order (AIR ids as returned by `add_air`).
+    #[cfg(feature = "keccak-gkr")]
+    pub fn set_keccak_links(&mut self, links: Vec<crate::zk::keccak_link::KeccakLink>) {
+        self.keccak = links;
     }
 
     pub fn params(&self) -> &SystemParams {
@@ -196,11 +207,13 @@ impl<SC: StarkProtocolConfig> MultiStarkKeygenBuilder<SC> {
             params: params.clone(),
             per_air: pk_per_air.iter().map(|pk| pk.vk.clone()).collect(),
             trace_height_constraints: trace_height_constraints.clone(),
+            #[cfg(feature = "keccak-gkr")]
+            keccak: self.keccak.clone(),
         };
         // To protect against weak Fiat-Shamir, we hash the "pre"-verifying key and include it in
         // the final verifying key. This just needs to commit to the verifying key and does
         // not need to be verified by the verifier, so we just use postcard to serialize it.
-        let vk_bytes = postcard::to_allocvec(&pre_vk).unwrap();
+        let vk_bytes = vk0_bytes(&pre_vk);
         tracing::debug!("pre-vkey: {} bytes", vk_bytes.len());
         // Since postcard serialization is not self-describing, we include a version for domain
         // separation. For further domain separation, we include the byte length.
@@ -223,6 +236,8 @@ impl<SC: StarkProtocolConfig> MultiStarkKeygenBuilder<SC> {
             trace_height_constraints,
             max_constraint_degree,
             vk_pre_hash,
+            #[cfg(feature = "keccak-gkr")]
+            keccak: self.keccak,
         })
     }
 }
@@ -495,7 +510,7 @@ pub fn compute_vk_pre_hash<SC: StarkProtocolConfig>(
     vk0: &crate::keygen::types::MultiStarkVerifyingKey0<SC>,
 ) -> SC::Digest {
     use crate::hasher::MerkleHasher;
-    let vk_bytes = postcard::to_allocvec(vk0).expect("vk serializes");
+    let vk_bytes = vk0_bytes(vk0);
     let versioned_vk_bytes = CODEC_VERSION
         .to_le_bytes()
         .into_iter()
@@ -507,4 +522,16 @@ pub fn compute_vk_pre_hash<SC: StarkProtocolConfig>(
             .map(SC::F::from_u8)
             .collect_vec(),
     )
+}
+
+/// The pre-hashed encoding of a key body: its postcard bytes, then the Keccak links when there
+/// are any (z0 fork, feature `keccak-gkr`), so keys without links hash as before.
+fn vk0_bytes<SC: StarkProtocolConfig>(vk0: &crate::keygen::types::MultiStarkVerifyingKey0<SC>) -> Vec<u8> {
+    #[allow(unused_mut)]
+    let mut b = postcard::to_allocvec(vk0).expect("vk serializes");
+    #[cfg(feature = "keccak-gkr")]
+    if !vk0.keccak.is_empty() {
+        b.extend(postcard::to_allocvec(&vk0.keccak).expect("links serialize"));
+    }
+    b
 }

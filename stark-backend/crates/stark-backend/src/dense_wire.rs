@@ -10,6 +10,13 @@
 //! blocks below the field order and its power, zero pad bits, no trailing bytes. The layout walk
 //! follows the encoder of [`crate::proof`] and [`crate::pruned_paths`] for the zero-knowledge
 //! format with 31-bit packing; it never reads a field element to find the layout.
+//!
+//! Only for BabyBear configurations with `zk`, hiding Merkle leaves and 31-bit packing: the field
+//! order, the block width and the packed runs are fixed here, [`Layout`] only sets the widths.
+//!
+//! Resources are bounded by the input: at most [`MAX_WORDS`] length words, at most
+//! `len + 2 * MAX_WORDS` layout steps, a few bytes of heap per input byte, and [`expand`] refuses
+//! an output above the limit its caller passes.
 
 use std::{
     io::{Error, ErrorKind, Result},
@@ -23,15 +30,16 @@ use crate::{
 
 /// Version-word flag of the dense form.
 pub const WIRE_FLAG_DENSE: u32 = 0x0010_0000;
-const _: () = assert!(
-    WIRE_FLAG_DENSE
-        & (crate::proof::CODEC_VERSION
-            | crate::proof::PROOF_WIRE_VERSION
-            | WIRE_FLAG_PACKED31
-            | WIRE_FLAG_PRUNED_PATHS
-            | crate::pruned_paths::WIRE_REVISION_MASK)
-        == 0
-);
+/// Every bit a launch version word can set, whatever features this build has: codec versions 3
+/// and 0x7a6b0003, compact paths, packed runs, pruned paths and their revision.
+const LAUNCH_BITS: u32 = 3
+    | 0x7a6b_0003
+    | 0x0100_0000
+    | WIRE_FLAG_PACKED31
+    | WIRE_FLAG_PRUNED_PATHS
+    | crate::pruned_paths::WIRE_REVISION_MASK
+    | crate::proof::PROOF_WIRE_VERSION;
+const _: () = assert!(WIRE_FLAG_DENSE & LAUNCH_BITS == 0);
 
 /// Elements per block of the element stream.
 pub const BLOCK: usize = 11;
@@ -42,11 +50,13 @@ const P: u32 = 0x7800_0001;
 const LIMBS: usize = 11;
 /// Largest length word the walk accepts.
 const MAX_COUNT: usize = 1 << 22;
-/// Largest number of layout steps, empty runs included.
+/// Most length words in one proof; real ones have under 600.
+pub const MAX_WORDS: usize = 4096;
+/// Absolute cap on layout steps, empty runs included; the input length caps them first.
 const MAX_STEPS: usize = 1 << 24;
 const MAX_SALT_WIDTH: usize = 64;
 
-/// Field and digest widths of the encoded configuration.
+/// Field and digest widths of the encoded configuration (BabyBear configurations only).
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     /// base field elements per extension field element
@@ -64,12 +74,13 @@ fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("dense wire: {message}"))
 }
 
-#[derive(Debug)]
+// 12 bytes each; Bytes is a range of the input
+#[derive(Clone, Copy, Debug)]
 enum Op {
     Word(u32),
-    Bytes(Vec<u8>),
-    Packed(usize),
-    Plain(usize),
+    Bytes(u32, u32),
+    Packed(u32),
+    Plain(u32),
 }
 
 /// Reads one encoding and records its layout. Pruned bytes give the elements as they are read;
@@ -81,13 +92,27 @@ struct Reader<'a> {
     ops: Vec<Op>,
     elems: Vec<u32>,
     count: usize,
+    words: usize,
     steps: usize,
+    max_steps: usize,
     marks: Vec<(&'static str, usize)>,
 }
 
 impl<'a> Reader<'a> {
     fn new(src: &'a [u8], pos: usize, dense: bool) -> Self {
-        Reader { src, pos, dense, ops: vec![], elems: vec![], count: 0, steps: 0, marks: vec![] }
+        let max_steps = src.len().saturating_add(2 * MAX_WORDS).min(MAX_STEPS);
+        Reader {
+            src,
+            pos,
+            dense,
+            ops: vec![],
+            elems: vec![],
+            count: 0,
+            words: 0,
+            steps: 0,
+            max_steps,
+            marks: vec![],
+        }
     }
 
     /// Starts the part `name` of the element stream.
@@ -105,7 +130,7 @@ impl<'a> Reader<'a> {
 
     fn step(&mut self) -> Result<()> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        if self.steps > self.max_steps {
             return Err(invalid("too many layout steps"));
         }
         Ok(())
@@ -113,6 +138,10 @@ impl<'a> Reader<'a> {
 
     fn word(&mut self) -> Result<usize> {
         self.step()?;
+        self.words += 1;
+        if self.words > MAX_WORDS {
+            return Err(invalid("too many length words"));
+        }
         let v = if self.dense {
             let mut v = 0u64;
             let mut i = 0;
@@ -146,10 +175,11 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
-    fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         self.step()?;
-        let b = self.take(n)?.to_vec();
-        self.ops.push(Op::Bytes(b.clone()));
+        let at = self.pos;
+        let b = self.take(n)?;
+        self.ops.push(Op::Bytes(at as u32, n as u32));
         Ok(b)
     }
 
@@ -177,6 +207,7 @@ impl<'a> Reader<'a> {
                 self.elems.push(v);
             }
         }
+        let n = n as u32;
         self.ops.push(if packed { Op::Packed(n) } else { Op::Plain(n) });
         Ok(())
     }
@@ -272,13 +303,13 @@ fn walk(r: &mut Reader<'_>, l: Layout, prep: bool) -> Result<()> {
         return Err(invalid("no WHIR commitment"));
     }
     let queries = r.count()?;
-    let mut widths = vec![0; num_commits];
+    let mut widths = vec![];
     if queries > 0 {
         if r.word()? != 0 {
             return Err(invalid("Merkle paths in the proof body"));
         }
-        for w in widths.iter_mut() {
-            *w = r.count()?;
+        for _ in 0..num_commits {
+            widths.push(r.count()?);
         }
     }
     r.at("round 0 rows");
@@ -288,7 +319,7 @@ fn walk(r: &mut Reader<'_>, l: Layout, prep: bool) -> Result<()> {
         }
     }
     r.at("codeword values");
-    let mut opened = Vec::with_capacity(commits);
+    let mut opened = vec![];
     for _ in 0..commits {
         let q = r.count()?;
         opened.push(q);
@@ -370,7 +401,7 @@ pub fn compress(pruned: &[u8], l: Layout, prep: bool) -> Result<Vec<u8>> {
                 }
                 out.push(w as u8);
             }
-            Op::Bytes(b) => out.extend_from_slice(b),
+            Op::Bytes(at, n) => out.extend_from_slice(&pruned[*at as usize..][..*n as usize]),
             Op::Packed(_) | Op::Plain(_) => {}
         }
     }
@@ -378,26 +409,49 @@ pub fn compress(pruned: &[u8], l: Layout, prep: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The pruned bytes of a dense form; refuses anything [`compress`] does not write.
-pub fn expand(dense: &[u8], l: Layout, prep: bool) -> Result<Vec<u8>> {
+fn dense_layout(dense: &[u8], l: Layout, prep: bool) -> Result<(u32, Reader<'_>)> {
     let v = version(dense)?;
     if v & WIRE_FLAG_DENSE == 0 || v & WIRE_FLAG_PRUNED_PATHS == 0 || v & WIRE_FLAG_PACKED31 == 0 {
         return Err(invalid("version word without the dense flag"));
     }
     let mut r = Reader::new(dense, 4, true);
     walk(&mut r, l, prep)?;
+    if dense.len() - r.pos != stream_len(r.count) {
+        return Err(invalid("element stream length"));
+    }
+    Ok((v, r))
+}
+
+/// The pruned bytes of a dense form, at most `max_len` of them; refuses anything [`compress`]
+/// does not write.
+pub fn expand(dense: &[u8], l: Layout, prep: bool, max_len: usize) -> Result<Vec<u8>> {
+    let (v, r) = dense_layout(dense, l, prep)?;
+    let len = r.ops.iter().fold(4usize, |len, op| {
+        len + match *op {
+            Op::Word(_) => 4,
+            Op::Bytes(_, n) => n as usize,
+            Op::Packed(n) => (31 * n as usize).div_ceil(8),
+            Op::Plain(n) => 4 * n as usize,
+        }
+    });
+    if len > max_len {
+        return Err(invalid("expanded proof above the size limit"));
+    }
     let elems = read_stream(&dense[r.pos..], r.count)?;
-    let mut out = (v & !WIRE_FLAG_DENSE).to_le_bytes().to_vec();
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&(v & !WIRE_FLAG_DENSE).to_le_bytes());
     let mut at = 0;
     for op in &r.ops {
         match *op {
             Op::Word(w) => out.extend_from_slice(&w.to_le_bytes()),
-            Op::Bytes(ref b) => out.extend_from_slice(b),
+            Op::Bytes(b, n) => out.extend_from_slice(&dense[b as usize..][..n as usize]),
             Op::Packed(n) => {
+                let n = n as usize;
                 encode_packed31(elems[at..at + n].iter().copied(), &mut out)?;
                 at += n;
             }
             Op::Plain(n) => {
+                let n = n as usize;
                 for &e in &elems[at..at + n] {
                     out.extend_from_slice(&e.to_le_bytes());
                 }
@@ -405,14 +459,16 @@ pub fn expand(dense: &[u8], l: Layout, prep: bool) -> Result<Vec<u8>> {
             }
         }
     }
+    debug_assert_eq!(out.len(), len);
     Ok(out)
 }
 
 /// The parts of a dense form as byte ranges: the version word, the length words, then each part
-/// of the element stream (a part may share its first and last byte with its neighbours).
+/// of the element stream (a part may share its first and last byte with its neighbours). Takes
+/// only what [`expand`] accepts.
 pub fn sections(dense: &[u8], l: Layout, prep: bool) -> Result<Vec<(&'static str, Range<usize>)>> {
-    let mut r = Reader::new(dense, 4, true);
-    walk(&mut r, l, prep)?;
+    let (_, r) = dense_layout(dense, l, prep)?;
+    read_stream(&dense[r.pos..], r.count)?;
     let start = r.pos;
     let at = |i: usize| start + (i / BLOCK * BLOCK_BITS + i % BLOCK * 31) / 8;
     let mut out = vec![("version word", 0..4), ("length words", 4..start)];
@@ -616,6 +672,24 @@ mod tests {
     fn stream_saves_one_bit_per_block() {
         assert_eq!(stream_len(11 * 8), 340);
         assert_eq!((31 * 11 * 8usize).div_ceil(8), 341);
+    }
+
+    #[test]
+    fn words_and_steps_are_capped() {
+        let zeros = vec![0u8; MAX_WORDS + 1];
+        let mut r = Reader::new(&zeros, 0, true);
+        for _ in 0..MAX_WORDS {
+            r.word().unwrap();
+        }
+        assert!(r.word().is_err());
+        let short = [0u8; 16];
+        let mut r = Reader::new(&short, 0, true);
+        let mut n = 0;
+        while r.packed(0).is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, short.len() + 2 * MAX_WORDS);
+        assert_eq!(std::mem::size_of::<Op>(), 12);
     }
 
     #[test]

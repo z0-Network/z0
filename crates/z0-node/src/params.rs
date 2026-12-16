@@ -488,10 +488,12 @@ pub enum PaymentKind {
     Pa2D2Pqzk,
     /// Circuit revision 2 (narrow sponge and digest-bytes AIRs), d2 binding.
     Pa2D2nPqzk,
+    /// Circuit revision 2 with the Keccak-f instances proven by the Keccak GKR, d2 binding.
+    Pa2D2gPqzk,
 }
 
 impl PaymentKind {
-    pub const ALL: [Self; 5] = [Self::Pa2V1, Self::Pa2D2, Self::Pa2V1Pqzk, Self::Pa2D2Pqzk, Self::Pa2D2nPqzk];
+    pub const ALL: [Self; 6] = [Self::Pa2V1, Self::Pa2D2, Self::Pa2V1Pqzk, Self::Pa2D2Pqzk, Self::Pa2D2nPqzk, Self::Pa2D2gPqzk];
 
     pub fn parse(kind: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == kind)
@@ -504,13 +506,14 @@ impl PaymentKind {
             Self::Pa2V1Pqzk => "pa2-v1-pqzk",
             Self::Pa2D2Pqzk => "pa2-d2-pqzk",
             Self::Pa2D2nPqzk => "pa2-d2n-pqzk",
+            Self::Pa2D2gPqzk => "pa2-d2g-pqzk",
         }
     }
 
     pub fn params_id(self) -> &'static str {
         match self {
             Self::Pa2V1 | Self::Pa2D2 => UPSTREAM_PARAMS_ID,
-            Self::Pa2V1Pqzk | Self::Pa2D2Pqzk | Self::Pa2D2nPqzk => PQZK_PARAMS_ID,
+            Self::Pa2V1Pqzk | Self::Pa2D2Pqzk | Self::Pa2D2nPqzk | Self::Pa2D2gPqzk => PQZK_PARAMS_ID,
         }
     }
 

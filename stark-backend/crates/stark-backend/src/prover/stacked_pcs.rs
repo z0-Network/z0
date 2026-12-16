@@ -1024,7 +1024,7 @@ mod tests {
                 want.push(l.chunks_exact(2).map(|p| h.compress(p[0], p[1])).collect_vec());
             }
             let salted = (salt_width > 0).then(|| (salts.clone(), salt_width));
-            let tree = MerkleTree::new_with_salts(&h, m, rows_per_query, salted).unwrap();
+            let tree = MerkleTree::new_with_salts(&h, m, rows_per_query, crate::config::MerkleLeaf::Row, salted).unwrap();
             assert!(tree.digest_layers == want, "width {width} height {height} salts {salt_width}");
         }
         check::<F>(5, 32, 4, 0);

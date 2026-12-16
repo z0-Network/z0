@@ -288,6 +288,7 @@ where
         traces: &[&ColMajorMatrix<SC::F>],
         zk: &mut crate::zk::protocol::ZkProver<'_, SC>,
     ) -> Result<(SC::Digest, StackedPcsData<SC::F, SC::Digest>), RefProverError> {
+        zk.prepare_keccak(|t, cols| cols.iter().map(|&c| traces[t].column(c).to_vec()).collect());
         let cols = zk.zk_columns();
         Ok(crate::prover::stacked_pcs::stacked_commit_hiding_zk(
             self.config().hasher(),
@@ -358,13 +359,19 @@ impl<SC: StarkProtocolConfig> DeviceDataTransporter<SC, CpuColMajorBackend<SC>>
                 }
             })
             .collect();
-        DeviceMultiStarkProvingKey::new(
+        #[allow(unused_mut)]
+        let mut d = DeviceMultiStarkProvingKey::new(
             per_air,
             mpk.trace_height_constraints.clone(),
             mpk.max_constraint_degree,
             mpk.params.clone(),
             mpk.vk_pre_hash,
-        )
+        );
+        #[cfg(feature = "keccak-gkr")]
+        {
+            d.keccak = mpk.keccak.clone();
+        }
+        d
     }
 
     fn transport_matrix_to_device(&self, matrix: &ColMajorMatrix<SC::F>) -> ColMajorMatrix<SC::F> {

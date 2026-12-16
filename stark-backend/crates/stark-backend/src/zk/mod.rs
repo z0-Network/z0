@@ -4,6 +4,9 @@
 //! (trace evaluations: M3.5; PCS openings: M4).
 
 pub mod gkr;
+pub mod keccak_gkr;
+#[cfg(feature = "zk")]
+pub mod keccak_link;
 pub mod mask_vector;
 pub mod masked_skip_sumcheck;
 pub mod masked_sumcheck;

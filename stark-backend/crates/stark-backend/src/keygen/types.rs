@@ -151,9 +151,10 @@ pub struct StarkVerifyingKey<F, Digest> {
 ///
 /// This struct contains the necessary data for the verifier to verify proofs generated for
 /// multiple AIRs using a single verifying key.
-#[derive(Derivative, Serialize, Deserialize)]
+#[derive(Derivative)]
+#[cfg_attr(not(feature = "keccak-gkr"), derive(Serialize, Deserialize))]
 #[derivative(Clone(bound = ""), Debug(bound = ""))]
-#[serde(bound = "")]
+#[cfg_attr(not(feature = "keccak-gkr"), serde(bound = ""))]
 pub struct MultiStarkVerifyingKey<SC: StarkProtocolConfig> {
     /// All parts of the verifying key needed by the verifier, except
     /// the `pre_hash` used to initialize the Fiat-Shamir transcript.
@@ -172,6 +173,12 @@ pub struct MultiStarkVerifyingKey0<SC: StarkProtocolConfig> {
     pub params: SystemParams,
     pub per_air: Vec<StarkVerifyingKey<SC::F, SC::Digest>>,
     pub trace_height_constraints: Vec<LinearConstraint>,
+    /// z0 fork, feature `keccak-gkr`: AIRs whose rows are Keccak-f instances, in instance order.
+    /// Not in this struct's encoding: keys without links keep their bytes, and the links follow
+    /// the key in [`MultiStarkVerifyingKey`]'s and in the pre-hash's encoding.
+    #[cfg(feature = "keccak-gkr")]
+    #[serde(skip)]
+    pub keccak: Vec<crate::zk::keccak_link::KeccakLink>,
 }
 
 /// Proving key for a single STARK (corresponding to single AIR matrix)
@@ -191,9 +198,10 @@ pub struct StarkProvingKey<SC: StarkProtocolConfig> {
 ///
 /// This struct contains the necessary data for the prover to generate proofs for multiple AIRs
 /// using a single proving key.
-#[derive(Derivative, Serialize, Deserialize)]
+#[derive(Derivative)]
+#[cfg_attr(not(feature = "keccak-gkr"), derive(Serialize, Deserialize))]
 #[derivative(Clone(bound = ""))]
-#[serde(bound = "")]
+#[cfg_attr(not(feature = "keccak-gkr"), serde(bound = ""))]
 pub struct MultiStarkProvingKey<SC: StarkProtocolConfig> {
     pub per_air: Vec<StarkProvingKey<SC>>,
     pub trace_height_constraints: Vec<LinearConstraint>,
@@ -202,6 +210,8 @@ pub struct MultiStarkProvingKey<SC: StarkProtocolConfig> {
     pub params: SystemParams,
     /// See [MultiStarkVerifyingKey]
     pub vk_pre_hash: SC::Digest,
+    #[cfg(feature = "keccak-gkr")]
+    pub keccak: Vec<crate::zk::keccak_link::KeccakLink>,
 }
 
 impl<Val, Com> StarkVerifyingKey<Val, Com> {
@@ -301,6 +311,8 @@ impl<SC: StarkProtocolConfig> MultiStarkProvingKey<SC> {
             params: self.params.clone(),
             per_air: self.per_air.iter().map(|pk| pk.vk.clone()).collect(),
             trace_height_constraints: self.trace_height_constraints.clone(),
+            #[cfg(feature = "keccak-gkr")]
+            keccak: self.keccak.clone(),
         }
     }
 }
@@ -315,5 +327,101 @@ impl<SC: StarkProtocolConfig> MultiStarkVerifyingKey<SC> {
 impl<SC: StarkProtocolConfig> MultiStarkVerifyingKey0<SC> {
     pub fn max_constraint_degree(&self) -> usize {
         self.params.max_constraint_degree
+    }
+}
+
+// z0 fork, feature `keccak-gkr`: the keys encode as before, followed by the Keccak links when
+// there are any. A key is always the whole of its buffer, so a missing last element is an empty
+// list and keys without links keep their bytes.
+#[cfg(feature = "keccak-gkr")]
+mod keccak_serde {
+    use std::marker::PhantomData;
+
+    use serde::{
+        de::{SeqAccess, Visitor},
+        ser::SerializeTuple,
+        Deserialize, Deserializer, Serialize, Serializer,
+    };
+
+    use super::*;
+    use crate::zk::keccak_link::KeccakLink;
+
+    fn links<'de, A: SeqAccess<'de>>(seq: &mut A) -> Vec<KeccakLink> {
+        seq.next_element().ok().flatten().unwrap_or_default()
+    }
+
+    fn missing<E: serde::de::Error>() -> E {
+        E::custom("key too short")
+    }
+
+    impl<SC: StarkProtocolConfig> Serialize for MultiStarkVerifyingKey<SC> {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            let k = &self.inner.keccak;
+            let mut t = ser.serialize_tuple(2 + usize::from(!k.is_empty()))?;
+            t.serialize_element(&self.inner)?;
+            t.serialize_element(&self.pre_hash)?;
+            if !k.is_empty() {
+                t.serialize_element(k)?;
+            }
+            t.end()
+        }
+    }
+
+    impl<'de, SC: StarkProtocolConfig> Deserialize<'de> for MultiStarkVerifyingKey<SC> {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct V<SC>(PhantomData<SC>);
+            impl<'de, SC: StarkProtocolConfig> Visitor<'de> for V<SC> {
+                type Value = MultiStarkVerifyingKey<SC>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a verifying key")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut inner: MultiStarkVerifyingKey0<SC> = seq.next_element()?.ok_or_else(missing)?;
+                    let pre_hash = seq.next_element()?.ok_or_else(missing)?;
+                    inner.keccak = links(&mut seq);
+                    Ok(MultiStarkVerifyingKey { inner, pre_hash })
+                }
+            }
+            de.deserialize_tuple(3, V(PhantomData))
+        }
+    }
+
+    impl<SC: StarkProtocolConfig> Serialize for MultiStarkProvingKey<SC> {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            let k = &self.keccak;
+            let mut t = ser.serialize_tuple(5 + usize::from(!k.is_empty()))?;
+            t.serialize_element(&self.per_air)?;
+            t.serialize_element(&self.trace_height_constraints)?;
+            t.serialize_element(&self.max_constraint_degree)?;
+            t.serialize_element(&self.params)?;
+            t.serialize_element(&self.vk_pre_hash)?;
+            if !k.is_empty() {
+                t.serialize_element(k)?;
+            }
+            t.end()
+        }
+    }
+
+    impl<'de, SC: StarkProtocolConfig> Deserialize<'de> for MultiStarkProvingKey<SC> {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct V<SC>(PhantomData<SC>);
+            impl<'de, SC: StarkProtocolConfig> Visitor<'de> for V<SC> {
+                type Value = MultiStarkProvingKey<SC>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a proving key")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    Ok(MultiStarkProvingKey {
+                        per_air: seq.next_element()?.ok_or_else(missing)?,
+                        trace_height_constraints: seq.next_element()?.ok_or_else(missing)?,
+                        max_constraint_degree: seq.next_element()?.ok_or_else(missing)?,
+                        params: seq.next_element()?.ok_or_else(missing)?,
+                        vk_pre_hash: seq.next_element()?.ok_or_else(missing)?,
+                        keccak: links(&mut seq),
+                    })
+                }
+            }
+            de.deserialize_tuple(6, V(PhantomData))
+        }
     }
 }

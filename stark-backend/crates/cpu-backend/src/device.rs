@@ -300,6 +300,7 @@ where
             traces.iter().map(|rm| ColMajorMatrix::from_row_major(rm)).collect();
         let col_major_refs: Vec<&ColMajorMatrix<SC::F>> = col_major_traces.iter().collect();
         let params = self.params();
+        zk.prepare_keccak(|t, cols| cols.iter().map(|&c| col_major_traces[t].column(c).to_vec()).collect());
         let cols = zk.zk_columns();
         let (q_trace, layout) = openvm_stark_backend::prover::stacked_pcs::stacked_matrix_zk(
             params.l_skip,
@@ -395,13 +396,19 @@ impl<SC: StarkProtocolConfig> DeviceDataTransporter<SC, CpuBackend<SC>> for CpuD
                 }
             })
             .collect();
-        DeviceMultiStarkProvingKey::new(
+        #[allow(unused_mut)]
+        let mut d = DeviceMultiStarkProvingKey::new(
             per_air,
             mpk.trace_height_constraints.clone(),
             mpk.max_constraint_degree,
             mpk.params.clone(),
             mpk.vk_pre_hash,
-        )
+        );
+        #[cfg(feature = "keccak-gkr")]
+        {
+            d.keccak = mpk.keccak.clone();
+        }
+        d
     }
 
     fn transport_matrix_to_device(&self, matrix: &ColMajorMatrix<SC::F>) -> RowMajorMatrix<SC::F> {

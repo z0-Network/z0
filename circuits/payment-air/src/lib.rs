@@ -136,7 +136,7 @@ mod config {
         WhirTuning { log_stacked_height, first: 5, rest: 16, w_stack: 256, ..WhirTuning::LAUNCH }
     }
 
-    /// The parameters of a key mode: the launch preset for V1 and D2; for D2N set a with one
+    /// The parameters of a key mode: the launch preset for V1 and D2; for D2N and D2G set a with one
     /// Merkle leaf per opened coset.
     pub fn params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> openvm_stark_backend::SystemParams {
         try_params_for(mode, log_stacked_height).expect("the key mode's preset meets its target")
@@ -145,7 +145,7 @@ mod config {
     /// [`params_for`], or `None` where the preset misses its target.
     pub fn try_params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> Option<openvm_stark_backend::SystemParams> {
         match mode {
-            crate::payment::KeyMode::D2N => pq_app_params_tuned(d2n_tuning(log_stacked_height))
+            crate::payment::KeyMode::D2N | crate::payment::KeyMode::D2G => pq_app_params_tuned(d2n_tuning(log_stacked_height))
                 .ok()
                 .map(|p| p.with_leaf(openvm_stark_backend::MerkleLeaf::Coset)),
             _ => try_params(log_stacked_height),
@@ -241,9 +241,24 @@ pub fn keygen(
     for air in airs {
         b.add_required_air(air.clone());
     }
+    #[cfg(feature = "keccak-gkr")]
+    b.set_keccak_links(keccak_links(airs));
     let pk = b.generate_pk().expect("keygen");
     let vk = pk.get_vk();
     (pk, vk)
+}
+
+/// The Keccak GKR links of the narrow sponges with `gkr` among `airs`, in AIR order.
+#[cfg(feature = "keccak-gkr")]
+pub fn keccak_links(airs: &[openvm_stark_backend::AirRef<SC>]) -> Vec<openvm_stark_backend::zk::keccak_link::KeccakLink> {
+    airs.iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let s = a.as_any().downcast_ref::<narrow::NarrowSpongeAir>().filter(|s| s.gkr)?;
+            let (pre, post) = s.keccak_limbs();
+            Some(openvm_stark_backend::zk::keccak_link::KeccakLink { air: i, pre, post })
+        })
+        .collect()
 }
 
 /// Keygen + prove + verify of a built program. Returns the proof or the first error.

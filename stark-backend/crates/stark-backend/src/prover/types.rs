@@ -36,6 +36,10 @@ pub struct DeviceMultiStarkProvingKey<PB: ProverBackend> {
     pub max_constraint_degree: usize,
     pub params: SystemParams,
     pub vk_pre_hash: PB::Commitment,
+    /// z0 fork, feature `keccak-gkr`: see [`MultiStarkVerifyingKey0`].
+    #[cfg(feature = "keccak-gkr")]
+    #[new(default)]
+    pub keccak: Vec<crate::zk::keccak_link::KeccakLink>,
 }
 
 /// The proving key after prover-specific data has been transferred to device. The host data (e.g.,
@@ -108,6 +112,8 @@ impl<PB: ProverBackend> DeviceMultiStarkProvingKey<PB> {
             params: self.params.clone(),
             per_air,
             trace_height_constraints: self.trace_height_constraints.clone(),
+            #[cfg(feature = "keccak-gkr")]
+            keccak: self.keccak.clone(),
         };
         MultiStarkVerifyingKey {
             inner,

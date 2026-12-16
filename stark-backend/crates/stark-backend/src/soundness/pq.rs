@@ -248,6 +248,24 @@ pub fn zk_masking_bits(challenge_bits: f64, l_skip: usize, max_constraint_degree
     challenge_bits - d0.max(5.0).max(r + 2.0).log2()
 }
 
+/// z0 fork, feature `keccak-gkr`: round-by-round bits of the Keccak GKR of keys with `linked`
+/// linked AIRs, folded into [`zk_masking_bits`] (each a Schwartz-Zippel bound over the challenge
+/// field, at the largest shape the keys allow):
+///
+/// * layer rounds of degree at most 11 and the batching of at most 6 incoming claims per step;
+/// * the output point and the booleanity point, `11 + MAX_LOG_INSTANCES` elements each;
+/// * the limb link: `200 linked` limb claims batched by powers of one challenge;
+/// * the stacked reduction's `gamma` over the mask functionals, now also the 73 GKR steps and
+///   `2 + linked` claims on the bit columns (`R + 77 + linked` in all, `R = l_skip + n_logup`).
+#[cfg(feature = "keccak-gkr")]
+pub fn keccak_gkr_bits(challenge_bits: f64, linked: usize, l_skip: usize, n_logup: usize) -> f64 {
+    use crate::zk::keccak_gkr::{MAX_LOG_INSTANCES, STATE_VARS};
+    let t = linked as f64;
+    let r = (l_skip + n_logup) as f64;
+    let worst = 11f64.max(6.0).max((STATE_VARS + MAX_LOG_INSTANCES) as f64).max(200.0 * t).max(r + 77.0 + t);
+    challenge_bits - worst.log2()
+}
+
 /// Error returned when a parameter set is below the PQ target.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("parameter set below the {model:?} {bits}-bit target: {failures:?}")]
@@ -289,6 +307,21 @@ impl PqEstimate {
         hash: PqHashSpec,
         workload: PqWorkload,
         target: PqTarget,
+    ) -> Self {
+        Self::estimate_with(bound, params, base_field_order, extension_degree, hash, workload, target, 0)
+    }
+
+    /// [`Self::estimate_with_bound`] for keys with `linked` Keccak-linked AIRs (feature `keccak-gkr`).
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_with(
+        bound: GapBound,
+        params: &SystemParams,
+        base_field_order: f64,
+        extension_degree: usize,
+        hash: PqHashSpec,
+        workload: PqWorkload,
+        target: PqTarget,
+        #[allow(unused_variables)] linked: usize,
     ) -> Self {
         let challenge_bits = extension_degree as f64 * base_field_order.log2();
         let mut failures =
@@ -358,6 +391,7 @@ impl PqEstimate {
             workload,
             target,
             calc.as_ref(),
+            linked,
         );
         estimate.failures.extend(failures);
         estimate
@@ -422,7 +456,11 @@ impl PqEstimate {
             num_stacked_columns: params.w_stack.max(2),
             n_logup: from_limit.min(from_shape),
         };
-        let est = Self::estimate_with_bound(
+        #[cfg(feature = "keccak-gkr")]
+        let linked = vk.inner.keccak.len();
+        #[cfg(not(feature = "keccak-gkr"))]
+        let linked = 0;
+        let est = Self::estimate_with(
             bound,
             params,
             base_field_order::<SC>(),
@@ -430,11 +468,13 @@ impl PqEstimate {
             hash,
             workload,
             target,
+            linked,
         );
         debug_assert!((est.challenge_field_bits - challenge_field_bits::<SC>()).abs() < 1e-9);
         est
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_calculator(
         params: &SystemParams,
         extension_degree: usize,
@@ -443,6 +483,7 @@ impl PqEstimate {
         workload: PqWorkload,
         target: PqTarget,
         calc: Option<&SoundnessCalculator>,
+        #[allow(unused_variables)] linked: usize,
     ) -> Self {
         // NaN marks an estimate that was refused before evaluating the calculator.
         let gkr_bits = calc.map_or(f64::NAN, |c| c.gkr_sumcheck_bits.min(c.gkr_batching_bits));
@@ -455,6 +496,12 @@ impl PqEstimate {
             workload.n_logup,
             extension_degree,
         );
+        #[cfg(feature = "keccak-gkr")]
+        let zk_bits = if linked > 0 {
+            zk_bits.min(keccak_gkr_bits(challenge_bits, linked, params.l_skip, workload.n_logup))
+        } else {
+            zk_bits
+        };
         #[cfg(feature = "zk")]
         let rbr_bits = rbr_bits.min(zk_bits);
         let required_rbr_bits = target.required_rbr_bits();

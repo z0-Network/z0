@@ -21,6 +21,10 @@ pub struct WireProof {
 
 pub use imp::{decode, encode, prep_tree, prep_tree_cached, verify, Prep};
 
+/// Largest proof the pruned decoder takes: the node limit of a payment proof
+/// (`PAYMENT_PROOF_BYTES`). A dense proof must expand to no more than this.
+pub const MAX_PROOF_BYTES: usize = 28 << 20;
+
 /// Byte form of the proofs of a suite.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
@@ -94,9 +98,10 @@ mod imp {
     }
 
     /// The proof of `bytes` (form `enc`) with the public values the verifier rebuilt from the
-    /// statement.
+    /// statement (the key gives the shape of a Keccak GKR section).
     pub fn decode(
         engine: &Engine,
+        vk: &MultiStarkVerifyingKey<SC>,
         bytes: &[u8],
         public_values: Vec<Vec<F>>,
         prep: Option<&Prep>,
@@ -107,11 +112,12 @@ mod imp {
         let bytes = match enc {
             Encoding::Pruned => bytes,
             Encoding::Dense => {
-                expanded = dense_wire::expand(bytes, Layout::P24_D10, prep.is_some()).map_err(|e| e.to_string())?;
+                expanded = dense_wire::expand(bytes, Layout::P24_D10, prep.is_some(), crate::wire::MAX_PROOF_BYTES).map_err(|e| e.to_string())?;
                 &expanded
             }
         };
-        let (proof, openings) = pruned_paths::decode::<SC>(bytes, public_values, leaf, prep).map_err(|e| e.to_string())?;
+        let (proof, openings) = pruned_paths::decode_with_links::<SC>(bytes, public_values, leaf, prep, Some(&vk.inner))
+            .map_err(|e| e.to_string())?;
         Ok(WireProof { proof, openings })
     }
 
@@ -179,6 +185,7 @@ mod imp {
 
     pub fn decode(
         _engine: &Engine,
+        _vk: &MultiStarkVerifyingKey<SC>,
         bytes: &[u8],
         _public_values: Vec<Vec<F>>,
         _prep: Option<&Prep>,

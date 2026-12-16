@@ -310,7 +310,17 @@ where
                     )
                 })
                 .collect();
-            crate::zk::protocol::ZkLayout::new(&mpk.params, mpk.max_constraint_degree, SC::D_EF, traces)
+            let layout = crate::zk::protocol::ZkLayout::new(&mpk.params, mpk.max_constraint_degree, SC::D_EF, traces);
+            #[cfg(feature = "keccak-gkr")]
+            let layout = {
+                let present: Vec<(usize, usize)> = ctx
+                    .per_trace
+                    .iter()
+                    .map(|(air, t)| (*air, log2_strict_usize(t.common_main.height())))
+                    .collect();
+                layout.with_keccak(&mpk.keccak, &present)
+            };
+            layout
         };
         let mut zk = crate::zk::protocol::ZkProver::<SC>::new(layout);
 

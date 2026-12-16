@@ -39,7 +39,7 @@ fn from_wire_as(
     prep: Option<&Prep>,
     enc: Encoding,
 ) -> Result<(), String> {
-    let w = wire::decode(e, bytes, pvs.to_vec(), prep, enc)?;
+    let w = wire::decode(e, vk, bytes, pvs.to_vec(), prep, enc)?;
     wire::verify(e, vk, &w, prep)
 }
 
@@ -47,6 +47,7 @@ fn from_wire_as(
 fn key_mode() -> KeyMode {
     match std::env::var("PA2_MODE").as_deref() {
         Ok("d2n") => KeyMode::D2N,
+        Ok("d2g") => KeyMode::D2G,
         _ => KeyMode::D2,
     }
 }
@@ -256,12 +257,12 @@ fn d2n_coset_payment_verifies_from_bytes_and_changed_bytes_fail() {
     let bytes = sv.encode(&proof).unwrap();
     eprintln!("1x2 d2n set a, coset leaves: {} bytes on the wire", bytes.len());
     s.verify(&a.fields.statement, &bytes, &a.fields.context).expect("the payment verifies");
-    from_wire(&e, &vk, &bytes, &proof.public_values, prep).expect("verifies from bytes");
+    from_wire_as(&e, &vk, &bytes, &proof.public_values, prep, Encoding::Dense).expect("verifies from bytes");
     // the launch engine reads the same bytes as row leaves: refused
     assert!(from_wire(&engine(20), &vk, &bytes, &proof.public_values, None).is_err());
     let mut pvs = proof.public_values.clone();
     pvs.iter_mut().find(|v| !v.is_empty()).unwrap()[0] += F::ONE;
-    assert!(from_wire(&e, &vk, &bytes, &pvs, prep).is_err());
+    assert!(from_wire_as(&e, &vk, &bytes, &pvs, prep, Encoding::Dense).is_err());
     for i in 0..96 {
         let mut b = bytes.clone();
         let at = 4 + i * (b.len() - 5) / 95;
@@ -842,7 +843,7 @@ fn fold2_shape_prover() {
         eprintln!("{shape} seed {seed} proof sha3-256 {}", hex(&bytes));
         if inner.encoding == Encoding::Dense {
             use openvm_stark_backend::dense_wire::{expand, Layout};
-            let pruned = expand(&bytes, Layout::P24_D10, inner.prep.is_some()).unwrap();
+            let pruned = expand(&bytes, Layout::P24_D10, inner.prep.is_some(), wire::MAX_PROOF_BYTES).unwrap();
             eprintln!("{shape} seed {seed} pruned form {} bytes, sha3-256 {}", pruned.len(), hex(&pruned));
         }
     }
@@ -1049,7 +1050,7 @@ fn wire_budget() {
     use openvm_stark_backend::dense_wire::{compress, expand, sections, Layout};
     let l = Layout::P24_D10;
     let t = std::time::Instant::now();
-    let back = expand(&dense, l, prep.is_some()).unwrap();
+    let back = expand(&dense, l, prep.is_some(), wire::MAX_PROOF_BYTES).unwrap();
     let te = t.elapsed();
     let t = std::time::Instant::now();
     assert_eq!(compress(&back, l, prep.is_some()).unwrap(), dense);
@@ -1082,15 +1083,16 @@ fn dense_form_round_trip_and_refusals() {
     let dense = v.encode(&proof).unwrap();
     let pruned = wire::encode(e, vk, &proof, prep, Encoding::Pruned).unwrap();
     let l = Layout::P24_D10;
-    assert_eq!(expand(&dense, l, prep.is_some()).unwrap(), pruned);
+    assert_eq!(expand(&dense, l, prep.is_some(), wire::MAX_PROOF_BYTES).unwrap(), pruned);
+    assert!(expand(&dense, l, prep.is_some(), pruned.len() - 1).is_err(), "output above the limit");
     assert_eq!(compress(&pruned, l, prep.is_some()).unwrap(), dense);
     assert!(dense.len() < pruned.len());
     eprintln!("1x2 d2n: dense {} bytes, pruned {} bytes", dense.len(), pruned.len());
     v.verify_bytes(&dense, st, ctx).expect("dense form verifies");
     assert!(v.verify_bytes(&pruned, st, ctx).is_err(), "the pruned form under D2N");
-    assert!(expand(&pruned, l, prep.is_some()).is_err());
+    assert!(expand(&pruned, l, prep.is_some(), wire::MAX_PROOF_BYTES).is_err());
     assert!(compress(&dense, l, prep.is_some()).is_err());
-    assert!(expand(&dense, l, prep.is_none()).is_err(), "layout without the preprocessed tree");
+    assert!(expand(&dense, l, prep.is_none(), wire::MAX_PROOF_BYTES).is_err(), "layout without the preprocessed tree");
 
     // one flipped bit at the start, the middle and the end of every part, and in every byte of
     // the version word and the length words

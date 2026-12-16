@@ -163,6 +163,8 @@ fn kinds_are_mapped_explicitly() {
         assert_eq!(PaymentKind::parse(k.name()), Some(k));
     }
     assert_eq!(PaymentKind::parse("pa2-d2n-pqzk"), Some(PaymentKind::Pa2D2nPqzk));
+    assert_eq!(PaymentKind::parse("pa2-d2g-pqzk"), Some(PaymentKind::Pa2D2gPqzk));
+    assert!(PaymentKind::Pa2D2gPqzk.d2_binding() && PaymentKind::Pa2D2gPqzk.zero_knowledge());
     assert!(PaymentKind::Pa2D2nPqzk.d2_binding() && PaymentKind::Pa2D2nPqzk.zero_knowledge());
     for unknown in ["pa2-d2x", "pa2-d2-pqzk2", "pa2-d2n", "PA2-D2", "pa2-d2n-pqzk "] {
         assert_eq!(PaymentKind::parse(unknown), None, "{unknown}");

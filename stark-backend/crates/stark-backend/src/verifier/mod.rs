@@ -225,6 +225,7 @@ pub(crate) fn prepare_verification<SC: StarkProtocolConfig, TS: FiatShamirTransc
         params,
         per_air,
         trace_height_constraints,
+        ..
     } = &mvk;
     let l_skip = params.l_skip;
     // Total number of AIRs is in vkey, committed to in vk_pre_hash

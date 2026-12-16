@@ -22,10 +22,10 @@ members = []
 path = "lib.rs"
 
 [dependencies]
-payment-air = { path = "..", features = ["pqzk", "jemalloc"] }
-openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
+payment-air = { path = "..", features = ["pqzk", "keccak-gkr", "jemalloc"] }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof", "keccak-gkr"] }
 openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
-openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "keccak-gkr"] }
 
 [features]
 # lets the shared test files (../tests) select code for the zk proof format (cfg feature "pqzk")

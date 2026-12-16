@@ -167,7 +167,7 @@ impl ShapeVerifier {
     /// [`Self::verify`] for proof bytes off the wire.
     pub fn verify_bytes(&self, bytes: &[u8], statement: &ExpectedStatement) -> Result<(), VerifyError> {
         let public_values = expected_public_values(&self.program, &self.names, self.extra_airs, statement)?;
-        let wire = crate::wire::decode(&self.engine, bytes, public_values, self.prep.as_ref(), self.encoding)
+        let wire = crate::wire::decode(&self.engine, &self.vk, bytes, public_values, self.prep.as_ref(), self.encoding)
             .map_err(|e| VerifyError::Proof(format!("proof decode: {e}")))?;
         self.check_statement(&wire.proof, statement)?;
         crate::wire::verify(&self.engine, &self.vk, &wire, self.prep.as_ref()).map_err(VerifyError::Proof)

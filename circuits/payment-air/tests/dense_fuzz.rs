@@ -3,7 +3,8 @@
 //! everything they accept, and must stay bounded in time and memory.
 //!
 //! `DENSE_FUZZ_SECS` (default 60) is the time of the mutation phase, `DENSE_FUZZ_THREADS`
-//! (default 8) its threads, `DENSE_FUZZ_SEED` the seed.
+//! (default 8) its threads, `DENSE_FUZZ_SEED` the seed, `DENSE_FUZZ_SHAPE` (default 1x2) the
+//! shape of the proof.
 #![cfg(feature = "pqzk")]
 #[path = "common/fixture.rs"]
 mod fixture;
@@ -20,6 +21,7 @@ use std::{
 
 use fixture::{Keys, Opts};
 use openvm_stark_backend::dense_wire::{compress, expand, sections, stream_len, Layout, WIRE_FLAG_DENSE};
+use payment_air::wire::MAX_PROOF_BYTES as MAX;
 use payment_air::{
     engine,
     payment::{build_payment, KeyMode, PaymentVerifier},
@@ -161,28 +163,33 @@ fn tiny() -> Vec<u8> {
 #[test]
 fn dense_wire_crafted_inputs() {
     let t = tiny();
-    let back = expand(&t, L, true).expect("tiny form");
+    let back = expand(&t, L, true, MAX).expect("tiny form");
     assert_eq!(compress(&back, L, true).unwrap(), t);
     eprintln!("tiny form: {} bytes, expands to {}", t.len(), back.len());
 
+    // a hostile input is refused for a few bytes of heap per byte and well under a millisecond
+    // per kilobyte
     let report = |name: &str, input: &[u8], prep: bool| {
-        let (r, peak, dt) = measure(|| expand(input, L, prep).map(|v| v.len()));
+        let (r, peak, dt) = measure(|| expand(input, L, prep, MAX).map(|v| v.len()));
         eprintln!("{name}: input {} bytes, {:?}, peak heap {} bytes, {:.2?}", input.len(), r, peak, dt);
+        assert!(r.is_err(), "{name} accepted");
+        assert!(peak <= 16 * input.len() + (1 << 20), "{name}: peak heap {peak}");
         (r, peak, dt)
     };
 
-    // a huge commitment count with no queries: the widths are allocated before any byte pays
+    // a huge commitment count with no queries: no widths are read, none allocated
     let mut c = Craft::new();
     c.head(0, 0).w(1 << 22).w(0).w(0).w(0);
     let (_, peak, _) = report("2^22 commitments, no queries", &c.padded(0), true);
     eprintln!("  widths alloc per input byte: {:.0}", peak as f64 / c.padded(0).len() as f64);
 
-    // 256-row groups and 2^22 queries of width 0: only the step cap stops the walk
+    // 256-row groups and 2^22 queries of width 0: the input length caps the empty steps
     let mut c = Craft::new();
     c.head(8, 0).w(1).w(1 << 22).w(0).w(0);
-    let _ = report("2^30 empty row runs", &c.padded(0), true);
+    let (_, _, dt) = report("2^30 empty row runs", &c.padded(0), true);
+    assert!(dt < Duration::from_millis(5), "{dt:?}");
 
-    // 2^22 public-value runs of length 0: one length word per byte
+    // 2^22 public-value runs of length 0: the word cap stops them
     let mut c = Craft::new();
     c.e(16).w(0).w(1 << 22);
     for _ in 0..1 << 22 {
@@ -192,7 +199,7 @@ fn dense_wire_crafted_inputs() {
     let (_, peak, _) = report("2^22 empty public-value runs", &input, true);
     eprintln!("  heap per input byte: {:.1}", peak as f64 / input.len() as f64);
 
-    // the same words, then a valid tail: accepted by the walk, refused only by the decoder
+    // the same words, then a valid tail
     let mut c = Craft::new();
     c.e(16).w(0).w(1 << 20);
     for _ in 0..1 << 20 {
@@ -200,11 +207,10 @@ fn dense_wire_crafted_inputs() {
     }
     c.e(11).w(0).w(0).w(0).w(0).w(0).w(0).w(0).e(1).w(0).w(0).e(1).w(1).w(0).w(0).w(0).w(0).w(0).e(30).w(0).w(0);
     let input = c.finish();
-    let (r, peak, _) = report("2^20 empty public-value runs, valid tail", &input, true);
-    let out = r.expect("walk accepts");
-    eprintln!("  expanded/input {:.2}, heap per input byte {:.1}", out as f64 / input.len() as f64, peak as f64 / input.len() as f64);
+    let (_, peak, _) = report("2^20 empty public-value runs, valid tail", &input, true);
+    eprintln!("  heap per input byte: {:.1}", peak as f64 / input.len() as f64);
 
-    // three runs of 2^22 empty length words: the step cap stops the walk at 2^23 words
+    // three runs of 2^22 empty length words (12.6 MB)
     let mut c = Craft::new();
     c.e(16).w(0).w(1 << 22);
     for _ in 0..1 << 22 {
@@ -240,24 +246,24 @@ fn dense_wire_crafted_inputs() {
         let mut v = dense_version().to_le_bytes().to_vec();
         v.extend_from_slice(&tail);
         v.resize(v.len() + 4096, 0);
-        assert!(expand(&v, L, true).is_err(), "{name}");
+        assert!(expand(&v, L, true, MAX).is_err(), "{name}");
     }
 
     // every prefix and every one-byte extension of the tiny form is refused
     for n in 0..t.len() {
-        assert!(expand(&t[..n], L, true).is_err(), "prefix {n}");
+        assert!(expand(&t[..n], L, true, MAX).is_err(), "prefix {n}");
     }
     for b in 0..=255u8 {
         let mut v = t.clone();
         v.push(b);
-        assert!(expand(&v, L, true).is_err(), "extension {b}");
+        assert!(expand(&v, L, true, MAX).is_err(), "extension {b}");
     }
     // the version word must carry the dense, pruned and packed flags
     for flag in [WIRE_FLAG_DENSE, 0x0400_0000, 0x8000_0000] {
         let mut v = t.clone();
         let w = u32::from_le_bytes(v[..4].try_into().unwrap()) & !flag;
         v[..4].copy_from_slice(&w.to_le_bytes());
-        assert!(expand(&v, L, true).is_err());
+        assert!(expand(&v, L, true, MAX).is_err());
     }
 }
 
@@ -368,7 +374,7 @@ fn dump(name: &str, bytes: &[u8]) -> String {
 
 /// `expand` of one input: no panic; an accepted input compresses back to itself.
 fn check_dense(m: &[u8], prep: bool) -> Option<Vec<u8>> {
-    match catch_unwind(AssertUnwindSafe(|| expand(m, L, prep))) {
+    match catch_unwind(AssertUnwindSafe(|| expand(m, L, prep, MAX))) {
         Err(_) => panic!("expand panicked, input in {}", dump("expand-panic", m)),
         Ok(Err(_)) => None,
         Ok(Ok(p)) => {
@@ -388,7 +394,7 @@ fn check_pruned(m: &[u8], prep: bool) -> Option<Vec<u8>> {
         Err(_) => panic!("compress panicked, input in {}", dump("compress-panic", m)),
         Ok(Err(_)) => None,
         Ok(Ok(d)) => {
-            let back = expand(&d, L, prep).unwrap_or_else(|e| panic!("expand refused compress output ({e}), input in {}", dump("inverse-p", m)));
+            let back = expand(&d, L, prep, MAX).unwrap_or_else(|e| panic!("expand refused compress output ({e}), input in {}", dump("inverse-p", m)));
             assert!(back == m, "expand(compress(x)) != x, input in {}", dump("inverse-p", m));
             Some(d)
         }
@@ -401,8 +407,10 @@ fn dense_wire_fuzz() {
     let secs: u64 = std::env::var("DENSE_FUZZ_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
     let threads: usize = std::env::var("DENSE_FUZZ_THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     let seed: u64 = std::env::var("DENSE_FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let shape = std::env::var("DENSE_FUZZ_SHAPE").unwrap_or_else(|_| "1x2".into());
+    let (n_in, n_out) = shape.split_once('x').map(|(i, o)| (i.parse().unwrap(), o.parse().unwrap())).unwrap();
 
-    let keys = Keys::generate(1, 2);
+    let keys = Keys::generate(n_in, n_out);
     let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
     let a = fixture::build_v(&keys, 61, true, o, 10_080, fixture::PARENT, 3);
     let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2N).unwrap();
@@ -414,17 +422,17 @@ fn dense_wire_fuzz() {
     let dense = v.encode(&proof).unwrap();
     let pruned = wire::encode(e, vk, &proof, prep, Encoding::Pruned).unwrap();
     assert!(prep.is_some());
-    assert_eq!(expand(&dense, L, true).unwrap(), pruned);
+    assert_eq!(expand(&dense, L, true, MAX).unwrap(), pruned);
     assert_eq!(compress(&pruned, L, true).unwrap(), dense);
     eprintln!("version word {:#010x}, crafted {:#010x}", u32::from_le_bytes(dense[..4].try_into().unwrap()), dense_version());
     v.verify_bytes(&dense, st, ctx).expect("dense form verifies");
     let parts = sections(&dense, L, true).unwrap();
     let header = parts[1].1.end;
     let pruned_header = 600.min(pruned.len());
-    let (_, peak, dt) = measure(|| expand(&dense, L, true).unwrap().len());
-    eprintln!("1x2 d2n: dense {} bytes, header {header}, pruned {}; expand {dt:.2?}, peak heap {peak}", dense.len(), pruned.len());
+    let (_, peak, dt) = measure(|| expand(&dense, L, true, MAX).unwrap().len());
+    eprintln!("{shape} d2n: dense {} bytes, header {header}, pruned {}; expand {dt:.2?}, peak heap {peak}", dense.len(), pruned.len());
     // the other layout flag must refuse the real proof
-    assert!(expand(&dense, L, false).is_err());
+    assert!(expand(&dense, L, false, MAX).is_err());
 
     let tally = Mutex::new(Tally::default());
     let samples: Mutex<Vec<Vec<u8>>> = Mutex::new(vec![]);
@@ -532,7 +540,7 @@ fn dense_wire_crafted_through_verifier() {
     let v = PaymentVerifier::new(engine(20), &built);
     let (st, ctx) = (&a.fields.statement, &a.fields.context);
     let mut forms = vec![("tiny", tiny())];
-    for (name, n) in [("4 empty public-value runs", 4u32), ("2^16 empty public-value runs", 1 << 16)] {
+    for (name, n) in [("4 empty public-value runs", 4u32), ("4000 empty public-value runs", 4000)] {
         let mut c = Craft::new();
         c.e(16).w(0).w(n);
         for _ in 0..n {
@@ -549,7 +557,7 @@ fn dense_wire_crafted_through_verifier() {
     c.w(2).e(2 * 4 * 10).w(0).w(1).e(10).w(1).e(3).w(0).w(1).e(20).w(0).e(30).w(0).w(0).w(0).w(0);
     forms.push(("two commitments, three queries", c.finish()));
     for (name, f) in forms {
-        let walk = expand(&f, L, true);
+        let walk = expand(&f, L, true, MAX);
         let r = catch_unwind(AssertUnwindSafe(|| v.verify_bytes(&f, st, ctx)));
         match r {
             Err(_) => panic!("{name}: verifier panicked"),

@@ -84,12 +84,15 @@ pub enum KeyMode {
     /// d2 binding, circuit revision 2: the same statement with the narrow sponge and
     /// digest-bytes AIRs (suite `pa2-d2n-pqzk`, keys of their own)
     D2N,
+    /// revision 2 with the Keccak-f instances of the sponges proven by the Keccak GKR instead of
+    /// Keccak-f AIRs (suite `pa2-d2g-pqzk`, keys of their own; builds with feature `keccak-gkr` only)
+    D2G,
 }
 
 impl KeyMode {
     /// The owner binding is the d2 binding.
     pub fn d2(self) -> bool {
-        matches!(self, KeyMode::D2 | KeyMode::D2N)
+        matches!(self, KeyMode::D2 | KeyMode::D2N | KeyMode::D2G)
     }
 }
 
@@ -435,7 +438,10 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
     let ct_len = envelope_ct(note_version);
     let commitment = commitment_domain(note_version);
     let mut p = Program::new();
-    p.narrow = mode == KeyMode::D2N;
+    p.narrow = matches!(mode, KeyMode::D2N | KeyMode::D2G);
+    p.keccak_gkr = mode == KeyMode::D2G;
+    // Only the zk engine checks the sponges' Keccak-f instances of D2G (through the key's links).
+    assert!(cfg!(feature = "keccak-gkr") || !p.keccak_gkr, "suite pa2-d2g-pqzk needs a build with the Keccak GKR");
     // ---- public objects (this order is the public-value order) ----
     let chain = p.public(32);
     let pv = p.public(4);
@@ -461,7 +467,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
         let osibs: Vec<ObjId> = (0..DEPTH).map(|_| p.blob(64)).collect();
         let (pk, tr_d2, ca, ct_d2) = match mode {
             KeyMode::V1 => (p.blob(PK_BYTES), 0, 0, 0),
-            KeyMode::D2 | KeyMode::D2N => (0, p.blob(64), p.external(64), p.external(64)),
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => (0, p.blob(64), p.external(64), p.external(64)),
         };
         let s = p.framed(commitment, &[p.whole(op)]);
         let commit = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
@@ -510,7 +516,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
                 let tr = Seg::Obj(v.tr, 0, 64);
                 (Some(v), tr)
             }
-            KeyMode::D2 | KeyMode::D2N => {
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
                 let s = p.framed(D2_BINDING_DOMAIN, &[p.whole(tr_d2), p.whole(ca), p.whole(ct_d2)]);
                 let b = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
                 p.assert_eq(b, 0, op, opening::OWNER_BINDING, 64);
@@ -679,7 +685,7 @@ pub fn build_payment_v(
             KeyMode::V1 => {
                 w.bytes.insert(ii.pk, f.pk.clone());
             }
-            KeyMode::D2 | KeyMode::D2N => {
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
                 w.bytes.insert(ii.tr_d2, key.tr.to_vec());
                 w.bytes.insert(ii.ca, key.commit_a().to_vec());
                 w.bytes.insert(ii.ct_d2, key.commit_t().to_vec());
@@ -757,7 +763,7 @@ fn assemble(
             dsa_trs.extend(trs);
             crate::mldsa_air::NTT_OUT
         }
-        KeyMode::D2 | KeyMode::D2N => {
+        KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
             let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));

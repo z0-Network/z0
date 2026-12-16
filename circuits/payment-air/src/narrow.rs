@@ -78,6 +78,30 @@ impl NarrowLayout {
 pub struct NarrowSpongeAir {
     pub layout: NarrowLayout,
     pub prep: Prep,
+    /// Every row is a Keccak-f instance of the proof's Keccak GKR (linked by the keys through
+    /// [`NarrowSpongeAir::keccak_link`]) instead of a send to the Keccak-f AIRs.
+    pub gkr: bool,
+}
+
+impl NarrowSpongeAir {
+    /// Limb columns of the input and output states of a row: `(column, coefficient)` terms per
+    /// 16-bit limb, as the Keccak-f sends read them.
+    pub fn keccak_limbs(&self) -> (Vec<Vec<(u32, u32)>>, Vec<Vec<(u32, u32)>>) {
+        let l = self.layout;
+        let r = l.rate_lanes;
+        let c = |x: usize| x as u32;
+        let pre = (0..STATE_LIMBS)
+            .map(|i| {
+                if i < 4 * r {
+                    vec![(c(l.pre() + 2 * i), 1), (c(l.pre() + 2 * i + 1), 256)]
+                } else {
+                    vec![(c(l.in_cap() + i - 4 * r), 1)]
+                }
+            })
+            .collect();
+        let post = (0..STATE_LIMBS).map(|i| vec![(c(l.post() + i), 1)]).collect();
+        (pre, post)
+    }
 }
 
 impl<F: Field> BaseAirWithPublicValues<F> for NarrowSpongeAir {}
@@ -152,10 +176,12 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for NarrowSpongeAir {
                 v(local, l.in_cap() + i - 4 * r)
             }
         });
-        let keccak = PermutationCheckBus::new(KECCAK_STATE_BUS);
-        keccak.send(builder, [AB::Expr::ZERO, id.clone()].into_iter().chain(pre), is_real.clone());
-        let post = (0..STATE_LIMBS).map(|i| v(local, l.post() + i));
-        keccak.send(builder, [AB::Expr::ONE, id].into_iter().chain(post), is_real);
+        if !self.gkr {
+            let keccak = PermutationCheckBus::new(KECCAK_STATE_BUS);
+            keccak.send(builder, [AB::Expr::ZERO, id.clone()].into_iter().chain(pre), is_real.clone());
+            let post = (0..STATE_LIMBS).map(|i| v(local, l.post() + i));
+            keccak.send(builder, [AB::Expr::ONE, id].into_iter().chain(post), is_real);
+        }
 
         LookupBus::new(OUT_BUS).add_key_with_lookups(
             builder,
@@ -167,11 +193,13 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for NarrowSpongeAir {
 
 /// Narrow sponge trace of `height` rows: `rows` in program order, then padding rows that chain
 /// from the last output with a zero block. The XOR lookups of the real rows are counted in `xor`.
+/// With `gkr` the padding rows are Keccak-f instances too: their output is Keccak-f of their input.
 pub fn narrow_sponge_trace<F: PrimeField64>(
     layout: NarrowLayout,
     rows: &[SpongeRow],
     height: usize,
     xor: &BitwiseOperationLookupChip<8>,
+    gkr: bool,
 ) -> RowMajorMatrix<F> {
     let (w, r, rb) = (layout.width(), layout.rate_lanes, layout.rb());
     let mut values = F::zero_vec(w * height);
@@ -181,7 +209,7 @@ pub fn narrow_sponge_trace<F: PrimeField64>(
         let (block, in_state, post) = if real {
             (rows[idx].block.clone(), rows[idx].in_state, rows[idx].post)
         } else {
-            (vec![0; rb], prev, [0; 25])
+            (vec![0; rb], prev, if gkr { crate::keccakf::keccakf_native(&prev) } else { [0; 25] })
         };
         for i in 0..rb {
             let a = (in_state[i / 8] >> (8 * (i % 8))) as u8;

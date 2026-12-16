@@ -36,6 +36,11 @@
 //! `G = sum (R_1 E_1 + R_2 E_2)`. The final check uses the stacking openings of the mask and `R`
 //! columns, which the main WHIR proof opens with everything else.
 //!
+//! **Keccak GKR** ([`super::keccak_link`]): the input and output bits of the linked rows are ZK
+//! columns ahead of the mask columns; the GKR runs at the start of the stacked reduction, its mask
+//! functionals join the others and its claims on the bits, with the limb claims of the linked
+//! traces, are dense-weight terms on the bit columns.
+//!
 //! Not hidden: PCS openings (M4, HVZK-WHIR).
 
 use p3_field::{BasedVectorSpace, ExtensionField, Field, PrimeCharacteristicRing, PrimeField64, TwoAdicField};
@@ -43,6 +48,8 @@ use p3_maybe_rayon::prelude::*;
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 
 use super::{
+    keccak_gkr::{keccak_circuit, prove_steps_bound, verify_steps_bound, KeccakGkrLayout, KeccakGkrMasks, KeccakGkrTranscript, KeccakGkrWitness},
+    keccak_link::{io_claims, link_claims, BitClaim, KeccakLayout, KeccakLink, IO_BITS, STATE_BITS},
     gkr::{leaf_mask_offset, mask_vector_len, prove_zk_gkr_steps, prove_zk_gkr_steps_owned, verify_zk_gkr_steps, ZkGkrError, ZkGkrMasks, ZkGkrOutput, ZkGkrStep},
     mask_vector::LinearClaim,
     masked_skip_sumcheck::{skip_domain, SkipMask},
@@ -120,6 +127,9 @@ pub struct ZkLayout {
     /// opened symbols of a column and its stacking opening are covered by fresh randomness.
     pub reserve_rows: usize,
     reserve_full: usize,
+    /// The Keccak GKR of the proof, if any linked AIR is present.
+    pub keccak: Option<KeccakLayout>,
+    pad: usize,
     common_base: Vec<usize>,
     other_base: Vec<usize>,
     #[cfg(feature = "shared-preprocessed")]
@@ -181,6 +191,8 @@ impl ZkLayout {
             log_len: 0,
             reserve_rows: 0,
             reserve_full: 0,
+            keccak: None,
+            pad: 0,
             common_base,
             other_base,
             #[cfg(feature = "shared-preprocessed")]
@@ -190,6 +202,7 @@ impl ZkLayout {
         // that many fresh random cells besides the structured ones ([CR], pre-M4 heuristic).
         let q0 = params.whir.rounds.first().map(|r| r.num_queries).unwrap_or(0);
         let pad = (q0 << params.whir.k) + 64;
+        layout.pad = pad;
         let total = layout.len() + pad;
         layout.log_len = total.next_power_of_two().trailing_zeros() as usize;
         // M4: every trace stacked column reveals `q_0 2^k` codeword symbols (initial WHIR round)
@@ -200,6 +213,24 @@ impl ZkLayout {
         layout.reserve_rows = full.min(layout.stacked_height() / 2).max(1 << l_skip);
         layout.reserve_full = full;
         layout
+    }
+
+    /// The layout with the Keccak GKR of `links` over the present traces (`(air, log_height)` in
+    /// sorted proof order); unchanged when no linked AIR is present.
+    pub fn with_keccak(mut self, links: &[KeccakLink], present: &[(usize, usize)]) -> Self {
+        self.keccak = KeccakLayout::new(links, present, self.l_skip, self.stacked_height(), self.reserve_rows);
+        self.log_len = (self.len() + self.pad).next_power_of_two().trailing_zeros() as usize;
+        self
+    }
+
+    /// Start of the Keccak GKR's masks in the mask vector.
+    pub fn keccak_offset(&self) -> usize {
+        self.blind_offset() + 2 * self.num_claims
+    }
+
+    /// Stacked columns of Keccak bits, the first ZK columns.
+    pub fn bit_cols(&self) -> usize {
+        self.keccak.as_ref().map_or(0, |k| k.cols)
     }
 
     /// Whether the reserved rows cover every initial-round opened symbol (M4 hiding); false only
@@ -240,7 +271,7 @@ impl ZkLayout {
 
     /// Structured mask cells (before padding).
     pub fn len(&self) -> usize {
-        self.blind_offset() + 2 * self.num_claims
+        self.keccak_offset() + self.keccak.as_ref().map_or(0, |k| k.mask_len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -267,10 +298,10 @@ impl ZkLayout {
         self.mask_base_cells().div_ceil(self.stacked_height())
     }
 
-    /// Extra stacked columns of the common-main commitment: mask columns, `R_1`, `R_2` (stacked
-    /// masking) and `R_w` (M4: makes the WHIR-batched polynomial uniform).
+    /// Extra stacked columns of the common-main commitment: Keccak bits, mask columns, `R_1`, `R_2`
+    /// (stacked masking) and `R_w` (M4: makes the WHIR-batched polynomial uniform).
     pub fn zk_cols(&self) -> usize {
-        self.mask_cols() + 3
+        self.bit_cols() + self.mask_cols() + 3
     }
 
     /// Rows of a mask column that can be nonzero (a power of two `>= 2^l_skip`).
@@ -374,14 +405,18 @@ impl ZkLayout {
     }
 
     /// Dense weights `W[c][i]` on base coordinate `c` of mask cell `i`: the `gamma`-batched mask
-    /// functionals (`gamma^{k+1} w_k`) plus the blinding offsets
-    /// `K = sum_j lambda^{2j} Z_D(r_0) B_j(r_0) + lambda^{2j+1} Z_D(r_0) B'_j(r_0)`.
+    /// functionals (`gamma^{k+1} w_k`, functional `k` starting at its cell offset) plus the blinding
+    /// offsets `K = sum_j lambda^{2j} Z_D(r_0) B_j(r_0) + lambda^{2j+1} Z_D(r_0) B'_j(r_0)`, plus
+    /// the mask parts of the bit claims (`cell` terms on cells, `blind` terms on blinders).
+    #[allow(clippy::too_many_arguments)]
     fn dense_weights<F: Field, EF: ExtensionField<F>>(
         &self,
-        functionals: &[LinearClaim<EF>],
+        functionals: &[(usize, LinearClaim<EF>)],
         gamma: EF,
         lambda: EF,
         r0: EF,
+        cell_terms: &[(usize, EF)],
+        blind_terms: &[(usize, EF)],
     ) -> Vec<Vec<EF>> {
         let n = self.table_len();
         // z0 fork, M5: parallel over table cells (exact field arithmetic: same result as the
@@ -391,16 +426,20 @@ impl ZkLayout {
         let mut cell = vec![EF::ZERO; n];
         cell.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
             let base = ci * CHUNK;
-            for (f, &g) in functionals.iter().zip(&gammas) {
-                let end = f.weights.len().min(base + chunk.len());
-                if end <= base {
+            for ((o, f), &g) in functionals.iter().zip(&gammas) {
+                let lo = base.max(*o);
+                let hi = (base + chunk.len()).min(o + f.weights.len());
+                if hi <= lo {
                     continue;
                 }
-                for (c, &w) in chunk.iter_mut().zip(&f.weights[base..end]) {
+                for (c, &w) in chunk[lo - base..hi - base].iter_mut().zip(&f.weights[lo - o..hi - o]) {
                     *c += g * w;
                 }
             }
         });
+        for &(i, w) in cell_terms {
+            cell[i] += w;
+        }
         let basis: Vec<EF> = (0..self.blind_deg).map(|c| EF::ith_basis_element(c).unwrap()).collect();
         let mut out: Vec<Vec<EF>> = basis
             .par_iter()
@@ -433,6 +472,11 @@ impl ZkLayout {
                 }
             }
             lam *= lambda * lambda;
+        }
+        for &(cell, w) in blind_terms {
+            for k in 0..self.blind_deg {
+                out[k][cell] += w * zd * r0_pows[k];
+            }
         }
         out
     }
@@ -516,6 +560,8 @@ pub struct ZkProofData<SC: StarkProtocolConfig> {
     pub batch_mask_eval: SC::EF,
     /// Stacked reduction: `G = sum_x R_1 E_1 + R_2 E_2`.
     pub stack_mask_sum: SC::EF,
+    /// The Keccak GKR, in proofs with linked AIRs.
+    pub keccak: Option<KeccakGkrTranscript<SC::EF>>,
 }
 
 impl<SC: StarkProtocolConfig> ZkProofData<SC> {
@@ -527,6 +573,7 @@ impl<SC: StarkProtocolConfig> ZkProofData<SC> {
             batch_mask_sum: SC::EF::ZERO,
             batch_mask_eval: SC::EF::ZERO,
             stack_mask_sum: SC::EF::ZERO,
+            keccak: None,
         }
     }
 }
@@ -543,6 +590,17 @@ pub mod test_hooks {
         static SCALE: RefCell<u64> = const { RefCell::new(1) };
         static BLINDERS: RefCell<Option<u64>> = const { RefCell::new(None) };
         static SALTS: RefCell<u64> = const { RefCell::new(0) };
+        static KECCAK_SHIFT: RefCell<Option<usize>> = const { RefCell::new(None) };
+    }
+
+    /// The prover runs the Keccak GKR with element `i` of its committed mask segment plus one
+    /// (a prover whose Libra masks are not the committed ones).
+    pub fn set_keccak_mask_shift(i: Option<usize>) {
+        KECCAK_SHIFT.with(|s| *s.borrow_mut() = i);
+    }
+
+    pub(crate) fn keccak_mask_shift() -> Option<usize> {
+        KECCAK_SHIFT.with(|s| *s.borrow())
     }
 
     /// Draw the blinder cells from this seed, independently of the other randomness and of the
@@ -829,6 +887,134 @@ fn eval_region<F: TwoAdicField, EF: ExtensionField<F>>(l_skip: usize, w: &[EF], 
     (0..w.len()).into_par_iter().map(|x| w[x] * lz[x % l] * ey[x / l]).sum()
 }
 
+/// The bit columns' part of the stacked reduction until `Z` is folded. A claim weighs row
+/// `(k mod per_col) 2^n + j` of bit column `k / per_col` with `gamma_c pos_c[k] inst_c[j]`; the
+/// weights are never written out.
+struct BitTerms<F, EF> {
+    log_inst: usize,
+    per_col: usize,
+    cols: Vec<Vec<F>>,
+    claims: Vec<(EF, Vec<EF>, Vec<EF>)>,
+}
+
+impl<F: TwoAdicField, EF: ExtensionField<F> + TwoAdicField> BitTerms<F, EF> {
+    fn alphas(&self, col: usize, p: usize) -> Vec<EF> {
+        let k = col * self.per_col + p;
+        self.claims.iter().map(|(g, pos, _)| if k < IO_BITS { *g * pos[k] } else { EF::ZERO }).collect()
+    }
+
+    fn round0(&self, l_skip: usize) -> Vec<EF> {
+        let l = 1usize << l_skip;
+        let nb = (1usize << self.log_inst) / l;
+        let ie: Vec<Vec<Vec<EF>>> = self
+            .claims
+            .iter()
+            .map(|(_, _, inst)| (0..nb).map(|b| extend_to_double::<F, EF>(&inst[b * l..(b + 1) * l], l_skip)).collect())
+            .collect();
+        let acc = (0..self.cols.len() * nb)
+            .into_par_iter()
+            .map(|task| {
+                let (col, b) = (task / nb, task % nb);
+                let mut tc = vec![vec![EF::ZERO; 2 * l]; self.claims.len()];
+                for p in 0..self.per_col {
+                    if col * self.per_col + p >= IO_BITS {
+                        break;
+                    }
+                    let al = self.alphas(col, p);
+                    let start = (p << self.log_inst) + b * l;
+                    let a = extend_to_double::<F, F>(&self.cols[col][start..start + l], l_skip);
+                    for (t, &w) in tc.iter_mut().zip(&al) {
+                        if w != EF::ZERO {
+                            t.iter_mut().zip(&a).for_each(|(x, &y)| *x += w * y);
+                        }
+                    }
+                }
+                let mut out = vec![EF::ZERO; 2 * l];
+                for (t, e) in tc.iter().zip(&ie) {
+                    out.iter_mut().zip(t.iter().zip(&e[b])).for_each(|(o, (&x, &y))| *o += x * y);
+                }
+                out
+            })
+            .reduce(
+                || vec![EF::ZERO; 2 * l],
+                |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                    a
+                },
+            );
+        coeffs_from_double::<F, EF>(acc, l_skip)
+    }
+
+    fn fold0(self, l_skip: usize, u0: EF) -> Vec<DenseTerm<EF>> {
+        let lu = skip_lagrange::<F, EF>(l_skip, u0);
+        let l = lu.len();
+        let nb = (1usize << self.log_inst) / l;
+        let iu: Vec<Vec<EF>> = self
+            .claims
+            .iter()
+            .map(|(_, _, inst)| inst.chunks_exact(l).map(|blk| blk.iter().zip(&lu).map(|(&x, &w)| w * x).sum()).collect())
+            .collect();
+        (0..self.cols.len())
+            .map(|col| {
+                let a: Vec<EF> =
+                    self.cols[col].par_chunks_exact(l).map(|blk| blk.iter().zip(&lu).map(|(&x, &w)| w * x).sum()).collect();
+                let mut b = vec![EF::ZERO; a.len()];
+                b.par_chunks_mut(nb).enumerate().take(self.per_col).for_each(|(p, chunk)| {
+                    let al = self.alphas(col, p);
+                    for (jh, v) in chunk.iter_mut().enumerate() {
+                        *v = al.iter().zip(&iu).map(|(&w, i)| w * i[jh]).sum();
+                    }
+                });
+                DenseTerm { coef: EF::ONE, a, b }
+            })
+            .collect()
+    }
+}
+
+/// The bit columns' part of the final check of the stacked reduction:
+/// `sum_col open_col sum_c gamma_c (sum_p pos_c[k] eq(u_hi, p)) (sum_j inst_c[j] eq_prism(u_lo, j))`.
+fn bits_eval<F: TwoAdicField, EF: ExtensionField<F>>(
+    k: &KeccakLayout,
+    l_skip: usize,
+    n_stack: usize,
+    u: &[EF],
+    claims: &[(EF, &BitClaim<EF>)],
+    openings: &[EF],
+) -> EF {
+    let l = 1usize << l_skip;
+    let m = k.log_instances - l_skip;
+    let lz: Vec<EF> = skip_domain::<F, EF>(l_skip).into_iter().map(|z| eval_eq_uni(l_skip, u[0], z)).collect();
+    let eqm = evals_eq_hypercube(&u[1..1 + m]);
+    let eqh = evals_eq_hypercube(&u[1 + m..1 + n_stack]);
+    let ie: Vec<EF> = claims
+        .iter()
+        .map(|(g, c)| *g * c.inst.iter().enumerate().map(|(j, &w)| w * lz[j % l] * eqm[j / l]).sum::<EF>())
+        .collect();
+    let mut out = EF::ZERO;
+    for (col, &open) in openings.iter().enumerate().take(k.cols) {
+        let mut w = EF::ZERO;
+        for ((_, c), &e) in claims.iter().zip(&ie) {
+            let ps: EF = (0..k.per_col)
+                .take_while(|p| col * k.per_col + p < IO_BITS)
+                .map(|p| c.pos[col * k.per_col + p] * eqh[p])
+                .sum();
+            w += e * ps;
+        }
+        out += w * open;
+    }
+    out
+}
+
+/// The mask parts of the bit claims, scaled by their batching powers.
+fn bit_mask_terms<EF: Field>(claims: &[BitClaim<EF>], gp: &[EF]) -> (Sparse<EF>, Sparse<EF>) {
+    let (mut cells, mut blind) = (Vec::new(), Vec::new());
+    for (c, &g) in claims.iter().zip(gp) {
+        cells.extend(c.mask.iter().map(|&(i, w)| (i, g * w)));
+        blind.extend(c.blind.iter().map(|&(i, w)| (i, g * w)));
+    }
+    (cells, blind)
+}
+
 struct ActiveSkip<EF> {
     rho: EF,
     gstar: SkipMask<EF>,
@@ -845,7 +1031,15 @@ pub struct ZkProver<'a, SC: StarkProtocolConfig> {
     factor: SC::F,
     gkr_masks: Option<ZkGkrMasks<SC::EF>>,
     batch_mask: SkipMask<SC::EF>,
-    functionals: Vec<LinearClaim<SC::EF>>,
+    /// Mask functionals with the cell their weights start at.
+    functionals: Vec<(usize, LinearClaim<SC::EF>)>,
+    batch_point: Vec<SC::EF>,
+    keccak_masks: Option<KeccakGkrMasks<SC::EF>>,
+    keccak_witness: Option<KeccakGkrWitness>,
+    bit_cols: Vec<Vec<SC::F>>,
+    bit_claims: Vec<BitClaim<SC::EF>>,
+    bit_terms: Option<BitTerms<SC::F, SC::EF>>,
+    keccak_proof: Option<KeccakGkrTranscript<SC::EF>>,
     gkr_steps: Vec<ZkGkrStep<SC::EF>>,
     k_p: Sparse<SC::EF>,
     k_q: Sparse<SC::EF>,
@@ -915,6 +1109,16 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
             let g = (0..n).map(|j| vector[i + j * (deg + 1)..i + (j + 1) * (deg + 1)].to_vec()).collect();
             SkipMask { a0, g0, g }
         };
+        let keccak_masks = layout.keccak.as_ref().filter(|k| k.is_valid()).map(|k| {
+            let off = layout.keccak_offset();
+            #[allow(unused_mut)]
+            let mut seg = vector[off..off + k.mask_len].to_vec();
+            #[cfg(feature = "test-utils")]
+            if let Some(i) = test_hooks::keccak_mask_shift() {
+                seg[i] += SC::EF::ONE;
+            }
+            KeccakGkrMasks::from_vector(&KeccakGkrLayout::new(&keccak_circuit(), k.log_instances), &seg)
+        });
         Self {
             _life: core::marker::PhantomData,
             layout,
@@ -925,6 +1129,13 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
             gkr_masks,
             batch_mask,
             functionals: Vec::new(),
+            batch_point: Vec::new(),
+            keccak_masks,
+            keccak_witness: None,
+            bit_cols: Vec::new(),
+            bit_claims: Vec::new(),
+            bit_terms: None,
+            keccak_proof: None,
             gkr_steps: Vec::new(),
             k_p: Vec::new(),
             k_q: Vec::new(),
@@ -948,20 +1159,81 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         &self.vector
     }
 
-    /// The extra stacked columns of the common-main commitment (mask columns, `R_1`, `R_2`), each
-    /// of the stacked height.
+    /// The extra stacked columns of the common-main commitment (Keccak bits, mask columns, `R_1`,
+    /// `R_2`, `R_w`), each of the stacked height.
     pub fn zk_columns(&self) -> Vec<Vec<SC::F>> {
         let l = &self.layout;
         let h = l.stacked_height();
-        let mut cols = vec![SC::F::zero_vec(h); l.mask_cols()];
+        assert_eq!(self.bit_cols.len(), l.bit_cols(), "prepare_keccak before the commitment");
+        let mut masks = vec![SC::F::zero_vec(h); l.mask_cols()];
         for (i, v) in self.vector.iter().enumerate() {
             for (c, &b) in v.as_basis_coefficients_slice().iter().enumerate() {
                 let (col, row) = l.mask_pos(i, c);
-                cols[col][row] = b;
+                masks[col][row] = b;
             }
         }
+        let mut cols = self.bit_cols.clone();
+        cols.extend(masks);
         cols.extend(self.r_cols.iter().cloned());
         cols
+    }
+
+    /// The Keccak GKR's witness and bit columns, from the linked traces' limb columns
+    /// (`read(trace, columns)`, traces in sorted proof order). Before the common-main commitment;
+    /// nothing to do without linked AIRs.
+    pub fn prepare_keccak(&mut self, read: impl Fn(usize, &[usize]) -> Vec<Vec<SC::F>>) {
+        let Some(k) = self.layout.keccak.clone() else { return };
+        assert!(k.is_valid(), "Keccak GKR shape");
+        assert!(
+            k.traces.iter().all(|t| t.link.is_well_formed(self.layout.traces[t.trace].parts[0])),
+            "Keccak link columns"
+        );
+        let circuit = keccak_circuit();
+        let w = KeccakGkrWitness::new(&circuit, &k.input_states(read), k.log_instances);
+        let out = w.output_words(&circuit);
+        let h = self.layout.stacked_height();
+        let reserve = self.layout.reserve_rows.max(1 << self.layout.l_skip);
+        let mut cols = vec![SC::F::zero_vec(h); k.cols];
+        for (j, (wi, wo)) in w.input.chunks_exact(32).zip(out.chunks_exact(32)).enumerate() {
+            for b in 0..STATE_BITS {
+                let (lane, z) = (b / 64, b % 64);
+                for (at, words) in [(0, wi), (STATE_BITS, wo)] {
+                    let (c, row) = k.cell(at + b, j);
+                    cols[c][row] = SC::F::from_u64((words[lane] >> z) & 1);
+                }
+            }
+        }
+        for c in 0..cols.len() {
+            for row in h - reserve..h {
+                cols[c][row] = self.reserved_cell();
+            }
+        }
+        self.bit_cols = cols;
+        self.keccak_witness = Some(w);
+    }
+
+    /// The Keccak GKR, then the batching challenge of the limb claims.
+    fn prove_keccak<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS) {
+        let Some(k) = self.layout.keccak.clone() else { return };
+        let w = self.keccak_witness.take().expect("prepare_keccak before the commitment");
+        let masks = self.keccak_masks.as_ref().expect("Keccak GKR masks");
+        let seg = self.layout.keccak_offset();
+        let (proof, fns, io) = prove_steps_bound::<SC, TS>(ts, &keccak_circuit(), masks, &w);
+        drop(w);
+        self.functionals.extend(fns.into_iter().map(|f| (seg, f)));
+        let gamma: SC::EF = ts.sample_ext();
+        let l = &self.layout;
+        let mut claims = io_claims(&io, seg);
+        claims.extend(link_claims::<SC::F, SC::EF>(
+            &k,
+            l.l_skip,
+            &self.batch_point,
+            gamma,
+            |t, c| l.blinder_cell(l.claim_index(t, 0, c), false),
+            None,
+        ));
+        self.bit_claims = claims;
+        self.keccak_proof = Some(proof);
     }
 
     /// A fresh random value for a reserved cell of the common-main stacked matrix.
@@ -1032,7 +1304,7 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
             return Err("GKR leaf count".into());
         }
         let (steps, functionals, out) = steps(ts, masks).map_err(|e| e.to_string())?;
-        self.functionals.extend(functionals);
+        self.functionals.extend(functionals.into_iter().map(|f| (0, f)));
         self.gkr_steps = steps;
         let mu_x = ts.sample_ext();
         let r = &out.points[0][1..];
@@ -1081,7 +1353,8 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         let eval = a.gstar.eval(r0, r);
         ts.observe_ext(eval);
         self.batch_mask_eval = eval;
-        self.functionals.push(batch_functional(l, &a.delta, r0, r, eval));
+        self.functionals.push((0, batch_functional(l, &a.delta, r0, r, eval)));
+        self.batch_point = std::iter::once(r0).chain(r.iter().copied()).collect();
     }
 
     /// The device computes the masking term `rho (R_1 E_1 + R_2 E_2)` of the stacked reduction
@@ -1101,6 +1374,7 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
     /// After the stacked-reduction `lambda`: sample `gamma`, `zeta_1`, `zeta_2`, observe `G`,
     /// sample `rho` and set up the terms.
     pub fn begin_stack<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, lambda: SC::EF, r0: SC::EF) {
+        self.prove_keccak(ts);
         let l = self.layout.clone();
         let gamma: SC::EF = ts.sample_ext();
         let zetas: [Vec<SC::EF>; 2] = [0, 1].map(|_| (0..=l.n_stack).map(|_| ts.sample_ext()).collect());
@@ -1113,16 +1387,25 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         self.stack_mask_sum = g;
         self.stack_params = Some((rho, zetas));
         r_terms.iter_mut().for_each(|t| t.coef = rho);
-        let dense = l.dense_weights::<SC::F, SC::EF>(&self.functionals, gamma, lambda, r0);
+        let gp: Vec<SC::EF> = gamma.powers().skip(self.functionals.len() + 1).take(self.bit_claims.len()).collect();
+        let (cells, blind) = bit_mask_terms(&self.bit_claims, &gp);
+        let dense = l.dense_weights::<SC::F, SC::EF>(&self.functionals, gamma, lambda, r0, &cells, &blind);
         let cols = self.zk_columns();
         let region = l.mask_region();
+        let bc = l.bit_cols();
         self.stack_terms = (0..l.mask_cols())
             .map(|col| DenseTerm {
                 coef: SC::EF::ONE,
-                a: cols[col][..region].iter().map(|&x| SC::EF::from(x)).collect(),
+                a: cols[bc + col][..region].iter().map(|&x| SC::EF::from(x)).collect(),
                 b: l.mask_column_weights(&dense, col),
             })
             .collect();
+        self.bit_terms = l.keccak.as_ref().map(|k| BitTerms {
+            log_inst: k.log_instances,
+            per_col: k.per_col,
+            cols: self.bit_cols.clone(),
+            claims: self.bit_claims.iter().zip(&gp).map(|(c, &g)| (g, c.pos.clone(), c.inst.clone())).collect(),
+        });
         self.stack_r_terms = if self.external_r_terms { Vec::new() } else { r_terms };
     }
 
@@ -1134,6 +1417,7 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
             .iter()
             .map(|t| t.round0::<SC::F>(l_skip))
             .chain(self.stack_r_terms.iter().map(|t| t.round0(l_skip)))
+            .chain(self.bit_terms.iter().map(|t| t.round0(l_skip)))
         {
             for (o, v) in out.iter_mut().zip(c) {
                 *o += v;
@@ -1147,6 +1431,9 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
         self.stack_terms.iter_mut().for_each(|t| t.fold0::<SC::F>(l_skip, u0));
         let r_terms = std::mem::take(&mut self.stack_r_terms);
         self.stack_terms.extend(r_terms.into_iter().map(|t| t.fold0(l_skip, u0)));
+        if let Some(b) = self.bit_terms.take() {
+            self.stack_terms.extend(b.fold0(l_skip, u0));
+        }
     }
 
     pub fn stack_round(&self) -> [SC::EF; 2] {
@@ -1161,14 +1448,15 @@ impl<SC: StarkProtocolConfig> ZkProver<'_, SC> {
     }
 
     pub fn finish(self) -> ZkProofData<SC> {
-        debug_assert!(self.functionals.iter().all(|c| {
-            c.weights.iter().zip(&self.vector).map(|(&w, &m)| w * m).sum::<SC::EF>() == c.value
+        debug_assert!(self.functionals.iter().all(|(o, c)| {
+            c.weights.iter().zip(&self.vector[*o..]).map(|(&w, &m)| w * m).sum::<SC::EF>() == c.value
         }));
         ZkProofData {
             gkr_steps: self.gkr_steps,
             batch_mask_sum: self.batch_mask_sum,
             batch_mask_eval: self.batch_mask_eval,
             stack_mask_sum: self.stack_mask_sum,
+            keccak: self.keccak_proof,
         }
     }
 }
@@ -1205,7 +1493,9 @@ fn batch_functional<EF: Field>(l: &ZkLayout, delta: &[(usize, EF)], r0: EF, r: &
 pub struct ZkVerifier<'a, SC: StarkProtocolConfig> {
     layout: ZkLayout,
     data: &'a ZkProofData<SC>,
-    functionals: Vec<LinearClaim<SC::EF>>,
+    functionals: Vec<(usize, LinearClaim<SC::EF>)>,
+    batch_point: Vec<SC::EF>,
+    bit_claims: Vec<BitClaim<SC::EF>>,
     k_p: Sparse<SC::EF>,
     k_q: Sparse<SC::EF>,
     air: Vec<[Sparse<SC::EF>; 2]>,
@@ -1220,6 +1510,8 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
             layout,
             data,
             functionals: Vec::new(),
+            batch_point: Vec::new(),
+            bit_claims: Vec::new(),
             k_p: Vec::new(),
             k_q: Vec::new(),
             air: Vec::new(),
@@ -1248,7 +1540,7 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
         }
         let (functionals, out) =
             verify_zk_gkr_steps::<SC, TS>(ts, r_layers, &self.data.gkr_steps).map_err(|e| e.to_string())?;
-        self.functionals.extend(functionals);
+        self.functionals.extend(functionals.into_iter().map(|f| (0, f)));
         let mu_x: SC::EF = ts.sample_ext();
         let r = &out.points[0][1..];
         (self.k_p, self.k_q) = self.layout.leaf_offsets(mu_x, r);
@@ -1278,13 +1570,66 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
     pub fn end_batch<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, r0: SC::EF, r: &[SC::EF]) -> SC::EF {
         let eval = self.data.batch_mask_eval;
         ts.observe_ext(eval);
-        self.functionals.push(batch_functional(&self.layout, &self.delta, r0, r, eval));
+        self.functionals.push((0, batch_functional(&self.layout, &self.delta, r0, r, eval)));
+        self.batch_point = std::iter::once(r0).chain(r.iter().copied()).collect();
         self.rho * eval
     }
 
-    /// After the stacked-reduction `lambda`; returns the claim addition
-    /// `sum_k gamma^{k+1} v_k + rho G`.
-    pub fn begin_stack<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, lambda: SC::EF, r0: SC::EF) -> SC::EF {
+    /// The Keccak GKR and the limb claims of the linked traces, from the column openings (per
+    /// trace, per part).
+    fn verify_keccak<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, openings: &[Vec<Vec<SC::EF>>]) -> Result<(), String> {
+        let (k, proof) = match (&self.layout.keccak, &self.data.keccak) {
+            (None, None) => return Ok(()),
+            (Some(k), Some(p)) if k.is_valid() => (k.clone(), p),
+            _ => return Err("Keccak GKR section".into()),
+        };
+        let circuit = keccak_circuit();
+        if !KeccakGkrLayout::new(&circuit, k.log_instances).fits(proof) {
+            return Err("Keccak GKR shape".into());
+        }
+        let l = &self.layout;
+        let open: Vec<Vec<SC::EF>> = (0..l.num_traces)
+            .map(|t| {
+                openings
+                    .get(t)
+                    .and_then(|parts| parts.first())
+                    .and_then(|o| crate::proof::column_openings_by_rot_cols(o, &l.traces[t].rot[0]))
+                    .map(|v| v.into_iter().map(|p| p.0).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let width = |t: usize| l.traces[t].parts[0];
+        if k.traces.iter().any(|t| open[t.trace].len() != width(t.trace) || !t.link.is_well_formed(width(t.trace))) {
+            return Err("Keccak GKR link openings".into());
+        }
+        let (fns, io) = verify_steps_bound::<SC, TS>(ts, &circuit, k.log_instances, proof).map_err(|e| e.to_string())?;
+        let seg = l.keccak_offset();
+        let gamma: SC::EF = ts.sample_ext();
+        let mut claims = io_claims(&io, seg);
+        let get = |t: usize| open[t].clone();
+        claims.extend(link_claims::<SC::F, SC::EF>(
+            &k,
+            l.l_skip,
+            &self.batch_point,
+            gamma,
+            |t, c| l.blinder_cell(l.claim_index(t, 0, c), false),
+            Some(&get),
+        ));
+        self.functionals.extend(fns.into_iter().map(|f| (seg, f)));
+        self.bit_claims = claims;
+        Ok(())
+    }
+
+    /// After the stacked-reduction `lambda`: the Keccak GKR, if any, then the claim addition
+    /// `sum_k gamma^{k+1} v_k + rho G` (functionals, then bit claims).
+    pub fn begin_stack<TS: FiatShamirTranscript<SC>>(
+        &mut self,
+        ts: &mut TS,
+        lambda: SC::EF,
+        r0: SC::EF,
+        openings: &[Vec<Vec<SC::EF>>],
+    ) -> Result<SC::EF, String> {
+        self.verify_keccak(ts, openings)?;
         let gamma: SC::EF = ts.sample_ext();
         let n_stack = self.layout.n_stack;
         let zetas: [Vec<SC::EF>; 2] = [0, 1].map(|_| (0..=n_stack).map(|_| ts.sample_ext()).collect());
@@ -1293,12 +1638,16 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
         let rho: SC::EF = ts.sample_ext();
         let mut v = SC::EF::ZERO;
         let mut gp = gamma;
-        for f in &self.functionals {
+        for (_, f) in &self.functionals {
             v += gp * f.value;
             gp *= gamma;
         }
+        for c in &self.bit_claims {
+            v += gp * c.value;
+            gp *= gamma;
+        }
         self.stack = Some((gamma, lambda, r0, rho, zetas));
-        v + rho * g
+        Ok(v + rho * g)
     }
 
     /// The final-check addition `sum_c W_c(u) M_c(u) + rho (R_1(u) E_1(u) + R_2(u) E_2(u))`, from
@@ -1306,15 +1655,21 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
     pub fn end_stack(&self, u: &[SC::EF], zk_openings: &[SC::EF]) -> SC::EF {
         let (gamma, lambda, r0, rho, zetas) = self.stack.as_ref().expect("begin_stack");
         let l = &self.layout;
-        let dense = l.dense_weights::<SC::F, SC::EF>(&self.functionals, *gamma, *lambda, *r0);
-        let mc = l.mask_cols();
+        let gp: Vec<SC::EF> = gamma.powers().skip(self.functionals.len() + 1).take(self.bit_claims.len()).collect();
+        let (cells, blind) = bit_mask_terms(&self.bit_claims, &gp);
+        let dense = l.dense_weights::<SC::F, SC::EF>(&self.functionals, *gamma, *lambda, *r0, &cells, &blind);
+        let (bc, mc) = (l.bit_cols(), l.mask_cols());
         let mut out = SC::EF::ZERO;
         for col in 0..mc {
             let w = l.mask_column_weights(&dense, col);
-            out += eval_region::<SC::F, SC::EF>(l.l_skip, &w, u) * zk_openings[col];
+            out += eval_region::<SC::F, SC::EF>(l.l_skip, &w, u) * zk_openings[bc + col];
         }
         for (i, z) in zetas.iter().enumerate() {
-            out += *rho * eval_eq_prism(l.l_skip, u, z) * zk_openings[mc + i];
+            out += *rho * eval_eq_prism(l.l_skip, u, z) * zk_openings[bc + mc + i];
+        }
+        if let Some(k) = &l.keccak {
+            let claims: Vec<(SC::EF, &BitClaim<SC::EF>)> = gp.iter().copied().zip(&self.bit_claims).collect();
+            out += bits_eval::<SC::F, SC::EF>(k, l.l_skip, l.n_stack, u, &claims, &zk_openings[..bc]);
         }
         out
     }

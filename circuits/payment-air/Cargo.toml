@@ -48,6 +48,8 @@ z0-relation = { path = "../../crates/z0-relation", features = ["prover-input"] }
 # Suite PA2-D2-PQZK: the z0 fork zk configuration (see src/lib.rs). Build from pqzk/ only.
 pqzk = ["dep:memmap2"]
 jemalloc = ["dep:tikv-jemallocator"]
+# Suite PA2-D2G-PQZK: the engine proves the narrow sponges' Keccak-f instances by its Keccak GKR.
+keccak-gkr = ["pqzk"]
 
 [profile.release]
 debug = 1

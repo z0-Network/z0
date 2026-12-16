@@ -20,9 +20,9 @@ name = "payment_air_zk"
 path = "../src/lib.rs"
 
 [dependencies]
-openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-backend = { path = "../../../stark-backend/crates/stark-backend", features = ["zk", "shared-preprocessed", "compact-proof", "keccak-gkr"] }
 openvm-stark-sdk = { path = "../../../stark-backend/crates/stark-sdk", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
-openvm-cpu-backend = { path = "../../../stark-backend/crates/cpu-backend", features = ["zk", "shared-preprocessed"] }
+openvm-cpu-backend = { path = "../../../stark-backend/crates/cpu-backend", features = ["zk", "shared-preprocessed", "keccak-gkr"] }
 p3-keccak-air = { version = "=0.4.3", default-features = false }
 p3-poseidon2-air = { version = "=0.4.3", default-features = false }
 openvm-circuit-primitives = { package = "z0-range-zk", path = "../range/zk" }
@@ -37,6 +37,8 @@ z0-crypto = { path = "../../../crates/z0-crypto" }
 memmap2 = "=0.9.12"
 
 [features]
-default = ["pqzk"]
+default = ["pqzk", "keccak-gkr"]
 # selects the zero-knowledge configuration in ../src/lib.rs (always on for this package)
 pqzk = []
+# the suite pa2-d2g-pqzk: Keccak-f instances proven by the Keccak GKR of the engine
+keccak-gkr = ["pqzk"]

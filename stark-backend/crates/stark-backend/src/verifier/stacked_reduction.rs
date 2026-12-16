@@ -23,6 +23,9 @@ pub enum StackedReductionError<EF: core::fmt::Debug + core::fmt::Display + Parti
 
     #[error("s_n(u_n) does not match claimed q(u) sum: {claim} != {final_sum}")]
     FinalSumMismatch { claim: EF, final_sum: EF },
+
+    #[error("Keccak GKR: {0}")]
+    Keccak(String),
 }
 
 /// `has_preprocessed` must be per present trace in sorted AIR order.
@@ -170,7 +173,10 @@ where
     // z0 fork, feature `zk` (M3.5/M3.6): mask functionals, blinding offsets and the `R E` masking
     // term are proven by this sumcheck too (claim addition `sum gamma^{k+1} v_k + rho G`).
     #[cfg(feature = "zk")]
-    let zk_rho_mask_sum = zk.as_deref_mut().map(|zk| zk.begin_stack(transcript, lambda, r[0]));
+    let zk_rho_mask_sum = match zk.as_deref_mut() {
+        Some(zk) => Some(zk.begin_stack(transcript, lambda, r[0], column_openings).map_err(StackedReductionError::Keccak)?),
+        None => None,
+    };
 
     /*
      * INITIAL UNIVARIATE ROUND

@@ -95,6 +95,9 @@ pub struct Program {
     pub consts: Vec<(ObjId, usize, Vec<u8>)>,
     /// circuit revision 2: narrow sponge and digest-bytes AIRs (see [`crate::narrow`])
     pub narrow: bool,
+    /// narrow sponges whose rows are Keccak-f instances of the proof's Keccak GKR, no Keccak-f
+    /// AIRs (`pqzk` builds)
+    pub keccak_gkr: bool,
 }
 
 /// `u32` big-endian length frame, as `hash_fields` / `frame` in z0-relation.
@@ -353,8 +356,9 @@ pub fn build(p: &Program, n: &Native) -> Built {
         if let Some(x) = &xor {
             let layout = NarrowLayout { rate_lanes: *r };
             let prep = narrow_sponge_prep(p, *r, base);
-            let t = narrow_sponge_trace::<F>(layout, &rows, prep.height(), x);
-            sponge_parts.push((format!("sponge_r{r}"), Arc::new(NarrowSpongeAir { layout, prep }) as AirRef<SC>, t));
+            let gkr = p.keccak_gkr;
+            let t = narrow_sponge_trace::<F>(layout, &rows, prep.height(), x, gkr);
+            sponge_parts.push((format!("sponge_r{r}"), Arc::new(NarrowSpongeAir { layout, prep, gkr }) as AirRef<SC>, t));
             continue;
         }
         let mut t = sponge_trace::<F>(layout, &rows);
@@ -366,7 +370,8 @@ pub fn build(p: &Program, n: &Native) -> Built {
     // the permutations are spread over one or two Keccak-f instances (less padding); ids stay
     // unique across instances, so the KECCAK_STATE multiset is unchanged
     let mut start = 0;
-    for k in keccakf_split(pres.len()) {
+    let split = if p.keccak_gkr { vec![] } else { keccakf_split(pres.len()) };
+    for k in split {
         airs.push(Arc::new(KeccakfPermAir { keccakf_state_bus: openvm_stark_backend::interaction::PermutationCheckBus::new(crate::bus::KECCAK_STATE_BUS) }));
         traces.push((keccakf_trace::<F>(&pres[start..start + k], &ids[start..start + k]), vec![]));
         names.push("keccakf".into());
@@ -665,7 +670,8 @@ pub fn build(p: &Program, n: &Native) -> Built {
 pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
     let has = |k: fn(&ObjKind) -> bool| p.objs.iter().skip(1).any(|(kind, len)| k(kind) && *len > 0);
     let perms = n.sponge.iter().map(|(_, rows)| rows.len()).sum();
-    let mut names: Vec<String> = keccakf_split(perms).iter().map(|_| "keccakf".into()).collect();
+    let split = if p.keccak_gkr { vec![] } else { keccakf_split(perms) };
+    let mut names: Vec<String> = split.iter().map(|_| "keccakf".into()).collect();
     names.extend(n.sponge.iter().map(|(r, _)| format!("sponge_r{r}")));
     names.extend(n.asm.iter().filter(|_| !p.narrow).map(|(r, _)| format!("assembler_r{r}")));
     names.extend(n.sponge.iter().map(|(r, _)| format!("digest_bytes_r{r}")));

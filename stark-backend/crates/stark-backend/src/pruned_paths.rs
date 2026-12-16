@@ -797,6 +797,20 @@ pub fn decode<SC: DecodableConfig>(
 where
     SC::Digest: Eq,
 {
+    decode_with_links(bytes, public_values, leaf, prep, None)
+}
+
+/// [`decode`] for keys with Keccak links: the key body gives the shape of the Keccak GKR section.
+pub fn decode_with_links<SC: DecodableConfig>(
+    bytes: &[u8],
+    public_values: Vec<Vec<SC::F>>,
+    leaf: MerkleLeaf,
+    prep: Option<&PrepTree<SC>>,
+    mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
+) -> Result<(Proof<SC>, Openings<SC>)>
+where
+    SC::Digest: Eq,
+{
     if bytes.len() < 4 {
         return Err(invalid("pruned paths: short input"));
     }
@@ -813,7 +827,7 @@ where
     }
     let head = (version & !WIRE_FLAG_PRUNED_PATHS & !WIRE_REVISION_MASK).to_le_bytes();
     let mut reader = Cursor::new(&head[..]).chain(Cursor::new(&bytes[4..]));
-    let mut proof = Proof::<SC>::decode(&mut reader)?;
+    let mut proof = Proof::<SC>::decode_with_links(&mut reader, mvk)?;
     if !proof.public_values.is_empty() {
         return Err(invalid("pruned paths: public values in the bytes"));
     }

@@ -322,7 +322,14 @@ impl<SC: EncodableConfig> Encode for crate::zk::protocol::ZkProofData<SC> {
         }
         SC::encode_extension_field(&self.batch_mask_sum, writer)?;
         SC::encode_extension_field(&self.batch_mask_eval, writer)?;
-        SC::encode_extension_field(&self.stack_mask_sum, writer)
+        SC::encode_extension_field(&self.stack_mask_sum, writer)?;
+        // The Keccak GKR in the order of `KeccakGkrLayout::transcript_from`, no lengths: the
+        // decoder takes its shape from the key and the trace heights.
+        if let Some(k) = &self.keccak {
+            let steps = k.steps.iter().flat_map(|s| s.round_polys.iter().flatten().chain(&s.claims));
+            SC::encode_extension_field_iter(std::iter::once(&k.out_claim).chain(steps), writer)?;
+        }
+        Ok(())
     }
 }
 
@@ -571,7 +578,27 @@ impl<SC: DecodableConfig> Decode for GkrLayerClaims<SC> {
 
 impl<SC: DecodableConfig> Decode for Proof<SC> {
     fn decode<R: Read>(reader: &mut R) -> Result<Self> {
+        Self::decode_with_links(reader, None)
+    }
+}
+
+impl<SC: DecodableConfig> Proof<SC> {
+    /// [`Decode::decode`], with the key body when its Keccak links (feature `keccak-gkr`) give
+    /// the shape of a Keccak GKR section; nothing else is taken from the key.
+    pub fn decode_with_links<R: Read>(
+        reader: &mut R,
+        #[allow(unused_variables)] mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
+    ) -> Result<Self> {
         let preamble = decode::decode_preamble(reader, None)?;
+        #[cfg(feature = "keccak-gkr")]
+        let keccak = match mvk {
+            Some(vk) if !vk.keccak.is_empty() && vk.per_air.len() == preamble.trace_vdata.len() => {
+                decode::zk_layout_from_preamble(vk, &preamble.trace_vdata).keccak
+            }
+            _ => None,
+        };
+        #[cfg(all(feature = "zk", not(feature = "keccak-gkr")))]
+        let keccak: Option<crate::zk::keccak_link::KeccakLayout> = None;
 
         Ok(Self {
             common_main_commit: preamble.common_main_commit,
@@ -582,7 +609,7 @@ impl<SC: DecodableConfig> Decode for Proof<SC> {
             stacking_proof: StackingProof::decode(reader)?,
             whir_proof: WhirProof::decode(reader)?,
             #[cfg(feature = "zk")]
-            zk: decode::decode_zk_section(reader, None)?,
+            zk: decode::decode_zk_section(reader, None, keccak.as_ref())?,
         })
     }
 }

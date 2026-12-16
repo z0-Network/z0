@@ -41,15 +41,21 @@ pub const KINDS: [(&str, crate::payment::KeyMode); 2] = [("pa2-v1", crate::payme
 /// the zero-knowledge `pa2-v1-pqzk` / `pa2-d2-pqzk`, and `pa2-d2n-pqzk` (d2 binding, circuit
 /// revision 2).
 #[cfg(feature = "pqzk")]
-pub const KINDS: [(&str, crate::payment::KeyMode); 3] = [
+pub const KINDS: [(&str, crate::payment::KeyMode); 4] = [
     ("pa2-v1-pqzk", crate::payment::KeyMode::V1),
     ("pa2-d2-pqzk", crate::payment::KeyMode::D2),
     ("pa2-d2n-pqzk", crate::payment::KeyMode::D2N),
+    ("pa2-d2g-pqzk", crate::payment::KeyMode::D2G),
 ];
 
 /// The key binding of a suite kind of this build (`None`: a kind of another build or unknown).
+/// `pa2-d2g-pqzk` belongs to builds with the Keccak GKR only (not the CUDA prover).
 pub fn kind_mode(kind: &str) -> Option<crate::payment::KeyMode> {
-    KINDS.iter().find(|(k, _)| *k == kind).map(|(_, m)| *m)
+    KINDS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, m)| *m)
+        .filter(|m| cfg!(feature = "keccak-gkr") || *m != crate::payment::KeyMode::D2G)
 }
 
 impl ShapeVerifier {

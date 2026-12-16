@@ -90,3 +90,6 @@ compact-proof = []
 # a single WHIR commitment. Changes keys and proofs; every AIR with a preprocessed trace must be
 # present in a proof. Not yet mirrored by the CUDA prover.
 shared-preprocessed = []
+# z0 fork: Keccak-f instances of linked AIRs proven by the Keccak GKR (`zk::keccak_link`); the keys
+# carry the links. Changes keys and proofs.
+keccak-gkr = ["zk"]

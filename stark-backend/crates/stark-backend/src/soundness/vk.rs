@@ -172,6 +172,8 @@ mod tests {
         let params = default_test_params_small();
         MultiStarkVerifyingKey::<DummyConfig> {
             inner: MultiStarkVerifyingKey0 {
+                #[cfg(feature = "keccak-gkr")]
+                keccak: vec![],
                 params,
                 per_air: vec![
                     StarkVerifyingKey {

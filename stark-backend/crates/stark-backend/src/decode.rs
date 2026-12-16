@@ -536,8 +536,7 @@ impl<SC: DecodableConfig> Proof<SC> {
             whir_proof: decode_whir_proof(reader, Some(&limits.whir))?,
             #[cfg(feature = "zk")]
             zk: {
-                let _ = &zk_layout;
-                decode_zk_section(reader, Some(limits.gkr_rounds))?
+                decode_zk_section(reader, Some(limits.gkr_rounds), zk_layout.keccak.as_ref())?
             },
         })
     }
@@ -573,17 +572,21 @@ pub(crate) fn zk_layout_from_preamble<SC: StarkProtocolConfig>(
         .collect();
     present.sort_by_key(|&(air, lh)| (core::cmp::Reverse(lh), air));
     let traces = present
-        .into_iter()
-        .map(|(air, lh)| crate::zk::protocol::ZkTraceShape::from_vk(&mvk.per_air[air], lh))
+        .iter()
+        .map(|&(air, lh)| crate::zk::protocol::ZkTraceShape::from_vk(&mvk.per_air[air], lh))
         .collect();
-    crate::zk::protocol::ZkLayout::new(&mvk.params, mvk.max_constraint_degree(), SC::D_EF, traces)
+    let layout = crate::zk::protocol::ZkLayout::new(&mvk.params, mvk.max_constraint_degree(), SC::D_EF, traces);
+    #[cfg(feature = "keccak-gkr")]
+    let layout = layout.with_keccak(&mvk.keccak, &present);
+    layout
 }
 
-/// Decodes the ZK section; `limit` = max GKR steps.
+/// Decodes the ZK section; `limit` = max GKR steps, `keccak` the shape of the Keccak GKR.
 #[cfg(feature = "zk")]
 pub(crate) fn decode_zk_section<SC: DecodableConfig, R: Read>(
     reader: &mut R,
     limit: Option<usize>,
+    keccak: Option<&crate::zk::keccak_link::KeccakLayout>,
 ) -> Result<crate::zk::protocol::ZkProofData<SC>> {
     use crate::zk::gkr::{ZkGkrStep, LAYER_DEGREE};
     let num_steps = decode_len(reader, limit, "zk gkr steps")?;
@@ -599,12 +602,19 @@ pub(crate) fn decode_zk_section<SC: DecodableConfig, R: Read>(
         let mask_eval = SC::decode_extension_field(reader)?;
         gkr_steps.push(ZkGkrStep { mask_sum, round_polys, claims, mask_eval });
     }
-    Ok(crate::zk::protocol::ZkProofData {
-        gkr_steps,
-        batch_mask_sum: SC::decode_extension_field(reader)?,
-        batch_mask_eval: SC::decode_extension_field(reader)?,
-        stack_mask_sum: SC::decode_extension_field(reader)?,
-    })
+    let batch_mask_sum = SC::decode_extension_field(reader)?;
+    let batch_mask_eval = SC::decode_extension_field(reader)?;
+    let stack_mask_sum = SC::decode_extension_field(reader)?;
+    let keccak = match keccak {
+        Some(k) if k.is_valid() => {
+            let shape = crate::zk::keccak_gkr::KeccakGkrLayout::new(&crate::zk::keccak_gkr::keccak_circuit(), k.log_instances);
+            let v = SC::decode_extension_field_n(reader, shape.transcript_len())?;
+            Some(shape.transcript_from(&v).ok_or_else(|| invalid("keccak gkr transcript"))?)
+        }
+        Some(_) => return Err(invalid("keccak gkr shape")),
+        None => None,
+    };
+    Ok(crate::zk::protocol::ZkProofData { gkr_steps, batch_mask_sum, batch_mask_eval, stack_mask_sum, keccak })
 }
 
 // ==================== Decode Helpers ====================

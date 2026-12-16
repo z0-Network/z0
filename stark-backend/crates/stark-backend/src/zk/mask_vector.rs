@@ -63,8 +63,10 @@ pub trait LinearMaskVerifier<SC: StarkProtocolConfig> {
 
 /// Tests only: no commitment, trusted openings.
 #[derive(Clone, Debug, Default)]
+#[cfg(any(test, feature = "test-utils"))]
 pub struct IdealLinearMaskOracle;
 
+#[cfg(any(test, feature = "test-utils"))]
 impl<SC: StarkProtocolConfig> LinearMaskOracle<SC> for IdealLinearMaskOracle {
     type Commitment = ();
     type Opening = ();
@@ -72,6 +74,7 @@ impl<SC: StarkProtocolConfig> LinearMaskOracle<SC> for IdealLinearMaskOracle {
     fn open<TS: FiatShamirTranscript<SC>>(&mut self, _: &mut TS, _: &[LinearClaim<SC::EF>]) {}
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl<SC: StarkProtocolConfig> LinearMaskVerifier<SC> for IdealLinearMaskOracle {
     type Commitment = ();
     type Opening = ();
