@@ -6,6 +6,31 @@ wallet sends payments of 1, 2, 3, 4, 6 or 8 input notes and 2 outputs, proved lo
 stakes with the `sa2-pqzk` suite. Parts of this page were written for dev networks with the
 OpenVM prover and the dev-native stake verifier. Those parts say so.
 
+## System requirements
+
+The desktop wallet runs its own z0d (Settings, Node, Built-in node) and proves every payment on
+the computer, so it needs more than a light client.
+
+| | Minimum | Comfortable |
+|---|---|---|
+| System | 64-bit Windows 10 or newer, Linux with glibc 2.35 or newer, macOS | same |
+| Memory | 8 GB | 16 GB |
+| Processor | 4 cores | 8 cores or more |
+| Disk | 20 GB free, SSD | 50 GB free, SSD |
+| Graphics card | not needed | NVIDIA with 6 GB or more makes a payment of up to four inputs take seconds |
+
+* Memory: the node and the wallet idle well below the proving peak. A payment is
+  proved in a separate process whose peak is the rest: about 1.1 to 1.2 GB for one input and two
+  outputs, 3.5 to 3.9 GB for eight inputs on the fork suite (1.7 and 5.4 GB on the launch suite).
+  With 8 GB the wallet proves every shape; with less, keep payments to few inputs.
+* Disk: the node keeps every block, and a payment adds 1.4 to 2.8 MB of proof to the chain, so
+  the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
+* Processor: a one-input payment takes about 20 s on eight cores with the fork suite; fewer cores take longer. The
+  wallet works while it proves; a closed window keeps proving in the tray.
+* Network: the node needs inbound and outbound TCP on its P2P port; the wallet alone needs only
+  outbound access. Public nodes (Settings, Public nodes only) need no disk and little memory,
+  but then staking is off and the node sees your queries.
+
 ## Architecture
 
 ```
@@ -189,7 +214,7 @@ Opening the file needs the passphrase, so sync does too.
 * **GUI.** Sign-in derives the keys once. It unseals the spending keys for the sign-in
   receive only, and keeps only the data key with the open wallet, so auto-sync can save
   progress every 30 s without asking again. The data key is wiped on sign-out and on the idle
-  auto-lock (15 minutes without a user command; not while a payment is being proved). Send
+  auto-lock (30 minutes without a user command by default, 15 minutes to 4 hours or never in Settings; not while a payment is being proved). Send
   and backup export still ask for the passphrase and unseal the spending keys only for that
   action.
 * Chosen trade-off: a data key held in memory while signed in. The alternative was a
@@ -851,8 +876,8 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   backup export) and dropped before the action returns, also on error (`AutoLock::run`).
 * The wallet **data key** (see "Wallet file") is derived at sign-in and held by the open
   `Wallet` in a zeroizing buffer, so sync and contact edits can be saved without asking again.
-  It is wiped on Sign out and on the **idle auto-lock**: after `AUTO_LOCK_SECS` (15 minutes)
-  without a user command, the worker signs out and says so. It does not do this while a payment
+  It is wiped on Sign out and on the **idle auto-lock**: after the idle time of Settings (`auto_lock_minutes`: 15, 30, 60, 120 or 240 minutes, or 0 for never;
+  30 by default, also while the wallet runs in the tray) without a user command, the worker signs out and says so. It does not do this while a payment
   is being proved, because the job must record the pending send. The decrypted notes shown on
   screen are in memory for the whole session (see the threat model).
 * On disk there are only the encrypted wallet file and address book (written by the core). The
@@ -928,7 +953,7 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   warning; the bonds with status pills, claims, missed epochs, estimate and the unstake date,
   with **Unstake** once exitable; and the **claims** table with maturity.
 * **Settings**: **Node** (status, RPC URL, token file, Save and reconnect), **Security**
-  (auto-lock after 15 minutes, show the recovery phrase with the passphrase, export the backup
+  (auto-lock after 15 minutes to 4 hours or never, show the recovery phrase with the passphrase, export the backup
   files), **Payment prover** (paths, Ready / Not set up), **Preferences** (Contacts, theme as
   a System / Light / Dark segmented control), **Wallet file** (path, About, Sign out).
 * **Vault**: placeholder: Vault (time-locked and multi-party protected funds) is on the
