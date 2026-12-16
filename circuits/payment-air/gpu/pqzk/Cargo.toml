@@ -23,10 +23,10 @@ name = "make_input"
 path = "../../examples/make_input.rs"
 
 [dependencies]
-openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof"] }
+openvm-stark-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "compact-proof", "keccak-gkr"] }
 openvm-stark-sdk = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "cpu-backend", "shared-preprocessed", "compact-proof", "packed-proof"] }
-openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
-openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed"] }
+openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "keccak-gkr"] }
+openvm-cuda-backend = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0", features = ["zk", "shared-preprocessed", "keccak-gkr"] }
 openvm-cuda-common = { git = "https://github.com/openvm-org/stark-backend.git", tag = "v2.1.0" }
 p3-keccak-air = { version = "=0.4.3", default-features = false }
 p3-baby-bear = { version = "=0.4.3", default-features = false }
@@ -36,7 +36,7 @@ sha3 = "=0.12.0"
 z0-core = { path = "../../../../crates/z0-core" }
 z0-crypto = { path = "../../../../crates/z0-crypto" }
 z0-relation = { path = "../../../../crates/z0-relation", features = ["prover-input"] }
-payment-air = { path = "../..", features = ["pqzk"] }
+payment-air = { path = "../..", features = ["pqzk", "keccak-gkr"] }
 
 [profile.release]
 debug = 1

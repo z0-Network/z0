@@ -191,7 +191,8 @@ pub fn gpu_peak_bytes(shape: payment::Shape) -> u64 {
 
 /// [`gpu_peak_bytes`] for the keys of `mode`.
 pub fn gpu_peak_bytes_for(mode: payment::KeyMode, shape: payment::Shape) -> u64 {
-    if mode == payment::KeyMode::D2N {
+    // D2G is sized by the D2N model
+    if matches!(mode, payment::KeyMode::D2N | payment::KeyMode::D2G) {
         return config::gpu_peak_d2n(shape);
     }
     let (base, per_in, per_out) = config::GPU_PEAK;

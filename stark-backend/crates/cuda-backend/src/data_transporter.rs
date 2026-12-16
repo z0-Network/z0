@@ -87,13 +87,19 @@ impl<HS: GpuHashScheme> DeviceDataTransporter<HS::SC, GenericGpuBackend<HS>> for
         // Synchronize in case the proving key is shared between threads/streams
         self.device_ctx.stream.synchronize().unwrap();
 
-        DeviceMultiStarkProvingKey::new(
+        #[allow(unused_mut)]
+        let mut d = DeviceMultiStarkProvingKey::new(
             per_air,
             mpk.trace_height_constraints.clone(),
             mpk.max_constraint_degree,
             mpk.params.clone(),
             mpk.vk_pre_hash,
-        )
+        );
+        #[cfg(feature = "keccak-gkr")]
+        {
+            d.keccak = mpk.keccak.clone();
+        }
+        d
     }
 
     fn transport_matrix_to_device(&self, matrix: &ColMajorMatrix<F>) -> DeviceMatrix<F> {

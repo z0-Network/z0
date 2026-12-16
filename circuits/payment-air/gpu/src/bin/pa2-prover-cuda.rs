@@ -9,8 +9,8 @@
 //! `serve` and `prove` do not use a GPU that fails it.
 //!
 //! ```text
-//! pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu]
-//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] [--hold-key]
+//! pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk|pa2-d2g-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu]
+//! pa2-prover serve --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk|pa2-d2g-pqzk> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] [--hold-key]
 //! pa2-prover info
 //! ```
 //!
@@ -215,10 +215,10 @@ fn serve(args: &[String]) -> Result<(), String> {
         Err(e) => return Err(format!("{e}; refusing to serve on the GPU")),
     };
     let (free, total) = gpu_memory();
-    // D2N shapes are sized against the memory free at start (a display may share the device);
-    // D2 keeps the device size it was measured against
+    // D2N and D2G shapes are sized against the memory free at start (a display may share the
+    // device); D2 keeps the device size it was measured against
     let budget = match p.mode {
-        payment_air::payment::KeyMode::D2N => free,
+        payment_air::payment::KeyMode::D2N | payment_air::payment::KeyMode::D2G => free,
         _ => total,
     };
     let ready = format!(
@@ -522,7 +522,7 @@ fn main() {
                 json_str(PARAMS_ID)
             )
         }),
-        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
+        _ => Err("usage: pa2-prover prove --kind <pa2-v1|pa2-d2|pa2-v1-pqzk|pa2-d2-pqzk|pa2-d2n-pqzk|pa2-d2g-pqzk> --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--cpu] | pa2-prover serve --kind <k> --keys <dir> --manifest <hex> --cache <dir> [--device auto|gpu|cpu] | pa2-prover binding --kind <k> --public-key <hex> | pa2-prover info".into()),
     };
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));

@@ -77,6 +77,9 @@ zk = [
     "openvm-stark-backend/zk",
     "openvm-stark-sdk/zk",
 ]
+# z0 fork: Keccak GKR for linked AIRs (see openvm-stark-backend); the bit columns are built on
+# the host from the linked traces' limb columns, as the CPU backend.
+keccak-gkr = ["zk", "openvm-stark-backend/keccak-gkr"]
 # z0 fork, M5: one preprocessed commitment shared by all AIRs, as the CPU backend.
 shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-stark-sdk/shared-preprocessed"]
 test-utils = ["openvm-stark-backend/test-utils"]

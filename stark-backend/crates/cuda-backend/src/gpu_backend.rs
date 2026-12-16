@@ -323,6 +323,14 @@ mod zk_device {
         ) -> Result<(<DefaultHashScheme as GpuHashScheme>::Digest, StackedPcsDataGpu<F, <DefaultHashScheme as GpuHashScheme>::Digest>), ProverError> {
             use openvm_stark_backend::StarkProtocolConfig;
             let cfg = self.params();
+            // the limb columns of the linked traces, read back once per trace
+            zk.prepare_keccak(|t, cols| {
+                use openvm_cuda_common::copy::MemCopyD2H;
+                use openvm_stark_backend::prover::MatrixDimensions;
+                let h = traces[t].height();
+                let host = traces[t].to_host_on(&self.device_ctx).expect("linked trace to host");
+                cols.iter().map(|&c| host[c * h..(c + 1) * h].to_vec()).collect()
+            });
             let cols = zk.zk_columns();
             crate::stacked_pcs::stacked_commit_zk::<<DefaultHashScheme as GpuHashScheme>::MerkleHash>(
                 cfg.l_skip,
