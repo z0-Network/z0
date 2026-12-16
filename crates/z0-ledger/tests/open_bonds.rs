@@ -1,4 +1,4 @@
-//! Open-ended bonds (stake statement v3, `docs/staking-ux.md` section 3) on a chain with note version 3, with the dev-native stake verifier under the
+//! Open-ended bonds (stake statement v3, `docs/wallet.md` "Staking on main") on a chain with note version 3, with the dev-native stake verifier under the
 //! relation parameters of that chain. Every stake "proof" is a revealed P1 private witness.
 
 mod stake_fixtures;

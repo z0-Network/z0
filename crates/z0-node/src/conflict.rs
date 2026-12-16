@@ -1,4 +1,4 @@
-//! The conflicting finality alarm (docs/finality-design.md section 2.4).
+//! The conflicting finality alarm (docs/finality.md section 9).
 //!
 //! Two checkpoints that conflict can both be justified or final only if keys holding at least
 //! a third of the stake signed both sides. The node watches for that in two places:

@@ -106,7 +106,7 @@ pub struct NetworkParams {
     /// suite 1. A node refuses to start if an entry needs a verifier it was built without.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stake_suites: Vec<crate::stake_suites::StakeSuitePins>,
-    /// Staking-checkpoint finality (S2a, docs/finality-design.md). Absent = depth finality only
+    /// Staking-checkpoint finality (S2a, docs/finality.md). Absent = depth finality only
     /// (older files keep their exact rules). Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finality: Option<FinalityPins>,
@@ -141,7 +141,7 @@ pub struct NetworkParams {
     /// Protocol activation table: each protocol version and the height it activates at.
     /// Absent = version 1 from genesis. Main and test use the profile's compiled table
     /// (`profile::rules::PROTOCOL_ACTIVATIONS`); a later release adds its entry there, announced
-    /// at least four weeks ahead (mainnet-plan 3.3). Not part of the validation tag, so adding a
+    /// at least four weeks ahead. Not part of the validation tag, so adding a
     /// future activation never changes the tag of the genesis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Vec<ProtocolActivation>>,
@@ -234,7 +234,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [u32; 1] = [1];
 /// Domain of the genesis-bound validation tag (main and test).
 pub const VALIDATION_TAG_DOMAIN: &[u8] = b"z0.validation-tag.v1";
 
-/// The dev validation tag (dev networks keep it; mainnet-plan section 2).
+/// The dev validation tag (dev networks keep it; docs/deployment.md section 7).
 pub const DEV_VALIDATION_TAG: [u8; 32] = [0x30; 32];
 
 /// Fields of the parameter files that name local paths, not consensus values.

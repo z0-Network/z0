@@ -25,9 +25,9 @@ def tree_paths(q,D,compact):
     return sum(4+d*DG+q*(2 if d>256 else 1) for d in distinct(q,D))
 def q_unique(rho,bits=260): return math.ceil(bits/-math.log2((1+rho)/2))
 def q_johnson(rho,bits=260,m=2):
-    # Johnson regime at finite multiplicity m (research memo docs/crypto-research-proof-size.md
-    # 2.3): proximity 1 - sqrt(rho)(1 + 1/(2m)); never worse than unique decoding. m <= 2 only:
-    # the O(n) MCA bound behind it is unrefereed ([CR] P-1); m -> infinity has no theorem.
+    # Johnson regime at finite multiplicity m: proximity 1 - sqrt(rho)(1 + 1/(2m)); never worse
+    # than unique decoding. m <= 2 only: the O(n) MCA bound behind it is unrefereed; m -> infinity
+    # has no theorem.
     err=min((1+rho)/2, math.sqrt(rho)*(1+1/(2*m)))
     return math.ceil(bits/-math.log2(err))
 def whir(logH,widths,logb,qfun,compact,final_log=8,ef=EF,dg=DG):

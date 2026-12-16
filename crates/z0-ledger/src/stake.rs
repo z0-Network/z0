@@ -1,5 +1,5 @@
-//! Staking in the ledger (phase P4 of `docs/staking-proposal.md`, stage S1: attestations are
-//! counted and paid, they do not finalize anything).
+//! Staking in the ledger (stage S1: attestations are counted and paid, they do not finalize
+//! anything).
 //!
 //! # Transactions
 //!
@@ -80,7 +80,7 @@
 //!
 //! # Open-ended bonds (stake statement v3, chains with note version 3)
 //!
-//! See `docs/staking-ux.md` section 3. A creation names term 0 and the
+//! See `docs/wallet.md` "Staking on main". A creation names term 0 and the
 //! v3 menu (100 / 1k / 10k / 100k); the registry records the unlock epoch `u64::MAX`.
 //!
 //! * **Unbond request** (kind 8) mined in epoch `E`: proven for `E` (`epoch(r + 1) = E`, as a

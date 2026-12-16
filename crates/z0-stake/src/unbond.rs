@@ -1,5 +1,5 @@
 //! Stake statement v3: the unbond request of an open-ended bond
-//! (`docs/staking-ux.md` section 3).
+//! (`docs/wallet.md` "Staking on main").
 //!
 //! A request mined in epoch `E` ends the bond at the boundary `E + 1`: from then on it cannot
 //! attest or register (its end tag joins the ended set of every later epoch's context), its size

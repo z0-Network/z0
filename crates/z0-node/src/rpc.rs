@@ -144,7 +144,7 @@
 //! * `reconsiderblock` {block: hex} or {all: true} -> `{cleared}`: operator tool. Forgets the
 //!   invalid mark of one block (or of all), so it is validated again when a peer offers it
 //!   (docs/payments.md "Depth finality: risk and recovery"). It does not move finality.
-//! * Finality (S2a; docs/finality-design.md section 5.4). Refused (`finality is not configured`) on a
+//! * Finality (S2a; docs/finality.md section 13). Refused (`finality is not configured`) on a
 //!   network.json without `finality`, except `getfinality`:
 //!   - `getfinality` -> `{enabled, active, params, tip_height, mode:
 //!     "checkpoint"|"stalled"|"none"|"conflict", conflict, justified_slot, justified_height, final_slot,
@@ -1003,7 +1003,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "payment_window": n.chain().ledger().params().payment_window,
                 "anchor_window": n.chain().ledger().params().anchor_window,
                 "validation_tag": hex::encode(n.chain().ledger().params().validation_tag),
-                // Protocol versions and their activation heights (mainnet-plan phase 5).
+                // Protocol versions and their activation heights.
                 "protocol_activations": n.params().protocol_activations(),
                 // Note version of this chain (2, or 3: subaddress tags, burns, address registry),
                 // and the registry rules (null: no registry).

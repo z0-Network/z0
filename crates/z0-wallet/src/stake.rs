@@ -1567,7 +1567,7 @@ pub fn exitable_bonds(wallet: &Wallet, epoch: u64) -> Vec<u32> {
 // ---------------------------------------------------------------------------------------------
 // Any-amount staking: split, queue
 
-/// Most bonds one Stake action creates (staking-ux 2.4; the smallest are dropped first).
+/// Most bonds one Stake action creates (the smallest are dropped first).
 pub const MAX_BONDS_PER_STAKE: usize = 16;
 /// Above this many bonds the wallet shows the daily cost and the lighter alternatives.
 pub const WARN_BONDS: usize = 8;
@@ -1629,7 +1629,7 @@ pub fn split_amount(amount: u64, menu: &[u64], max_bonds: usize) -> StakeSplit {
     StakeSplit { bonds, staked, liquid: amount - staked, add: 0 }
 }
 
-/// Plan the any-amount stake of `amount` atoms (staking-ux 2.2): the split, whether the cap cut
+/// Plan the any-amount stake of `amount` atoms (docs/wallet.md "Staking on main"): the split, whether the cap cut
 /// it, and the lighter alternatives. Refuses an amount below the smallest denomination.
 pub fn plan_stake(amount: u64, menu: &[u64], max_bonds: usize) -> Result<StakePlan, WalletError> {
     let min = menu.iter().copied().filter(|d| *d > 0).min().ok_or_else(|| err("no denominations"))?;
@@ -2617,7 +2617,7 @@ mod tests {
 
     #[test]
     fn any_amount_split_and_alternatives() {
-        // staking-ux 2.4: 37,450 Z0 -> 3 x 10,000 + 7 x 1,000 + 4 x 100, 50 Z0 liquid.
+        // 37,450 Z0 -> 3 x 10,000 + 7 x 1,000 + 4 x 100, 50 Z0 liquid.
         let plan = plan_stake(37_450 * COIN, &v3_menu(), MAX_BONDS_PER_STAKE).unwrap();
         assert_eq!(plan.split.classes(), vec![(10_000 * COIN, 3), (1_000 * COIN, 7), (100 * COIN, 4)]);
         assert_eq!((plan.split.staked, plan.split.liquid, plan.split.bonds.len(), plan.capped), (37_400 * COIN, 50 * COIN, 14, false));

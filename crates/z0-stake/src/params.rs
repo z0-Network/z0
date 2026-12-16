@@ -1,4 +1,4 @@
-//! Staking parameters of the relation (`docs/staking-proposal.md`). The epoch length and the
+//! Staking parameters of the relation (`docs/issuance.md` "Staking"). The epoch length and the
 //! maturity of a network come from its chain parameters: these constants are the dev defaults.
 
 use z0_core::{Amount, ATOMIC_DECIMALS};
@@ -41,7 +41,7 @@ pub const DENOMINATIONS: [Amount; 3] = [
 ];
 
 /// Stake statement v3 (mainnet relation v3: the chains with note version 3,
-/// `docs/staking-ux.md` section 3): bonds have no term. A creation names the term
+/// `docs/wallet.md` "Staking on main"): bonds have no term. A creation names the term
 /// `0` and the hidden bond's unlock epoch is [`OPEN_UNLOCK_EPOCH`]. The bond attests from its
 /// activation until its owner's unbond request takes effect (the epoch after the request's), and
 /// exits from `request epoch + 1 + UNLOCK_LAG_EPOCHS` (the ledger checks it against its record).
@@ -49,7 +49,7 @@ pub const OPEN_TERM_EPOCHS: u64 = 0;
 /// The unlock epoch of an open-ended bond: none (`u64::MAX`, so `activation <= e < unlock` holds
 /// for every epoch and the fixed-term programs' comparisons stay sound unchanged).
 pub const OPEN_UNLOCK_EPOCH: u64 = u64::MAX;
-/// Stake statement v3 denominations in whole coins: 100 is the minimum stake (staking-ux 2.3),
+/// Stake statement v3 denominations in whole coins: 100 is the minimum stake,
 /// so the any-amount split leaves less than 100 Z0 liquid.
 pub const DENOMINATION_COINS_V3: [u64; 4] = [100, 1_000, 10_000, 100_000];
 /// The v3 denominations in atomic units.

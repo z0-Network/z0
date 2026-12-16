@@ -13,7 +13,7 @@
 //! * `dev-native` (older nodes report nothing): the transport itself is submitted, which
 //!   REVEALS the witness to every node (DEV only).
 //!
-//! Cost (measured, see docs/staking-proposal.md "P2 status"): one attestation proof is about as
+//! Cost (measured): one attestation proof is about as
 //! expensive as a 1-input payment, every epoch, per bond.
 
 use std::path::PathBuf;

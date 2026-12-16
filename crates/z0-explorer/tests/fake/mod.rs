@@ -12,13 +12,13 @@ use z0_wallet::{NodeRpc, WalletError};
 
 pub const Z0: u64 = 100_000_000;
 
-/// The published treasury addresses (docs/mainnet-plan.md 2.2) as output scripts.
+/// The published treasury addresses (docs/parent-anchoring.md section 3) as output scripts.
 pub const DGB_SCRIPT: &str = "0014793a6950cd8b390923dbde45e8d1d01357a764f2";
 pub const DGB_ADDRESS: &str = "dgb1q0yaxj5xd3vusjg7mmez735wszdt6we8jw7d2e9";
 pub const DOGE_SCRIPT: &str = "76a9146f0eb21fc9ac9463d96da8dc42e08862c5798af4" /* + 88ac */;
 pub const DOGE_ADDRESS: &str = "DFGK9dhSzEFQihBB5DrtfrAc3tAFy2nKXj";
 
-/// The Quantus treasury: its account id and SS58 address (mainnet-plan 2.2).
+/// The Quantus treasury: its account id and SS58 address.
 pub const QTC_ACCOUNT: &str = "3471d7e76f686b1a8fa5e36d8f6f7a13597e5b7b08adb8d03cc3098f4e4014cb";
 pub const QTC_ADDRESS: &str = "qzkdzwj1WpDCebTbTCsNuBw49d11tD8SFSV7FwkfFcXqLC8pD";
 

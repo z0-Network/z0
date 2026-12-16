@@ -1,4 +1,4 @@
-//! Finality votes on the node (docs/finality-design.md section 5.4-5.6): the vote pool and
+//! Finality votes on the node (docs/finality.md sections 5 and 10): the vote pool and
 //! the node's finality rule.
 //!
 //! * Vote pool: single votes `(link, key index, signature)`, admitted with

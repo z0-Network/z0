@@ -3,7 +3,7 @@
 //! * Stored encoding: `tests/fixtures/pre_suites_chain.bin` holds a chain whose payments all use
 //!   the default suite, written by `tests/fixtures/gen_presuites.rs.txt` (run as a test with
 //!   `Z0_PRESUITES_OUT`). It was regenerated on 2026-11-30 when the hash domains got their final
-//!   names, so it now pins the encoding from that day on (docs/history.md). Every body
+//!   names, so it now pins the encoding from that day on. Every body
 //!   re-encodes to the same bytes, every block id is unchanged, the chain replays to the same
 //!   state digest, and the stored journal file opens and recovers.
 //! * Suites: a non-default suite changes the block id and the body bytes, round-trips through

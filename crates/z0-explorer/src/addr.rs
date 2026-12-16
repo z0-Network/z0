@@ -130,7 +130,7 @@ mod tests {
         assert_eq!(describe_script("btc", &script), ("P2PKH", Some("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa".into())));
         assert_eq!(describe_script("QTC", &script).1, None, "unknown encodings show the script only");
         assert_eq!(describe_script("dgb", &[0x51]).0, "script");
-        // The Quantus treasury account (docs/mainnet-plan.md 2.2).
+        // The Quantus treasury account (docs/parent-anchoring.md section 3).
         let qtc = unhex("3471d7e76f686b1a8fa5e36d8f6f7a13597e5b7b08adb8d03cc3098f4e4014cb").unwrap();
         assert_eq!(describe_script("QTC", &qtc), ("account", Some("qzkdzwj1WpDCebTbTCsNuBw49d11tD8SFSV7FwkfFcXqLC8pD".into())));
     }

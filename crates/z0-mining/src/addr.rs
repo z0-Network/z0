@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(ss58_account("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQZ", 42), Err(AddrError::Checksum));
     }
 
-    /// The treasury addresses (docs/mainnet-plan.md 2.2) decode to well-formed scripts.
+    /// The treasury addresses (docs/parent-anchoring.md section 3) decode to well-formed scripts.
     #[test]
     fn owner_treasury_addresses_decode() {
         let dgb = segwit_v0_script("dgb1q0yaxj5xd3vusjg7mmez735wszdt6we8jw7d2e9", DGB_HRP).unwrap();

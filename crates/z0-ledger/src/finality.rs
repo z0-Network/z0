@@ -1,4 +1,4 @@
-//! Staking-checkpoint finality, stage S2a (`docs/finality-design.md` section 2 and section 5).
+//! Staking-checkpoint finality, stage S2a (`docs/finality.md`).
 //!
 //! Off unless [`crate::Ledger::set_finality`] is called before the first block (z0d: network.json
 //! `finality`). Before `activation_height - R*K` nothing here changes a block, a block id, a

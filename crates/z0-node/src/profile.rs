@@ -1,4 +1,4 @@
-//! Network profiles (docs/mainnet-plan.md section 2).
+//! Network profiles (docs/deployment.md section 1.1).
 //!
 //! A profile is the rule set a network runs:
 //!
@@ -125,7 +125,7 @@ impl Profile {
         }
     }
 
-    /// Default (node RPC, P2P) ports (mainnet-plan section 2).
+    /// Default (node RPC, P2P) ports (docs/deployment.md section 1.1).
     pub fn default_ports(self) -> (u16, u16) {
         match self {
             Self::Main => (9930, 9931),
@@ -194,8 +194,8 @@ pub mod rules {
     pub const PAYMENT_WINDOW: u64 = 480;
     /// Anchor window: 12 hours at 30 s; covers depth + payment window + proving time.
     pub const ANCHOR_WINDOW: u64 = 1440;
-    /// Session-key period without the compressed PQ+ZK stake suite (finality-design "S2a as
-    /// built"): 360 blocks.
+    /// Session-key period without the compressed PQ+ZK stake suite (docs/finality.md
+    /// section 2): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
     /// Default initial targets of `z0d genesis` on dev networks (2^bits).
     pub const DEFAULT_TARGET_BITS: u32 = 236;
@@ -215,7 +215,7 @@ pub mod rules {
     pub const FAMILY_MIN_SPACING: u64 = z0_mining::work::MAINNET_FAMILY_MIN_SPACING;
     /// The payment suite of mainnet rules: the dedicated payment circuit (payment-air, PA2) with
     /// zero-knowledge proofs and the d2 owner-key binding. `pa2-v1-pqzk` is the fallback if the
-    /// d2 binding is withdrawn (`crypto-review.md` D2): change this kind and the package.
+    /// d2 binding is withdrawn: change this kind and the package.
     /// Suite id 1 is the OpenVM verifier of dev builds; it is never registered here.
     pub const PAYMENT_SUITE: (u16, &str) = (2, "pa2-d2-pqzk");
     /// Consensus block byte limit (encoded block body). 32 MiB: the p2p message cap of main and
@@ -834,12 +834,12 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         let ids: Vec<u8> = a.chains.iter().map(|c| c.id).collect();
         let want = [ID_DGB, ID_DOGE, ID_QTC, ID_LTC];
         if ids.len() != want.len() || !want.iter().all(|i| ids.contains(i)) {
-            return fail("anchoring must list exactly DigiByte (1), Dogecoin (2), Quantus (3) and Litecoin (4) (mainnet-plan 2.2)".into());
+            return fail("anchoring must list exactly DigiByte (1), Dogecoin (2), Quantus (3) and Litecoin (4)".into());
         }
         for id in want {
             let (have, want) = (registry.chain(id).expect("listed"), approved.chain(id).expect("approved"));
             if have.treasury.script != want.treasury.script || have.families != want.families || have.activation != 0 {
-                return fail(format!("anchor chain {id}: treasury, families and activation must be the approved ones (mainnet-plan 2.2)"));
+                return fail(format!("anchor chain {id}: treasury, families and activation must match the main network registry"));
             }
             // Main and test: the parent chain's own consensus rules as well.
             if !dev

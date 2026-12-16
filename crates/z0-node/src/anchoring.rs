@@ -371,7 +371,7 @@ impl AnchorChainPins {
     }
 }
 
-/// Treasury addresses for the main and test profiles (docs/mainnet-plan.md 2.2). Output scripts
+/// Treasury addresses for the main and test profiles (docs/parent-anchoring.md section 3). Output scripts
 /// are network-independent, so testnets pay the same scripts.
 pub const DGB_TREASURY: &str = "dgb1q0yaxj5xd3vusjg7mmez735wszdt6we8jw7d2e9";
 pub const DOGE_TREASURY: &str = "DFGK9dhSzEFQihBB5DrtfrAc3tAFy2nKXj";

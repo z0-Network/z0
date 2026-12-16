@@ -1,4 +1,4 @@
-//! Staking relation v2: native witness checks (`docs/staking-proposal.md`).
+//! Staking relation v2: native witness checks (`docs/wallet.md` "Staking").
 //!
 //! Three relations, each with a public statement, a private witness, a native checker and
 //! a private prover transport (`transport`) that a prover consumes:

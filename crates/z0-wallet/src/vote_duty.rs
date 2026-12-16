@@ -1,4 +1,4 @@
-//! The finality voting duty (S2a, `docs/finality-design.md` section 5.6 and "Delegated voting").
+//! The finality voting duty (S2a, `docs/finality.md` section 10).
 //!
 //! Separate from the full wallet: it needs only
 //! * the node RPCs `getvotetarget`, `getvotekeys`, `submitvote` (and `getfinality` for status),

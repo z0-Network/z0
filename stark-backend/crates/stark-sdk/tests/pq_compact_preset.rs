@@ -16,7 +16,7 @@ use openvm_stark_sdk::config::pq::{
 };
 
 /// Every PQ preset uses unique decoding: the list-decoding (Johnson-regime) analysis rests on an
-/// unrefereed MCA bound (research memo docs/crypto-research-proof-size.md, plan 13.14, [CR] P-1).
+/// unrefereed MCA bound.
 #[test]
 fn pq_presets_use_unique_decoding() {
     let presets = [

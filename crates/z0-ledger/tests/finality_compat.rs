@@ -4,7 +4,7 @@
 //! (run as a test with `Z0_PREFINALITY_OUT`): 13030 blocks with bond creations and attestations,
 //! finalized at depth 60, default stake suite, no finality records. It was regenerated on
 //! 2026-11-30 when the hash domains got their final names, so it now pins the encoding from
-//! that day on (docs/history.md). Here every stored body re-encodes to the same bytes, every
+//! that day on. Here every stored body re-encodes to the same bytes, every
 //! block id is unchanged, the replayed state digest is the same, and the journal the current
 //! code writes for the same operations is byte-identical to the stored one (same SHA3-512 and
 //! length) and recovers.
