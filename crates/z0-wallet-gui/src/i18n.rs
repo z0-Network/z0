@@ -328,6 +328,22 @@ msgstr "Node offline: z0d ist nicht erreichbar"
     }
 
     #[test]
+    fn help_the_network_text_is_translated_everywhere() {
+        let ids = [
+            "Help the network",
+            "Other nodes may connect to this one when your router allows it.",
+            "Help the network (accept connections)",
+        ];
+        for (code, po) in CATALOGS {
+            let all = entries(po);
+            for id in ids {
+                let found = all.iter().find(|(i, _)| i == id);
+                assert!(found.is_some_and(|(_, t)| !t.is_empty() && t != id), "{code}: {id:?} is not translated");
+            }
+        }
+    }
+
+    #[test]
     fn app_text_reaches_every_catalog() {
         use crate::model::{NodeStatus, SendStatus, SyncStatus};
         let texts = [
