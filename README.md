@@ -14,7 +14,7 @@ command line, RPC server and desktop GUI, and the block explorer. The payment an
 openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 
 Status: release candidate. The public mainnet has not started. Open cryptographic questions are
-listed in `docs/crypto-review.md`, known limitations in `docs/known-limitations.md`.
+listed in `docs/crypto-review.md`.
 
 ## At a glance
 

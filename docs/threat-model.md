@@ -1,6 +1,6 @@
 # Threat model
 
-This page names what z0 protects, who is assumed to attack it, and what each trusted or privileged party can and cannot do. It describes the main profile of the release candidate. Statements about code cite the file that implements them. Open weaknesses are listed one by one in `known-limitations.md`.
+This page names what z0 protects, who is assumed to attack it, and what each trusted or privileged party can and cannot do. It describes the main profile of the release candidate. Statements about code cite the file that implements them.
 
 ## 1. Assets
 
@@ -105,7 +105,7 @@ For each party: what the code lets it do, and what it cannot do.
 ### 4.10 Stakers
 
 1. Once a tenth of the supply is eligible stake in at least 16 bonds, stakers holding at least 2/3 of the eligible weight finalize checkpoints.
-2. A coalition with 2/3 of the eligible weight can finalize a branch of its choice. Two conflicting final checkpoints need a double or surround vote by at least 1/3 of the weight; once proven on chain, each signing session key is ejected. A double attestation removes the bond from staking and returns its coins through a normal exit. No coins are taken at launch: the cost to the coalition is losing its votes, not its stake. Bond forfeiture is built behind `bond_forfeit` and stays off until reviewed, because honest mistakes (one voting key on two machines) must not cost a bond. A surround across two key periods needs the same 1/3, is refused by honest wallets and is not provable while registrations are unlinkable (known-limitations 2.3).
+2. A coalition with 2/3 of the eligible weight can finalize a branch of its choice. Two conflicting final checkpoints need a double or surround vote by at least 1/3 of the weight; once proven on chain, each signing session key is ejected. A double attestation removes the bond from staking and returns its coins through a normal exit. No coins are taken at launch: the cost to the coalition is losing its votes, not its stake. Bond forfeiture is built behind `bond_forfeit` and stays off until reviewed, because honest mistakes (one voting key on two machines) must not cost a bond. A surround across two key periods needs the same 1/3, is refused by honest wallets and is not provable while registrations are unlinkable.
 3. Stakers holding more than 1/3 can stop checkpoints from finalizing by not voting. Being offline is not penalised.
 4. Cannot: mint beyond the staking budget, spend others' notes, or change rules.
 

@@ -121,7 +121,7 @@ The public network is a new `z0d genesis --network main` run with the same binar
 3. The genesis time and the initial targets: from measured hashrate shortly before launch.
 4. The seed nodes and their P2P identities. Seeds and other public nodes listen on a public address (`0.0.0.0:9931`); z0d then advertises its address on its own once a peer has dialed it back (`--advertise auto`, the default for a public listen address; `--advertise host:port` names the address). Wallets get the seeds as `--seed` and leave them once they have other peers.
 
-Open before a public launch (`known-limitations.md`): multi-signature treasury keys per parent chain (the addresses in the source are single-key), signed and independently reproduced releases, seed nodes with pinned identities.
+Open before a public launch: multi-signature treasury keys per parent chain (the addresses in the source are single-key), signed and independently reproduced releases, seed nodes with pinned identities.
 
 ## 4. Dev networks
 
@@ -281,7 +281,7 @@ pools keep running:
 Watch `z0d status` until `waiting headers` is zero and every lane is `moving`. A stall of all
 lanes longer than about 19 hours (17 h of Dogecoin headers plus the 2 h tip age) leaves every parent tip out of reach of one block and more than
 2 h older than any block a pool can stamp; that case is not handled by the shipped tools
-(`docs/known-limitations.md` row 2.9). The recovery is rehearsed in
+(see `docs/parent-chains.md`). The recovery is rehearsed in
 `crates/z0-node/tests/anchoring.rs` (`an_anchored_lane_recovers_from_a_full_stall_by_itself`:
 45 minutes and 3 hours, a Litecoin parent with a Dogecoin co-child).
 

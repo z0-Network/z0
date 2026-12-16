@@ -1,6 +1,6 @@
 # Exchange integration guide
 
-Status: this guide describes the release candidate. The public mainnet has not started, and the test network can be reset. Payment proofs are zero-knowledge proofs whose open cryptographic questions are listed in docs/privacy.md and docs/known-limitations.md.
+Status: this guide describes the release candidate. The public mainnet has not started, and the test network can be reset. Payment proofs are zero-knowledge proofs whose open cryptographic questions are listed in docs/privacy.md.
 
 This guide covers deposits, withdrawals, confirmations, proofs and supply checks for an exchange, a payment processor or a pool. Everything runs on your own machines: a z0 node and a wallet server. No third-party server is involved.
 

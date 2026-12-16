@@ -1,6 +1,6 @@
 # Privacy in z0
 
-This page states what a z0 payment hides, what is public and why, what each layer assumes, and what is still open. It describes the main profile. `threat-model.md` lists the adversaries and trust assumptions and `known-limitations.md` the open items.
+This page states what a z0 payment hides, what is public and why, what each layer assumes, and what is still open. It describes the main profile. `threat-model.md` lists the adversaries and trust assumptions.
 
 ## Proof system and its status
 

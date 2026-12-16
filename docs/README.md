@@ -7,7 +7,7 @@ specification page differ, the specification page and the code are authoritative
 results name the hardware and the commit they were taken on. Open questions are marked as such.
 
 Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-model.md`,
-`issuance.md`, `parent-chains.md`, `payments.md`, `finality-design.md`, `known-limitations.md`.
+`issuance.md`, `parent-chains.md`, `payments.md`, `finality-design.md`.
 
 ## Specification
 
@@ -30,7 +30,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | [staking-proposal.md](staking-proposal.md) | the staking relations and their rationale |
 | [staking-ux.md](staking-ux.md) | any-amount staking, open-ended bonds, reward maturity |
 | [crypto-research-proof-size.md](crypto-research-proof-size.md) | proof size: list decoding, digest length, QROM model |
-| [qpow-gpu-mining.md](qpow-gpu-mining.md) | QPoW GPU mining engines and measurements |
 | [roadmap.md](roadmap.md) | work before and after the first release |
 | [history.md](history.md) | earlier names, renames and dates |
 
@@ -41,7 +40,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | [threat-model.md](threat-model.md) | assets, attackers, trusted and privileged parties |
 | [trust.md](trust.md) | what a node or wallet trusts at start |
 | [privacy.md](privacy.md) | what a payment hides, what is public, network privacy |
-| [known-limitations.md](known-limitations.md) | limitations of the release candidate |
 | [crypto-review.md](crypto-review.md) | the questions put to an external cryptographer |
 | [../SECURITY.md](../SECURITY.md) | reporting a vulnerability |
 

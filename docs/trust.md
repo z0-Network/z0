@@ -1,6 +1,6 @@
 # What a node trusts
 
-This page lists what a z0 node or desktop wallet trusts when it starts, where the code sets it, and what a user can do to trust less. It describes the main profile. The parties and their powers are in `threat-model.md`. Open weaknesses are in `known-limitations.md`.
+This page lists what a z0 node or desktop wallet trusts when it starts, where the code sets it, and what a user can do to trust less. It describes the main profile. The parties and their powers are in `threat-model.md`.
 
 A full node checks every block, proof and parent header it receives. The items below are the inputs it cannot check against anything else: where it connects first, which genesis it accepts, which parent chain checkpoints it starts from, and which values are compiled in.
 
@@ -35,7 +35,7 @@ What a user can do: compare the genesis id printed at start with the id the proj
 3. What the node trusts is the start of each header chain. `genesis.json` holds a checkpoint per parent chain: hash, height, time, bits, chainwork and, for Quantus, the proven next difficulty (`CheckpointPins` in `anchoring.rs`). The code refuses unset checkpoints on main and test. Release tooling chooses them once. A node cannot tell a wrong checkpoint from a right one without asking the parent chain.
 4. The RPC sources are therefore outside the node. The pool and the miner read DigiByte, Dogecoin and Quantus nodes to build the relayed headers, and the released software uses nodes the project configures. A wrong source can make a pool build blocks that other nodes reject, or fail to build any. It cannot make a node accept a parent chain with less work than the real one, because the node checks the work from the checkpoint on.
 5. The treasury addresses (`DGB_TREASURY`, `DOGE_TREASURY`, `QTC_TREASURY` in `anchoring.rs`) are compiled in and checked at start. Consensus requires the whole parent coinbase to go there. Only a new release changes them, and governance cannot (`governance.md`).
-6. A seal does not have to be a valid parent block. It has to be a fresh header of a real parent chain that meets the z0 target (`known-limitations.md` 2.7).
+6. A seal does not have to be a valid parent block. It has to be a fresh header of a real parent chain that meets the z0 target.
 
 What a user can do:
 
@@ -46,7 +46,7 @@ What a user can do:
 ## 4. Pinned keys and compiled values
 
 1. The payment and stake proof key packages are pinned by the SHA3-512 of their `manifest.txt` (`PA2_MAIN` and `SA2_MAIN` in `profile.rs`). `genesis.json` must carry the same digests or the node stops (`check_packages`).
-2. A user trusts that the key packages were made from the published circuit source. No second party has regenerated them (`known-limitations.md` 1.7).
+2. A user trusts that the key packages were made from the published circuit source. No second party has regenerated them.
 3. The consensus constants of the profile are in `rules` in `profile.rs` and are checked against `genesis.json`. They include the block size, the proof size limits, the finality depth of 20, the key period of 360 and the family spacing of 90 s.
 4. The cryptographic crates are pinned by exact version in `Cargo.toml` and `Cargo.lock`.
 
@@ -78,6 +78,6 @@ What a user can do: let the built-in node sync before relying on a balance, run 
 
 ## 8. Releases
 
-1. Released binaries come with SHA-256 checksum files served from the same host. They are not signed, and no second builder has reproduced them (`known-limitations.md` 6.1 and 6.2). A user who does not build from source trusts the builder completely.
+1. Released binaries come with SHA-256 checksum files served from the same host. They are not signed, and no second builder has reproduced them. A user who does not build from source trusts the builder completely.
 
 What a user can do: build from source at the release tag and compare hashes with another builder.

@@ -19,7 +19,7 @@ Examples: forging a payment or inflating supply, linking the sender or recipient
 ## Out of scope
 
 1. Anything that needs a compromised user machine.
-2. Weaknesses already listed in `docs/known-limitations.md` and `docs/threat-model.md`, unless you show a worse impact than stated there.
+2. Weaknesses already listed in `docs/threat-model.md`, unless you show a worse impact than stated there.
 3. Denial of service by raw traffic volume.
 4. Third-party software and chains that z0 uses, such as Slint, the parent chains and other dependencies. Report those upstream, and tell us as well if z0 is affected.
 5. Social engineering and physical attacks.

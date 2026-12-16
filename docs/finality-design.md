@@ -659,7 +659,7 @@ compared links of one key only.
 - **At launch** (`bond_forfeit` off on main, test and dev) registrations are unlinkable, so a
   cross-period surround stays unprovable. Proving it needs a public link between a bond's keys,
   and the only one the current proofs allow is the bond's exit tag, which links all of a bond's
-  registrations, its unbond request and its exit (known-limitations 3.9). The owner chose
+  registrations, its unbond request and its exit. The owner chose
   unlinkable registrations; that costs the proof of this one offence, not safety. Turning
   `bond_forfeit` on gives both the proof and the forfeiture.
 - **The handover lock is not enough.** A lock taken when the period-(p+1) registration is mined

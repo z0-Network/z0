@@ -1,6 +1,6 @@
 # Mainnet parameters and launch status
 
-This page lists the parameters of the three network profiles as the code defines them, and the state of each item that was planned for an exchange-ready and user-ready release. Earlier revisions of this file were a working plan with decisions and intermediate values. That text is in the repository history. Open limitations are collected in `known-limitations.md`.
+This page lists the parameters of the three network profiles as the code defines them, and the state of each item that was planned for an exchange-ready and user-ready release. Earlier revisions of this file were a working plan with decisions and intermediate values. That text is in the repository history.
 
 ## 1. Scope
 
