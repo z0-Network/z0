@@ -19,7 +19,7 @@ the staking duties.
 ## Features
 
 1. `pqzk`: verifiers of the zero-knowledge payment and stake suites that main and test require.
-   Needs the sibling repositories `payment-air`, `stake-air` and `zk-backend-m5`.
+   Builds from `circuits/` and `stark-backend/` in this repository.
 2. `payment-air`, `stake-air`: the non-zero-knowledge suites used on dev networks.
 
 ## Tests

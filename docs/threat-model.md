@@ -73,14 +73,14 @@ For each party: what the code lets it do, and what it cannot do.
 
 ### 4.5 Seed nodes
 
-1. A new node or desktop wallet finds peers through two project-run hosts compiled into the wallet (`SEED_NODES` in `crates/z0-wallet-gui/src/lib.rs`) or through peers its operator lists. The P2P protocol has no peer discovery message, and the compiled list has no pinned identities.
-2. Can: refuse service, or, together with control of a victim's network path, present a false view of the network to a new node (eclipse). An eclipsed node can be shown a private branch, and a branch deeper than the node's finality depth is not left again without manual action.
+1. A new node or desktop wallet starts from two project-run seeds compiled into the wallet (`SEED_NODES` in `crates/z0-wallet-gui/src/lib.rs`) or from peers its operator lists, then learns other peers from them (`GetAddr`, `Addr`). The compiled seeds are pinned to their identities; a seed that shows another identity is skipped.
+2. Can: refuse service, or, together with control of a victim's network path, present a false view of the network to a new node (eclipse). An eclipsed node can be shown a private branch, and a branch deeper than the node's finality depth is not left again without manual action. Peer discovery raises the cost of an eclipse but does not remove it (`known-limitations.md` 4.5).
 3. Cannot: forge blocks, proofs or work. A node checks everything it receives.
 
 ### 4.6 Default public nodes (light mode)
 
 1. The desktop wallet starts in light mode against two project-run nodes (`DEFAULT_PUBLIC_NODES` in `crates/z0-wallet/src/light.rs`) until its built-in node has synced.
-2. Can: see the client's IP address, see each spent note among decoys in a set of 8, narrow that set if the wallet retries with fresh decoys, withhold incoming payments, and show a chain state that does not exist. The wallet checks no headers, work or finality in light mode, and takes the registration burn amount from the node.
+2. Can: see the client's IP address, see each spent note among decoys in a set of 8, narrow that set if the wallet retries with fresh decoys, withhold incoming payments, and show a chain state that does not exist. In light mode the wallet checks headers and proof of work, not block contents, anchors or finality, and takes the registration burn amount from the node. Showing notes that do not exist costs the node one block's work.
 3. Cannot: spend, or learn keys or amounts. A payment built on a false view is refused by honest nodes.
 
 ### 4.7 Pool operator

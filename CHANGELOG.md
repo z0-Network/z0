@@ -5,6 +5,31 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
+Network upgrade at block 18,750. Nodes, wallets and pools older than 1.1.0 stop following
+main at that height.
+
+### Changed
+
+- Payments: suite 3 (`pa2-d2g-pqzk`, Keccak GKR circuit) from block 18,750, proofs of 1.4 to
+  1.6 MB. Suite 2 payments are refused from block 19,230.
+- Mining: aux lock from block 18,750. Every anchor chain a seal mines, Dogecoin as a co-child
+  included, pays its treasury.
+- P2P: peer discovery (`GetAddr`, `Addr`) with an address book in `peers.txt`, keyed tried and
+  new tables, about eight outbound peers in distinct network groups. A full node answers a
+  newcomer with other peers. Peers on other rules are dropped, not banned.
+- Seeds: the compiled seeds are pinned to their identities.
+- Node: a stored block from the fork height that this release refuses is dropped at start,
+  with the blocks after it.
+- Desktop wallet: "Help the network" setting, on by default: the built-in node accepts
+  inbound peers and asks the router for its port.
+- Desktop wallet: idle auto-lock setting, node diagnostics in `wallet.log`, larger QR code.
+- Desktop wallet: a payment proves on the CPU when the CUDA prover fails.
+- Desktop wallet: queued payments keep the confirmed address; queues confirmed more than two
+  days before sign-in wait for the passphrase.
+- Docs: known limitations for 1.1.0.
+
 ## [1.0.0] - 2026-12-12
 
 Mainnet release.

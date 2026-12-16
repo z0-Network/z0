@@ -71,7 +71,7 @@ What a user can do: for a large payment, wait for a checkpoint and do not rely o
 ## 7. Wallet defaults
 
 1. The desktop wallet starts in light mode against two project nodes, `https://node1.z0.network` and `https://node2.z0.network:9443` (`DEFAULT_PUBLIC_NODES` in `crates/z0-wallet/src/light.rs`), until its built-in node has synced.
-2. Over HTTPS the wallet trusts the web PKI for the server identity. In light mode it checks no headers, work or finality. It refuses a node that serves another chain id than its own (`check_chain`, same file).
+2. Over HTTPS the wallet trusts the web PKI for the server identity. In light mode it checks headers and proof of work (`crates/z0-wallet/src/headers.rs`), not block contents, anchors or finality. It refuses a node that serves another chain id than its own (`check_chain`, same file).
 3. A public node sees the client IP address and the notes in each spend request. It can hide payments or show a false state. It cannot spend.
 
 What a user can do: let the built-in node sync before relying on a balance, run your own `z0d` and choose it in Settings (`NodeChoice::Own`), and reach public nodes through Tor.

@@ -181,10 +181,11 @@ outbound peers too.
 ## Open questions
 
 * The zero-knowledge argument of the masking and the soundness estimate under refereed bounds.
-* Traffic padding (fixed-size payment messages, cover traffic), and a tried/new split of the
-  address book with keyed bucket placement against a long-running eclipse.
+* Traffic padding (fixed-size payment messages, cover traffic). The address book has tried and
+  new tables with keyed bucket placement (`crates/z0-node/src/addrbook.rs`); a long-running
+  eclipse by an adversary in many network groups is still possible.
 * Light-wallet privacy against a third-party node beyond decoys (today 1 of 8 per input; a
   private information retrieval scheme would hide the inputs completely), and verification of
-  the chain view in light mode.
+  block contents and finality in light mode (headers and work are checked).
 * Enforcement of fresh claim capabilities for staking rewards.
 * A durable known-identities file (trust on first use is per run today).

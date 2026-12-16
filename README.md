@@ -59,14 +59,8 @@ Each crate has a `README.md` with its purpose, main types and place in the syste
 1. Rust as pinned in `rust-toolchain.toml` (rustup installs it on first use).
 2. A C compiler and git.
 3. Linux (glibc 2.35 or newer) or Windows. The desktop wallet also builds on macOS.
-4. For the zero-knowledge proof suites, the sibling checkouts used by `Cargo.toml`:
-
-```
-<work>/z0              this repository
-<work>/zk-backend-m5   proof engine fork (Plonky3 field crates are patched from it)
-<work>/payment-air     payment circuits and prover
-<work>/stake-air       stake circuits and prover
-```
+4. Nothing outside this repository: the proof circuits and provers (`circuits/payment-air`,
+   `circuits/stake-air`) and the proof engine fork (`stark-backend/`) are in the tree.
 
 ## Build
 
@@ -108,7 +102,7 @@ cargo test --release --locked --workspace
 cargo test --release --locked -p z0-node --features pqzk
 ```
 
-The second line needs the sibling repositories and the pinned suite key packages; see
+The second line needs the pinned suite key packages; see
 `crates/z0-node/README.md`.
 
 ## Documentation
