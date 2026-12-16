@@ -17,7 +17,7 @@ Rules that hold for main and test (`z0_node::profile`):
 3. z0d checks the file against the profile at every start. It refuses any other value for: the network name, emission v2, 30 s blocks (90 s per family, three families), the merged-mining id, the windows (`anchor_window` 1440, `payment_window` 480, `finality_depth` 20), checkpoint finality (K = 360, N = 5, 2/3, stake floor 1/10 of the supply and 16 bonds, rules on from height 2,880), anchoring from genesis with the approved chains and the treasury scripts of `crates/z0-node/src/anchoring.rs`, and the proof suites (payment suite `pa2-d2-pqzk` with the PA2-MAIN package, stake suite `sa2-pqzk` with the SA2-MAIN package).
 4. Nothing a dev network may do is accepted: no dev option, no deterministic dev capability, no payout names, no native staking, no OpenVM verifier, no unset anchor checkpoint.
 
-z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowledge with the `fork-pq128-zk-m5pre-k2-list4` parameter set (128 bits under the list-decoding bound of BCHKS25, not yet refereed; about 117 bits under refereed bounds), 1.5 to 2.8 MB each, one proof per transaction.
+z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowledge with the `fork-pq128-zk-m5pre-k2-list4` parameter set (128 bits under the list-decoding bound of BCHKS25, not yet refereed; about 117 bits under refereed bounds), 1.4 to 1.6 MB each under suite 3, one proof per transaction.
 
 ### 1.1 Main profile parameters
 

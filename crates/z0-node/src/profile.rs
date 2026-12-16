@@ -349,8 +349,7 @@ pub mod rules {
 
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
-    /// appends it to [`PAYMENT_FORKS`], announced at least four weeks ahead like a protocol
-    /// activation, and raises [`FORK_FLOOR`] to the tip at release time.
+    /// appends it to [`PAYMENT_FORKS`] and raises [`FORK_FLOOR`] to the tip at release time.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PaymentForkRule {
         pub suite: u16,
@@ -410,7 +409,7 @@ pub mod rules {
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
-        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 2.8 MB each, not aggregated";
+        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 1.6 MB each (suite 3), not aggregated";
 }
 
 /// The pinned payment and stake packages of main ([`rules::PA2_MAIN`], [`rules::SA2_MAIN`]) and

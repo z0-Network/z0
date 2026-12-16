@@ -140,9 +140,9 @@ pub struct NetworkParams {
     pub reward_accounts: Option<RewardAccountPins>,
     /// Protocol activation table: each protocol version and the height it activates at.
     /// Absent = version 1 from genesis. Main and test use the profile's compiled table
-    /// (`profile::rules::PROTOCOL_ACTIVATIONS`); a later release adds its entry there, announced
-    /// at least four weeks ahead. Not part of the validation tag, so adding a
-    /// future activation never changes the tag of the genesis.
+    /// (`profile::rules::PROTOCOL_ACTIVATIONS`); a later release adds its entry there. Not part
+    /// of the validation tag, so adding a future activation never changes the tag of the
+    /// genesis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Vec<ProtocolActivation>>,
     /// Owner-signed registry updates (docs/governance.md): the genesis key set, threshold and
