@@ -597,7 +597,19 @@ impl AttestationVerifier {
         ctx: &TransportAttestationContext,
         duty: &[u8; 32],
     ) -> Result<(), VerifyError> {
-        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx, duty)?)
+        self.verify_bytes_for_duty_with(proof, statement_bytes, ctx, duty, self.inner.prep.as_ref())
+    }
+
+    /// [`Self::verify_bytes_for_duty`] against the preprocessed tree `prep`.
+    pub fn verify_bytes_for_duty_with(
+        &self,
+        proof: &[u8],
+        statement_bytes: &[u8],
+        ctx: &TransportAttestationContext,
+        duty: &[u8; 32],
+        prep: Option<&payment_air::wire::Prep>,
+    ) -> Result<(), VerifyError> {
+        self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx, duty)?, prep)
     }
 
     fn expected(&self, statement_bytes: &[u8], ctx: &TransportAttestationContext, duty: &[u8; 32]) -> Result<ExpectedStatement, VerifyError> {

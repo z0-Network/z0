@@ -25,12 +25,14 @@
 
 use std::path::Path;
 
+use openvm_stark_backend::AirRef;
 use z0_stake::StakeParams;
 
 use payment_air::{
     program::Program,
     suite::{decode_vk, sha3_hex},
     verifier::ShapeVerifier,
+    SC,
 };
 
 use crate::{
@@ -38,7 +40,7 @@ use crate::{
     create::{self, create_program_m, parse_create_input, CreateVerifier, KeyMode, NOTE_V2, NOTE_V3},
     exit::{self, exit_program_v, parse_exit_input, ExitVerifier},
     unbond::{self, parse_unbond_input, unbond_program, UnbondVerifier},
-    verifier::StakeVerifier,
+    verifier::{PrepRebuild, StakeVerifier},
 };
 
 pub const MANIFEST: &str = "manifest.txt";
@@ -250,35 +252,55 @@ pub fn add_verifier_cached(
     let engine = payment_air::engine(log_stacked_height);
     let file = cache.map(|c| c.join(format!("prep_{}.bin", program.name())));
     let cache = file.as_deref();
-    // the preprocessed commitment is rebuilt from the program's AIRs and must be the key's
-    match program {
+    // the preprocessed commitment is rebuilt from the program's AIRs and must be the key's;
+    // a tree read from the cache file is rebuilt again if a proof fails against it
+    let keep = |inner: &ShapeVerifier, airs: Box<dyn Fn() -> Result<Vec<AirRef<SC>>, String> + Send + Sync>| {
+        (cache.is_some() && inner.prep.is_some()).then(|| PrepRebuild::new(airs))
+    };
+    let rebuild = match program {
         StakeProgram::Attest => {
             let (p, ids) = attestation_program_v(v.params.open_bonds());
             let open = v.params.open_bonds();
-            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(attest::setup_airs(open)), cache)?;
+            let airs = move || Ok(attest::setup_airs(open));
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(airs, cache)?;
+            let r = keep(&inner, Box::new(airs));
             v.attestation = Some(AttestationVerifier { inner, ids });
+            r
         }
         StakeProgram::Unbond => {
             if !v.params.open_bonds() {
                 return Err("an unbond key in a key set without open-ended bonds (note version 2)".into());
             }
             let (p, ids) = unbond_program();
-            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(unbond::setup_airs()), cache)?;
+            let airs = || Ok(unbond::setup_airs());
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(airs, cache)?;
+            let r = keep(&inner, Box::new(airs));
             v.unbond = Some(UnbondVerifier { inner, ids, params: v.params });
+            r
         }
         StakeProgram::Exit => {
             let (p, ids) = exit_program_v(v.params.note_version);
             let nv = v.params.note_version;
-            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| exit::setup_airs(nv), cache)?;
+            let airs = move || exit::setup_airs(nv);
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(airs, cache)?;
+            let r = keep(&inner, Box::new(airs));
             v.exit = Some(ExitVerifier { inner, ids, params: v.params });
+            r
         }
         StakeProgram::Create(n) => {
             let (p, ids) = create_program_m(n, v.params.note_version, v.key_mode);
             let (nv, km) = (v.params.note_version, v.key_mode);
-            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(|| Ok(create::setup_airs(n, nv, km)), cache)?;
+            let airs = move || Ok(create::setup_airs(n, nv, km));
+            let inner = ShapeVerifier::from_vk(engine, p, vk)?.with_prep_cached(airs, cache)?;
+            let r = keep(&inner, Box::new(airs));
             v.create.retain(|c| c.ids.n_in != n);
             v.create.push(CreateVerifier { inner, ids, params: v.params });
+            r
         }
+    };
+    v.rebuild.retain(|(p, _)| *p != program);
+    if let Some(r) = rebuild {
+        v.rebuild.push((program, r));
     }
     Ok(())
 }

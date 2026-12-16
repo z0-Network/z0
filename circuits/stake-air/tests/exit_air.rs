@@ -393,3 +393,41 @@ fn write_bench_fixture() {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(format!("{dir}/exit.bin"), standard().bytes()).unwrap();
 }
+
+/// A cached preprocessed tree that changes under a loaded verifier is rebuilt from the AIRs once,
+/// the proof is checked again, and the rebuilt tree is kept.
+#[cfg(all(feature = "pqzk", unix))]
+#[test]
+fn cached_tree_is_rebuilt_when_a_proof_fails_against_it() {
+    use stake_air::{prove::LOG_STACKED, suite::{add_verifier_cached, StakeProgram}, verifier::StakeVerifier};
+    let e = standard();
+    let built = build_exit_with(&e.f, &e.ctx, &stake_params()).expect("build");
+    let keys = Keys::new(&built.airs);
+    let proof = keys.prove(built.traces).expect("proves");
+    let dir = std::env::temp_dir().join(format!("stake-air-prep-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut v = StakeVerifier::with_params(stake_params());
+    add_verifier_cached(&mut v, StakeProgram::Exit, keys.vk.clone(), LOG_STACKED, Some(&dir)).expect("verifier");
+    let file = dir.join("prep_exit.bin");
+    let written = std::fs::read(&file).expect("the tree is cached");
+    let bytes = v.exit.as_ref().unwrap().inner.encode(&proof).unwrap();
+    v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("verifies from the cache");
+
+    let mut bad = written.clone();
+    bad[written.len() / 4..written.len() * 3 / 4].iter_mut().for_each(|b| *b ^= 0x55);
+    let mut f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    std::io::Write::write_all(&mut f, &bad).unwrap();
+    drop(f);
+    v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("verifies with a rebuilt tree");
+    v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("and keeps it");
+    let mut wrong = bytes.clone();
+    let at = wrong.len() / 2;
+    wrong[at] ^= 1;
+    assert!(v.verify_bond_exit(&e.f.statement, &wrong, &e.ctx).is_err(), "a changed proof is still refused");
+
+    // without a cache directory nothing is rebuilt and nothing is written
+    let mut plain = StakeVerifier::with_params(stake_params());
+    add_verifier_cached(&mut plain, StakeProgram::Exit, keys.vk.clone(), LOG_STACKED, None).expect("verifier");
+    plain.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("verifies");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -635,7 +635,18 @@ impl CreateVerifier {
 
     /// [`Self::verify`] for proof bytes off the wire.
     pub fn verify_bytes(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<(), VerifyError> {
-        self.inner.verify_bytes(proof, &self.expected(statement_bytes, ctx)?)
+        self.verify_bytes_with(proof, statement_bytes, ctx, self.inner.prep.as_ref())
+    }
+
+    /// [`Self::verify_bytes`] against the preprocessed tree `prep`.
+    pub fn verify_bytes_with(
+        &self,
+        proof: &[u8],
+        statement_bytes: &[u8],
+        ctx: &TransportBondCreateContext,
+        prep: Option<&payment_air::wire::Prep>,
+    ) -> Result<(), VerifyError> {
+        self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx)?, prep)
     }
 
     fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<ExpectedStatement, VerifyError> {
