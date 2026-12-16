@@ -714,8 +714,11 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     let registered_at = ex.tip();
     let reg = ex.hot("get_registration", json!({}));
     assert_eq!((reg["registered"].as_bool(), reg["final"].as_bool(), reg["height"].as_u64()), (Some(true), Some(false), Some(registered_at)), "{reg}");
+    let validation = ex.hot("validate_address", json!({"address": short}));
+    assert_eq!((&validation["registered"], &validation["payable"]), (&json!(true), &json!(false)), "{validation}");
     ex.mine(depth);
     assert_eq!(ex.hot("get_registration", json!({}))["final"], true, "final at the finality depth");
+    assert_eq!(ex.hot("validate_address", json!({"address": short}))["payable"], true);
     assert_eq!(ex.hot("register_address", json!({})), json!({"job": null, "status": "already registered"}));
     // The registry burn and the fee floors left circulation; the wallet paid its burn and the
     // floor of its payment on top of its fee.

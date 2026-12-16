@@ -1215,7 +1215,7 @@ impl WalletService {
                 Ok(c) if c.version() == z0_relation::TAGGED_CAPABILITY_VERSION => {}
                 _ => return Err(format!("{a}: only version 3 addresses have a short form")),
             }
-            if caps.contains(&cap) || self.registered(a, Some((&bytes, chain))) != Some(false) {
+            if caps.contains(&cap) || self.registry_entry(a, Some((&bytes, chain))).and_then(|v| v["found"].as_bool()) != Some(false) {
                 continue;
             }
             caps.push(cap);
@@ -1445,14 +1445,13 @@ impl WalletService {
         short_address_state(wallet, (self.node)().as_mut()).ok()
     }
 
-    /// Whether the node's registry holds `address` (short) or the handle of `capability`
-    /// (long, version 3). `None`: not a version 3 address, or the node did not say.
-    fn registered(&self, address: &str, capability: Option<(&[u8], [u8; 32])>) -> Option<bool> {
+    /// Query the registry by short address or by the handle of a version 3 capability.
+    fn registry_entry(&self, address: &str, capability: Option<(&[u8], [u8; 32])>) -> Option<Value> {
         let params = match capability {
             None => json!({"address": address}),
             Some((cap, chain)) => json!({"handle": hex::encode(z0_relation::registry_handle(&chain, cap))}),
         };
-        (self.node)().call("resolveaddress", params).ok()?.get("found").and_then(Value::as_bool)
+        (self.node)().call("resolveaddress", params).ok()
     }
 
     /// The note version of the network: the node's, else the one the rules of the wallet's
@@ -1473,26 +1472,31 @@ impl WalletService {
         let text = str_param(p, "address")?;
         let ours = self.network_note_version();
         let chain = self.state.lock().unwrap().wallet.chain_id();
-        let registered = match crate::address::short::is_short_address(text) {
-            true => self.registered(text, None),
-            false => crate::address::decode(text, chain).ok().filter(|c| note_version_of(c, chain) == Some(3)).and_then(|c| self.registered(text, Some((c.as_slice(), chain)))),
-        };
+        let entry = match crate::address::short::is_short_address(text) {
+            true => self.registry_entry(text, None),
+            false => crate::address::decode(text, chain).ok().filter(|c| note_version_of(c, chain) == Some(3)).and_then(|c| self.registry_entry(text, Some((c.as_slice(), chain)))),
+        }.unwrap_or(Value::Null);
         let st = self.state.lock().unwrap();
+        let registered = entry["found"].as_bool();
         if st.wallet.is_tagged() && crate::address::short::is_short_address(text) {
-            // A short address: well formed for this network. Whether it is registered is
-            // the node's to say (`resolveaddress`); `transfer` checks it.
             return Ok(match crate::address::short::ShortAddress::decode(text, &st.wallet.chain_id()) {
                 Ok(short) => {
                     let own = short.matches(&st.wallet.chain_id(), st.wallet.capability()).then(|| match short.tag {
                         None => Some(0),
                         Some(tag) => st.wallet.addresses().iter().map(|a| a.index).find(|i| st.wallet.tag_of(*i) == Some(tag)),
                     });
-                    let payable = ours == 3 && registered != Some(false);
-                    let mut v = json!({"valid": true, "form": "short", "registered": registered, "network": st.wallet.network(), "fingerprint": crate::address::short_form(text), "subaddress": own.flatten(), "note_version": 3, "payable": payable});
-                    if ours != 3 {
-                        v["error"] = json!(not_payable(Some(3), ours));
-                    } else if !payable {
-                        v["error"] = json!("this short address is not registered on this chain: ask for the long address");
+                    let error = if ours != 3 {
+                        Some(not_payable(Some(3), ours))
+                    } else {
+                        match registered {
+                            Some(true) => crate::send::short_recipient_from_entry(&short, chain, text, &entry).err().map(|e| e.to_string()),
+                            Some(false) => Some("this short address is not registered on this chain: ask for the long address".into()),
+                            None => Some("could not check the short address registry: retry validation".into()),
+                        }
+                    };
+                    let mut v = json!({"valid": true, "form": "short", "registered": registered, "network": st.wallet.network(), "fingerprint": crate::address::short_form(text), "subaddress": own.flatten(), "note_version": 3, "payable": error.is_none()});
+                    if let Some(reason) = error {
+                        v["error"] = json!(reason);
                     }
                     v
                 }
@@ -1937,7 +1941,13 @@ mod tests {
         fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
             match method {
                 "getinfo" => Ok(json!({"network": "z0-dev", "chain_id": hex::encode(crate::chain_id_for_network("z0-dev")), "protocol_version": 1, "height": 5, "note_version": 3, "registry": {"activation_height": 0, "burn": 1000}})),
-                "resolveaddress" => Ok(self.0.lock().unwrap().clone()),
+                "resolveaddress" => {
+                    let reply = self.0.lock().unwrap();
+                    if reply.is_null() {
+                        return Err(WalletError::Node("registry unavailable".into()));
+                    }
+                    Ok(reply.clone())
+                }
                 _ => Err(WalletError::Node("down".into())),
             }
         }
@@ -1990,6 +2000,49 @@ mod tests {
         let v = call("validate_address", json!({"address": v["address"].as_str().unwrap()}))["result"].clone();
         assert_eq!((&v["form"], &v["registered"], &v["payable"], &v["subaddress"]), (&json!("short"), &json!(true), &json!(true), &json!(2)), "{v}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn short_address_payability_tracks_the_registry() {
+        let dir = std::env::temp_dir().join(format!("z0wallet-rpc-payable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pass = b"correct horse battery";
+        let (w, _) = Wallet::create_with_phrase_as("z0-dev", pass, crate::KdfParams::insecure_for_tests(), crate::CapabilityForm::V3(None)).unwrap();
+        let cap = w.capability_hex();
+        let path = dir.join("w.json");
+        w.save(&path).unwrap();
+        let reply = Arc::new(Mutex::new(Value::Null));
+        let node = reply.clone();
+        let s = WalletService::new(w.clone(), path, Some(w.unlock(pass).unwrap()), Arc::new(move || Box::new(Registry(node.clone()))), None);
+        let validate = |address: &str| s.handle(&json!({"method": "validate_address", "params": {"address": address}}))["result"].clone();
+        let tagged = s.handle(&json!({"method": "new_address", "params": {"label": "payout"}}));
+        let addresses = [w.short_address(0).unwrap(), tagged["result"]["short_address"].as_str().unwrap().to_owned()];
+
+        for (answer, registered, reason) in [
+            (json!({"found": false}), json!(false), Some("not registered")),
+            (json!({"found": true, "capability": cap, "settled": false, "final": false}), json!(true), Some("not settled")),
+            (json!({"found": true, "capability": cap, "settled": true, "final": false}), json!(true), None),
+            (json!({"found": true, "capability": cap, "final": true}), json!(true), None),
+            (json!({"found": true, "final": true, "capability": "00"}), json!(true), Some("does not hash")),
+            (json!({}), Value::Null, Some("retry")),
+            (Value::Null, Value::Null, Some("retry")),
+        ] {
+            *reply.lock().unwrap() = answer;
+            for address in &addresses {
+                let v = validate(address);
+                assert_eq!(v["valid"], true, "{v}");
+                assert_eq!(v.get("registered"), Some(&registered), "{v}");
+                assert_eq!(v["payable"], reason.is_none(), "{v}");
+                match reason {
+                    Some(reason) => assert!(v["error"].as_str().unwrap().contains(reason), "{v}"),
+                    None => assert!(v.get("error").is_none(), "{v}"),
+                }
+            }
+            let long = validate(&w.address());
+            assert_eq!(long.get("registered"), Some(&registered), "{long}");
+            assert_eq!(long["payable"], true, "{long}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Each proof has a prover to itself, and a job that waits for one stops waiting when the

@@ -276,11 +276,16 @@ pub fn resolve_address(rpc: &mut dyn NodeRpc, book: &crate::AddressBook, chain_i
 }
 
 /// The capability and tag of a short address, from the node's registry (`resolveaddress`):
-/// the capability must hash to the address's handle and the registration must be final.
+/// the capability must hash to the address's handle and the registration must be settled or final.
 pub fn resolve_short_address(rpc: &mut dyn NodeRpc, chain_id: [u8; 32], text: &str) -> Result<(Vec<u8>, [u8; 4]), WalletError> {
     let t = text.trim();
     let short = crate::address::short::ShortAddress::decode(t, &chain_id)?;
     let v = rpc.call("resolveaddress", json!({ "address": t }))?;
+    short_recipient_from_entry(&short, chain_id, t, &v)
+}
+
+/// Check the same registry reply for a transfer and for payment-address validation.
+pub(crate) fn short_recipient_from_entry(short: &crate::address::short::ShortAddress, chain_id: [u8; 32], t: &str, v: &Value) -> Result<(Vec<u8>, [u8; 4]), WalletError> {
     if v.get("found").and_then(Value::as_bool) != Some(true) {
         return Err(WalletError::Format(format!("short address {t}: not registered on this chain")));
     }
@@ -289,7 +294,7 @@ pub fn resolve_short_address(rpc: &mut dyn NodeRpc, chain_id: [u8; 32], text: &s
     if !settled("settled") && !settled("final") {
         return Err(WalletError::Node(format!("short address {t}: its registration is not settled yet; try again in a few minutes")));
     }
-    let capability = hex::decode(rstr(&v, "capability")?).map_err(|_| WalletError::Format("node: resolveaddress capability is not hex".into()))?;
+    let capability = hex::decode(rstr(v, "capability")?).map_err(|_| WalletError::Format("node: resolveaddress capability is not hex".into()))?;
     if !short.matches(&chain_id, &capability) {
         return Err(WalletError::Node(format!("short address {t}: the node answered an address that does not hash to it; nothing was sent")));
     }
