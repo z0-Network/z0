@@ -184,6 +184,8 @@ const RECENT_HEADERS: usize = 4096;
 /// Most disconnected blocks whose payments a reorganization hands back to the mempool. Past
 /// that the wallets resubmit their own.
 const RETURNED_BLOCKS: usize = 64;
+/// Statement and proof bytes of the payments handed back after a reorganization, at most.
+const RETURNED_BYTES: usize = 64 << 20;
 
 #[derive(Default)]
 struct RecentHeaders {
@@ -972,6 +974,9 @@ impl Node {
         });
         REPLAYING.with(|r| r.set(false));
         let opened = match (opened, refused) {
+            // After a checkpoint the refusal may come from the restored state: nothing is cut,
+            // the caller replays everything instead.
+            (Err(e), Some(_)) if restored.is_some() => return Err(NodeError::Checkpoint(format!("replay after it: {e:?}"))),
             (Err(NodeError::Replay { .. }), Some((at, height, id, error))) => {
                 let removed = BlockStore::cut(&path, at).map_err(store_err)?;
                 replayed -= 1;
@@ -1439,11 +1444,17 @@ impl Node {
             ids.push(at);
             at = parent;
         }
+        let size = |tx: &z0_ledger::PaymentTx| tx.statement.len() + tx.proof.len();
+        let mut bytes: usize = self.folded_back.iter().map(size).sum();
         for id in ids.iter().rev() {
             let Some((_, r)) = self.blocks.get(id) else { continue };
             let Some((body, _)) = self.read(&r).and_then(|b| decode_block_body(&b.body)) else { continue };
             for tx in body.payments {
                 if !tx.proof.is_empty() && !self.mempool.contains(&crate::mempool::payment_id(&tx)) && !self.folded_back.contains(&tx) {
+                    if bytes + size(&tx) > RETURNED_BYTES {
+                        return;
+                    }
+                    bytes += size(&tx);
                     self.folded_back.push(tx);
                 }
             }

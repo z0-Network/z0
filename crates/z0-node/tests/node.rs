@@ -257,3 +257,44 @@ fn a_stored_block_refused_from_the_fork_on_is_dropped_with_the_blocks_above_it()
     }
     assert_eq!(BlockStore::open(&d.join("blocks.z0")).unwrap().1.len(), 6);
 }
+
+/// A stored block after the checkpoint that the rules refuse (here: its parent is not stored)
+/// is not cut on top of the checkpoint state: the checkpoint is dropped, the full replay
+/// decides, and it cuts the block.
+#[test]
+fn a_refused_block_after_a_checkpoint_falls_back_to_a_full_replay() {
+    let params = || {
+        let mut p = test_params(T0);
+        p.aux_lock = Some(z0_node::params::AuxLockPins { height: 1, free_parents: false });
+        p
+    };
+    let (a, b) = (dir("cp-cut-a"), dir("cp-cut-b"));
+    {
+        let (mut node, _) = Node::open_with(&a, params()).unwrap();
+        node.set_checkpoint_every(2);
+        for i in 1..=4 {
+            assert_eq!(mine(&mut node, ProofFamily::QuantusQpow, T0 + 60 * i), Submitted::Extended);
+        }
+    }
+    {
+        let (mut node, _) = Node::open_with(&b, params()).unwrap();
+        for i in 1..=2 {
+            assert_eq!(mine(&mut node, ProofFamily::QuantusQpow, T0 + 61 * i), Submitted::Extended);
+        }
+    }
+    let (_, other, _) = BlockStore::open(&b.join("blocks.z0")).unwrap();
+    let (mut store, mine_blocks, _) = BlockStore::open(&a.join("blocks.z0")).unwrap();
+    assert_eq!(mine_blocks.len(), 4);
+    store.append(&other[1]).unwrap();
+    drop(store);
+    assert!(a.join(z0_node::checkpoint::CHECKPOINT_FILE).exists());
+
+    let (node, report) = Node::open_with(&a, params()).unwrap();
+    assert_eq!(report.checkpoint, None, "the full replay ran");
+    assert_eq!(node.height(), 4);
+    drop(node);
+    let (_, kept, _) = BlockStore::open(&a.join("blocks.z0")).unwrap();
+    assert_eq!(kept.len(), 4, "the refused block was cut");
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
