@@ -2636,3 +2636,20 @@ msgstr "Belum tersinkron"
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr "Menunggu node"
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr "Bantu jaringan"
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr "Node lain boleh terhubung ke node ini jika router Anda mengizinkan."
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr "Bantu jaringan (terima koneksi)"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr "Menghubungkan ke peer ({})"

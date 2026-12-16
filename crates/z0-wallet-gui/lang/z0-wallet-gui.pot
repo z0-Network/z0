@@ -2637,3 +2637,20 @@ msgstr ""
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr ""
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr ""
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr ""
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr ""
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr ""

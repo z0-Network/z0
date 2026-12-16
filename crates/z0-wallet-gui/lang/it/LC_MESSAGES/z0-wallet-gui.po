@@ -2638,3 +2638,20 @@ msgstr "Non ancora sincronizzato"
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr "In attesa del nodo"
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr "Aiuta la rete"
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr "Altri nodi possono collegarsi a questo se il suo router lo consente."
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr "Aiuta la rete (accetta connessioni)"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr "Connessione ai peer ({})"

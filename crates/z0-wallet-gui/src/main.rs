@@ -472,6 +472,7 @@ fn apply(ui: &AppWindow, ev: Event) {
             s.set_theme_mode(set.theme.index());
             s.set_auto_register(set.auto_register);
             s.set_auto_lock_index(z0_wallet_gui::AUTO_LOCK_CHOICES.iter().position(|m| *m == set.auto_lock_minutes).unwrap_or(1) as i32);
+            s.set_accept_peers(set.node.accept_peers);
             if let Some(p) = &set.wallet_path {
                 s.set_last_wallet_path(p.display().to_string().into());
             }
@@ -873,7 +874,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(url) => {
                     let theme = LOCAL.with(|l| l.borrow().settings.theme);
                     let public_urls = LOCAL.with(|l| l.borrow().settings.node.public_urls.clone());
-                    w.send(Command::SaveSettings { node: NodeConfig { url, token_file: path(&token), public: false, public_urls, builtin: false }, theme });
+                    w.send(Command::SaveSettings { node: NodeConfig { url, token_file: path(&token), public: false, public_urls, builtin: false, accept_peers: LOCAL.with(|l| l.borrow().settings.node.accept_peers) }, theme });
                 }
             }
         });
@@ -941,6 +942,15 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.global::<WalletState>().set_auto_register(on);
             LOCAL.with(|l| l.borrow_mut().settings.auto_register = on);
             w.send(Command::SetAutoRegister(on));
+        });
+    }
+    {
+        let (weak, w) = (ui.as_weak(), worker.clone());
+        s.on_set_accept_peers(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.global::<WalletState>().set_accept_peers(on);
+            LOCAL.with(|l| l.borrow_mut().settings.node.accept_peers = on);
+            w.send(Command::SetAcceptPeers(on));
         });
     }
 

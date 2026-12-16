@@ -56,6 +56,14 @@ pub struct NodeConfig {
     /// that node has synced. Takes precedence over `public`.
     #[serde(default)]
     pub builtin: bool,
+    /// Help the network: the built-in node accepts a few connections from other nodes and
+    /// asks the router to open its port; it advertises its address only once a peer reached it.
+    #[serde(default = "accept_peers_default")]
+    pub accept_peers: bool,
+}
+
+fn accept_peers_default() -> bool {
+    true
 }
 
 /// How the wallet reaches the chain.
@@ -107,6 +115,7 @@ impl Default for Settings {
                 public: false,
                 public_urls: crate::public_nodes(),
                 builtin: true,
+                accept_peers: true,
             },
             wallet_path: None,
             theme: ThemeMode::System,

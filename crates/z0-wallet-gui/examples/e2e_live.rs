@@ -317,7 +317,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     assert!(a.len() == 8, "usage: e2e_live <wallet> <pass-file> <rpc-url> <token-file> <cpu-bundle> <gpu-bundle> <script>");
     let pass = std::fs::read_to_string(&a[2]).expect("pass file").trim_end_matches(['\n', '\r']).to_string();
-    let node = NodeConfig { url: a[3].clone(), token_file: PathBuf::from(&a[4]), public: false, public_urls: vec![], builtin: false };
+    let node = NodeConfig { url: a[3].clone(), token_file: PathBuf::from(&a[4]), public: false, public_urls: vec![], builtin: false, accept_peers: false };
     let cpu = Bundle::at(Path::new(&a[5]));
     let kind = Kind::of(z0_wallet_gui::network());
     let cache = Path::new(&a[5]).join("cache");

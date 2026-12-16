@@ -85,6 +85,8 @@ pub enum Command {
     SetAutoRegister(bool),
     /// Minutes of idle time before the open wallet signs out; 0 never.
     SetAutoLock(u32),
+    /// Let other nodes connect to the built-in node (it restarts with the new setting).
+    SetAcceptPeers(bool),
     /// Display language code, empty for the system's.
     SetLanguage(String),
     AddContact { label: String, capability: String },
@@ -441,6 +443,17 @@ fn registration_view(wallet: &Wallet, rpc: &mut dyn z0_wallet::NodeRpc, short: &
     let funded = scan.notes.iter().any(|n| scan.is_spendable(n) && n.amount >= total);
     let amount = crate::format::amount;
     Ok(RegistrationView { supported: true, short: short.to_string(), state, burn: amount(burn), fee: amount(fee), total: amount(total), funded })
+}
+
+/// The status text when the user's own node answers but has no peer yet (it is still
+/// looking for some), `None` otherwise or for a public node.
+fn peerless(rpc: &mut dyn z0_wallet::NodeRpc) -> Option<String> {
+    if rpc.third_party() {
+        return None;
+    }
+    let v = rpc.call("getinfo", serde_json::json!({})).ok()?;
+    let n = v.get("peers")?.get("count")?.as_u64()?;
+    (n == 0).then(|| crate::platform::node::connecting(n))
 }
 
 /// The payment that registers the short address, when the wallet's funds allow it
@@ -1594,6 +1607,13 @@ impl Core {
                 out.push(Event::Settings(self.settings.clone()));
                 out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
             }
+            Command::SetAcceptPeers(on) => {
+                self.settings.node.accept_peers = on;
+                let r = self.persist().map(|()| "Settings saved.".to_string());
+                out.push(Event::Settings(self.settings.clone()));
+                out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
+                self.sched.request_now(now);
+            }
             Command::AddContact { label, capability } => {
                 let r = self.edit_book(|book, chain| book.add(&label, &capability, chain).map(|_| "Contact added.".to_string()));
                 self.after_book(r, &mut out);
@@ -1912,9 +1932,13 @@ impl Core {
         let mut new_chain = false;
         let ok = match self.open.as_mut() {
             None => {
-                let r = self.provider.connect(&self.settings.node).and_then(|mut rpc| node_info(rpc.as_mut()));
+                let r = self.provider.connect(&self.settings.node).and_then(|mut rpc| Ok((node_info(rpc.as_mut())?, peerless(rpc.as_mut()))));
                 match r {
-                    Ok(info) => {
+                    Ok((_, Some(text))) => {
+                        out.push(Event::Node(NodeStatus::Problem(text)));
+                        true
+                    }
+                    Ok((info, None)) => {
                         out.push(Event::Node(NodeStatus::Online { network: info.network, height: info.height }));
                         true
                     }
@@ -1958,7 +1982,10 @@ impl Core {
                             }
                         }
                         let saved = if changed { o.wallet.save(&o.path) } else { Ok(()) };
-                        out.push(Event::Node(NodeStatus::Online { network: o.wallet.network().into(), height: rep.tip_height }));
+                        match conn.as_mut().ok().and_then(|rpc| peerless(rpc.as_mut())) {
+                            Some(text) => out.push(Event::Node(NodeStatus::Problem(text))),
+                            None => out.push(Event::Node(NodeStatus::Online { network: o.wallet.network().into(), height: rep.tip_height })),
+                        }
                         out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
                         match saved {
                             Ok(()) => out.push(Event::Sync(SyncStatus::Synced { tip: rep.tip_height, new_notes: rep.new_notes, rewound: rep.rewound_blocks })),

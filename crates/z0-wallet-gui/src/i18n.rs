@@ -335,6 +335,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             SyncStatus::Synced { tip: 24_513, new_notes: 0, rewound: 0 }.label(),
             NodeStatus::Online { network: "z0-main".into(), height: 24_513 }.label(),
             crate::format::age(12),
+            crate::platform::node::connecting(3),
             crate::format::maturity_span(z0_wallet::REWARD_MATURITY, 30),
             crate::network::Profile::new(crate::DEFAULT_NETWORK).proof_notice,
             "Confirming, spendable at block 24,534 (about 10 min)".into(),

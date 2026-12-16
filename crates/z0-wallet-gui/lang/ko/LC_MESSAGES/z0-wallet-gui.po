@@ -2636,3 +2636,20 @@ msgstr "아직 동기화 안 됨"
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr "노드 대기 중"
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr "네트워크 돕기"
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr "라우터가 허용하면 다른 노드가 이 노드에 연결할 수 있습니다."
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr "네트워크 돕기 (연결 허용)"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr "피어에 연결 중 ({})"

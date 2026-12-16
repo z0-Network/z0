@@ -2638,3 +2638,20 @@ msgstr "Henüz senkronize değil"
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr "Düğüm bekleniyor"
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr "Ağa yardım et"
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr "Yönlendiriciniz izin verirse diğer düğümler bu düğüme bağlanabilir."
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr "Ağa yardım et (bağlantıları kabul et)"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr "Eşlere bağlanıyor ({})"

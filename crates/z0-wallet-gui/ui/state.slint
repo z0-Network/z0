@@ -263,6 +263,7 @@ export global WalletState {
     in property <int> language-index;
     in property <bool> auto-register;
     in property <int> auto-lock-index;
+    in property <bool> accept-peers;
     in property <string> settings-path;
 
     // Recovery phrase sheet (Create, Settings): the words while shown, whether the quiz runs,
@@ -305,6 +306,7 @@ export global WalletState {
     callback set-language(int);
     callback set-auto-register(bool);
     callback set-auto-lock(int);
+    callback set-accept-peers(bool);
     pure callback url-warning(string) -> string;
 
     // Receive: show address `index` (0 primary), or derive a new one.

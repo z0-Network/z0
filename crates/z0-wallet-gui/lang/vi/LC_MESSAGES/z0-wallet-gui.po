@@ -2636,3 +2636,20 @@ msgstr "Chưa đồng bộ"
 #: ui/state.slint:216
 msgid "Waiting for the node"
 msgstr "Đang chờ node"
+
+#: ui/pages/settings.slint
+msgid "Help the network"
+msgstr "Giúp mạng lưới"
+
+#: ui/pages/settings.slint
+msgid "Other nodes may connect to this one when your router allows it."
+msgstr "Các node khác có thể kết nối tới node này nếu router của bạn cho phép."
+
+#: ui/pages/settings.slint
+msgid "Help the network (accept connections)"
+msgstr "Giúp mạng lưới (nhận kết nối)"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Connecting to peers ({})"
+msgstr "Đang kết nối tới các peer ({})"
