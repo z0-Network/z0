@@ -150,6 +150,16 @@ pub struct BuiltinSetup {
     pub p2p_port: u16,
 }
 
+/// The seeds to dial: `Z0_SEED_NODES` (comma separated) when set, else `default`. A seed may
+/// be pinned to its identity, `host:port#<fingerprint>`, with the fingerprint the seed's z0d
+/// prints at start ("P2P identity").
+fn seeds(default: &[String]) -> Vec<String> {
+    match std::env::var("Z0_SEED_NODES") {
+        Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        _ => default.to_vec(),
+    }
+}
+
 /// Inbound peers the built-in node accepts when it helps the network.
 pub const WALLET_INBOUND: u16 = 16;
 
@@ -164,8 +174,8 @@ pub fn connecting(peers: u64) -> String {
 fn node_args(s: &BuiltinSetup, accept: bool) -> Vec<String> {
     let host = if accept { "0.0.0.0" } else { "127.0.0.1" };
     let mut a = vec![format!("{host}:{}", s.p2p_port)];
-    for p in &s.peers {
-        a.extend(["--seed".to_string(), p.clone()]);
+    for p in seeds(&s.peers) {
+        a.extend(["--seed".to_string(), p]);
     }
     if accept {
         a.extend(["--max-inbound".into(), WALLET_INBOUND.to_string(), "--upnp".into(), "--advertise".into(), "auto".into()]);
@@ -427,10 +437,19 @@ impl BuiltinNode {
         }
     }
 
+    /// Whether the node's `z0d.json` sends its peer connections through a proxy.
+    fn proxied(&self) -> bool {
+        std::fs::read(self.setup.data.join("z0d.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|c| c["proxy"].as_str().is_some_and(|p| !p.trim().is_empty()))
+    }
+
     /// The chain height to catch up with: the public nodes', or one estimated from the clock
-    /// (`exact` false).
-    fn reference(cfg: &NodeConfig, info: &Value) -> Option<(u64, bool)> {
-        if !cfg.public_urls.is_empty() {
+    /// (`exact` false). A node behind a proxy does not have the wallet ask the public nodes
+    /// past it.
+    fn reference(cfg: &NodeConfig, info: &Value, proxied: bool) -> Option<(u64, bool)> {
+        if !cfg.public_urls.is_empty() && !proxied {
             if let Some(h) = public_client(&cfg.public_urls).call("getinfo", json!({})).ok().and_then(|v| v["height"].as_u64()) {
                 return Some((h, true));
             }
@@ -499,7 +518,7 @@ impl NodeProvider for BuiltinNode {
         }
         let height = info["height"].as_u64().unwrap_or(0);
         let peers = info["peers"]["count"].as_u64().unwrap_or(0);
-        let Some((target, exact)) = Self::reference(cfg, &info) else {
+        let Some((target, exact)) = Self::reference(cfg, &info, self.proxied()) else {
             return LocalNode { text: "Node syncing".into(), ready: false };
         };
         let margin = if exact { BEHIND_EXACT } else { BEHIND_ESTIMATE };
