@@ -553,6 +553,9 @@ pub enum NodeError {
     /// The conflicting finality alarm is raised: no block is followed until the operator
     /// clears it (`conflict`).
     FinalityConflict,
+    /// The family's next block could not carry a time within the future limit of this node's
+    /// clock before `until` (unix seconds): a template now would only be deferred.
+    FamilyResting { until: u64 },
 }
 
 impl From<StoreError> for NodeError {
@@ -1542,6 +1545,12 @@ impl Node {
         let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate };
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
+        // The family spacing can push the earliest time past the future limit, and such a block
+        // is deferred, here and at peers.
+        let work = self.chain.work_params();
+        if work.family_min_spacing > 0 && time > now.saturating_add(work.future_limit) {
+            return Err(NodeError::FamilyResting { until: time - work.future_limit });
+        }
         let relay = self.relay_batches(time);
         let header = self.chain.template_anchored(&tip, index, &body, &stake, &relay, declared, time).map_err(NodeError::Rejected)?;
         body.header_commitment = header.commitment();

@@ -727,7 +727,8 @@ Maturity: reward notes and credits mature after 20,160 blocks (7 days at 30 s). 
 3. A family that returns after an absence keeps at most 1,200 s (two half-lives) of that silence in its schedule.
 4. When a family stops, the others take over its share of the block time after 600 s, so the chain keeps 30 s blocks.
 5. The template sets the header time to the later of the local clock and the earliest valid time (`earliest_next_time` in `getstallreport`). The header time is fixed by the commitment, so a miner cannot roll it.
-6. Keep every z0d and pool host on NTP.
+6. When that earliest time is more than the future limit ahead of the node's clock, `getblocktemplate` returns no template and says when the family can mine again (`FamilyResting { until }`, unix seconds). Keep the current job until then. A block `submitblock` defers is not kept: submit it again once its time is within the limit.
+7. Keep every z0d and pool host on NTP.
 
 ## 12. Stratum and miner notes
 

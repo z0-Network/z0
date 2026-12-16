@@ -22,6 +22,8 @@ main at that height.
 - Seeds: the compiled seeds are pinned to their identities.
 - Node: a stored block from the fork height that this release refuses is dropped at start,
   with the blocks after it.
+- Mining: `getblocktemplate` returns no template while the family's earliest block time is
+  more than the future limit ahead of the clock, and says when it can mine again.
 - Desktop wallet: "Help the network" setting, on by default: the built-in node accepts
   inbound peers and asks the router for its port.
 - Desktop wallet: idle auto-lock setting, node diagnostics in `wallet.log`, larger QR code.
