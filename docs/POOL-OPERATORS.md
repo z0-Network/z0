@@ -6,8 +6,8 @@ Related documents:
 
 - `parent-anchoring.md`: design of the anchor rules (R1 to R5) and the relay.
 - `parent-chains.md`: parent chain facts and the AuxPoW format.
-- `deployment.md`: running z0d, network parameters, `z0d status` (5c), finality conflict (5d).
-- `finality-design.md`, `exchanges.md`: finality and the rest of the node API.
+- `deployment.md`: running z0d, network parameters, `z0d status` (section 5), finality conflict (section 6).
+- `finality.md`, `exchanges.md`: finality and the rest of the node API.
 - `short-addresses.md`: the address registry.
 - The reference pool's `docs/unified-pool.md`: Stratum lanes, accounting and payouts of the reference implementation.
 
@@ -129,7 +129,7 @@ Notes:
 1. The declarations and the relay batches are bound into the header's body root. A seal with other anchors, or with other relay bytes, does not match the header.
 2. The template is not refused for missing anchors or for a co-child without a parent. The block is refused at `submitblock` (`Missing`, `NoParent`).
 3. The header time is set by z0d: the later of the local clock and the earliest time the family may use (section 11). It cannot be changed: it is inside the commitment.
-4. While the finality conflict alarm is raised (`deployment.md` 5d), no template is given out.
+4. While the finality conflict alarm is raised (`deployment.md` section 6), no template is given out.
 5. While `cochild_ready` is false, take the template again without the Dogecoin `cochild` declaration and drop Dogecoin from the merged-mining tree (section 6.4).
 
 ### 3.2 submitblock
@@ -259,7 +259,7 @@ No parameters. Why a family or an anchor chain is not moving. `z0d status` print
 | Field | Meaning |
 |---|---|
 | `stalled` | No family produced a block within 10 of its spacings, or the finality conflict alarm is raised. |
-| `finality_conflict` | Null, or the alarm object `{kind, slot, ours, theirs, source_slot, target_slot, weight, denominator, tip_height, final_slot}`. While it is set the node follows no block and gives out no template (`deployment.md` 5d). |
+| `finality_conflict` | Null, or the alarm object `{kind, slot, ours, theirs, source_slot, target_slot, weight, denominator, tip_height, final_slot}`. While it is set the node follows no block and gives out no template (`deployment.md` section 6). |
 | `peers` | Null without P2P. |
 | `lanes[].spacing` | Seconds the family aims at: 30 s times the active families. |
 | `lanes[].late` | Last block older than 10 spacings, or no block yet. |
@@ -514,7 +514,7 @@ Take the treasury scripts and the Quantus inner hash from `getregistry` (or `tre
 
 ### 7.4 Aux lock (from height `H_lock`)
 
-Every anchor chain a seal's work also mines pays its treasury 100%, solo or pool. Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. `H_lock` is announced with the release that schedules it (`profile::rules::AUX_LOCK_HEIGHT`, not scheduled yet); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
+Every anchor chain a seal's work also mines pays its treasury 100%, solo or pool. Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. On main `H_lock` is block 18,750, the height of the 1.1.0 network upgrade (`profile::rules::AUX_LOCK_HEIGHT`); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
 
 1. Dogecoin is the only anchor chain that can be merge-mined as a child (DigiByte, Litecoin and Quantus have no AuxPoW). On Scrypt, take the tree's nonce `n` and depth `d` from the parent coinbase commitment; Dogecoin's slot is `expected_chain_index(n, 0x62, d)`. Unless Dogecoin is declared `cochild`, that slot must provably hold no Dogecoin block, or the block is refused (`Anchor(HiddenChild(2))`):
    - it is z0's own slot (every tree of depth 0 or 1: with z0's chain id Dogecoin's slot is z0's at depth 1 and two further at depth 2), or
@@ -755,7 +755,7 @@ A found block is final when a stake checkpoint at or above it is final.
 | `finality_lag` | `tip_height - finalized_height` |
 | `reorg` | Counters, with `deep_count` for reorganizations deeper than 20 blocks |
 
-Checkpoints come every 5 blocks; a block is final 6 to 10 blocks after it while stakers vote. `getblockinfo` and `gettxstatus` return `confirmations` and `final` per block. Book a found block when it is final, undo the booking if it is orphaned before that. Details: `finality-design.md`, `exchanges.md`.
+Checkpoints come every 5 blocks; a block is final 6 to 10 blocks after it while stakers vote. `getblockinfo` and `gettxstatus` return `confirmations` and `final` per block. Book a found block when it is final, undo the booking if it is orphaned before that. Details: `finality.md`, `exchanges.md`.
 
 ## 14. Health checks
 
@@ -774,7 +774,7 @@ Poll these every 30 to 60 s and alert on:
 | Check | Source | Alert |
 |---|---|---|
 | Node stalled | `getstallreport.stalled` | true |
-| Finality conflict | `getstallreport.finality_conflict` | not null: stop and follow `deployment.md` 5d |
+| Finality conflict | `getstallreport.finality_conflict` | not null: stop and follow `deployment.md` section 6 |
 | Family late | `lanes[].late` for your family | true |
 | Blocks refused | `lanes[].last_refused` | a new reason |
 | Anchor stale | `anchors[].fresh` of your chains | false |

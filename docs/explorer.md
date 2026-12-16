@@ -18,7 +18,7 @@ The node's RPC token stays in the explorer process. Bind to localhost (the defau
 - **One model per page.** Each page is rendered from a JSON model (`src/model.rs`) by a pure function (`src/html.rs`). `/api/page/<name>` serves the same model, so everything shown is in the API and the page cannot show something the API does not have.
 - **Profile badge** on every page: MAINNET, TESTNET or DEV, with a line saying that coins have no value on test and dev networks.
 - **Missing data is shown as missing.** A figure the node does not report is "not reported", a chart hour before the history starts is drawn as "no data". Nothing is estimated silently.
-- The visual design is deliberately plain; a design pass comes later. The earlier single-page explorer stays at `/classic`.
+- The visual design is plain. The earlier single-page explorer stays at `/classic`.
 
 ## Public and private
 

@@ -7,8 +7,8 @@ payment-air's pin. The switch to the fork's PQ128 + ZK parameters (`zk-backend-m
 after M4 and is designed for (section 9), not made.
 
 Inputs (read-only): the relations of `project/crates/z0-stake` (P1: `attest.rs`, `bond.rs`,
-`transport.rs`, the specification and differential oracle), `project/docs/staking-proposal.md`
-(D1-D14, section 5.3, section 8, "P2 status"), payment-air (DESIGN 1-17: every reused component), the P2
+`transport.rs`, the specification and differential oracle), payment-air (DESIGN 1-17: every
+reused component), the P2
 OpenVM verifier tests (`pipeline/verifier/tests/stake.rs`), and the payment proof-suite
 commit `318346d` of the project.
 
@@ -127,7 +127,7 @@ From `stake-bench attest --shape` (main trace cells, padded heights):
 
 ### 2.4 Finality session-key registrations (S2a)
 
-A registration (project `docs/finality-design.md`, "S2a as built") is an attestation with duty
+A registration (project `docs/finality.md`) is an attestation with duty
 `session_key_duty_id(q)` instead of the checkpoint duty, no claim paid (a ledger rule: the
 claim fields are throwaway values and are still checked by the relation, exactly as P1 does).
 The P1 relation is the same for every duty: only the duty value differs, and the caller supplies

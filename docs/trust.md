@@ -30,16 +30,16 @@ What a user can do: compare the genesis id printed at start with the id the proj
 
 ## 3. Parent chains and anchors
 
-1. Every z0 seal must carry a fresh anchor on a parent chain: DigiByte, Dogecoin or Quantus (`approved_registry` in `crates/z0-node/src/anchoring.rs`). Main accepts only this set, with these treasuries, active from block 0 (`check` in `profile.rs`).
+1. Every z0 seal must carry a fresh anchor on a parent chain: DigiByte, Dogecoin, Litecoin or Quantus (`approved_registry` in `crates/z0-node/src/anchoring.rs`). Main accepts only this set, with these treasuries, active from block 0 (`check` in `profile.rs`).
 2. The node makes no call to a parent chain. It has no parent RPC client. Parent headers arrive inside z0 blocks, relayed by miners and pools, and the node checks them itself: header format, proof of work, difficulty rule and the link to the previous relayed header.
 3. What the node trusts is the start of each header chain. `genesis.json` holds a checkpoint per parent chain: hash, height, time, bits, chainwork and, for Quantus, the proven next difficulty (`CheckpointPins` in `anchoring.rs`). The code refuses unset checkpoints on main and test. Release tooling chooses them once. A node cannot tell a wrong checkpoint from a right one without asking the parent chain.
-4. The RPC sources are therefore outside the node. The pool and the miner read DigiByte, Dogecoin and Quantus nodes to build the relayed headers, and the released software uses nodes the project configures. A wrong source can make a pool build blocks that other nodes reject, or fail to build any. It cannot make a node accept a parent chain with less work than the real one, because the node checks the work from the checkpoint on.
-5. The treasury addresses (`DGB_TREASURY`, `DOGE_TREASURY`, `QTC_TREASURY` in `anchoring.rs`) are compiled in and checked at start. Consensus requires the whole parent coinbase to go there. Only a new release changes them, and governance cannot (`governance.md`).
+4. The RPC sources are therefore outside the node. The pool and the miner read DigiByte, Dogecoin, Litecoin and Quantus nodes to build the relayed headers, and the released software uses nodes the project configures. A wrong source can make a pool build blocks that other nodes reject, or fail to build any. It cannot make a node accept a parent chain with less work than the real one, because the node checks the work from the checkpoint on.
+5. The treasury addresses (`DGB_TREASURY`, `DOGE_TREASURY`, `QTC_TREASURY`, `LTC_TREASURY` in `anchoring.rs`) are compiled in and checked at start. Consensus requires the whole parent coinbase to go there. Only a new release changes them, and governance cannot (`governance.md`).
 6. A seal does not have to be a valid parent block. It has to be a fresh header of a real parent chain that meets the z0 target.
 
 What a user can do:
 
-1. Check the three checkpoints in `genesis.json` against DigiByte, Dogecoin and Quantus nodes you run or trust. Hash and height must be in the real chain and the chainwork must match.
+1. Check the four checkpoints in `genesis.json` against DigiByte, Dogecoin, Litecoin and Quantus nodes you run or trust. Hash and height must be in the real chain and the chainwork must match.
 2. If you run a pool or a miner, run your own parent chain nodes and point the software at them.
 3. Compare the compiled treasury addresses with the published ones.
 
@@ -47,7 +47,7 @@ What a user can do:
 
 1. The payment and stake proof key packages are pinned by the SHA3-512 of their `manifest.txt` (`PA2_MAIN` and `SA2_MAIN` in `profile.rs`). `genesis.json` must carry the same digests or the node stops (`check_packages`).
 2. A user trusts that the key packages were made from the published circuit source. No second party has regenerated them.
-3. The consensus constants of the profile are in `rules` in `profile.rs` and are checked against `genesis.json`. They include the block size, the proof size limits, the finality depth of 20, the key period of 360 and the family spacing of 90 s.
+3. The consensus constants of the profile are in `rules` in `profile.rs` and are checked against `genesis.json`. They include the block size, the proof size limits, the anchor depth of 20, the key period of 360 and the family spacing of 90 s.
 4. The cryptographic crates are pinned by exact version in `Cargo.toml` and `Cargo.lock`.
 
 What a user can do: build `z0d` from source at the release commit, regenerate the key packages from the circuit repositories and compare the manifest digests, and compare the built binary with the released one.
@@ -63,8 +63,8 @@ What a user can do: read the key set and the pending updates with the `getregist
 
 ## 6. Finality
 
-1. A node treats a block as final when it is 20 blocks deep, or when a checkpoint with 2/3 of the eligible stake covers it. Checkpoints start when a tenth of the supply is eligible stake in at least 16 bonds (`finality` in `profile.rs`).
-2. A node does not move to a branch that forks below its final block without manual action. A node shown a false branch of more than 20 blocks stays on it.
+1. A node treats a block as final when a final checkpoint covers it: votes of 2/3 of the eligible stake. Checkpoints start when a tenth of the supply is eligible stake in at least 16 bonds (`finality` in `profile.rs`). The depth of 20 blocks is the anchor rule and the reorganization alarm, not finality.
+2. A node does not move to a branch that forks below its final checkpoint without manual action. Before the first final checkpoint, and while checkpoints stall, the node follows the most work.
 
 What a user can do: for a large payment, wait for a checkpoint and do not rely on depth alone. Connect to peers you trust at the first start.
 

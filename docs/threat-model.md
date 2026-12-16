@@ -1,6 +1,6 @@
 # Threat model
 
-This page names what z0 protects, who is assumed to attack it, and what each trusted or privileged party can and cannot do. It describes the main profile of the release candidate. Statements about code cite the file that implements them.
+This page names what z0 protects, who is assumed to attack it, and what each trusted or privileged party can and cannot do. It describes the main profile. Statements about code cite the file that implements them.
 
 ## 1. Assets
 
@@ -49,7 +49,7 @@ For each party: what the code lets it do, and what it cannot do.
 ### 4.1 Launch reserve (genesis premine)
 
 1. Holds 1,890,000 Z0 from genesis in one unlocked output: 3% of the cap, spendable and bondable at once.
-2. Can: sell, pay or bond it. No other coin can be bonded before height 20,160, when the first rewards mature. Checkpoints start as soon as a tenth of the supply is eligible in at least 16 bonds, so reserve coins bonded in the first days can be most or all of the eligible weight and can reach the 2/3 quorum alone. A double or surround vote then removes the signing voting keys; no coins are taken at launch. If it is not bonded, the eligible weight is small and cheap to acquire.
+2. Can: sell, pay or bond it. No other coin can be bonded before height 20,160, when the first rewards mature. Checkpoints start as soon as a tenth of the supply is eligible in at least 16 bonds, so reserve coins bonded in the first days can be most or all of the eligible weight and can reach the 2/3 quorum alone. A double or surround vote then removes the signing voting keys; no coins are taken. If it is not bonded, the eligible weight is small and cheap to acquire.
 3. Cannot: mint, change rules, or spend other notes.
 
 ### 4.2 Founders and development recipient
@@ -111,7 +111,7 @@ For each party: what the code lets it do, and what it cannot do.
 
 ### 4.11 Release builder and dependencies
 
-1. Users run binaries built by the project. Release candidates carry SHA-256 checksum files served from the same place as the binaries. There are no signatures and no second builder.
+1. Users run binaries built by the project. Releases carry SHA-256 checksum files served from the same place as the binaries. There are no signatures and no second builder.
 2. A compromised build host or dependency can ship arbitrary code to every user who installs that release.
 3. Building from source needs the sibling circuit repositories and the `pqzk` feature. A z0d built without it refuses to start on main.
 
@@ -129,4 +129,4 @@ For each party: what the code lets it do, and what it cannot do.
 2. Who holds the governance, treasury, founder and reserve keys, on how many devices.
 3. Whether seed hosts, default public nodes and the pool are run by one operator at one provider.
 4. The safety of combining a local depth rule with checkpoint votes under a hashrate adversary.
-5. Whether assumptions 3 to 5 of section 3 hold as stated (`crypto-review.md`).
+5. Whether assumptions 3 to 5 of section 3 hold as stated.

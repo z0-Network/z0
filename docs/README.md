@@ -1,32 +1,30 @@
 # Documentation index
 
-The documents below describe the main profile of the release candidate unless they say
-otherwise. A specification page states rules the code enforces. A design record explains why a
-rule was chosen and keeps the alternatives that were rejected; where a design record and a
-specification page differ, the specification page and the code are authoritative. Measured
-results name the hardware and the commit they were taken on. Open questions are marked as such.
+The documents below describe the main network (`z0-main`), live since 12 December 2026, unless
+they say otherwise. A specification page states rules the code enforces; where a page and the
+code differ, the code is authoritative. Measured results name the hardware they were taken on.
 
 Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-model.md`,
-`issuance.md`, `parent-chains.md`, `payments.md`, `finality-design.md`.
+`issuance.md`, `parent-chains.md`, `payments.md`, `finality.md`.
 
 ## Specification
 
 | Document | Subject |
 |---|---|
-| [issuance.md](issuance.md) | block subsidy, 60/30/10 split, premine and founder schedule, fees, burns, supply cap |
+| [issuance.md](issuance.md) | block subsidy, 60/30/10 split, premine and founder schedule, fees, burns, supply cap, staking rewards |
 | [parent-chains.md](parent-chains.md) | proof families, merged mining and the treasury rule |
 | [parent-anchoring.md](parent-anchoring.md) | header relay, anchor registry and the seal rules R1 to R5 |
+| [finality.md](finality.md) | staking-checkpoint finality: registration, votes, quorum, fork choice |
 | [payments.md](payments.md) | payment transactions, proof suites, mempool and node checks |
 | [short-addresses.md](short-addresses.md) | the capability registry, short addresses and note version 3 |
 | [governance.md](governance.md) | registry updates signed by the governance key set |
-| [wallet.md](wallet.md) | wallet file format, keys, recovery phrase, subaddresses, light mode |
+| [wallet.md](wallet.md) | wallet file format, keys, recovery phrase, subaddresses, light mode, staking |
 
-## Design records
+## Overview
 
 | Document | Subject |
 |---|---|
-| [why-z0.md](why-z0.md) | overview of the design and its status |
-| [finality-design.md](finality-design.md) | staking-checkpoint finality, with the as-built section |
+| [why-z0.md](why-z0.md) | what z0 is, its numbers and an FAQ |
 
 ## Security
 
@@ -50,7 +48,7 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 
 | Document | Subject |
 |---|---|
-| [deployment.md](deployment.md) | initialising a network, running nodes and dev networks |
+| [deployment.md](deployment.md) | network profiles, running a node, public light-wallet RPC, dev networks |
 | [POOL-OPERATORS.md](POOL-OPERATORS.md) | running a pool or solo mining |
 | [exchanges.md](exchanges.md) | exchange integration |
 
@@ -69,6 +67,3 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 |---|---|
 | [../packaging/release/QUICKSTART.md](../packaging/release/QUICKSTART.md) | contents and use of the release archives |
 | [../CHANGELOG.md](../CHANGELOG.md) | changes per release |
-
-The release process, signing keys and the verifier `z0-verify-release` are in the
-release-tools repository (`RELEASE.md`, `DESIGN.md`).

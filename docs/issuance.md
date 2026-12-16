@@ -145,7 +145,7 @@ Limits:
 - **Epochs.** The epoch length L is a profile value: 2,880 blocks on main and test, 1,440 on dev (`STAKING_EPOCH_BLOCKS`). `staking_epoch(h) = h / L` (genesis is in epoch 0).
 - **Blocks.** `issue_block(h, coinbase_staking)` issues the miner and development shares at once. `coinbase_staking` must be 0 (`CoinbaseStakingRefused` otherwise). The block's staking share `floor(3c/10)` is added to `B_e` for `e = staking_epoch(h)`. `B_e` is a counter, not a pool: nothing is issued and no note exists.
 - **Claims.** `issue_staking_claim(e, amount)` issues a private claim for a **closed** epoch (`e < current epoch`). It needs `0 < amount <= B_e - Sum claims(e)` and an open window. Claims count as issued.
-- **Claim window `K = STAKING_CLAIM_WINDOW_EPOCHS = 1`.** Claims for epoch `e` are accepted in blocks of epoch `e+1` only. This is the proposal's attestation window: attestations for checkpoint `C_{e+1}` pay from `B_e` and are valid only during epoch `e+1`. A compile-time assertion on the dev constants keeps `K*1440 <= 10080`, i.e. `K <= U = 7` (the unlock and evidence lag in epochs, which equals the reward maturity. On main the same relation holds with 2,880 and 20,160). So the attesting bond is still locked for every claim, and equivocation evidence can still void a claim before it matures.
+- **Claim window `K = STAKING_CLAIM_WINDOW_EPOCHS = 1`.** Claims for epoch `e` are accepted in blocks of epoch `e+1` only. This is the attestation window: attestations for checkpoint `C_{e+1}` pay from `B_e` and are valid only during epoch `e+1`. A compile-time assertion keeps `K*L` within the reward maturity, i.e. `K <= U = 7` (the unlock lag in epochs), so the attesting bond is still locked for every claim.
 - **Expiry.** The first block of epoch `e + K + 1` discards `B_e - Sum claims(e)` (`expired_staking()` in its receipt). That budget is **never issued**: no pool, no redirection, no burn. A claim after the window is refused (`ClaimWindowClosed`).
 - **Cap rule: reservation.** Open budgets are reserved against the cap: `reserved = Sum (B_e - claims(e))` over the current and still-claimable epochs. A block's subsidy is clipped to `ISSUANCE_CAP - issued - reserved`, so `issued + reserved <= 63M` after every step. A valid claim can therefore never cross the cap, even if every claim arrives, and is never refused for it. Near the cap, the capacity can run out mid-epoch; later blocks then issue nothing until a window expires. Expiry releases the reservation, but the released atoms are not issued to anyone. It only stops clipping later blocks' own scheduled subsidies, exactly as unearned staking does in the per-block model. Burns restore neither capacity nor budget.
 - **Order within a block.** Apply the coinbase (`issue_block`) first, then that block's claims. The window is judged against the epoch of the last issued block.
@@ -154,6 +154,12 @@ Limits:
 - **Vectors.** `research/emission/reference_model.py --staking-epochs` writes `staking_epochs.csv`. It has 9 scenarios and 65 steps: full, partial and zero claims; expiry; claims before close, after the window and over budget; a zero claim; an epoch gap; a mid-window restore; epoch 15 spanning the period boundary 21900/21901; near-cap full claims with cap exhaustion mid-epoch; and cap exhaustion followed by expiry. `crates/z0-core/tests/staking_epochs.rs` replays it block by block.
 
 ### Staking in the ledger
+
+In short: 30% of every block subsidy (40% from height 3,153,601) goes to the staking budget of
+its epoch (2,880 blocks, about a day). In the next epoch every active bond that attests is paid
+its share of that budget, in proportion to its size, as a reward note that matures after 20,160
+blocks (about 7 days). A bond that does not attest is not paid, and the part of the budget that
+nobody claims is never issued. How to stake: `wallet.md`, "Staking".
 
 - **Budget.** Every block adds its staking share to `B_e` of its epoch (above). The coinbase never pays staking.
 - **Claims.** An attestation transaction for epoch E, included in a block of epoch E at height `>= E*L + 60`, mints one claim note of exactly `floor(D * B_{E-1} / W_elig(E))` atoms, issued through `EpochSupplyState::issue_staking_claim(E - 1, amount)`. `W_elig(E)` is the public weight of the bonds active in E (minus provably active slashed bonds). The claim note is a `RewardOpening` with role `Staking`, carried in the attestation statement (not in `reward_openings`), and enters the trees as a **reward-origin** note: it matures like any reward note (20,160 blocks on main and test).
@@ -267,7 +273,7 @@ Rewards are defined **per block**. The 30 s block time, the 87,600-block interva
 
 Supply accounting separates three numbers: **issued** (cumulative issuance, which only the schedule and staking claims raise), **burned** (cumulative burns) and **circulating** = issued - burned (`SupplyState::circulating`, `EpochSupplyState::circulating`). Burns never restore issuance capacity, never refill a staking budget, and never re-issue anything: the 63M cap is on issued, not on circulating. `z0-core` has had this accounting (`burn`) since the start, and `getsupply` already reports `supply_burned` and `outstanding`.
 
-**Status: the ledger counts burns on chains whose note version is 3** (`Ledger::set_note_version(3)`: the main and test profiles). A chain with note version 2 (the dev network) has no burns and keeps its state digest byte for byte.
+**The ledger counts burns on chains whose note version is 3** (`Ledger::set_note_version(3)`: the main and test profiles). A chain with note version 2 (the dev network) has no burns and keeps its state digest byte for byte.
 
 A payment statement on such a chain is statement version 3: the same fields as before and one more, the public **attachment** (`z0_relation::PaymentAttachment`, possibly empty). The attachment is inside the bytes the spender signs and inside the payment id; the proof does not look inside it. It holds two kinds of entry, and both burn:
 

@@ -1,10 +1,10 @@
 # z0 wallet
 
-Status: the wallet core, CLI, wallet RPC and desktop GUI are implemented. On main and test the
-wallet sends payments of 1, 2, 3, 4, 6 or 8 input notes and 2 outputs, proved locally with the
-`pa2-prover` of the pinned zero-knowledge suite (sizes and times: `why-z0.md`, section 6), and
-stakes with the `sa2-pqzk` suite. Parts of this page were written for dev networks with the
-OpenVM prover and the dev-native stake verifier. Those parts say so.
+This page describes the wallet core, the CLI, the wallet RPC and the desktop GUI on the main
+network, live since 12 December 2026. The wallet sends payments of 1, 2, 3, 4, 6 or 8 input
+notes and 2 outputs, proved locally with the `pa2-prover` of the pinned zero-knowledge suite
+(sizes and times: `why-z0.md`, section 6). Stake transactions use the `sa2-pqzk` suite. Parts
+that apply only to dev networks (the OpenVM prover, the dev-native stake verifier) say so.
 
 ## System requirements
 
@@ -54,10 +54,10 @@ the computer, so it needs more than a light client.
   selection. It checks what it can on its own: the node's chain id and protocol version match
   the wallet's, block parent links, and that each of its notes recomputes from the public
   opening to the commitment published in the block. A desktop install is expected to ship and
-  start `z0d` with the wallet; stakers will stake from the wallet while running the node, so
+  start `z0d` with the wallet; stakers stake from the wallet while running the node, so
   the node is not optional for them.
 
-## What v0 does
+## Commands
 
 * `create` / `restore` / `backup`: key management (below). `create` makes the keys from a 24-word recovery phrase ("Recovery phrase" below).
 * `new-address`, `addresses`, `transfers`, `prove-payment`, `verify-payment`, `export-view-key`, `create-watch`, `show-phrase`: subaddresses, payment proofs and watch-only wallets (below).
@@ -297,27 +297,26 @@ z0-wallet --wallet w.json balance
 ## Send
 
 ```
-z0-wallet --wallet a.json send --to <contact label | hex identity> --amount 1.5 [--fee zero|low|normal|high|<Z0>] \
+z0-wallet --wallet a.json send --to <contact label | z0 address> --amount 1.5 [--fee zero|low|normal|high|<Z0>] \
     --node http://127.0.0.1:9930 --token-file z0-data/rpc-token \
-    --prover   pipeline/prover/target/release/z0-openvm-prover        (or Z0_PROVER)
-    --openvm-toml pipeline/guest/openvm.toml                         (or Z0_OPENVM_TOML)
-    --vmexe    pipeline/guest/openvm/release/z0-openvm-payment-guest.vmexe   (or Z0_VMEXE)
+    --pa2-prover <pa2-prover>   (or Z0_PA2_PROVER)
+    --pa2-keys   <key dir>      (or Z0_PA2_KEYS; suite kind pa2-d2-pqzk by default)
 z0-wallet --wallet a.json send ... --dry-run     # build and check the witness, do not prove
 z0-wallet --wallet a.json pending                # submitted payments not final yet
 z0-wallet --wallet a.json receive                # sync + find payments to this wallet (passphrase)
 ```
 
 The node must accept payments of the prover's suite (`payment_suites` in network.json,
-`docs/payments.md`). z0d no longer verifies the OpenVM suite 1, so on a current node the
-OpenVM prover below only serves tests with a test-double verifier. Flow (`crates/z0-wallet/src/send.rs`, `prover.rs`, `receive.rs`):
+`docs/payments.md`). On main that is the `pa2-d2-pqzk` suite proved by `pa2-prover`. z0d no
+longer verifies the OpenVM suite 1; the OpenVM prover flags (`--prover`, `--openvm-toml`,
+`--vmexe`) only serve tests with a test-double verifier. Flow (`crates/z0-wallet/src/send.rs`, `prover.rs`, `receive.rs`):
 
 1. **Sync and receive** (keys unlocked): scan to the tip, trial-decrypt new payment outputs,
    learn the nullifiers of the wallet's notes.
-2. **Select one input**: the smallest spendable note covering amount + fee. Spendable = not
+2. **Select inputs**: the smallest spendable note covering amount + fee, else several notes in
+   one of the key package's shapes (up to 8). Spendable = not
    spent, not locked by a pending send, deep enough (its block at or below the node's
    `anchor_height`, so an eligible anchor contains it; not the same as final) and, for rewards, mature (`height + maturity <= tip`, 20,160 blocks on main, 2,880 on test).
-   If no single note covers the amount the wallet says so (multi-input payments are next; the
-   relation allows up to 8 inputs).
 3. **Outputs**: ALWAYS two (shape padding, `docs/privacy.md`): the recipient's note from its
    `RecipientCapability` (address book or pasted hex) and a change note to the wallet's own
    capability, which is a zero-value note when amount + fee uses the whole input (the relation
@@ -327,20 +326,19 @@ OpenVM prover below only serves tests with a test-double verifier. Flow (`crates
    `native_fee` (public; the fee floor is burned and the rest goes to the miner, `docs/payments.md`). The wallet recommends the
    standard tiers `zero` (default), `low` 0.00001, `normal` 0.0001 and `high` 0.001 Z0
    (`FEE_TIERS`) and warns about any other amount, which would fingerprint the sender. The input
-   count (always 1) is visible too.
+   count is visible too.
 4. **Witness from the node**: one `getspendwitness` call gives r (= tip), the anchor (newest
    eligible root), the note's membership path, its origin record fields and path in the snapshot
    at r, and the exact `TransportContext`. The wallet checks the answer matches its note (commitment,
    height, reward/ordinary) and its chain, and asks `isspent` first so a note spent elsewhere
-   does not cost a 20-minute proof.
+   does not cost a proof.
 5. **Sign and check**: the nullifier from the nullifier secret, the authorization signature
    over the statement, `encode_private_transport_input`, then `evaluate_transport_payment` (the pinned
    relation, natively) against the node's context. Only a witness that passes is proved.
 6. **Prove** (`prover::prove`): the private input is written to a fresh 0700 directory (file
-   0600), `z0-openvm-prover <openvm.toml> <vmexe> <input.json> 20 1073741824 <out>` runs under
-   `nice -n 10`, progress is reported from its log, Ctrl-C / Cancel kills it, and the input is
-   overwritten with zeros and removed in every case. The prover and guest must be the
-   operator's reviewed build (the node accepts only the pinned program).
+   0600), the prover (`pa2-prover` with the suite's keys, checked against the node's manifest
+   pin first) runs under `nice -n 10`, Ctrl-C / Cancel kills it, and the input is overwritten
+   with zeros and removed in every case. The node accepts only proofs of its pinned suites.
 7. **Submit** (`submitpayment` with `reference_height = r`) and record the send as pending in
    the wallet file: the input is locked; the payment can be mined until `valid_until_height`
    (r + payment_window + 1).
@@ -371,29 +369,6 @@ note's path or a nullifier's status reveals which note is being spent: fine for 
 node (local, authenticated RPC). Against a public node the wallet hides its inputs among decoys
 ("Light mode" below). Proving is local; the private input never leaves the machine and is
 wiped after use.
-
-### Send: measured (OpenVM suite, dev network)
-
-This run used the OpenVM suite of dev networks, which z0d no longer verifies. Real proof, from the since removed `wallet_send_e2e` test, run once on 2026-11-26 (20-core / 15 GB
-dev machine, prover under `nice 10`; a GUI build at `nice 15 -j 4` ran during part of it, so the
-proving time is slightly pessimistic). A normal dev z0d with the OpenVM verifier and
-network.json pins, easiest SHA256d target. Wallet A's block-1 miner note (9.6 Z0) pays B
-3.2 Z0 with fee 3 atoms and 6.39999997 Z0 change (1 input -> 2 outputs):
-
-| step | measured |
-| --- | --- |
-| mine 10081 blocks (maturity) | 6.7 s |
-| `prepare_send` (sync, witness RPC, sign, encrypt, local relation check) | 66 ms |
-| real proof (`z0-openvm-prover`, 1 -> 2) | 1629.8 s (27.2 min), peak RSS 4.31 GB |
-| proof size | 84.9 MB (hex in `submitpayment`: 170 MB) |
-| `submitpayment` admission incl. STARK verification | 4.9 s |
-| block connection (the ledger verifies again) | 5.4 s |
-| whole test | 28 min wall |
-
-Then A saw its note spent and found its change by trial decryption, B found the 3.2 Z0
-payment, and after 60 blocks both were final and spendable (A 6.39999997 Z0, B 3.2 Z0). A 1 -> 2
-proof takes longer than the 1 -> 1 fixture proofs (1193-1452 s): the second output's envelope
-is checked in the guest.
 
 ## Light mode (public nodes)
 
@@ -445,7 +420,7 @@ The proof that a note or a spend is in a block is a hash list (the block's rewar
 
 Tests: `crates/z0-wallet/tests/light_headers.rs` (a real embedded node behind a lying public node: forged header, header with too little work, easier claimed target, block that does not match its header, dropped opening, withheld blocks, two nodes on different chains), `send::tests::a_note_path_must_lead_to_the_anchor`, `z0-mining` `a_headers_only_follower_applies_the_chain_rules`.
 
-## Blocked / not yet
+## Limits
 
 * **Payments with 5 or 7 inputs, or more than 2 outputs.** The pinned key package has the
   shapes 1x1, 1x2, 2x1, 2x2, 3x2, 4x2, 6x2 and 8x2.
@@ -501,7 +476,8 @@ A network with note version 3 (`getinfo.note_version`; docs/short-addresses.md) 
 2. **Addresses.** Index 0 keeps the full address. Subaddress `i` is the wallet's short address with `tag_i` (69 characters). A sender can resolve it only after the capability is registered: `z0-wallet send --auto-register` registers it with a payment when the funds cover the burn too; `z0-wallet send --to self --amount 0 --register` registers alone, `z0-wallet receive --auto-register` and `z0-wallet-rpc --auto-register` register with the first incoming funds, the desktop wallet does so at sign in unless turned off in Settings, and `register_address` on the wallet server for exchanges. `create`, `address` and the receive screen show the long and the short address together, the short one marked not usable until registered. The registry burn is added to the fee and printed first: 0.01 Z0 on main and test, where a node that reports another amount (`getinfo.registry.burn`) is refused.
 3. **Paying a short address.** `send --to <short address>` asks the node (`resolveaddress`), uses the answer only if the capability hashes to the address's handle and the registration is final, and puts the tag in the recipient's note.
 4. **Burns.** A payment to the network's burn address (`getburns.burn_address`) is built as a burn: the output's opening is published in the payment, and the node counts the amount out of circulation. The wallet builds a burn in no other way.
-5. **Not built yet.** `z0:` links and address book entries with short addresses, and staking from a wallet whose capability carries the d2 owner binding.
+5. **Staking.** A wallet with the d2 owner binding stakes with the same `pa2-prover` it uses for the binding; without it, staking refuses to start.
+6. **Not supported yet.** `z0:` links and address book entries with short addresses.
 
 ### Address stability
 
@@ -514,17 +490,17 @@ The same 24 words give the same mainnet address in every wallet release and afte
 5. **Test and main differ.** The same words give `z0t1...` on the test network and `z01...` on main. The chain id is inside the capability (it feeds the nullifier and KEM bindings), so the strings differ everywhere, and each network refuses the other's address. The keys, the binding and the tags are the same.
 6. **Upgrades.** A new payment suite (new proof system, new keys, new parameters) must prove the version 3 note relation with the d2 binding; old notes then stay spendable under the new suite, and under the old one until its sunset. Changing the owner binding is a new note version with a turnstile, never a new suite (docs/payments.md).
 
-### Genesis addresses (offline)
+### Offline addresses
 
-Main addresses (launch reserve, development, founders, pool) are made before main exists, with the wallet build of the final test network and no node:
+An address can be made on an offline machine with no node:
 
 ```text
 z0-wallet --wallet <file> address --network main [--binding-prover <pa2-prover>]
-z0-wallet --wallet <file> address --network main --hex      # capability only, for genesis
+z0-wallet --wallet <file> address --network main --hex      # capability only
 z0-wallet --wallet <file> address --network test
 ```
 
-The wallet file may be of any network; its keys are unsealed with the passphrase. The output is the full address, the short address and the capability hex, under the fixed form and the local `pa2-prover` (checked against the pinned binding first). It is the address a wallet restored from the same words on main shows when connected to a main node (`tests/cli_form.rs`, `offline_main_address_is_the_connected_one`). Procedure: restore each key holder's words on an offline machine, run `address --network main`, record the full address and the capability hex, and compare the fingerprint with a second run on another machine before the values go into genesis.
+The wallet file may be of any network; its keys are unsealed with the passphrase. The output is the full address, the short address and the capability hex, under the fixed form and the local `pa2-prover` (checked against the pinned binding first). It is the address a wallet restored from the same words on main shows when connected to a main node (`tests/cli_form.rs`, `offline_main_address_is_the_connected_one`).
 
 ## Payment proofs (`z0pay1...`)
 
@@ -557,68 +533,76 @@ Code: `crates/z0-wallet/src/viewkey.rs`. CLI `export-view-key --out F [--full]`,
 
 Code: `crates/z0-wallet/src/stake.rs` (keys, bonds, keystore, views), `stake_daemon.rs` (the
 staking daemon), `stake_history.rs` + `stake_signer.rs` (anti-double-sign journal),
-`crates/z0-wallet-gui/ui/pages/stake.slint` (Stake page). Rules and parameters:
-`docs/staking-proposal.md` (P1/P4/P5/P6 status sections).
+`crates/z0-wallet-gui/ui/pages/stake.slint` (Stake page). Reward rules: `issuance.md`,
+"Staking in the ledger". What staking publishes: `privacy.md`, "Staking".
 
-On main and test, stake transactions carry `sa2-pqzk` proofs. What staking publishes is listed
-in `privacy.md`, "Staking". The rest of this paragraph describes the dev-native verifier of dev
-networks.
+On main and test, stake transactions carry `sa2-pqzk` proofs.
 
-**Dev-native staking is not private.** On a dev network that opts in, nodes verify stake transactions with
-`NativeStakeVerifier`: the transaction carries the private witness (bond opening, stake
-secret `k`, keys). Every node that sees one of your attestations learns your bond and can link
-all of its epochs. z0d accepts stake transactions only when built with `dev-stake-native` on a
-dev network that opts in (`dev_stake_native` in network.json). The wallet prints the warning
-in every staking command and the GUI shows it as a red banner.
-
-### What a staker does
-
-```
-z0-wallet stake --denomination 1000 --term 30      # one note of exactly 1000 Z0 (+ fee)
-z0-wallet staking-daemon                            # foreground; attests and claims each epoch
-z0-wallet bonds                                     # status, claims, missed epochs, estimate
-z0-wallet unstake --bond 0                          # from epoch unlock + 7
-z0-wallet recover-bonds                             # after a restore
-```
-
-* **Stake.** Denomination 1,000 / 10,000 / 100,000 Z0, term 30 / 90 / 180 / 360 epochs (1 epoch =
-  2,880 blocks on main and test, 1,440 on dev, about a day). The bond relation (P1) spends 1..8 ordinary notes into one bond
-  with `Sum inputs = denomination + fee` and **no change output**, and the wallet spends exactly
-  one input. Without a spendable note of exactly that amount, `stake` explains it and proposes a
-  send to yourself (`z0-wallet send --to self --amount 1000`, one normal payment proof of about
-  25 to 42 s on a CPU, 4 to 5 s on an NVIDIA GPU; in the GUI the "Send myself exactly ..." button). The default fee is the `zero` tier.
-  A bond created in epoch `c` attests epochs `c+2 ... c+1+term` and can exit from `c+2+term+7`;
-  the creation must be mined in its own epoch (ledger rule), else the input is released.
-* **Claims are automatic.** Each attestation mints that epoch's reward, exactly
-  `floor(D*B_{E-1}/W_elig(E))`, to a **fresh capability** of this wallet (derived per bond and
-  epoch), as a `staking` reward note that matures after the chain's reward maturity (20,160 blocks on main, 2,880 on test, 10,080 on dev). `sync` finds them;
-  `bonds` and the GUI list them. Spending one uses its derived keys automatically.
-* **Unstake** at or after `unlock + 7`: the exit (owner-signed) returns `denomination - fee` as
-  an ordinary payment note to this wallet; no extra maturity. A bond removed from staking
-  for a double attestation unstakes and exits the same way.
-* **Offline** for a whole window only costs that epoch's reward; nothing is slashed for
-  downtime. Two attestations for one epoch duty with different checkpoints remove the bond
-  from staking; its coins come back through a normal exit. Two conflicting checkpoint votes of one session key remove that key from voting for the
-  rest of its 360-block key period, and the bond is not forfeited.
-
-### Open-ended bonds and any amount (note version 3 chains)
+### Staking on main
 
 ```
 z0-wallet stake --amount 2350 --dry-run    # plan: 2 x 1000 + 3 x 100, 50 Z0 stays liquid
 z0-wallet stake --amount 2350              # bonds one after another (queue survives a restart)
+z0-wallet staking-daemon                   # foreground; attests, votes and claims each epoch
+z0-wallet bonds                            # status, claims, missed epochs, estimate
 z0-wallet unstake --amount 1100            # unbond requests: whole bonds, smallest first
 z0-wallet unstake --all | --bond 3
 z0-wallet withdraw                         # exits every bond whose 7-epoch wait is over
+z0-wallet recover-bonds                    # after a restore
 ```
 
-A bond has no term: it attests until the owner requests the unbond (mined in epoch E; signed by
-the owner key, no fee). It stops counting from E + 1 and can exit from E + 8. The split uses the
-v3 menu (100, 1,000, 10,000, 100,000 Z0), at most 16 bonds per stake (`--max-bonds`; a warning
-above 8); a remainder below 100 Z0 stays liquid. Change notes are prepared first (label "stake
-preparation"). On a note version 2 chain `stake --denomination D --term T` and `unstake --bond`
-work as before. Claim keys of an open bond are derived 400 epochs ahead and extended by
-`stake` and at `staking-daemon` start (the spending keys are unlocked then) when fewer than 200
-are left.
+* **Bonds.** Stake is held in bonds of 100, 1,000, 10,000 or 100,000 Z0; only the size of a
+  bond is public. The wallet splits any amount into bonds (largest first, at most 16 per stake,
+  `--max-bonds`; a warning above 8). A remainder below 100 Z0 stays liquid, so the minimum stake
+  is 100 Z0. There is no maximum. Change notes are prepared first (label "stake preparation").
+* **No term.** A bond stays staked until its owner requests the unbond. One epoch is 2,880
+  blocks, about 24 hours.
+* **Rewards.** Each epoch the daemon attests for every active bond. The attestation mints that
+  epoch's reward, exactly `floor(D*B_{E-1}/W_elig(E))` (`issuance.md`), to a fresh capability
+  of this wallet (derived per bond and epoch) as a `staking` reward note. It matures after the
+  reward maturity: 20,160 blocks (about 7 days) on main, 2,880 on test. `sync` finds the notes;
+  `bonds` and the GUI list them. Spending one uses its derived keys automatically.
+* **Unstake.** The unbond request (mined in epoch E, signed by the owner key, no fee) stops the
+  bond counting from E + 1; the bond can exit from E + 8, so the coins are back 7 to 8 days after
+  the request. `withdraw` returns `denomination - fee` as an ordinary payment note, with no
+  extra maturity.
+* **Finality votes.** A bond also votes on checkpoints every 5 blocks with short-lived session
+  keys (key period 360 blocks, 3 hours on main); see `finality.md`.
+* **Offline costs only rewards.** Being offline, late or restarted costs the rewards and votes
+  of that time and nothing else. Two attestations for one epoch with different checkpoints
+  remove the bond from staking; its coins come back through a normal exit. Two conflicting
+  checkpoint votes of one session key remove that key from voting for the rest of its key
+  period; the bond is not forfeited. The journal below prevents both for an honest wallet.
+* **Keep the node running.** Attesting and voting need the wallet's own node; public nodes
+  (light mode) do not stake.
+
+### Fixed-term bonds (note version 2 dev networks)
+
+```
+z0-wallet stake --denomination 1000 --term 30      # one note of exactly 1000 Z0 (+ fee)
+z0-wallet unstake --bond 0                          # from epoch unlock + 7
+```
+
+Denominations 1,000 / 10,000 / 100,000 Z0, term 30 / 90 / 180 / 360 epochs (1,440 blocks on
+dev). The bond relation spends 1..8 ordinary notes into one bond with
+`Sum inputs = denomination + fee` and no change output, and the wallet spends exactly one
+input. Without a spendable note of exactly that amount, `stake` proposes a send to yourself
+(`z0-wallet send --to self --amount 1000`; in the GUI the "Send myself exactly ..." button). A
+bond created in epoch `c` attests epochs `c+2 ... c+1+term` and can exit from `c+2+term+7`; the
+creation must be mined in its own epoch, else the input is released. Reward maturity on dev is
+10,080 blocks.
+
+**Dev-native staking is not private.** On a dev network that opts in, nodes verify stake
+transactions with `NativeStakeVerifier`: the transaction carries the private witness (bond
+opening, stake secret `k`, keys). Every node that sees one of your attestations learns your
+bond and can link all of its epochs. z0d accepts such transactions only when built with
+`dev-stake-native` on a dev network that opts in (`dev_stake_native` in network.json). The
+wallet prints the warning in every staking command and the GUI shows it as a red banner.
+
+### Claim keys
+
+Claim keys of an open bond are derived 400 epochs ahead and extended by `stake` and at
+`staking-daemon` start (the spending keys are unlocked then) when fewer than 200 are left.
 
 ### Keys, keystore and the auto-lock
 
@@ -635,7 +619,7 @@ are left.
   HOT material: the bond opening, `k`, the voting key seed, and the public claim capability of
   every epoch of the term. With it one can attest (and, dev-native, deanonymize the bond); one
   cannot spend anything (no owner key, no nullifier secrets, no claim keys).
-* **Auto-lock design.** The GUI wipes the data key after 15 idle minutes, but staking must go
+* **Auto-lock.** The GUI wipes the data key after the idle time, but staking must go
   on. Turning auto-attest on is an explicit opt-in with the passphrase (once per session); the
   worker then keeps only `K_s` in memory and runs the daemon in its own tick. The idle auto-lock
   signs the wallet out and **keeps the daemon running**; signing out by hand, switching
@@ -643,20 +627,20 @@ are left.
   the passphrase) resumes it. The CLI `staking-daemon` does the same in the foreground.
   *Trade-off:* while staking is on, a memory dump of the wallet process yields `K_s`, i.e. the hot
   keys (attest, deanonymize; not spend). A separate staking passphrase would avoid keeping a
-  wallet-derived key in memory but adds a second secret people lose; the proposal (section 5.1) asks
-  for exactly this hot/cold split, so `K_s` is random and only wrapped by the wallet file.
+  wallet-derived key in memory but adds a second secret people lose. `K_s` is random and only
+  wrapped by the wallet file, which keeps the hot keys apart from the spending keys.
 
 ### The staking daemon
 
 Per step (every 10 s): read `getstakinginfo`; for each keystore bond active in the next
 block's epoch E: skip if its vote for E is on chain (`getvote`); otherwise wait for a **random
 target height** drawn once per bond and epoch, uniformly over the first half of the window
-(`E*1440+60 ... (E+1)*1440-1`); then build the attestation with the P1 transport against the
-node's context (membership under the epoch snapshot anchor from `getnotepath` at `E*1440`; the
+(`E*L+60 ... (E+1)*L-1`, L the epoch length); then build the attestation against the
+node's context (membership under the epoch snapshot anchor from `getnotepath` at `E*L`; the
 claim; a session key, claim serial and blinding **derived from the bond secrets, E and the
 checkpoint**, so the statement for one checkpoint is always the same message), sign it through
 the journal, check it against the relation locally and `submitattestation`. z0d relays it along
-the Dandelion stem (P5), so the submitting node's IP is not trivially linked to the bond.
+the Dandelion stem, so the submitting node's IP is not trivially linked to the bond.
 
 ### Anti-double-sign (the main safety property)
 
@@ -683,7 +667,7 @@ a different checkpoint (or message) for a recorded bond and epoch.
   available to integrations that can keep a second, independently trusted copy of the tip.
 * **NOT covered:** the same staking keys auto-attesting on two machines at once. Each has its
   own journal; if their nodes see different checkpoints for one epoch, both sign and the bond is
-  slashed. The GUI and CLI warn about this.
+  removed from staking. The GUI and CLI warn about this.
 
 ### What a restore needs
 
@@ -735,7 +719,7 @@ Code: `crates/z0-address/src/lib.rs` (re-exported as `z0_wallet::address`; z0d u
 
 ```text
 address = hrp "1" data checksum                 Bech32m (BIP-350 checksum), lower case
-hrp     = "z0"    network "z0", "z0-main", "z0-mainnet"   (mainnet; its name is not final)
+hrp     = "z0"    network "z0", "z0-main", "z0-mainnet"   (mainnet)
         | "z0t"   network names starting "z0-test"
         | "z0dev" network names starting "z0-dev"         (the dev networks)
         | "z0dev" any other network name                  (development / private)
@@ -815,13 +799,11 @@ lives in the core so the desktop and mobile shells share it.
 
 ## Desktop GUI (`crates/z0-wallet-gui`, Slint)
 
-### Toolkit choice
+### Toolkit
 
-The original architecture named Qt as the preferred toolkit for the desktop wallet (in the
-spirit of Bitcoin-Qt). The project lead delegated the choice; **Slint** was picked because one Rust
-codebase targets Windows, Linux and macOS now and Android and iOS later, it builds with cargo
-alone (no Qt SDK, no moc, no system UI libraries at build time), and its royalty-free licence
-fits a desktop and mobile application. Slint is used under the *Slint Royalty-free Desktop,
+The GUI uses **Slint**: one Rust codebase for Windows, Linux and macOS (and later Android and
+iOS), built with cargo alone (no Qt SDK, no moc, no system UI libraries at build time), under a
+royalty-free licence. Slint is used under the *Slint Royalty-free Desktop,
 Mobile, and Web Applications License 2.0*; its attribution condition is met by the `AboutSlint`
 widget on the About page. The version is pinned (`slint =1.18.1`, released 2026-09-21; 1.19
 needs Rust 1.95, newer than the workspace's 1.94.1). For the same reason the crate pins Slint's
@@ -859,10 +841,9 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   (30, 60, 120 s cap); "Sync now" is always immediate. Without an open wallet it polls
   `getinfo` for the connection indicator. An unreachable node shows **Node offline**; a bad
   token, wrong network or bad data shows a warning state. Nothing crashes.
-* **Node seam.** `platform::node::NodeProvider` returns an RPC client per sync. v0 ships
-  `AttachToRunning` (a z0d you started). Launching and supervising z0d from the GUI is a second
-  provider (spawn `z0d <data_dir> <rpc_addr>`, wait for `rpc-token`, stop on exit); mobile
-  builds keep the attach-only provider.
+* **Node seam.** `platform::node::NodeProvider` returns an RPC client per sync: the built-in
+  node (the wallet starts z0d, waits for `rpc-token` and stops it on quit) or a z0d you run
+  yourself (Settings, Node).
 * **Other seams.** `platform::dialogs` (native pickers via `rfd`; the XDG desktop portal on
   Linux, so no GTK; none on mobile) and default paths from environment variables only.
 
@@ -889,7 +870,7 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
 * No secrets are logged or displayed (the app does no logging). The only network peer is the
   configured z0d; Settings warns when the URL is not on this computer.
 
-### Screens (v0)
+### Screens
 
 * **Welcome**: a two-column start screen (the brand promise with three short facts beside the
   four choices; stacked when narrow). **Create** is a stepped flow: (1) passphrase + confirm
@@ -900,7 +881,8 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   link), **Restore from 24 words** (phrase, optional start height, new passphrase) and
   **Restore from backup files** (backup file + recovery key file + new passphrase). Errors show
   as a red banner above the action; work in progress as animated dots with the step's text.
-  Network: `z0-dev`.
+  The network comes from the profile (`src/network.rs`): main shows no badge, test shows TEST,
+  dev shows DEV.
 * **Balance**: the hero total on the brand gradient with Send / Receive shortcuts and a bar
   splitting spendable from maturing; three cards: *Spendable now* (and the largest single
   note, which bounds one payment), *Maturing* (what it means: rewards unlock 20,160 blocks on main, about 7 days,
@@ -940,26 +922,25 @@ touching wallet logic: only `src/main.rs` and `ui/*.slint` are Slint code.
   check; the full address in groups of five in a scrollable well (Copy gives it without
   spaces). **Your addresses** lists the primary address and the subaddresses; selecting one
   shows it, and **New address** (label + passphrase) derives the next subaddress with the
-  core's `Wallet::new_address` and saves the wallet. The dev network notice explains prefixes.
-* **Stake** (DEV staking, section "Staking"; renamed from "Stake / Claim": claims are shown on
-  the same page): the red banner "Dev staking is not private yet" whenever the node verifies
-  stake natively; an overview (staked, claimed, estimated reward per epoch, epoch and height,
-  and the attestation window as a pill); **New bond**, amount-centric: the amount as three
-  large choices (1,000 / 10,000 / 100,000 Z0, marked when an exact note is ready), the term as
-  chips (30 / 90 / 180 / 360 epochs ~ days), a timeline of the bond's life (created, attests,
-  unlocks, unstake from) with the estimate, the exact-note hint, the passphrase, and "Stake" or
-  "Send myself exactly ..."; the **auto-attest** toggle (turning it on asks for the passphrase;
-  the daemon's last status line below) and the **one machine per staking key** slashing
-  warning; the bonds with status pills, claims, missed epochs, estimate and the unstake date,
-  with **Unstake** once exitable; and the **claims** table with maturity.
-* **Settings**: **Node** (status, RPC URL, token file, Save and reconnect), **Security**
-  (auto-lock after 15 minutes to 4 hours or never, show the recovery phrase with the passphrase, export the backup
-  files), **Payment prover** (paths, Ready / Not set up), **Preferences** (Contacts, theme as
-  a System / Light / Dark segmented control), **Wallet file** (path, About, Sign out).
-* **Vault**: placeholder: Vault (time-locked and multi-party protected funds) is on the
-  roadmap after private payments.
+  core's `Wallet::new_address` and saves the wallet. Off main a notice explains prefixes.
+  **Request a payment** makes a `z0:` link (amount, name, message).
+* **Stake** (section "Staking"; claims are shown on the same page): an overview (staked,
+  claimed, estimated reward per epoch, epoch and height, and the attestation window as a pill);
+  the ways to stake (this wallet with its node, or your own always-on node with the CLI
+  staking daemon); **New bond**; the **auto-attest** toggle (turning it on asks for the
+  passphrase; the daemon's last status line below) and the **one machine per staking key**
+  warning; the bonds with status pills, claims, missed epochs, estimate and the unstake date;
+  and the **claims** table with maturity. On dev networks that verify stake natively a red
+  banner says dev staking is not private.
+* **Settings**: **Node** (network, Built-in node / My own node, RPC URL, token file, Save and
+  reconnect), **Security** (auto-lock after 15 minutes to 4 hours or never, show the recovery
+  phrase with the passphrase, export the backup files), **Payment prover** (status, Check
+  again), **Proofs and view keys** (check a payment proof, export a view key),
+  **Preferences** (Contacts, theme as a System / Light / Dark segmented control), **Wallet
+  file** (path, About, Sign out).
+* **Vault**: a placeholder page for time-locked and multi-party protected funds.
 * **About**: version, network, licences (MIT; Slint royalty-free licence; Inter under the SIL
-  OFL 1.1), `AboutSlint` attribution, DEV warning.
+  OFL 1.1), `AboutSlint` attribution, and the dev warning on dev networks.
 * **Toasts**: bottom centre, dark in both themes, with a green check (success) or a red alert
   (error) and an accent bar; errors stay 9 s, others 6 s.
 
@@ -1007,7 +988,7 @@ There is no left sidebar. Navigation is a detached, centred **pill bar** floatin
 (`ui/nav.slint`): rounded ends, a soft shadow, a slightly translucent surface, 16 px from the
 window top and not touching any edge. It holds the logo, Balance, Send, Receive, Stake, Vault
 and Settings (icon + label; the active item is filled with the accent colour and glows;
-planned items carry a small dot), the node status dot with "DEV", and a "more" button whose
+planned items carry a small dot), the node status dot with the network badge off main, and a "more" button whose
 menu has the wallet fingerprint and node state, the theme switch (System / Light / Dark),
 Contacts, About and Sign out. Contacts is not in the bar: it lives inside Send.
 
@@ -1023,7 +1004,8 @@ Contacts, About and Sign out. Contacts is not in the bar: it lives inside Send.
   [light|dark] [state options] [--size WxH] [--png out.png]` (0 Balance, 1 Send, 2 Receive,
   3 Vault, 4 Contacts, 5 Stake, 6 Settings, 7 About). State options: `welcome wmode=0..4
   cstep=1 phrase quiz`, `compose picker review proving submitted sendfailed noprover`, `empty
-  loading failed`, `newaddr sub`, `editor nocontacts`, `nostake`, `toast toasterr`. With
+  loading failed`, `newaddr sub`, `editor nocontacts`, `nostake`, `toast toasterr`,
+  `net=main|test|dev`, `link`, `request`, `provercpu`, `proverbad`, `proofok`, `proofbad`. With
   `--png` the window is rendered offscreen by Slint's software renderer (no display needed)
   and saved as PNG, with throwaway dev wallets' real addresses, fingerprints and QR codes.
 
@@ -1063,13 +1045,13 @@ Design preview without a wallet or node (sample data):
 `cargo run --release -p z0-wallet-gui --example preview -- <page 0..7> [dark|light] [state options]`
 (see "Layout: floating top bar").
 
-### Running against a local z0d
+### Running against your own z0d
 
-1. Start a dev node: `z0d z0-data 127.0.0.1:9930` (defaults: data dir `z0-data` relative to
+1. Start a node: `z0d z0-data 127.0.0.1:9930` (defaults: data dir `z0-data` relative to
    the current directory, RPC `127.0.0.1:9930`). It writes `z0-data/rpc-token`.
 2. Start `z0-wallet-gui`. On the Welcome screen the node indicator shows whether it can reach
    the node. In Settings set the RPC URL and the token file (default
-   `<home>/z0-data/rpc-token`) and press *Save and reconnect*.
+   `<home>/z0-data/rpc-token`) under My own node and press *Save and reconnect*.
 3. Create or open a wallet; it syncs immediately and then every 30 s.
 
 Files: settings in `%APPDATA%\z0\wallet-gui.json` (Windows),
@@ -1077,114 +1059,6 @@ Files: settings in `%APPDATA%\z0\wallet-gui.json` (Windows),
 (Linux); new wallets default to `%APPDATA%\z0\wallet.json`, the same macOS folder, or
 `~/.local/share/z0/wallet.json`. `Z0_WALLET_GUI_HOME=<dir>` puts both in `<dir>` (portable or
 test setups).
-
-### Mobile plan
-
-Android and iOS use the same `z0-wallet` core and this crate's library (view model, worker,
-schedule, settings, secret) with Slint's Android backend (`backend-android-activity-06`) and
-its iOS support; the `.slint` pages are reused; the floating top bar already collapses to
-icons and scrolls sideways, and every page has a 420 px layout. Platform seams to fill: file access through the OS share/document
-pickers instead of `rfd`, app-private storage paths, and attach-only node access (a phone
-connects to the user's own node; it does not spawn z0d).
-
-### UX review and final design (before the release builds, 2026-11-30)
-
-A walk through every screen and flow of the desktop wallet before the Windows, Linux and macOS
-release builds. The project's decisions are kept: the floating top pill bar, the address book inside
-Send, "Stake" (not "Stake / Claim"), the 24 words plus an encrypted wallet file (both open the same
-wallet), addresses that start with `z0`, and a Vault page reserved for later.
-
-#### Findings
-
-| # | Where | Finding | Resolution |
-|---|---|---|---|
-| F1 | Bar, window title, Welcome, Balance, About, Receive, Contacts, Send | "DEV", "Build", `z0dev1...` and "Dev coins" were hard-coded, so a main-network build would still say DEV. | All of it now comes from the **network profile** (`src/network.rs`, from the wallet's network name): main shows no badge, no notice and the title `z0 Wallet`; test shows TEST and "coins have no value"; dev shows DEV; dev keeps the existing dev warnings. |
-| F2 | Receive | No way to ask for an amount; the core has `z0:` request links (`uri.rs`). | New **Request a payment** card: amount, name and message (all optional), the link checked with the same rules a payer applies, Copy link. |
-| F3 | Send | A pasted `z0:` link was refused as "neither a contact nor an identity". | Pasting a link fills the address and the amount and shows a **payment request** panel (who asks, the message, a reminder that both come from the link, not the chain); invalid links say why. The Review step repeats the request. |
-| F4 | Balance, Settings | Payment proofs (`payproof.rs`) were CLI-only. | A shield button on each received payment copies its **payment proof**; Settings -> **Proofs and view keys** checks a pasted proof against the node and says amount, address, block, confirmations and finality, or why not. |
-| F5 | Settings | No view keys in the GUI (`viewkey.rs`). | **View key** export: Incoming only / Full, file path (next to the wallet by default), passphrase, with a plain warning that it reveals the history and cannot be taken back. |
-| F6 | Settings, Send | The prover section showed three OpenVM paths and "about 20 minutes" everywhere, even with the fast `pa2` prover. | **Prover status**: kind (fast prover on the graphics card or the processor, or the OpenVM prover), Ready / Problem / Not set up / Checking, the check made (keys against the node's `getpaymentsuites`), and how long one payment takes. "Check again". The OpenVM paths show only as a developer setup when the fast prover is not configured. Send and Review use the measured estimate. |
-| F7 | Worker | The GUI submitted every proof as suite 1 and did not compare the fast prover's keys with the node before building a payment. | GUI worker (not the core): `check_suite` before the witness is built, and `submit_suite` with the proof's own suite. |
-| F8 | Send | "Fees are public and currently burned." | "The fee goes to the miner who includes your payment." |
-| F9 | Settings, Node | Only "attach to a running z0d"; nothing said how the release will work. | A **Built-in node / My own node** switch. Built-in explains what the release builds do (start z0d in the background, keep it while auto-attest is on, stop on quit). My own node keeps URL, token file and the warning that the node sees which notes you spend. The network is shown with its badge. |
-| F10 | Stake | The three ways to stake and the offline policy were not explained. | **Three ways to stake** (this wallet with its node; your own always-on node with the CLI staking daemon; an optional small voter on a rented server that holds only the voting key) and **Offline is never punished** (you miss that epoch's reward; only voting twice with the same keys on two computers is punished). The dev privacy banner stays on dev only; the "node does not accept stakes" banner names dev build flags only on dev. |
-| F11 | Everywhere | Long operations (proving, sync, Argon2id, prover check, proof check) | Already had stepper and progress for proving and skeletons for the first sync; added "Checking..." for the prover and a loading button for the proof check. |
-
-Checked and kept as they were: Welcome (create with passphrase strength and match, optional
-backup files, the 24 words and a three-word check; sign in; restore from words or files),
-Balance (hero, maturity, activity, empty, loading and offline states), contacts inside Send
-(search, pick, save a pasted address), the fingerprint check before sending, subaddresses on
-Receive, toasts, the auto-lock.
-
-#### Final design
-
-* **Layout.** Floating pill bar (logo, Balance, Send, Receive, Stake, Vault, Settings, node dot,
-  network badge when not main, "more" menu). Content centred, at most 1,080 px, from
-  `Theme.content-top`; 420 px layouts for every page; the bar collapses to icons below 1,040 px.
-* **Receive.** QR (address only) and address card with fingerprint; **Request a payment**
-  (amount, from, message -> `z0:` link, Copy link; "the QR holds the address only: with an amount
-  and a message the link is too long for one QR code"); Your addresses (subaddresses, New
-  address with label and passphrase); the prefix note on non-main networks.
-* **Send.** Details: To (address, `z0:` link or contact search; Paste; picker; Save to contacts;
-  request panel), Amount (Max, live check), Fee (four standard tiers; to the miner). Review:
-  amount, recipient with fingerprint, request line, totals, "Proof: made on this computer * about
-  1 minute", fingerprint reminder, passphrase, Prove and send. Proving: Build -> Prove -> Submit ->
-  Done with progress, Cancel.
-* **Balance.** Unchanged, plus the payment-proof button on received payments.
-* **Stake.** Dev banner (dev only), overview, Three ways to stake, Offline is never punished,
-  New bond, Auto-attest with the one-machine warning, bonds, claims.
-* **Settings.** Node (network, Built-in / My own node, URL, token, Save and reconnect),
-  Security (auto-lock, recovery phrase, backup files), Payment prover (status, Check again,
-  developer paths), Proofs and view keys (check a proof, export a view key), Preferences
-  (contacts, theme), Wallet file.
-* **Copy.** Plain words: "payment proof", "view key", "fast prover * graphics card", "offline is
-  never punished". No "DEV", "dev-native", "OpenVM" or flag names on a main network.
-* **Accessibility.** Colour pairs as in "Design system" (all WCAG AA in both themes; the new
-  panels use the same tokens: `surface-alt`, `success-soft`, `danger-soft`, `accent-soft` with
-  `text`/`muted`). Every new control is a library component, so it takes Tab focus, activates
-  with Enter or Space and has an accessible label (the request panel, the badge and the proof
-  button have explicit labels). Text wraps instead of clipping, so larger system font sizes
-  grow cards rather than cut text; nothing new is under 12.5 px.
-
-#### What the wallet core still lacks for a great UX
-
-1. **A managed node provider**: shipping and supervising z0d (`NodeProvider`), plus
-   `getsyncstatus` for a real "syncing 63 %" bar on first start.
-2. **Short addresses**: the address is about 2,900 characters, so a payment link with amount and
-   message does not fit one QR code (byte mode holds 2,953). A short handle or a two-part QR
-   format would allow scanning requests.
-3. **Payment proofs for sent payments in the GUI**: `prove_sent` needs the payment id, but the
-   view model lists received notes only. An outgoing-payment list (`transfers.rs`) with ids in
-   `WalletView` would let the activity show sends and their proofs.
-4. **Multi-input payments**: one note pays one payment, so "Max" is the largest note, not the
-   balance.
-5. **Prover progress from the prover**: the percentage is an estimate from elapsed time; a
-   progress line from `pa2-prover` would make it exact. The GPU estimate ("a few seconds") is
-   not measured yet.
-6. **Persisted node mode and network**: settings have no field for "built-in vs own node" or the
-   network; release builds must default to `z0-main` (`DEFAULT_NETWORK` is still `z0-dev`).
-7. **Watch-only wallets in the GUI**: `create-watch` from a view key exists in the CLI only.
-8. **Passphrase change** and rollback detection (see "Blocked / not yet").
-9. **Delegated voting status**: once `z0-voter` and session keys exist, the core should report
-   per bond which machine votes and how many votes were included, for the Stake page.
-
-#### Screenshots
-
-`cargo run -p z0-wallet-gui --example preview -- <page> <light|dark> [options] --png out.png`;
-new options: `net=main|test|dev`, `link` (Send with a pasted link), `request` (Receive with a
-filled request), `provercpu`, `proverbad`, `noprover`, `proofok`, `proofbad`.
-
-## Roadmap (later, not in v0)
-
-* **Mobile wallet**: Slint Android/iOS over the same core (above).
-* **Payments, next steps**: multi-input spends, a proof queue, an encrypted wallet file, and
-  light-wallet witness retrieval without revealing the note to the node.
-* **Vault / Safe**: time-locked and multi-party protected funds.
-* **Staking, private**: the same flows with the P2 stake proof guests instead of the dev-native
-  verifier (nothing in the wallet's key or keystore design changes).
-* **Private smart contracts.**
-* **Instant transfers backed by stake** (fast locks).
-* **Launching z0d from the GUI** (a `NodeProvider` that spawns and supervises it).
 
 ## Payment-request links (`z0:` URIs)
 

@@ -2,11 +2,11 @@
 
 An overview for users and exchanges. Every number on this page is the value of the `main` profile in the source tree (`crates/z0-core/src/params.rs`, `crates/z0-node/src/profile.rs`). Where a property is not implemented or not measured, the text says so. The trust assumptions are in `threat-model.md`.
 
-## Implementation status
+## Status
 
-1. The public mainnet has not started. The software in this repository is the release candidate, and a public test network runs a branch of it with a one-day reward maturity instead of seven days.
+1. The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC.
 2. Payment proofs are zero-knowledge proofs of 1.9 MB (one input, two outputs) to 2.8 MB (eight inputs) each.
-3. Release candidates carry SHA-256 checksum files. Signed releases and builds reproduced by a second builder do not exist yet.
+3. Releases carry SHA-256 checksum files. Signed releases and builds reproduced by a second builder do not exist yet.
 
 ## The pitch
 
@@ -68,7 +68,6 @@ The zero-knowledge property of the proofs rests on a masking construction that i
   The node checks both once per key period (360 blocks, 3 hours). Until they hold, the chain runs on proof of work alone, like any proof-of-work chain, and exchanges count confirmations.
 - **How fast.** A checkpoint every **5 blocks**. Stakers vote on it, and a link between two checkpoints counts with votes of at least 2/3 of the eligible stake. A block is final **6 to 10 blocks** after it, **about 4 minutes** on average at 30 s blocks.
 - **Why the floor.** Finality never rests on a small stake or a few bonds while most coins are not staked. If the stake later falls below the floor, the last final block stays final and new blocks run on proof of work until the floor holds again.
-- **After the first release.** "Aegis" instant confirmations are planned (`roadmap.md`).
 
 ### 5. Staking
 
@@ -81,7 +80,7 @@ The zero-knowledge property of the proofs rests on a masking construction that i
 
 ### 6. Proof size, proving time and memory
 
-Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, launch keys `pa2-main` and `sa2-main`. Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
+Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, main keys `pa2-main` and `sa2-main`. Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
 
 | Proof | Proof bytes | CPU | NVIDIA GPU | Peak RAM | Verify (s) |
 |---|---:|---:|---:|---:|---:|
@@ -96,7 +95,7 @@ Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i
 2. A 1x2 payment on the GPU uses 2.4 GB of video memory. The wallet starts the prover and loads the proving keys while you sign in, so the first payment is not slower than the next.
 3. An 8x2 payment does not fit in 6 GB of video memory, so the CUDA build proves it on the CPU.
 4. Verification is measured on the CPU of a node. Proof sizes are the same on every prover.
-5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds. A later release can move to parameters proven under refereed bounds, or to smaller proofs (`roadmap.md`).
+5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds.
 
 ### 7. Exchange integration
 
@@ -110,9 +109,9 @@ What an exchange gets (`exchanges.md`):
 6. `getsupply`, which lets anyone recompute the supply from their own node.
 7. Each withdrawal needs one proof with the cost shown in section 6.
 
-## What is done and what is not
+## What is built
 
-### Implemented in this repository
+### Implemented
 
 1. Three merged-mining families with a 30-second block target and the parent-chain treasury rule.
 2. Issuance with a 63,000,000 Z0 cap, the genesis premine, the founders' reward, the 60/30/10 split of the base subsidy, fees above a burned floor to the miner and a reward maturity of 20,160 blocks (`issuance.md`).
@@ -122,24 +121,16 @@ What an exchange gets (`exchanges.md`):
 6. Desktop wallet: 24-word phrase, encrypted wallet file, send and receive, subaddresses, short addresses, view keys, payment proofs, staking, a built-in node and a light mode.
 7. Exchange wallet RPC, supply RPC and a block explorer.
 
-### Not done
+### Not in place
 
 1. Proof compression.
 2. Signed releases and independently reproduced builds.
-3. Forfeiture of a bond for conflicting checkpoint votes (built, off at launch).
-
-### Planned after launch (`roadmap.md`)
-
-1. Instant confirmations backed by stake (called zFlash in public text and Aegis in earlier design documents). No code exists.
-2. Time-locked funds (Safe).
-3. Private smart contracts and private tokens.
-4. Mobile wallet.
-5. Atomic swaps.
+3. Forfeiture of a bond for conflicting checkpoint votes (built, switched off).
 
 ## FAQ
 
-**Can I buy or use z0 today?**
-No. The public mainnet has not started. Coins on the test network have no value and the network can be reset.
+**Can I use z0 today?**
+Yes. The main network has been live since 12 December 2026. Use the desktop wallet, or run `z0d` and the wallet tools from a release (`packaging/release/QUICKSTART.md`).
 
 **Is z0 private?**
 Payments hide sender, recipient and amount behind a zero-knowledge proof. Rewards, staking actions, fees and transaction shapes are public. The open questions of the zero-knowledge construction are listed in `privacy.md`.

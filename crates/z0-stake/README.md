@@ -21,5 +21,5 @@ anchors, spent sets, used vote nullifiers and slashed exit tags are caller input
 
 ## Tests
 
-`cargo test -p z0-stake`. Design and rationale: `docs/staking-proposal.md`,
-`docs/staking-ux.md`.
+`cargo test -p z0-stake`. Staking for users: `docs/wallet.md`; rewards: `docs/issuance.md`;
+finality: `docs/finality.md`.

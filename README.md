@@ -13,8 +13,8 @@ command line, RPC server and desktop GUI, and the block explorer. The payment an
 (`payment-air`, `stake-air`) and the proof engine fork (`zk-backend-m5`, a fork of
 openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 
-Status: release candidate. The public mainnet has not started. Open cryptographic questions are
-listed in `docs/crypto-review.md`.
+The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC. The open questions
+of the proof system are listed in `docs/privacy.md`.
 
 ## At a glance
 
@@ -27,7 +27,7 @@ listed in `docs/crypto-review.md`.
 
 ![z0 block reward and total supply over 30 years](docs/img/emission.svg)
 
-Details: `docs/why-z0.md`, `docs/issuance.md`, `docs/finality-design.md`.
+Details: `docs/why-z0.md`, `docs/issuance.md`, `docs/finality.md`.
 
 ## Repository layout
 
@@ -45,7 +45,7 @@ Details: `docs/why-z0.md`, `docs/issuance.md`, `docs/finality-design.md`.
 | `crates/z0-wallet` | wallet core, `z0-wallet` CLI and `z0-wallet-rpc` server |
 | `crates/z0-wallet-gui` | desktop wallet (Slint) over the wallet core |
 | `crates/z0-explorer` | block explorer: server-rendered pages and a read-only JSON API |
-| `docs/` | specification, design records, security, operator and build documents |
+| `docs/` | specification, security, API, operator and build documents |
 | `packaging/` | release archives, reproducible build check, systemd units, desktop packages |
 | `research/` | reference vectors and independent reference implementations used by tests |
 | `patches/` | patches against third-party software (Quantus node) |
@@ -112,8 +112,8 @@ The second line needs the sibling repositories and the pinned suite key packages
 
 ## Documentation
 
-`docs/README.md` is the index. It groups the documents into specification, design records,
-security, API, operators, build and release.
+`docs/README.md` is the index. It groups the documents into specification, overview, security,
+API, operators, build and release.
 
 ## Licence
 

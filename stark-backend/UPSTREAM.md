@@ -30,8 +30,8 @@ default, so a build without them behaves like the base.
 | `vendor/p3-baby-bear`, `vendor/p3-monty-31` | Plonky3 0.4.3 with the BabyBear^6 and BabyBear^10 extensions behind the feature `z0-pq-ext` (MIT or Apache-2.0, as upstream) |
 | `bench/` | benchmark harnesses and recorded results |
 
-The design, the parameter derivation and the open questions for review are described in the z0
-repository (`docs/crypto-review.md`, `docs/crypto-research-proof-size.md`).
+The parameters and their security estimate are described in the z0 repository
+(`docs/privacy.md`).
 
 ## Updating from upstream
 

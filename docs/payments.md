@@ -1,16 +1,15 @@
 # Private payments in z0d
 
-Status: on main and test, payments are proven with payment suite 2, kind `pa2-d2-pqzk` (the
+On main and test, payments are proven with payment suite 2, kind `pa2-d2-pqzk` (the
 dedicated payment circuit with zero-knowledge proofs, `docs/privacy.md`), which a z0d built with
 the `pqzk` feature verifies. A z0d without that feature refuses to start on those networks.
 
-Dev networks may also register the upstream PA2 kinds (`pa2-d2`, `pa2-v1`, z0d feature
-`payment-air`). Where the text gives dev values, the main values are in `mainnet-plan.md`,
-section 2.1: `payment_window` 480 and `anchor_window` 1,440 blocks at a 30 s block target.
+Main uses `payment_window` 480 and `anchor_window` 1,440 blocks at a 30 s block target. Dev
+networks use smaller values (below) and may also register the upstream PA2 kinds (`pa2-d2`,
+`pa2-v1`, z0d feature `payment-air`).
 
-Payment suite 1 was the OpenVM program of early dev networks. z0d no longer has a verifier for
-it: a `network.json` with the old `payments` pins is refused at start. Suite 1 remains only as
-the slot the node's test doubles use (`docs/history.md`).
+Suite 1 is reserved. z0d has no verifier for it: a `network.json` with `payments` pins for it is
+refused at start. The node's test doubles use the slot.
 
 ## Building
 
@@ -33,19 +32,16 @@ cargo build --release -p z0-node --features pqzk     # main and test suites
 ```
 
 - `anchor_window`, `payment_window` (consensus, part of `ChainParams` and the ledger state
-  digest) and `finality_depth` (dev finality rule) are described below. `NetworkParams::dev()`
-  (and `cargo run --example default_network_json`) writes 720 / 240 / 60. Older files without the
-  new fields keep their old behaviour: `payment_window` 0 (proof bound to the exact parent) and
-  no finality.
+  digest) and `finality_depth` are described below. `NetworkParams::dev()` (and
+  `cargo run --example default_network_json`) writes 720 / 240 / 60. Files without these fields
+  get `payment_window` 0 (proof bound to the exact parent) and no finality.
 - `payment_suites` is optional. Absent: payments are refused.
 
-### Payment proof suites (`payment_suites`, AG-1)
+### Payment proof suites (`payment_suites`)
 
-Every `PaymentTx` carries `proof_suite` (u16). Suite 1 is active from genesis and is encoded
-nowhere: blocks, journals, block ids, mining commitments, payment
-ids and p2p messages of suite-1 payments are byte-identical to the pre-suite format (test:
-`crates/z0-ledger/tests/suites.rs`, which replays blocks and a journal written before the
-change). A payment of another suite adds a trailing suite section (`payment-suites.v1` in the
+Every `PaymentTx` carries `proof_suite` (u16). Suite 1 is encoded nowhere: blocks, journals,
+block ids, mining commitments, payment ids and p2p messages of suite-1 payments carry no suite
+field. A payment of another suite adds a trailing suite section (`payment-suites.v1` in the
 block id, marker `0xFFFFFFFF` in the body encoding). The ledger looks the verifier up by
 `(protocol_version, proof_suite)` and the block height; an unknown, not yet active or sunset
 suite is refused (`PaymentReject::UnknownProofSuite`), and a verified-proof fact of one suite is
@@ -73,8 +69,7 @@ never reused for another.
 * Optional: `protocol_version` (default the chain's), `sunset_height` (first height refused).
 * RPC `submitpayment` takes an optional `proof_suite` (default 1); p2p payment messages carry it
   only when it is not 1.
-* Suite ids below 2 are reserved; `params_id` names the proof parameter set (only
-  `upstream-100bit-ls20` exists; the PQ128 + ZK set will be a new suite).
+* Suite ids below 2 are reserved; `params_id` names the proof parameter set.
 
 ### Trust in the pins
 
@@ -99,7 +94,7 @@ Main runs note version 3. Every address and every note on it carries the d2 owne
 * Changing the owner binding (new hash, new Poseidon2 constants, new tags or domain) is a new note
   version, not a new suite. It needs a turnstile: old notes are spent into the new pool by a
   transaction that proves the old relation, and old addresses keep receiving or are refused
-  explicitly. Nothing of this is built; until it is, the binding is frozen.
+  explicitly. No such turnstile exists, so the binding is frozen.
 * The wallet takes the address form from its own constants and refuses a node whose active
   suites do not prove the d2 binding (docs/wallet.md, "Address stability"). A suite of a new
   kind name that proves the d2 binding needs a wallet release that knows the name
@@ -134,21 +129,19 @@ every later height on that branch. A proof made at r is therefore as valid at p 
 the ledger hands the verifier exactly the snapshot it recorded at r. A reorg below r changes that
 snapshot, so the proof no longer verifies on the new branch.
 
-Dev values: `payment_window` 240 blocks (about 4 hours at 60 s). Changing it changes the ledger
-state digest (domain `z0.ledger.state.v3`).
+`payment_window` is part of the ledger state digest (domain `z0.ledger.state.v3`).
 
-## Dev depth finality (placeholder)
+## Depth rule
 
-Superseded: z0d no longer finalizes by depth. It finalizes the latest final stake checkpoint
-only (docs/finality-design.md, "As built for mainnet"). The depth stays as the consensus anchor
-rule described here and as a reorg alarm. The rest of this section is the earlier behaviour.
+z0d finalizes the latest final stake checkpoint (`docs/finality.md`). The depth
+`finality_depth` remains as the consensus anchor rule above and as a reorg alarm.
 
-Anchors must be final. z0d has no checkpoint layer yet, so it uses a DEV rule: after every tip
-change (and identically during replay) it finalizes height `tip - finality_depth` (dev 20; was 60 until 2026-11-29). The
-ledger then refuses any block at or below the finalized height and any reorg whose fork point is
-below it. A peer whose chain forks below our finality is not disconnected: its blocks are refused
-and logged once per connection, and they are not requested again on that connection, so a deep
-fork cannot cause a reconnect or ban loop.
+A dev network without stake checkpoints finalizes by depth: after every tip change (and
+identically during replay) it finalizes height `tip - finality_depth`. The ledger then refuses
+any block at or below the finalized height and any reorg whose fork point is below it. A peer
+whose chain forks below our finality is not disconnected: its blocks are refused and logged once
+per connection, and they are not requested again on that connection, so a deep fork cannot cause
+a reconnect or ban loop.
 
 The node's finalized height only bounds reorganization on that node. It is not a validity rule:
 anchor eligibility uses the same depth on the block's own branch (`Ledger::set_finality_depth`,
@@ -156,31 +149,12 @@ consensus), and a block refused for a reason that depends on the node (below its
 height, unknown parent) is not remembered as invalid. Only faults of the block itself
 (`LedgerError::is_block_fault`) are.
 
-**This is a placeholder for the architecture's confidential checkpoints, not a finality design.**
-Depth finality means an attacker cannot rewrite history more than `finality_depth` blocks deep
-on a running node, however much work they bring. But it also means a node trusts whichever chain
-it saw first: a node that was offline or partitioned for more than `finality_depth` blocks, or a NEW node
-syncing from a malicious peer, can lock itself onto a wrong chain and never reorganize back,
-because finality is local and unauthenticated. Real checkpoints must be verifiable by any node
-from data (signed/certified), not inferred from local arrival order.
+Depth finality alone is local: a node that was offline or partitioned for more than
+`finality_depth` blocks, or a new node syncing from a malicious peer, can lock onto a wrong chain.
+Stake checkpoints remove this: a checkpoint is final when its vote certificate is in the chain,
+the same for every node.
 
-### Depth finality: risk and recovery
-
-Risk (audit F8). Main finalizes at depth 20 (10 minutes). A reorganization deeper than that, for
-example from a merged-mining parent pool turning hostile, is refused by every node that saw the
-old chain and accepted by nodes that did not (new nodes, nodes that were offline). The network
-then splits until operators act. Block validity is not affected (anchors follow the branch, see
-above), so this is a fork-choice split, not a disagreement about which blocks are valid.
-
-Plan.
-
-1. Staking-checkpoint finality (S2a, `docs/finality-design.md`, `votes.rs`, `Ledger::set_finality`)
-   makes the final height a property of the chain: a checkpoint is final when its vote
-   certificate is in the chain, the same for every node. Once it is active on main the depth
-   rule is only a fallback, and the depth can be raised.
-2. Until then the depth rule stays, with the manual recovery below.
-
-Recovery tools for an operator.
+Recovery tools for an operator:
 
 1. `reconsiderblock {block: hex}` or `{all: true}` (local RPC) clears invalid marks, so blocks the
    node refused are validated again when a peer offers them. Validity is deterministic, so this
@@ -190,9 +164,8 @@ Recovery tools for an operator.
    syncs from its peers and finalizes along the chain it now sees.
 
 `anchor_window` must cover `finality_depth + payment_window + proving time`: a wallet proves at
-reference r against an anchor that is final at r (so at most about r - 60), and the payment may
-be mined up to r + 240, so the anchor can be about 300 blocks older than the parent, plus about
-20 blocks of proving time. The dev uses 720 for margin.
+reference r against an anchor that is final at r, and the payment may be mined up to
+r + `payment_window`, so the anchor can be that much older than the parent, plus proving time.
 
 ## RPC
 
@@ -226,7 +199,7 @@ include admitted payments, fee descending, after re-checking each against the te
 (window, exact context at r, anchor eligibility, nullifiers unspent and disjoint). After every
 accepted block, reorg or finality change, entries that were mined, expired, double-spent or
 whose snapshot at r was reorganized away are dropped. Payments disconnected by a reorg are not
-re-added to the mempool.
+re-added to the mempool. The mempool is not kept across restarts.
 
 The ledger verifies the proof again when the block connects (the mempool's verdict is not a
 consensus input).
@@ -240,18 +213,7 @@ per hop, kept out of the stem nodes' templates while embargoed), then broadcast 
 {statement, proof, reference_height}` (hex). Every receiver runs full admission and relays only
 what it admitted; a refused payment does not disconnect the peer. On nodes with payments,
 messages may be 1.5 GiB (64 MiB otherwise), carried in records of at most 1 MiB, and `Blocks`
-answers are cut at 256 MiB of block bytes with `more: true`. z0d builds from before the
-encrypted transport cannot peer with this one; all nodes of a network upgrade together.
-
-## Formats and resets
-
-`PaymentTx.reference_height` is a new u64 after each payment's proof in the body and journal
-encodings and in the block id. Blocks without payments encode exactly as before, so existing dev
-block stores (which can contain no payments) still replay. The ledger state digest changed
-(`z0.ledger.state.v3`, it now covers `payment_window`), so old `DurableLedger` journals do not
-replay. Existing dev `network.json` files keep `anchor_window` 100 and get `payment_window` 0 and
-no finality; to get the new dev values, reset the dev network (new `network.json` from
-`NetworkParams::dev`, empty `blocks.z0`).
+answers are cut at 256 MiB of block bytes with `more: true`.
 
 ## Fees
 
@@ -275,7 +237,7 @@ floors adds one burn record of kind `Fee` with the block's total and a zero paym
 names no bytes, blocks or seconds. `getinfo` shows it as `fee_floor`.
 
 Main and test set it from genesis: `rules::FEE_FLOOR`, 0.001 Z0 per payment and 0.001 Z0 per
-input and per output (provisional numbers). The wallet's usual payment of one input and two
+input and per output. The wallet's usual payment of one input and two
 outputs burns 0.004 Z0, a merge of 8 notes 0.011 Z0. A dev network sets it, or not, with the
 network.json field `fee_floor: {"base": atoms, "per_item": atoms}`; `z0d genesis` writes the
 profile's value.
@@ -290,27 +252,14 @@ the funds cover the burn too.
 Not covered by the floor: bond creation and exit, attestations and votes, coinbase outputs and
 reward account claims.
 
-## Cost (old suite 1, for the record)
+## Cost
 
-Measured sizes and proving times of the main suite are in `docs/why-z0.md`, section 6. The
-figures below are for the OpenVM suite that early dev networks used; z0d no longer verifies it. Proving one 1x1 payment takes about 20 minutes and 4.3 GB of RAM on a 20-core dev machine
-(1193-1452 s; 8x8: about 4.7 hours, 5 GB). A 1x1 proof is about 61-67 MB, an 8x8 proof about
-487 MB. Verifying is fast: in the e2e test, admitting the real 1x1 payment over RPC took about
-4 s (including hex/JSON decoding of 134 MB), rejecting a tampered proof about 2 s, and
-connecting the block (the ledger verifies again) about 4 s. The wallet proves locally (below,
-"Send: the wallet side"); the 240-block window leaves about 4 hours between the reference
-height and mining, far more than the ~27-minute proof.
-
-## Still open
-
-- Confidential checkpoints to replace depth finality (above).
-- Durable mempool (in memory only).
-- The OpenVM proofs of dev networks are not zero-knowledge.
+Measured sizes and proving times of the main suite are in `docs/why-z0.md`, section 6.
 
 ## Send: the wallet side
 
 The wallet (`crates/z0-wallet`, `z0-wallet send`, the GUI's Send screen) builds the witness
-from its own notes and its own node, runs the external prover and submits. Details of the
+from its own notes and its own node, runs the prover and submits. Details of the
 wallet flow are in `docs/wallet.md` ("Send"); this section is the node side.
 
 **Choice of r and the anchor.** r = the node's tip when the wallet prepares the payment; the
@@ -325,8 +274,7 @@ against `Ledger::note_count`). Leaf i of the note tree and of the origin tree is
 (rewards first, then payment outputs in block order). Paths are rebuilt with
 `z0_ledger::paths::{note_path, origin_path}` (the relation's exact conventions, tested against
 `CommitmentFrontier` / `OriginFrontier`) and every root is compared with the one the ledger
-recorded before it is returned. Cost: O(number of notes) hashes per path (fine for the dev; a
-production node would cache subtree roots).
+recorded before it is returned. Cost: O(number of notes) hashes per path.
 
 **RPC** (read-only, bearer token like the rest; full shapes in `crates/z0-node/src/rpc.rs`):
 
@@ -352,20 +300,16 @@ production node would cache subtree roots).
 **Privacy.** Asking for a commitment's path (or a nullifier's status) tells the node which note
 the wallet is spending. That is acceptable for the wallet's OWN node on the same machine (the
 intended setup: node-backed wallet, local authenticated RPC); a wallet must never ask a
-third-party node. Private information retrieval or downloading the whole tree are the options
-for a light wallet later.
+third-party node.
 
 **Trust.** The node is trusted for the anchor, the paths and the context (it is the wallet's
 own full node). The wallet still runs the pinned relation natively on the complete witness
 against that context before proving (`evaluate_transport_payment`, milliseconds), so a wrong path or
 context costs nothing; a lying node cannot make the wallet spend anything else.
 
-**Shape.** The wallet spends exactly one input note per payment: one recipient output plus
-change to itself (1 -> 2), or one output when the note matches exactly (1 -> 1). The relation and
-the pinned program accept 1..=8 inputs and outputs and the verifying key does not depend on the
-shape (the 1x1, 8x8 and ledger-1x1 `app.vk` files are byte-identical), so multi-input spends are
-a wallet change only; they cost more proving time.
-
+**Shape.** The relation accepts 1..=8 inputs and outputs and the verifying key does not depend
+on the shape. A simple payment spends one note: one recipient output plus change (1 -> 2), or
+one output when the note matches exactly (1 -> 1). More inputs cost more proving time.
 
 ## Tests
 

@@ -8,8 +8,8 @@ This page states what a z0 payment hides, what is public and why, what each laye
 2. The proof is a STARK from the project's fork of the OpenVM stark-backend (v2.1.0) and Plonky3. Trace commitments are Merkle trees hashed with Poseidon2 over the BabyBear field (width 24, rate 8, capacity 16, 16-element digests) and the Fiat-Shamir transcript is a Poseidon2 sponge. Challenges are drawn from a degree-10 extension of BabyBear. The fork also contains a SHA3-512 and SHAKE256 configuration for a root proof layer. The pinned suites do not use it.
 3. SHA3-512 and SHAKE256 are the hashes of the relation that the proof is about: note commitments, nullifiers, key derivation and the ML-DSA and ML-KEM computations checked inside the circuit. The d2 owner binding of a note is a Poseidon2 commitment.
 4. Soundness therefore assumes Poseidon2 over BabyBear behaves as a random oracle, in addition to SHA3. Poseidon2 is an algebraic hash under active cryptanalysis and has a shorter record than SHA3.
-5. Security level. The WHIR queries of the proof are taken in the list-decoding regime up to the Johnson radius (multiplicity 4, rate 1/4, no grinding). Under the bound for mutual correlated agreement of Ben-Sasson, Carmon, Haboeck, Kopparty and Saraf (BCHKS25), which is published but not yet refereed, the fork's estimator (`estimate_for_vk`) reports 261.47 round-by-round bits against a requirement of 260, which it maps to 128.74 bits in its quantum random oracle model. Under refereed bounds only (BCIKS20, Theorem 5.1) the same proofs have 238.7 to 241.6 round-by-round bits, 117.4 to 118.8 bits in that model, depending on the circuit. Both are engineering estimates, not proofs. `suite-params` prints the estimate for every key of the pinned packages; the node does not run the estimator when it loads a key package. A later release can move to parameters proven under refereed bounds, or to smaller proofs, with new keys.
-6. Zero knowledge. The proofs are masked (hiding Merkle commitments, masked sumcheck and WHIR openings, reserved random rows). The masking is the project's own addition to the backend. Parts of its argument are supported by numeric checks only or are conjectured (`crypto-review.md`, items CR-6, CR-9, CR-12, CR-13).
+5. Security level. The WHIR queries of the proof are taken in the list-decoding regime up to the Johnson radius (multiplicity 4, rate 1/4, no grinding). Under the bound for mutual correlated agreement of Ben-Sasson, Carmon, Haboeck, Kopparty and Saraf (BCHKS25), which is published but not yet refereed, the fork's estimator (`estimate_for_vk`) reports 261.47 round-by-round bits against a requirement of 260, which it maps to 128.74 bits in its quantum random oracle model. Under refereed bounds only (BCIKS20, Theorem 5.1) the same proofs have 238.7 to 241.6 round-by-round bits, 117.4 to 118.8 bits in that model, depending on the circuit. Both are engineering estimates, not proofs. `suite-params` prints the estimate for every key of the pinned packages; the node does not run the estimator when it loads a key package.
+6. Zero knowledge. The proofs are masked (hiding Merkle commitments, masked sumcheck and WHIR openings, reserved random rows). The masking is the project's own addition to the backend. Parts of its argument are supported by numeric checks only or are conjectured.
 7. A flaw in the masking would expose witness data of proofs already on chain.
 
 ## What a payment hides
@@ -50,7 +50,7 @@ Staking is less private than payments. A bond's owner and the notes that funded 
 4. Per key period of 360 blocks: one 2,592-byte ML-DSA-87 session public key per registered bond, with the bond's denomination as its public vote weight. Every vote of that key in the period is linkable to it.
 5. A staker with an unusual set of denominations can be recognised across key periods by that set.
 6. The eligible weight, the registered weight and the participation per checkpoint are public totals.
-7. Session-key registrations stay unlinkable at launch. Bond forfeiture for double and surround votes (`bond_forfeit`, off) would make one bond's registrations, its unbond request and its exit linkable; it is not turned on without a review.
+7. Session-key registrations stay unlinkable. Bond forfeiture for double and surround votes (`bond_forfeit`) is off; turned on, it would make one bond's registrations, its unbond request and its exit linkable.
 
 ## Public by design: supply, rewards, development share, staking totals
 
@@ -180,8 +180,7 @@ outbound peers too.
 
 ## Open questions
 
-* The zero-knowledge argument of the masking and the soundness estimate under refereed bounds
-  (`crypto-review.md`).
+* The zero-knowledge argument of the masking and the soundness estimate under refereed bounds.
 * Traffic padding (fixed-size payment messages, cover traffic), and a tried/new split of the
   address book with keyed bucket placement against a long-running eclipse.
 * Light-wallet privacy against a third-party node beyond decoys (today 1 of 8 per input; a

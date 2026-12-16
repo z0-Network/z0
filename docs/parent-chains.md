@@ -1,6 +1,6 @@
 # z0 parent chains, merged mining and the treasury rule
 
-This page describes the main profile. The full design, including the header relay and the anchor rules R1 to R5, is in `parent-anchoring.md`. The earlier development network used eCash and Litecoin as parents. Litecoin is in the registry of the main profile since 2026-12-07; eCash is not (`history.md`).
+This page describes the main profile. The header relay and the anchor rules R1 to R5 are specified in `parent-anchoring.md`.
 
 ## Parent chains of the main profile
 
@@ -15,7 +15,7 @@ Source: `approved_registry` in `crates/z0-node/src/anchoring.rs`.
 
 1. One chain, three proof families, a 30-second block target. Each family aims at 90 seconds while all three are active, 60 seconds with two and 30 seconds with one.
 2. An anchor's header time must be within 7,200 seconds of the z0 header time.
-3. All four treasury addresses are single-key addresses held by the project. On master a governance update cannot change them. They change only with a new release (`governance.md`).
+3. All four treasury addresses are single-key addresses held by the project. A governance update cannot change them. They change only with a new release (`governance.md`).
 4. z0 nodes follow the parent header chains themselves from a checkpoint in the genesis parameters. Parent-chain reorganisations and difficulty are inputs to z0 block validity.
 
 ## How the library is split
@@ -79,13 +79,13 @@ Any pool can merge-mine z0 without asking anyone.
 5. **Fork choice:**
    - Each family keeps a reference work that follows its blocks slowly (at most 1/1024 up and 1/256 down per block). A block weighs the geometric mean of the references times its own work over its family's reference, capped at 1.
    - A block whose family holds more than 6 of the latest 12 blocks of its branch weighs a quarter.
-   - The tip is the branch with the highest sum of weights, ties to the smaller block id. A justified or final checkpoint comes before weight (`finality-design.md`).
+   - The tip is the branch with the highest sum of weights, ties to the smaller block id. A justified or final checkpoint comes before weight (`finality.md`).
    - In the simulation one family alone, at 10x or more of its honest hashrate, replaced 6 blocks in about half of the trials and 20 blocks in at most 2 %. A family with almost no honest hashrate together with most of a second family can replace more, until a checkpoint is final.
 
-## Implementation status
+## Tests and measurements
 
 1. Implemented and tested in the pool's end-to-end tests: DigiByte SHA256d and Scrypt lanes, Dogecoin as parent and as co-child, Quantus.
 2. Quantus end-to-end run against a real quantus-node on a development chain (`pool/scripts/e2e-real-quantus.sh`): the node imported 1,511 blocks mined through the pool in 4 minutes, and z0 accepted 262 QPoW blocks sealed from those jobs with 0 rejected shares.
 3. QPoW GPU hashrate, one card, Windows, 2026-11-30: RTX 4050 Laptop, CUDA 102 MH/s, wgpu/Vulkan 30 MH/s. Not measured: CUDA under Linux and any AMD card.
 4. Relayed Dogecoin headers are judged by Dogecoin's own AuxPoW rule (`AuxPow::check_native`). Tested on real mainnet headers: merge-mined with a legacy parent coinbase (6485093, 6485096), merge-mined with a segwit-serialized parent coinbase (6485095, re-encoded by the node's header feed), and mined without AuxPoW (6473909). Not tested against a running Dogecoin node.
-5. After a long stall of all families the shipped pool catches up the Quantus headers but not yet the DigiByte and Dogecoin ones.
+5. After a long stall of all families the shipped pool catches up the Quantus headers, not the DigiByte and Dogecoin ones.
