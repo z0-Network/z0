@@ -1,6 +1,6 @@
 # z0-range-zk: the same sources as z0-range (../src), built against the z0 fork's stark-backend
 # (snapshot ../../../zk-backend-m5) instead of upstream v2.1.0, so a binary can link the range
-# checker for both backends (z0d with upstream and zero-knowledge suites; coordinator decision (b)).
+# checker for both backends (z0d with upstream and zero-knowledge suites).
 [package]
 name = "z0-range-zk"
 version = "0.1.0"

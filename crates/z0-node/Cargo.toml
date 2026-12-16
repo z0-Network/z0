@@ -42,7 +42,7 @@ payment-air = { path = "../../circuits/payment-air", optional = true }
 stake-air = { path = "../../circuits/stake-air", optional = true }
 # Zero-knowledge suite verifiers (feature `pqzk`): payment-air and stake-air built against the
 # z0 fork (sibling ../zk-backend-m5; zk + shared-preprocessed + compact-proof), as separate
-# packages so they link next to the upstream builds above (coordinator decision (b)).
+# packages so they link next to the upstream builds above.
 payment-air-zk = { path = "../../circuits/payment-air/zk", optional = true }
 stake-air-zk = { path = "../../circuits/stake-air/zk", optional = true }
 # Stake relation context types (stake suite verifiers).

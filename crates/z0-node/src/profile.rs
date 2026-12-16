@@ -330,6 +330,25 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const SA2_MAIN: SuitePackage = SuitePackage { name: "SA2-MAIN", keys: "stake-suites/sa2-main", manifest_sha3_512: SA2_TEST.manifest_sha3_512 };
 
+    /// PA2-D2G: the key package of the fork suite (kind `pa2-d2g-pqzk`, circuit revision 2 with
+    /// the Keccak GKR) for main: the PA2-MAIN shapes, reward maturity 20,160, note version 3.
+    /// Export: `export_keys d2g <dir> --maturity 20160 --note 3 <shapes>`.
+    #[cfg(not(feature = "one-day"))]
+    pub const PA2_MAIN_D2G: SuitePackage = SuitePackage {
+        name: "PA2-MAIN-D2G",
+        keys: "payment-suites/pa2-main-d2g",
+        manifest_sha3_512: "b66c0545fb780e2fe11591637a9004897988528acfa95c27344b10ed79723d879493cee6353d8836f687209fae0f002a1807f89ed3c348579a66aa96784f0e12",
+    };
+    /// PA2-TEST-D2G: the same shapes with test's reward maturity 2,880.
+    pub const PA2_TEST_D2G: SuitePackage = SuitePackage {
+        name: "PA2-TEST-D2G",
+        keys: "payment-suites/pa2-test-d2g",
+        manifest_sha3_512: "3b4bbf9da58423e033f403f8dd4fe27bdbc618f9a6f0c6306688d3c61ba1f4563d4d6af491441db275abb7f230512480e3a6c1220a9bda41022ac4e122c4f3d3",
+    };
+    /// One-day build: main takes the PA2-TEST-D2G package under the main names.
+    #[cfg(feature = "one-day")]
+    pub const PA2_MAIN_D2G: SuitePackage = SuitePackage { name: "PA2-MAIN-D2G", keys: "payment-suites/pa2-main-d2g", manifest_sha3_512: PA2_TEST_D2G.manifest_sha3_512 };
+
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
     /// appends it to [`PAYMENT_FORKS`], announced at least four weeks ahead like a protocol
@@ -345,7 +364,16 @@ pub mod rules {
         pub retirement_height: Option<u64>,
     }
 
-    /// Payment suite forks of main and test: none yet.
+    impl PaymentForkRule {
+        /// The fork to suite 3, `pa2-d2g-pqzk`, replacing suite 2: the only values left to choose
+        /// are the heights.
+        pub const fn d2g(activation_height: u64, retirement_height: Option<u64>) -> Self {
+            Self { suite: 3, kind: "pa2-d2g-pqzk", main: PA2_MAIN_D2G, test: PA2_TEST_D2G, activation_height, retires: 2, retirement_height }
+        }
+    }
+
+    /// Payment suite forks of main and test: none yet. A release that schedules the fork lists
+    /// `PaymentForkRule::d2g(activation, Some(retirement))` here.
     pub const PAYMENT_FORKS: [PaymentForkRule; 0] = [];
 
     /// The aggregation rule of main and test: the root suite, its key packages, its

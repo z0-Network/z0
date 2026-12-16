@@ -1046,7 +1046,7 @@ binding d2 (section 10). Uncompressed proofs (M5 compression is separate work).
   a Windows copy of the checkouts with the same environment as `gpu/` plus `RUSTUP_TOOLCHAIN=stable`;
   the Windows cargo git cache needs the `v2.1.0` tag ref (a local ref to a6b4761 was added).
 * One z0d with both backends (dev transition): vendor the range checker under our own name
-  (coordinator decision (b)); mainnet accepts only PQZK suites. Not done yet.
+  (the design choice (b)); mainnet accepts only PQZK suites. Not done yet.
 
 ### 18.2 Layout and PQ estimate (`pqzk/tests/pqzk_layout.rs`, d2, real keys)
 
@@ -1216,7 +1216,7 @@ circuit agree (`accept`). Keygen 593 s each on the host.
 backend): manifest digest (SHA3-512)
 `1c7defcc03961b09c24d4b15953aecd927a94d5dc89311daa2f8e8e92bc1a65252a9a713829690f96d236200113870ea7228a77b9a2f905de40cc6027962b5eb`
 (first line `maturity 20160`);
-404 s, peak RSS 3.9 GB. Installed by the coordinator as `dev-suites/pa2-main`.
+404 s, peak RSS 3.9 GB.
 
 CPU prove + verify with these keys (`make_input ... 20160`, no key cache, `/usr/bin/time -v`):
 

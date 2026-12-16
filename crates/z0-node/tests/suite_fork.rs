@@ -381,15 +381,10 @@ fn the_compiled_fork_table_passes_the_startup_checks() {
         check_fork_table(p, &rules::PAYMENT_FORKS, rules::FORK_FLOOR).unwrap();
     }
     let floor = rules::FORK_FLOOR;
-    let entry = rules::PaymentForkRule {
-        suite: 3,
-        kind: "pa2-d2n-pqzk",
-        main: rules::PA2_MAIN,
-        test: rules::PA2_TEST,
-        activation_height: floor + 1,
-        retires: 2,
-        retirement_height: Some(floor + 1 + rules::PAYMENT_WINDOW),
-    };
+    let entry = rules::PaymentForkRule::d2g(floor + 1, Some(floor + 1 + rules::PAYMENT_WINDOW));
+    assert_eq!((entry.suite, entry.kind, entry.retires), (3, "pa2-d2g-pqzk", 2));
+    assert_ne!(entry.main.manifest_sha3_512, rules::PA2_MAIN.manifest_sha3_512);
+    assert_ne!(entry.test.manifest_sha3_512, rules::PA2_TEST.manifest_sha3_512);
     for p in [Profile::Main, Profile::Test] {
         check_fork_table(p, &[entry], floor).unwrap();
         let bad = |e: rules::PaymentForkRule| check_fork_table(p, &[e], floor).unwrap_err();
