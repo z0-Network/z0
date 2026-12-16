@@ -104,7 +104,9 @@ Answer:
   "stake": 0,
   "commitment_hex": "5f0c...e1a2",
   "target_hex": "00000000000a3f1c...",
-  "skipped": []
+  "skipped": [],
+  "cochild_ready": true,
+  "cochild_reason": null
 }}
 ```
 
@@ -119,6 +121,8 @@ Answer:
 | `commitment_hex` | SHA256d of the header bytes, 32 bytes, internal byte order. The value the seal binds (section 8). |
 | `target_hex` | The family's full 256-bit z0 target for this block, big-endian (section 8.2). |
 | `skipped` | `[{"to", "atoms", "credit", "reason"}]`: `payouts` entries left out, with their atoms added to `payout` (section 10). |
+| `cochild_ready` | Whether a Dogecoin co-child in this block passes the freshness rule (6.1, items 2 and 3), counting the headers this template relays. Null when the family has no co-child chain (SHA256d, QPoW). |
+| `cochild_reason` | Why not, when `cochild_ready` is false: no Dogecoin header relayed yet, the relayed tip older than `max_tip_age`, or Dogecoin not active. Null otherwise. |
 
 Notes:
 
@@ -126,6 +130,7 @@ Notes:
 2. The template is not refused for missing anchors or for a co-child without a parent. The block is refused at `submitblock` (`Missing`, `NoParent`).
 3. The header time is set by z0d: the later of the local clock and the earliest time the family may use (section 11). It cannot be changed: it is inside the commitment.
 4. While the finality conflict alarm is raised (`deployment.md` 5d), no template is given out.
+5. While `cochild_ready` is false, take the template again without the Dogecoin `cochild` declaration and drop Dogecoin from the merged-mining tree (section 6.4).
 
 ### 3.2 submitblock
 
@@ -185,6 +190,7 @@ No parameters. The registry in force for the next block and the relayed tip of e
       "parent": true, "cochild_aux_chain_id": 98,
       "active": true, "implemented": true,
       "tip_hash": "a1b2...", "tip_height": 6485095, "tip_time": 1796551234,
+      "lag_seconds": 66, "lag_blocks": 0,
       "next_bits": "1a0127f3",
       "freshness_n": 5, "max_tip_age": 7200,
       "treasury_script_hex": "76a9146f0eb21fc9ac9463d96da8dc42e08862c5798af488ac",
@@ -205,6 +211,8 @@ No parameters. The registry in force for the next block and the relayed tip of e
 | `chains[].active`, `implemented` | Usable at `next_height`. |
 | `chains[].tip_hash` | Best relayed header of the chain on this z0 branch, in the parent chain's display order (byte-reversed for DGB, DOGE, LTC; raw for Quantus). The registry checkpoint until a header is relayed. |
 | `chains[].tip_height`, `tip_time` | Height and time of that header; null when the node holds no record of it. |
+| `chains[].lag_seconds` | Seconds since `tip_time` on the node's clock. |
+| `chains[].lag_blocks` | Blocks the relayed tip is below the highest header the feed delivered (`submitparentheaders`); null before the feed delivers. |
 | `chains[].next_bits` | The compact difficulty (8 hex digits) a header on top of the relayed tip must carry. DigiByte: for the SHA256d algo only. Quantus: null. |
 | `chains[].freshness_n`, `max_tip_age` | Anchor freshness limits (section 6). |
 | `chains[].treasury_script_hex` | The script (Quantus: the 32-byte account id) the parent coinbase must pay. |
@@ -236,7 +244,7 @@ No parameters. Why a family or an anchor chain is not moving. `z0d status` print
   ],
   "anchors": [
     {"id": 2, "ticker": "DOGE", "families": ["scrypt"], "active": true, "implemented": true,
-     "tip_height": 6485094, "tip_time": 1796542100, "tip_age": 9900, "max_tip_age": 7200,
+     "tip_height": 6485094, "tip_time": 1796542100, "tip_age": 9900, "lag_blocks": 165, "max_tip_age": 7200,
      "fresh": false, "pooled_headers": 0, "max_headers_per_block": 32,
      "feed_last_accepted": 1796542150,
      "feed_last_refused": {"time": 1796551988, "age": 12, "reason": "Relay(UnknownPrev)"}}
@@ -259,6 +267,7 @@ No parameters. Why a family or an anchor chain is not moving. `z0d status` print
 | `lanes[].next_target`, `work_bits` | Target of the next block (big-endian hex) and `256 - bits(target)`. |
 | `lanes[].needs_anchor` | Seals of this family need an anchor. |
 | `lanes[].last_refused` | Last block of this family the node refused: `{time, age, reason}` or null. |
+| `anchors[].lag_blocks` | As in `getanchorstate`. |
 | `anchors[].fresh` | The relayed tip is at most `max_tip_age` old. |
 | `anchors[].feed_last_accepted` | Unix time of the last admitted header, or null. |
 | `anchors[].feed_last_refused` | Last refused header `{time, age, reason}` or null. |
@@ -475,6 +484,14 @@ An anchor is valid when, on the relay view after this block's relay section:
 1. On each new parent tip: feed the header, take a new template, send new work and treat all older jobs as stale.
 2. z0 itself still accepts a seal on the previous parent tip while that tip is within `freshness_n` of the relayed tip. The parent block such a share could produce is already stale on the parent chain, so the treasury revenue of that work is lost. Clean jobs avoid it.
 3. On each new z0 tip, take a new template as well: a seal on an old template is at best a side branch.
+
+### 6.4 Stale Dogecoin relay
+
+When the Dogecoin relay falls behind (feed down, Dogecoin node stuck), a co-child fails rule 3 of 6.1 and the whole block is refused (`Anchor(TipTooOld)`, `Anchor(Stale)`). Until it catches up:
+
+1. Drop Dogecoin from the merged-mining tree and the `cochild` declaration: mine z0 under the LTC or DGB parent alone. Dogecoin as the parent fails the same rule.
+2. Watch `cochild_ready` in each Scrypt template; add Dogecoin back once it is true.
+3. Alert on the DOGE entry of `getanchorstate`: `lag_seconds` above half of `max_tip_age` (3,600 s), or `lag_blocks` above `freshness_n` (5). z0d logs one line when the relay passes `max_tip_age` and one when it is fresh again.
 
 ## 7. Treasury rule
 
@@ -762,7 +779,8 @@ Poll these every 30 to 60 s and alert on:
 | Blocks refused | `lanes[].last_refused` | a new reason |
 | Anchor stale | `anchors[].fresh` of your chains | false |
 | Feed refused | `anchors[].feed_last_refused` | newer than `feed_last_accepted` |
-| Relay lag | parent node height minus `getanchorstate` `tip_height` | above `freshness_n` |
+| Relay lag | `getanchorstate` `chains[].lag_blocks`, `lag_seconds` | above `freshness_n`, or above half of `max_tip_age` |
+| Dogecoin co-child | `getblocktemplate` `cochild_ready` (Scrypt) | false: mine without Dogecoin (6.4) |
 | Peers | `peers.outbound` | 0 |
 | Parent nodes | parent node `getblockchaininfo` | not synced, or not on its main chain |
 | Finality | `getfinality.mode` | `stalled` or `conflict` |

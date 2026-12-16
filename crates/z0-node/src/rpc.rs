@@ -45,7 +45,9 @@
 //!     Defaults: r = tip, anchor = the newest eligible one.
 //!   - `isspent` {nullifiers: [hex] (1..=64)} -> `{tip_height, spent: [bool], pending: [bool]}`.
 //! * `getblocktemplate` {family: "sha256d"|"scrypt"|"qpow", payout} -> height, header_hex,
-//!   body_hex, stake, commitment_hex (the seal commitment), target_hex (big-endian), skipped.
+//!   body_hex, stake, commitment_hex (the seal commitment), target_hex (big-endian), skipped,
+//!   cochild_ready and cochild_reason (null, or whether a Dogecoin co-child can pass the
+//!   freshness rule in this block, and why not).
 //!   `payout` is a z0 address, a hex `RecipientCapability` (e.g. `z0-wallet address --hex`) or,
 //!   on dev networks, a label. Optional `payouts` [{to, atoms, credit?}] (at most
 //!   `MAX_MINER_OUTPUTS` = 257 notes, the note to `payout` included, and
@@ -74,18 +76,19 @@
 //!   finality_conflict (null or the alarm, see `conflict`), peers ({inbound, outbound}, null
 //!   without P2P), lanes: [{family, blocks, last_height, last_time, age, spacing, late,
 //!   earliest_next_time, wait, next_target, work_bits, needs_anchor, last_refused}], anchors:
-//!   [{id, ticker, families, active, implemented, tip_height, tip_time, tip_age, max_tip_age,
-//!   fresh, pooled_headers, max_headers_per_block, feed_last_accepted, feed_last_refused}],
-//!   reasons: [text]}. `last_refused` and `feed_last_refused` are {time, age, reason} or null.
+//!   [{id, ticker, families, active, implemented, tip_height, tip_time, tip_age, lag_blocks,
+//!   max_tip_age, fresh, pooled_headers, max_headers_per_block, feed_last_accepted,
+//!   feed_last_refused}], reasons: [text]}. `last_refused` and `feed_last_refused` are
+//!   {time, age, reason} or null.
 //! * `getmininginfo` -> {height, tip_time, families: [{family, blocks, target_hex,
 //!   expected_hashes, difficulty, spacing_seconds, hashrate}]}: the next block of each family.
 //!   `expected_hashes` is the work of its target (2^256 / (target + 1)), `difficulty` that over
 //!   2^32, `hashrate` the hashes per second that find it every `spacing_seconds`.
 //! * `getanchorstate` -> {enabled, required_from, dev_qpow_unanchored, next_height, chains:
 //!   [{id, name, ticker, families, parent, cochild_aux_chain_id, active, implemented, tip_hash
-//!   (display order), tip_height, tip_time, next_bits, freshness_n, max_tip_age,
-//!   treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}], aux_lock: null or
-//!   {height, free_parents, active}}, or {enabled: false} without anchoring.
+//!   (display order), tip_height, tip_time, lag_seconds, lag_blocks, next_bits, freshness_n,
+//!   max_tip_age, treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}], aux_lock:
+//!   null or {height, free_parents, active}}, or {enabled: false} without anchoring.
 //! * `getpoolshare` {from_height?, to_height?, from_time?, to_time?, pool?} -> {from_height,
 //!   to_height, tip_height, next_height, rows: [{height, z0_hash, time, family, pool_address,
 //!   parent_chain, parent_chain_id, position, parent_hash, parent_height, treasury_amount,
@@ -1125,7 +1128,13 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             }
             let declared = anchors_param(&params)?;
             let (payouts, credits) = payouts_param(&params)?;
-            let t = node.lock().unwrap().template_payouts(fam, payout, &payouts, &credits, &declared, now()).map_err(|e| format!("{e:?}"))?;
+            let (t, cochild) = {
+                let mut n = node.lock().unwrap();
+                let t = n.template_payouts(fam, payout, &payouts, &credits, &declared, now()).map_err(|e| format!("{e:?}"))?;
+                n.note_relay_ages(now());
+                let cochild = n.cochild_readiness(&t);
+                (t, cochild)
+            };
             let mut relay = Vec::new();
             z0_mining::relay::encode_batches(&t.relay, &mut relay);
             Ok(json!({
@@ -1138,6 +1147,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "commitment_hex": hex::encode(t.commitment),
                 "target_hex": hex::encode(t.target_be),
                 "skipped": t.skipped.iter().map(|s| json!({"to": s.to, "atoms": s.atoms, "credit": s.credit, "reason": s.reason})).collect::<Vec<_>>(),
+                "cochild_ready": cochild.as_ref().map(|c| c.0),
+                "cochild_reason": cochild.and_then(|c| c.1),
             }))
         })(),
         Some("submitparentheaders") => (|| {
@@ -1656,6 +1667,7 @@ pub fn anchor_state(n: &Node) -> Value {
     let Some(p) = registry.anchoring.as_deref() else { return json!({"enabled": false}) };
     let tip = n.chain().ledger().tip_id();
     let next = n.height() + 1;
+    let at = now();
     let chains: Vec<Value> = p
         .chains
         .iter()
@@ -1666,6 +1678,7 @@ pub fn anchor_state(n: &Node) -> Value {
             if !matches!(c.format, z0_mining::registry::HeaderFormat::QuantusSubstrate) {
                 display.reverse();
             }
+            let lag = n.relay_lag(c.id, at);
             json!({
                 "id": c.id,
                 "name": c.name,
@@ -1678,6 +1691,8 @@ pub fn anchor_state(n: &Node) -> Value {
                 "tip_hash": hex::encode(display),
                 "tip_height": node.as_ref().map(|x| x.height),
                 "tip_time": node.as_ref().map(|x| x.time),
+                "lag_seconds": lag.0,
+                "lag_blocks": lag.1,
                 // DigiByte: the bits of the chain's first family's algo (SHA256d or scrypt).
                 "next_bits": n.chain().relay_required_bits(c.id, &hash, if c.families.first() == Some(&ProofFamily::Sha256dAuxPow) { 0x200 } else { 0 }).map(|b| format!("{b:08x}")),
                 "freshness_n": c.freshness_n,

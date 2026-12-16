@@ -165,6 +165,13 @@ fn doge_anchored_blocks_through_rpc_and_replay() {
     let call = |m: &str, p: serde_json::Value| rpc::handle(&node, &json!({"method": m, "params": p}));
     let state = call("getanchorstate", json!({}));
     assert_eq!(state["result"]["enabled"], true);
+    assert_eq!(state["result"]["chains"][1]["lag_blocks"], json!(null), "no feed yet");
+    // Nothing relayed: no Dogecoin co-child can be declared; SHA256d has no co-child chain.
+    let r = call("getblocktemplate", json!({"family": "scrypt", "payout": "test"}))["result"].clone();
+    assert_eq!(r["cochild_ready"], false);
+    assert!(r["cochild_reason"].as_str().unwrap().contains("no DOGE header relayed"), "{r}");
+    let r = call("getblocktemplate", json!({"family": "sha256d", "payout": "test"}))["result"].clone();
+    assert_eq!((r["cochild_ready"].clone(), r["cochild_reason"].clone()), (json!(null), json!(null)));
     assert_eq!(state["result"]["chains"][1]["implemented"], true);
     assert_eq!(state["result"]["chains"][0]["implemented"], true, "DGB: all five algos");
     assert_eq!(state["result"]["chains"][2]["implemented"], true, "Quantus: storage-proof relay");
@@ -196,6 +203,10 @@ fn doge_anchored_blocks_through_rpc_and_replay() {
         feed.push(hex::encode(h));
     }
     assert_eq!(call("submitparentheaders", json!({"chain": LTC, "headers_hex": feed}))["result"]["accepted"], 3);
+    // Fed, not relayed yet: the relayed tip is the checkpoint, three blocks behind the feed.
+    let doge = call("getanchorstate", json!({}))["result"]["chains"][1].clone();
+    assert_eq!(doge["lag_blocks"], 3);
+    assert!(doge["lag_seconds"].as_u64().unwrap() >= 3600 + 3000, "{doge}");
 
     // Block 1 (below required_from): an unanchored QPoW block carries the relay.
     let mine_qpow = |time: u64| {
@@ -211,6 +222,9 @@ fn doge_anchored_blocks_through_rpc_and_replay() {
     assert_eq!(state["result"]["chains"][1]["tip_hash"], display(tip));
     assert_eq!(state["result"]["chains"][1]["tip_height"], 5003);
     assert_eq!(state["result"]["chains"][1]["pooled_headers"], 0, "relayed headers leave the pool");
+    assert_eq!(state["result"]["chains"][1]["lag_blocks"], 0);
+    let lag = state["result"]["chains"][1]["lag_seconds"].as_u64().unwrap();
+    assert!((3180..3300).contains(&lag), "{lag}");
 
     assert_eq!(state["result"]["chains"][3]["tip_height"], 9003);
 
@@ -228,6 +242,7 @@ fn doge_anchored_blocks_through_rpc_and_replay() {
     let r = call("getblocktemplate", json!({"family": "scrypt", "payout": "test", "anchors": [{"kind": "parent", "chain": LTC}, {"kind": "cochild", "chain": DOGE}]}))["result"].clone();
     let relay = decode_batches(&hex::decode(r["relay_hex"].as_str().unwrap()).unwrap(), &mut 0).unwrap();
     assert!(relay.is_empty());
+    assert_eq!((r["cochild_ready"].clone(), r["cochild_reason"].clone()), (json!(true), json!(null)));
     let header = hex::decode(r["header_hex"].as_str().unwrap()).unwrap();
     let commitment: [u8; 32] = hex::decode(r["commitment_hex"].as_str().unwrap()).unwrap().try_into().unwrap();
     let target = U320::from_le_bytes(&z0_mining::ChildHeader::from_bytes(&header).unwrap().target);
@@ -267,6 +282,23 @@ fn doge_anchored_blocks_through_rpc_and_replay() {
     assert_eq!(node.chain().ledger().tip_id(), tip_id);
     assert_eq!(node.chain().relay_tip(&tip_id, DOGE).unwrap().0, tip);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The Dogecoin relay as pools see it: blocks behind the feed, and whether a co-child can be
+/// declared in a block of a given time (the template's own relay counts).
+#[test]
+fn templates_report_whether_a_dogecoin_cochild_is_fresh_enough() {
+    let t0 = rpc::now() - 6 * 3600;
+    let (mut node, _) = Node::open_with(&dir("stale-doge"), params_at(t0)).unwrap();
+    let h = header80(0x0062_0004, sha256d(&doge_checkpoint_at(t0)), [7; 32], t0 - 3000, true);
+    assert_eq!(node.submit_parent_headers(DOGE, vec![h.to_vec()]).0, 1);
+    assert_eq!(node.relay_lag(DOGE, t0 + 60), (Some(3660), Some(1)));
+    let fresh = node.template(ProofFamily::ScryptAuxPow, "test", t0 + 60).unwrap();
+    assert_eq!(fresh.relay.len(), 1);
+    assert_eq!(node.cochild_readiness(&fresh), Some((true, None)));
+    let late = node.template(ProofFamily::ScryptAuxPow, "test", t0 + 7200).unwrap();
+    let (ready, why) = node.cochild_readiness(&late).unwrap();
+    assert!(!ready && why.as_deref().unwrap().contains("max_tip_age 7200"), "{why:?}");
 }
 
 /// No z0 block for 45 minutes, then for 3 hours, while Litecoin and Dogecoin go on: more

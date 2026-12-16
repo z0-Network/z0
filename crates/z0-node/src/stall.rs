@@ -23,6 +23,9 @@ pub struct Refused {
 pub struct FeedState {
     pub last_accepted: Option<u64>,
     pub last_refused: Option<Refused>,
+    /// Height of the highest header the feed delivered: the parent chain's tip as its node
+    /// last saw it.
+    pub best_height: Option<u64>,
 }
 
 fn family_name(f: ProofFamily) -> &'static str {
@@ -126,6 +129,7 @@ pub fn report(n: &Node, peers: Option<(usize, usize)>, now: u64) -> Value {
             "tip_height": relayed.map(|(h, _)| h),
             "tip_time": relayed.map(|(_, t)| t),
             "tip_age": age,
+            "lag_blocks": relayed.zip(feed.best_height).map(|((h, _), best)| best.saturating_sub(h)),
             "max_tip_age": c.max_tip_age,
             "fresh": fresh,
             "pooled_headers": pooled,

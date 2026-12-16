@@ -664,8 +664,10 @@ pub struct Node {
     root_worker: Option<crate::aggregation::RootWorker>,
     /// The root verifier shared with the ledger, for blocks' roots verified ahead.
     root_check: Option<Arc<crate::aggregation::RememberingRoot>>,
-    /// Payments this node folded into disconnected blocks, for `return_folded`.
+    /// Payments of disconnected blocks, for `return_folded`.
     folded_back: Vec<z0_ledger::PaymentTx>,
+    /// Co-child anchor chains whose relayed tip was last seen too old (`note_relay_ages`).
+    stale_relays: std::collections::BTreeSet<u8>,
 }
 
 pub struct OpenReport {
@@ -1028,6 +1030,7 @@ impl Node {
             root_worker: None,
             root_check,
             folded_back: vec![],
+            stale_relays: Default::default(),
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -1253,7 +1256,12 @@ impl Node {
         for raw in headers {
             match self.chain.admit_relay(chain, &raw) {
                 Ok(raw) => {
-                    self.feeds.entry(chain).or_default().last_accepted = Some(now);
+                    let format = self.chain.anchoring().and_then(|p| p.chain(chain)).map(|c| c.format);
+                    let hash = format.and_then(|f| z0_mining::relay::parse_header(f, &raw).ok()).map(|h| h.hash);
+                    let height = hash.and_then(|h| self.chain.relay_node(chain, &h)).map(|n| n.height);
+                    let feed = self.feeds.entry(chain).or_default();
+                    feed.last_accepted = Some(now);
+                    feed.best_height = feed.best_height.max(height);
                     let pool = self.relay_pool.entry(chain).or_default();
                     if !pool.contains(&raw) {
                         if pool.len() >= MAX_POOLED {
@@ -1295,6 +1303,76 @@ impl Node {
 
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// How far the relayed tip of anchor chain `chain` on the current tip is behind at local
+    /// time `now`: (seconds since its time, blocks below the best header the feed delivered).
+    pub fn relay_lag(&self, chain: u8, now: u64) -> (Option<u64>, Option<u64>) {
+        let tip = self.chain.ledger().tip_id();
+        let Some((_, node)) = self.chain.relay_tip(&tip, chain) else { return (None, None) };
+        let blocks = self.feeds.get(&chain).and_then(|f| f.best_height).map(|best| best.saturating_sub(node.height));
+        (Some(now.saturating_sub(node.time)), blocks)
+    }
+
+    /// Log once when the relayed tip of a co-child chain (Dogecoin) gets older than its
+    /// `max_tip_age`, and once when it is fresh again.
+    pub fn note_relay_ages(&mut self, now: u64) {
+        let next = self.height() + 1;
+        let registry = self.chain.tip_registry();
+        let Some(p) = registry.anchoring.as_deref() else { return };
+        let mut lines = vec![];
+        for c in p.chains.iter().filter(|c| c.positions.cochild.is_some() && c.active_at(next)) {
+            let age = self.relay_lag(c.id, now).0;
+            let stale = age.is_none_or(|a| a > c.max_tip_age);
+            if stale && !self.stale_relays.contains(&c.id) {
+                let age = age.map_or_else(|| "not started".to_string(), |a| format!("{a} s old"));
+                lines.push((c.id, true, format!(
+                    "z0d: {} relay is {age} (max_tip_age {} s); co-child seals are refused until the header feed delivers, pools mine z0 under the parent alone",
+                    c.ticker, c.max_tip_age
+                )));
+            } else if !stale && self.stale_relays.contains(&c.id) {
+                lines.push((c.id, false, format!("z0d: {} relay is fresh again", c.ticker)));
+            }
+        }
+        drop(registry);
+        for (id, stale, line) in lines {
+            eprintln!("{line}");
+            if stale {
+                self.stale_relays.insert(id);
+            } else {
+                self.stale_relays.remove(&id);
+            }
+        }
+    }
+
+    /// Whether a co-child anchor (Dogecoin) can pass the freshness rule in template `t` right
+    /// now, and why not. `None` when no co-child chain applies to the template's family.
+    pub fn cochild_readiness(&self, t: &TemplateInfo) -> Option<(bool, Option<String>)> {
+        let registry = self.chain.tip_registry();
+        let p = registry.anchoring.as_deref()?;
+        let c = p.chains.iter().find(|c| c.positions.cochild.is_some() && c.families.contains(&t.family))?;
+        if !c.active_at(t.height) {
+            return Some((false, Some(format!("{} is not active at height {}", c.ticker, t.height))));
+        }
+        let tip = self.chain.ledger().tip_id();
+        let relayed = self.chain.relay_tip(&tip, c.id).filter(|(h, _)| *h != c.checkpoint.hash).map(|(_, n)| n.time);
+        // Headers this template relays count: the seal anchors on the branch after them.
+        let carried = t
+            .relay
+            .iter()
+            .filter(|b| b.chain == c.id)
+            .flat_map(|b| &b.headers)
+            .filter_map(|raw| z0_mining::relay::parse_header(c.format, raw).ok())
+            .map(|h| self.chain.relay_node(c.id, &h.hash).map_or(h.time, |n| n.time))
+            .max();
+        let Some(time) = relayed.max(carried) else {
+            return Some((false, Some(format!("no {} header relayed yet; start the header feed", c.ticker))));
+        };
+        let age = t.header.time.saturating_sub(time);
+        if age > c.max_tip_age {
+            return Some((false, Some(format!("{} relayed tip is {age} s older than the block (max_tip_age {} s)", c.ticker, c.max_tip_age))));
+        }
+        Some((true, None))
     }
 
     /// Pooled (admitted, not yet relayed on the tip) headers of anchor chain `chain`.
