@@ -339,6 +339,27 @@ impl Pa2Options {
     }
 }
 
+/// Move the configured payment-air suite to `alt` when the node accepts `alt` and either not the
+/// configured one or only an older one: after a payment suite fork the wallet proves with the new
+/// suite and, until the old one retires, the node accepts both.
+pub fn follow_node(cfg: &mut ProverConfig, alt: &mut Option<Pa2Config>, rpc: &mut dyn crate::NodeRpc) -> Result<(), WalletError> {
+    let (Some(cur), Some(other)) = (cfg.pa2.as_mut(), alt.as_mut()) else { return Ok(()) };
+    let v = rpc.call("getpaymentsuites", serde_json::json!({}))?;
+    let suites = v.get("suites").and_then(|s| s.as_array()).ok_or_else(|| WalletError::Format("getpaymentsuites: bad answer".into()))?;
+    let accepts = |p: &Pa2Config| {
+        suites.iter().any(|s| {
+            s.get("suite").and_then(|x| x.as_u64()) == Some(u64::from(p.suite))
+                && s.get("kind").and_then(|x| x.as_str()) == Some(p.kind.as_str())
+                && s.get("manifest_sha3_512").and_then(|x| x.as_str()) == Some(p.manifest_sha3_512.trim().to_ascii_lowercase().as_str())
+                && s.get("active_next").and_then(|x| x.as_bool()) == Some(true)
+        })
+    };
+    if accepts(other) && (other.suite > cur.suite || !accepts(cur)) {
+        std::mem::swap(cur, other);
+    }
+    Ok(())
+}
+
 /// Compare the payment-air configuration with the node's suites (`getpaymentsuites`): the suite
 /// must exist with the same kind and manifest digest and accept the next block. Nothing to check
 /// for the OpenVM prover.
@@ -1327,6 +1348,32 @@ mod tests {
             assert_eq!(method, "getpaymentsuites");
             Ok(self.0.clone())
         }
+    }
+
+    #[test]
+    fn the_wallet_follows_a_payment_suite_fork() {
+        let (m2, m3) = ("aa".repeat(64), "bb".repeat(64));
+        let pa = |suite: u16, kind: &str, m: &str| Pa2Config { exe: "/x".into(), suite, kind: kind.into(), keys: "/k".into(), manifest_sha3_512: m.into(), cache: "/c".into() };
+        let node = |a2: bool, a3: bool| {
+            Suites(serde_json::json!({"suites": [
+                {"suite": 2, "kind": "pa2-d2-pqzk", "manifest_sha3_512": m2, "active_next": a2},
+                {"suite": 3, "kind": "pa2-d2g-pqzk", "manifest_sha3_512": m3, "active_next": a3}
+            ]}))
+        };
+        let run = |a2: bool, a3: bool| {
+            let mut cfg = ProverConfig::pa2(pa(2, "pa2-d2-pqzk", &m2));
+            let mut alt = Some(pa(3, "pa2-d2g-pqzk", &m3));
+            follow_node(&mut cfg, &mut alt, &mut node(a2, a3)).unwrap();
+            (cfg.pa2.unwrap().suite, alt.unwrap().suite)
+        };
+        assert_eq!(run(true, false), (2, 3), "before the fork");
+        assert_eq!(run(true, true), (3, 2), "both accepted: the new one");
+        assert_eq!(run(false, true), (3, 2), "after retirement");
+        assert_eq!(run(false, false), (2, 3), "neither: unchanged");
+        let mut cfg = ProverConfig::pa2(pa(2, "pa2-d2-pqzk", &m2));
+        let mut alt = Some(pa(3, "pa2-d2g-pqzk", &"cc".repeat(64)));
+        follow_node(&mut cfg, &mut alt, &mut node(true, true)).unwrap();
+        assert_eq!(cfg.pa2.unwrap().suite, 2, "other keys than the node pins");
     }
 
     #[test]

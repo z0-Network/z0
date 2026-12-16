@@ -459,10 +459,12 @@ fn peerless(rpc: &mut dyn z0_wallet::NodeRpc) -> Option<String> {
 /// The payment that registers the short address, when the wallet's funds allow it
 /// ([`z0_wallet::auto_register_when_funded`], best effort). `suite`: a prover whose keys must
 /// be the ones the node pins.
-fn registration_with_funds(wallet: &Wallet, keys: &z0_wallet::WalletKeys, rpc: &mut dyn z0_wallet::NodeRpc, suite: Option<&ProverConfig>) -> Option<PreparedSend> {
+fn registration_with_funds(wallet: &Wallet, keys: &z0_wallet::WalletKeys, rpc: &mut dyn z0_wallet::NodeRpc, suite: Option<&ProverConfig>, fork: &Option<z0_wallet::Pa2Config>) -> Option<PreparedSend> {
     let (req, opts, _) = z0_wallet::auto_register_when_funded(wallet, rpc).ok()??;
     if let Some(cfg) = suite {
-        check_suite(cfg, rpc).ok()?;
+        let (mut cfg, mut fork) = (cfg.clone(), fork.clone());
+        let _ = z0_wallet::follow_node(&mut cfg, &mut fork, rpc);
+        check_suite(&cfg, rpc).ok()?;
     }
     prepare_send_with(wallet, keys, rpc, &req, MAX_INPUTS, &opts).ok()
 }
@@ -1058,6 +1060,7 @@ impl Core {
         }
         if self.prove_override.is_none() {
             self.settings.prover.check()?;
+            self.follow_fork();
             // The fast prover's keys must be the ones the node pins (before any witness is built).
             if self.settings.prover.pa2.is_some() {
                 let mut rpc = self.provider.connect(&self.settings.node)?;
@@ -1113,8 +1116,19 @@ impl Core {
         }
     }
 
+    /// Prove with the suite the node accepts now: after a payment suite fork that is the new one.
+    fn follow_fork(&mut self) {
+        if self.settings.fork_pa2.is_none() || self.prove_override.is_some() {
+            return;
+        }
+        if let Ok(mut rpc) = self.provider.connect(&self.settings.node) {
+            let _ = z0_wallet::follow_node(&mut self.settings.prover, &mut self.settings.fork_pa2, rpc.as_mut());
+        }
+    }
+
     /// Start the prover thread for a prepared payment.
     fn start_prove(&mut self, mut prepared: PreparedSend, out: &mut Vec<Event>) -> Result<(), WalletError> {
+        self.follow_fork();
         let input = std::mem::replace(&mut prepared.prover_input, Zeroizing::new(Vec::new()));
         let (cancel, progress) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
         let (c, pr, cfg) = (cancel.clone(), progress.clone(), self.settings.prover.clone());
@@ -1432,6 +1446,7 @@ impl Core {
     /// Check the configured payment prover: its files, and for the fast prover its build (GPU
     /// or CPU, refused if a GPU build does not wipe its memory) and its keys against the node.
     pub fn prover_status(&mut self) -> ProverStatus {
+        self.follow_fork();
         let cfg = self.settings.prover.clone();
         if !cfg.is_configured() {
             return ProverStatus::not_set_up();
@@ -1929,6 +1944,7 @@ impl Core {
         let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
         let held = self.held.as_ref().map(|h| h.keys.clone());
         let mut registration = None;
+        let fork = self.settings.fork_pa2.clone();
         let mut new_chain = false;
         let ok = match self.open.as_mut() {
             None => {
@@ -1972,7 +1988,7 @@ impl Core {
                             let _ = receive(w, keys, rpc);
                             top_up_claims(w, rpc, |w, e| stake::top_up_open_bonds(w, keys, path, e));
                             if let Some(prover) = &register {
-                                registration = registration_with_funds(w, keys, rpc, prover.as_ref());
+                                registration = registration_with_funds(w, keys, rpc, prover.as_ref(), &fork);
                             }
                             changed = true;
                         } else if let (Some(keys), Ok(rpc)) = (&held, conn.as_mut()) {

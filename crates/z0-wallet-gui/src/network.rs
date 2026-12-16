@@ -41,6 +41,8 @@ impl Kind {
 /// wallet takes its form from here when no node answers.
 pub const MAIN_NOTE_VERSION: u16 = z0_wallet::node::MAIN_NOTE_VERSION;
 pub const MAIN_PAYMENT_SUITE: (u16, &str) = (2, z0_wallet::node::MAIN_PAYMENT_KIND);
+/// The payment suite a fork adds to mainnet: Keccak GKR proofs, same owner binding.
+pub const FORK_PAYMENT_SUITE: (u16, &str) = (3, "pa2-d2g-pqzk");
 pub const MAIN_STAKE_SUITE: (u16, &str) = (2, "sa2-pqzk");
 
 /// The About page's proof parameters.
