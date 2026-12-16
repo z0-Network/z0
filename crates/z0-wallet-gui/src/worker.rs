@@ -666,6 +666,7 @@ impl Core {
         if now < due {
             return;
         }
+        daemon.set_held_bonds(self.open.as_ref().map(|o| stake::HeldBonds::of(&o.wallet)));
         let r = self.provider.connect(&self.settings.node).and_then(|mut rpc| daemon.step(rpc.as_mut()));
         self.daemon_status = DaemonStatus::from_step(&r, daemon.barrier());
         self.daemon_due = Some(now + self.daemon_poll);
@@ -679,7 +680,7 @@ impl Core {
             Ok(info) => self.stake_info = Some(info),
             Err(_) => self.stake_info = None,
         }
-        if stake::refresh_bonds(&mut o.wallet, rpc).is_ok_and(|n| n > 0) {
+        if stake::refresh_bonds(&mut o.wallet, rpc, &o.path).is_ok_and(|n| n > 0) {
             let _ = o.wallet.save(&o.path);
         }
         out.extend(self.stake_event());
@@ -863,7 +864,7 @@ impl Core {
             sync(wallet, rpc.as_mut())?;
             top_up_claims(wallet, rpc.as_mut(), |w, e| stake::top_up_open_bonds(w, &keys, path, e));
             let timing = stake::StakeTiming::immediate();
-            stake::request_unstake(wallet, &keys, rpc.as_mut(), stake::UnstakeTarget::Bond(index), sp.as_ref(), &timing, &mut |_| {}, &mut |_| {})
+            stake::request_unstake(wallet, &keys, rpc.as_mut(), path, stake::UnstakeTarget::Bond(index), sp.as_ref(), &timing, &mut |_| {}, &mut |_| {})
         })?;
         o.wallet.save(&o.path)?;
         let exit = done.first().map_or(0, |r| r.exit_epoch);
@@ -873,14 +874,14 @@ impl Core {
     fn withdraw_action(&mut self, index: u32, pass: Secret) -> Result<String, WalletError> {
         let o = self.open.as_mut().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
         let mut rpc = self.provider.connect(&self.settings.node)?;
-        let wallet = &mut o.wallet;
+        let (wallet, path) = (&mut o.wallet, &o.path);
         bind_owner(wallet, rpc.as_mut(), self.settings.prover.pa2.as_ref().map(|c| c.exe.as_path()));
         let sp = self.settings.stake_prover.clone().map(stake_prover::StakeProver::sa2);
         let held = self.held.clone();
         self.lock.run(pass, |p| {
             let keys = unlock_with(held.as_ref(), wallet, p)?;
             sync(wallet, rpc.as_mut())?;
-            stake::refresh_bonds(wallet, rpc.as_mut())?;
+            stake::refresh_bonds(wallet, rpc.as_mut(), path)?;
             stake::exit_bond_proven(wallet, &keys, rpc.as_mut(), index, stake::DEFAULT_STAKE_FEE, sp.as_ref(), &mut |_| {})
         })?;
         o.wallet.save(&o.path)?;

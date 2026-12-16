@@ -1319,7 +1319,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             print_sync(&sync(&mut w, &mut rpc)?);
             receive(&mut w, &keys, &mut rpc)?;
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             w.save(&cli.wallet)?;
             let Some(denomination) = denomination else {
@@ -1362,7 +1362,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let mut w = open(cli)?;
             let mut rpc = node.connect()?;
             sync(&mut w, &mut rpc)?;
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;
             let info = stake::staking_info(&mut rpc)?;
             println!("note: {PROOF_NOTICE}");
@@ -1426,7 +1426,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let mut rpc = node.connect()?;
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             sync(&mut w, &mut rpc)?;
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             let info = stake::staking_info(&mut rpc)?;
             let sp = prover.config();
             if !info.open_bonds {
@@ -1457,7 +1457,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("dry run: nothing proven or submitted");
                 return Ok(());
             }
-            let done = stake::request_unstake(&mut w, &keys, &mut rpc, target, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"));
+            let done = stake::request_unstake(&mut w, &keys, &mut rpc, &cli.wallet, target, sp.as_ref(), &prover.timing(), &mut print_stake_progress, &mut |m| eprintln!("{m}"));
             w.save(&cli.wallet)?;
             for r in done? {
                 println!("bond #{}: unstake request submitted ({}) for epoch {}; withdraw from epoch {} (block {})", r.index, &r.id[..16.min(r.id.len())], r.request_epoch, r.exit_epoch, r.exit_height);
@@ -1469,7 +1469,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             drop(pass);
             let mut rpc = node.connect()?;
             sync(&mut w, &mut rpc)?;
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             let info = stake::staking_info(&mut rpc)?;
             let ready = stake::exitable_bonds(&w, info.epoch);
             if ready.is_empty() {
@@ -1492,7 +1492,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
             w.scan_mut().reset();
             print_sync(&sync(&mut w, &mut rpc)?);
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;
             println!("{added} bond(s) recovered; {} in this wallet", w.staking().bonds.len());
         }
@@ -1508,17 +1508,19 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             // Open-ended bonds: extend their claim keys while the spending keys are unlocked
             // (the daemon itself holds no key that derives more).
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
-            stake::refresh_bonds(&mut w, &mut rpc)?;
+            stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             drop(keys);
             let key = stake::keystore_key(&mut w)?;
             w.staking_mut().auto_attest = true;
             w.save(&cli.wallet)?;
             let chain = w.chain_id();
+            let held = stake::HeldBonds::of(&w);
             drop(w);
             let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), ..Default::default() };
             let (mut daemon, start) = StakingDaemon::start(&cli.wallet, key, chain, &mut rpc, cfg)?;
             daemon.set_prover(prover.config());
+            daemon.set_held_bonds(Some(held));
             println!("{}{}", start.note, start.barrier.map(|b| format!("; restore barrier: epoch {b}")).unwrap_or_default());
             let stop = std::sync::atomic::AtomicBool::new(false);
             let print = |r: &Result<z0_wallet::stake_daemon::StepReport, WalletError>| match r {

@@ -6,7 +6,9 @@
 //!
 //! 1. reads `getstakinginfo` from the wallet's own node; the attestation context is present only
 //!    inside the window of the next block's epoch E (`E*1440 + 60 ... (E+1)*1440 - 1`);
-//! 2. for every keystore bond active in E: skips it if its vote for E is already on the best
+//! 2. for every keystore bond active in E that the wallet holds and the node's registry knows
+//!    (others, such as bonds of an earlier chain or creations never mined, are passed over):
+//!    skips it if its vote for E is already on the best
 //!    chain (`getvote`), otherwise waits until a RANDOM target height inside the window (drawn
 //!    once per bond and epoch, uniform over the first [`DaemonConfig::window_fraction`] of the
 //!    window, so a staker's attestations do not leave at the same block every day; proposal section 5.2);
@@ -60,7 +62,7 @@
 //!   reservation journal (duty q is its own reservation key);
 //! * runs the voting duty ([`crate::vote_duty::VoteDuty`], journal `<wallet>.votes`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -80,9 +82,9 @@ use z0_stake::{
 };
 use zeroize::Zeroizing;
 
-use crate::node::NodeRpc;
+use crate::node::{CallFailure, NodeRpc};
 use crate::scan::hex64;
-use crate::stake::{daemon_log_path, journal_path, open_file, read_keystore, rfield, rsiblings, seal_file, staking_info, HotBond, StakingInfo};
+use crate::stake::{daemon_log_path, journal_path, open_file, read_keystore, rfield, rsiblings, seal_file, staking_info, HeldBonds, HotBond, StakingInfo};
 use crate::stake_history::{HistoryError, HistoryTip, ReservationKey, StakeHistory};
 use crate::stake_signer::{RestrictedStakeSigner, SigningError};
 use crate::vote_duty::{RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
@@ -227,6 +229,10 @@ pub struct StakingDaemon {
     ended: Option<(u64, Digest64, z0_stake::EndedSet)>,
     /// Registrations name their bond (`getfinality.params.bond_forfeit`).
     bond_forfeit: bool,
+    /// The wallet's bonds: keystore entries outside them are passed over.
+    held: Option<HeldBonds>,
+    /// Commitments the registry held in this epoch: `(epoch, set)`.
+    registered: (u64, BTreeSet<String>),
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -358,7 +364,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()) };
         d.save_log()?;
         Ok((d, report))
     }
@@ -401,6 +407,25 @@ impl StakingDaemon {
         Ok(self.ended.as_ref().map(|(_, r, s)| (*r, s)))
     }
 
+    /// Whether the node's registry holds `hb`. A node answer of its own (unknown commitment)
+    /// means no; a failed call fails the step.
+    fn registered(&mut self, rpc: &mut dyn NodeRpc, hb: &HotBond, epoch: u64) -> Result<bool, WalletError> {
+        if self.registered.0 != epoch {
+            self.registered = (epoch, BTreeSet::new());
+        }
+        if self.registered.1.contains(&hb.commitment) {
+            return Ok(true);
+        }
+        match rpc.request("getbond", json!({"commitment": hb.commitment})) {
+            Ok(_) => {
+                self.registered.1.insert(hb.commitment.clone());
+                Ok(true)
+            }
+            Err(CallFailure::Answer(_)) => Ok(false),
+            Err(e) => Err(e.into_error()),
+        }
+    }
+
     /// Whether `hb` was unstaked (its end tag is in the ended set of `epoch`): it attests no more.
     fn is_ended(&mut self, rpc: &mut dyn NodeRpc, hb: &HotBond, epoch: u64) -> Result<bool, WalletError> {
         let chain = self.chain;
@@ -423,6 +448,12 @@ impl StakingDaemon {
             }
         }
         Ok(guard)
+    }
+
+    /// The bonds the wallet holds ([`HeldBonds::of`]); keystore entries outside them are passed
+    /// over. `None` checks the registry only.
+    pub fn set_held_bonds(&mut self, held: Option<HeldBonds>) {
+        self.held = held;
     }
 
     /// Prove attestations with the external OpenVM prover (needed when the node verifies
@@ -495,6 +526,16 @@ impl StakingDaemon {
         }
         let mut ks = read_keystore(&self.wallet_path, &self.key, &self.chain)?;
         let epoch = info.epoch;
+        if let Some(held) = &self.held {
+            ks.bonds.retain(|hb| held.holds(hb));
+        }
+        let mut known = Vec::with_capacity(ks.bonds.len());
+        for hb in std::mem::take(&mut ks.bonds) {
+            if !(hb.activation_epoch <= epoch && epoch < hb.unlock_epoch) || self.registered(rpc, &hb, epoch)? {
+                known.push(hb);
+            }
+        }
+        ks.bonds = known;
         // Unstaked open-ended bonds (their request took effect) attest, register and vote no more.
         if info.open_bonds {
             let mut live = Vec::with_capacity(ks.bonds.len());

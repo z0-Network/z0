@@ -1453,6 +1453,7 @@ pub fn request_unstake(
     wallet: &mut Wallet,
     keys: &WalletKeys,
     rpc: &mut dyn NodeRpc,
+    path: &Path,
     target: UnstakeTarget,
     prover: Option<&crate::stake_prover::StakeProver>,
     timing: &StakeTiming,
@@ -1472,7 +1473,7 @@ pub fn request_unstake(
         return Err(WalletError::Node("this node does not accept stake transactions (no stake verifier)".into()));
     }
     crate::stake_prover::require_prover(&sinfo, prover)?;
-    refresh_bonds(wallet, rpc)?;
+    refresh_bonds(wallet, rpc, path)?;
     let selected = unstake_selection(wallet, target)?;
     let eb = if sinfo.epoch_blocks == 0 { EPOCH_BLOCKS } else { sinfo.epoch_blocks };
     let params = relation_params(wallet, eb, z0_relation::TAGGED_NOTE_VERSION);
@@ -1728,7 +1729,7 @@ pub fn run_stake_queue(
     loop {
         crate::node::sync(wallet, rpc)?;
         crate::receive::receive(wallet, keys, rpc)?;
-        forget_other_chain(wallet, rpc)?;
+        forget_other_chain(wallet, rpc, path)?;
         save(wallet)?;
         let Some(&d) = wallet.staking().stake_queue.first() else { return Ok(made) };
         let total = wallet.staking().stake_queue.len() + made.len();
@@ -1874,10 +1875,12 @@ pub fn exact_supply(scan: &ScanState, need: u64) -> usize {
 // Refresh from the node, recovery after restore
 
 /// Update every bond's registry state from the node (`getbonds`): registration, slashing and,
-/// with the scan state, exits. Returns how many bonds changed.
-pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize, WalletError> {
-    let mut forgotten = forget_other_chain(wallet, rpc)?;
+/// with the scan state, exits. The keystore at `path` loses the bonds dropped here and those the
+/// wallet no longer holds. Returns how many bonds changed.
+pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) -> Result<usize, WalletError> {
+    let (mut forgotten, mut dropped) = drop_other_chain(wallet, rpc)?;
     if wallet.staking().bonds.is_empty() {
+        let _ = prune_keystore(wallet, path, &dropped);
         return Ok(forgotten);
     }
     let registry = get_registry(rpc)?;
@@ -1933,6 +1936,7 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize
         } else if b.creation.as_ref().is_some_and(|c| tip > c.reference_height + 2 * eb) {
             // Never mined in its epoch: dropped (the input was released by the scanner).
             b.creation = None;
+            dropped.push((b.index, b.commitment.clone()));
         }
         b.slashed = registry.forfeited.contains(&b.exit_tag);
         b.ejected = !b.slashed && registry.slashed.contains(&b.exit_tag);
@@ -1948,6 +1952,7 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize
     }
     wallet.staking_mut().unbonds = unbonds;
     forgotten += changed;
+    let _ = prune_keystore(wallet, path, &dropped);
     Ok(forgotten)
 }
 
@@ -1963,24 +1968,36 @@ struct Registry {
 
 /// After the network started again from a new genesis: drop the stake queue and the bonds of
 /// the earlier chain, so nothing planned there is carried out here. A bond the node's registry
-/// knows, or one submitted since the genesis, stays. Returns how many entries were dropped.
-pub fn forget_other_chain(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<usize, WalletError> {
+/// knows, or one submitted since the genesis, stays; the keystore at `path` keeps only those.
+/// Returns how many entries were dropped.
+pub fn forget_other_chain(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) -> Result<usize, WalletError> {
+    let (n, dropped) = drop_other_chain(wallet, rpc)?;
+    if !dropped.is_empty() {
+        let _ = prune_keystore(wallet, path, &dropped);
+    }
+    Ok(n)
+}
+
+/// [`forget_other_chain`] without the keystore: also returns the bonds dropped.
+fn drop_other_chain(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<(usize, Vec<(u32, String)>), WalletError> {
     let genesis = wallet.scan().genesis_time;
     if genesis == 0 || wallet.staking().genesis_time == genesis {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let registry = if wallet.staking().bonds.is_empty() { None } else { Some(get_registry(rpc)?) };
     let st = wallet.staking_mut();
     let before = st.bonds.len() + st.stake_queue.len() + st.unbonds.len();
     st.stake_queue.clear();
-    st.bonds.retain(|b| {
+    let (kept, gone): (Vec<BondEntry>, Vec<BondEntry>) = std::mem::take(&mut st.bonds).into_iter().partition(|b| {
         registry.as_ref().is_some_and(|r| r.bonds.contains_key(&b.commitment))
             || b.creation.as_ref().is_some_and(|c| c.created_unix.saturating_add(3600) >= genesis)
     });
+    st.bonds = kept;
     let kept: BTreeSet<u32> = st.bonds.iter().map(|b| b.index).collect();
     st.unbonds.retain(|i, _| kept.contains(i));
     st.genesis_time = genesis;
-    Ok(before - (st.bonds.len() + st.stake_queue.len() + st.unbonds.len()))
+    let n = before - (st.bonds.len() + st.stake_queue.len() + st.unbonds.len());
+    Ok((n, gone.into_iter().map(|b| (b.index, b.commitment)).collect()))
 }
 
 fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
@@ -2066,7 +2083,7 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
     wallet.staking_mut().bonds.sort_by_key(|b| b.index);
     // Open-ended bonds: their unbond requests (the node's record) set the unlock epochs.
     if added > 0 {
-        refresh_bonds(wallet, rpc)?;
+        refresh_bonds(wallet, rpc, path)?;
     }
     Ok(added)
 }
@@ -2157,18 +2174,23 @@ fn sibling(wallet_path: &Path, ext: &str) -> PathBuf {
 
 /// The keystore key `K_s` (created on first use). Holding it opens the hot keystore only.
 pub fn keystore_key(wallet: &mut Wallet) -> Result<Zeroizing<[u8; 32]>, WalletError> {
-    if let Some(k) = wallet.staking().keystore_key.as_deref() {
-        let v = Zeroizing::new(hex::decode(k).map_err(|_| err("keystore key"))?);
-        let mut out = Zeroizing::new([0u8; 32]);
-        if v.len() != 32 {
-            return Err(err("keystore key length"));
-        }
-        out.copy_from_slice(&v);
-        return Ok(out);
+    if let Some(k) = stored_keystore_key(wallet)? {
+        return Ok(k);
     }
     let k = Zeroizing::new(random::<32>()?);
     wallet.staking_mut().keystore_key = Some(hex::encode(*k));
     Ok(k)
+}
+
+fn stored_keystore_key(wallet: &Wallet) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
+    let Some(k) = wallet.staking().keystore_key.as_deref() else { return Ok(None) };
+    let v = Zeroizing::new(hex::decode(k).map_err(|_| err("keystore key"))?);
+    let mut out = Zeroizing::new([0u8; 32]);
+    if v.len() != 32 {
+        return Err(err("keystore key length"));
+    }
+    out.copy_from_slice(&v);
+    Ok(Some(out))
 }
 
 fn aead_ad(chain_id: &str, nonce: &[u8; 12], what: &[u8]) -> Vec<u8> {
@@ -2258,10 +2280,53 @@ fn write_keystore_bond_at(wallet: &mut Wallet, path: &Path, root: &StakeRoot, ke
         created_here,
     };
     let mut ks = read_keystore(path, &key, &chain)?;
-    ks.bonds.retain(|x| x.index != b.index);
+    let held = HeldBonds::of(wallet);
+    ks.bonds.retain(|x| x.index != b.index && held.holds(x));
     ks.bonds.push(hot);
     ks.bonds.sort_by_key(|x| x.index);
     write_keystore(path, &key, &chain, &ks)
+}
+
+/// Remove from the keystore the bonds of `dropped` and those the wallet no longer holds.
+/// Returns how many entries went.
+fn prune_keystore(wallet: &Wallet, path: &Path, dropped: &[(u32, String)]) -> Result<usize, WalletError> {
+    let Some(key) = stored_keystore_key(wallet)? else { return Ok(0) };
+    if !keystore_path(path).exists() {
+        return Ok(0);
+    }
+    let chain = wallet.chain_id();
+    let mut ks = read_keystore(path, &key, &chain)?;
+    let held = HeldBonds::of(wallet);
+    let before = ks.bonds.len();
+    ks.bonds.retain(|x| held.holds(x) && !dropped.iter().any(|(i, c)| *i == x.index && *c == x.commitment));
+    let n = before - ks.bonds.len();
+    if n > 0 {
+        write_keystore(path, &key, &chain, &ks)?;
+    }
+    Ok(n)
+}
+
+/// The bonds of a wallet by index and commitment, for matching keystore entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldBonds {
+    next_index: u32,
+    bonds: BTreeMap<u32, String>,
+}
+
+impl HeldBonds {
+    pub fn of(wallet: &Wallet) -> Self {
+        let st = wallet.staking();
+        Self { next_index: st.next_index, bonds: st.bonds.iter().map(|b| (b.index, b.commitment.clone())).collect() }
+    }
+
+    /// Whether `hb` is one of these bonds. An index at or past `next_index` counts too: a bond
+    /// made since by another copy of the wallet.
+    pub fn holds(&self, hb: &HotBond) -> bool {
+        match self.bonds.get(&hb.index) {
+            Some(c) => *c == hb.commitment,
+            None => hb.index >= self.next_index,
+        }
+    }
 }
 
 /// Rebuild the keystore from the wallet's bonds (after a restore, or if it was lost).
@@ -2514,15 +2579,74 @@ mod tests {
         st.bonds = vec![bond(0, "old", None), bond(1, "kept", None), bond(2, "new", Some(genesis + 60)), bond(3, "stale", Some(genesis - 86_400))];
         st.stake_queue = vec![10, 10, 10];
         st.unbonds.insert(0, UnbondEntry { id: String::new(), reference_height: 0, request_epoch: 0, created_unix: 0, mined_height: None });
-        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept"])).unwrap(), 6);
+        let nowhere = std::env::temp_dir().join("z0-no-keystore").join("w.json");
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept"]), &nowhere).unwrap(), 6);
         let st = w.staking();
         assert_eq!(st.bonds.iter().map(|b| b.index).collect::<Vec<_>>(), vec![1, 2]);
         assert!(st.stake_queue.is_empty() && st.unbonds.is_empty());
         assert_eq!(st.genesis_time, genesis);
         // Once per chain: a plan made on this one stays.
         w.staking_mut().stake_queue = vec![10];
-        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec![])).unwrap(), 0);
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec![]), &nowhere).unwrap(), 0);
         assert_eq!(w.staking().stake_queue, vec![10]);
+    }
+
+    #[test]
+    fn bonds_of_an_earlier_chain_leave_the_keystore() {
+        let d = std::env::temp_dir().join(format!("z0-stale-keystore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.json");
+        let genesis = 1_765_497_600;
+        let pass = b"correct horse battery";
+        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
+        let keys = w.unlock(pass).unwrap();
+        let bond = |index: u32, commitment: &str, created: Option<u64>| BondEntry {
+            index,
+            denomination: denominations_for(true)[0].atomic(),
+            term_epochs: 0,
+            creation_epoch: 0,
+            activation_epoch: 1,
+            unlock_epoch: OPEN_UNLOCK_EPOCH,
+            commitment: commitment.into(),
+            exit_tag: String::new(),
+            unlock_lag_epochs: 7,
+            creation: created.map(|t| StakeSubmission { id: String::new(), reference_height: 1, fee: 0, created_unix: t, output: None }),
+            registered_height: Some(9),
+            exit: None,
+            exited_height: None,
+            slashed: false,
+            ejected: false,
+        };
+        w.scan_mut().genesis_time = genesis;
+        let st = w.staking_mut();
+        st.bonds = vec![bond(0, "old", None), bond(1, "kept", None), bond(2, "new", Some(genesis + 60)), bond(3, "stale", Some(genesis - 86_400))];
+        st.next_index = 4;
+        rebuild_keystore(&mut w, &keys, &path).unwrap();
+        let key = keystore_key(&mut w).unwrap();
+        let chain = w.chain_id();
+        let held = || read_keystore(&path, &key, &chain).unwrap().bonds.iter().map(|b| (b.index, b.commitment.clone())).collect::<Vec<_>>();
+        assert_eq!(held().len(), 4);
+
+        // The first sync on the new genesis.
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept"]), &path).unwrap(), 2);
+        assert_eq!(held(), vec![(1, "kept".to_string()), (2, "new".to_string())]);
+
+        // A bond the wallet lost without the keystore hearing of it goes at the next write; one
+        // made past the wallet's last index (another copy of the wallet) stays.
+        w.staking_mut().bonds.retain(|b| b.index != 2);
+        let other = bond(4, "other", Some(genesis + 60));
+        w.staking_mut().bonds.push(other.clone());
+        rebuild_keystore(&mut w, &keys, &path).unwrap();
+        w.staking_mut().bonds.retain(|b| b.index != 4);
+        let root = StakeRoot::from_keys(&keys);
+        let kept = w.staking().bonds[0].clone();
+        write_keystore_bond(&mut w, &path, &root, &keys, &kept, false).unwrap();
+        assert_eq!(held(), vec![(1, "kept".to_string()), (4, "other".to_string())]);
+        assert_eq!(prune_keystore(&w, &path, &[]).unwrap(), 0);
+        assert_eq!(prune_keystore(&w, &path, &[(1, "kept".into())]).unwrap(), 1);
+        assert_eq!(held(), vec![(4, "other".to_string())]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2530,7 +2654,7 @@ mod tests {
         let mut w = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
         w.scan_mut().genesis_time = 1_765_497_600;
         queue_stake(&mut w, &[10, 10]);
-        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec![])).unwrap(), 0);
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec![]), Path::new("w.json")).unwrap(), 0);
         assert_eq!(w.staking().stake_queue, vec![10, 10]);
     }
 

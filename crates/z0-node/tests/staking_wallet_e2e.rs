@@ -100,18 +100,19 @@ fn mine_to(node: &Mutex<Node>, height: u64) {
 
 /// The node's RPC handler in-process, with test taps: fail the next attestation submission
 /// (a crash after signing), rewrite the checkpoint the node reports (another branch's view),
-/// or hide accepted votes.
+/// hide accepted votes, or lose bond creations on the way (accepted, never mined).
 struct Tap<'a> {
     node: &'a Mutex<Node>,
     fail_next_submit: bool,
     fake_checkpoint: Option<[u8; 64]>,
     hide_votes: bool,
+    lose_bonds: bool,
     submitted: Vec<Value>,
 }
 
 impl<'a> Tap<'a> {
     fn new(node: &'a Mutex<Node>) -> Self {
-        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, submitted: Vec::new() }
+        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, lose_bonds: false, submitted: Vec::new() }
     }
 }
 
@@ -125,6 +126,9 @@ impl NodeRpc for Tap<'_> {
         }
         if method == "getvote" && self.hide_votes {
             return Ok(Value::Null);
+        }
+        if method == "submitbond" && self.lose_bonds {
+            return Ok(json!({"id": "cd".repeat(32)}));
         }
         let mut v = unwrap_response(rpc::handle(self.node, &json!({"method": method, "params": params})))?;
         if let (Some(cp), "getstakinginfo") = (self.fake_checkpoint, method) {
@@ -201,7 +205,7 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Submitted]);
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::PendingActivation]);
     assert!(w.scan().notes.iter().any(|n| n.amount == D1000 && n.spent_height.is_some()), "the exact note was spent into the bond");
     let ks = stake::read_keystore(&wpath, &stake::keystore_key(&mut w).unwrap(), &chain).unwrap();
@@ -264,7 +268,7 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
     // 3. The wallet sees its claims: fresh capability per epoch, spendable by derived keys.
     let (mut w, keys) = open_wallet(&wpath);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(claim_epochs(&w), vec![9, 10, 12]);
     let claims: Vec<_> = w.scan().notes.iter().filter(|n| n.role == NoteRole::Staking).cloned().collect();
     assert!(claims.iter().all(|c| c.amount > 0));
@@ -302,7 +306,7 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
     stake::rebuild_keystore(&mut r, &rkeys, &rpath).unwrap();
     sync(&mut r, &mut rpc).unwrap();
     receive(&mut r, &rkeys, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut r, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut r, &mut rpc, &rpath).unwrap();
     assert_eq!(claim_epochs(&r), vec![9, 10, 12, 13], "a restore finds every claim");
     let rkey = stake::keystore_key(&mut r).unwrap();
     r.save_new(&rpath).unwrap();
@@ -323,19 +327,19 @@ fn wallet_stakes_daemon_attests_and_claims_then_unstakes() {
     mine_to(&node, 40 * L);
     let (mut w, keys) = open_wallet(&wpath);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Unlocking]);
     let e = stake::exit_bond(&mut w, &keys, &mut rpc, 0, 0).unwrap_err().to_string();
     assert!(e.contains("exit from epoch 46"), "{e}");
     mine_to(&node, 46 * L - 1);
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exitable]);
     stake::exit_bond(&mut w, &keys, &mut rpc, 0, 0).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exiting]);
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     mine_to(&node, 46 * L + 70);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exited]);
     let principal = w.scan().notes.iter().find(|n| n.role == NoteRole::Payment && n.amount == D1000).expect("exit note found").clone();
     assert!(w.scan().is_spendable(&principal), "the principal is spendable (no extra maturity)");
@@ -377,7 +381,7 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     assert_eq!((created.activation_epoch, created.unlock_epoch), (9, u64::MAX));
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::PendingActivation]);
     let ks = stake::read_keystore(&wpath, &stake::keystore_key(&mut w).unwrap(), &chain).unwrap();
     assert!(ks.bonds[0].claim_capabilities.iter().all(|c| version(&hex::decode(c).unwrap()) == 3), "version 3 claim capabilities");
@@ -427,31 +431,111 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     mine_to(&node, 11 * L + 100);
     let (mut w, keys) = open_wallet(&wpath);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert!(w.staking().bonds[0].is_open());
-    let req = stake::request_unstake(&mut w, &keys, &mut rpc, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
+    let req = stake::request_unstake(&mut w, &keys, &mut rpc, &wpath, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
     assert_eq!((req.len(), req[0].request_epoch, req[0].exit_epoch, req[0].exit_height), (1, 11, 19, 19 * L));
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(w.staking().bonds[0].unlock_epoch, 12, "ends at the request epoch + 1");
     assert!(stake::unstakeable(&w).is_empty(), "requested once");
     mine_to(&node, 19 * L - 2);
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_ne!(statuses(&w, &mut rpc), vec![BondStatus::Exitable], "one block before the exit opens");
     mine_to(&node, 19 * L - 1);
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exitable]);
     stake::exit_bond(&mut w, &keys, &mut rpc, 0, 0).unwrap();
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     mine_to(&node, 19 * L + 70);
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::Exited]);
     let principal = w.scan().notes.iter().find(|n| n.role == NoteRole::Payment && n.amount == D1000 && n.spent_height.is_none()).expect("exit note found").clone();
     assert!(w.scan().is_spendable(&principal));
     let opening = z0_wallet::send::rebuild_opening(&w, &keys, &principal).unwrap();
     assert_eq!((hex::encode(opening.commitment()), opening.encoding_version()), (principal.commitment.clone(), 3));
     drop((w, keys));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Keystore bonds the wallet no longer holds (an earlier chain) and a creation that was never
+/// mined are passed over without a word and leave the keystore at the next refresh; the
+/// registered bond keeps attesting.
+#[test]
+fn stale_keystore_bonds_are_skipped_and_pruned() {
+    let d = dir("stale");
+    let node = Mutex::new(open_node(&d));
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    let note = |amount, s| RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount, serial: [s; 32], blinding: [s ^ 0x5A; 32] };
+    mine(&node, &[note(D1000, 0x31), note(D1000, 0x32)]);
+    drop(w);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Tap::new(&node);
+    let (mut w, keys) = open_wallet(&wpath);
+    sync(&mut w, &mut rpc).unwrap();
+
+    let real = stake::create_bond(&mut w, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    assert_eq!(statuses(&w, &mut rpc), vec![BondStatus::PendingActivation]);
+
+    rpc.lose_bonds = true;
+    let lost = stake::create_bond(&mut w, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    rpc.lose_bonds = false;
+    assert_eq!(mine(&node, &[]).stake.len(), 0);
+    assert_eq!(lost.activation_epoch, real.activation_epoch);
+
+    // Two bonds of an earlier chain: dropped from the wallet, still in the keystore (wallet 1.0.2).
+    let mut old = w.staking().bonds[0].clone();
+    for (i, c) in [(2u32, "ab"), (3, "ef")] {
+        old.index = i;
+        old.commitment = c.repeat(64);
+        w.staking_mut().bonds.push(old.clone());
+    }
+    w.staking_mut().next_index = 4;
+    stake::rebuild_keystore(&mut w, &keys, &wpath).unwrap();
+    w.staking_mut().bonds.retain(|b| b.index < 2);
+    let key = stake::keystore_key(&mut w).unwrap();
+    let indices = || stake::read_keystore(&wpath, &key, &chain).unwrap().bonds.iter().map(|b| b.index).collect::<Vec<_>>();
+    assert_eq!(indices(), vec![0, 1, 2, 3]);
+    w.save(&wpath).unwrap();
+
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let foreign = |r: &z0_wallet::stake_daemon::StepReport| r.messages.iter().filter(|m| !m.starts_with("bond #0 ")).cloned().collect::<Vec<_>>();
+
+    // Without the wallet's bonds the registry alone decides.
+    mine_to(&node, 9 * L + 59);
+    let r = daemon.step(&mut rpc).unwrap();
+    assert!(r.window_open);
+    assert_eq!((r.active_bonds, r.submitted.iter().map(|s| s.0).collect::<Vec<_>>()), (1, vec![real.index]), "{r:?}");
+    assert!(foreign(&r).is_empty(), "{r:?}");
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    daemon.set_held_bonds(Some(stake::HeldBonds::of(&w)));
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.active_bonds, 1, "{r:?}");
+    assert!(foreign(&r).is_empty(), "{r:?}");
+    assert!(daemon.log().events.iter().all(|e| e.bond == real.index), "{:?}", daemon.log().events);
+
+    // The lost creation is past its epoch: the refresh drops it, and the keystore keeps bond 0.
+    mine_to(&node, 9 * L + 200);
+    sync(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    assert!(w.staking().bonds.iter().any(|b| b.index == lost.index && b.creation.is_none() && b.registered_height.is_none()));
+    assert_eq!(indices(), vec![real.index]);
+    w.save(&wpath).unwrap();
+
+    daemon.set_held_bonds(Some(stake::HeldBonds::of(&w)));
+    mine_to(&node, 10 * L + 59);
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.iter().map(|s| s.0).collect::<Vec<_>>(), vec![real.index], "{r:?}");
+    assert!(foreign(&r).is_empty(), "{r:?}");
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    drop((daemon, w, keys));
     let _ = std::fs::remove_dir_all(&d);
 }

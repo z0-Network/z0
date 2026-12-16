@@ -122,7 +122,7 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     w2.save(&wpath).unwrap();
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     sync(&mut w2, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w2, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w2, &mut rpc, &wpath).unwrap();
     let key = stake::keystore_key(&mut w2).unwrap();
     w2.save(&wpath).unwrap();
     drop((w, w2, keys));
@@ -209,7 +209,7 @@ fn a_slow_registration_proof_does_not_delay_votes() {
     w2.save(&wpath).unwrap();
     assert_eq!(mine(&node, &[]).stake.len(), 1);
     sync(&mut w2, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w2, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w2, &mut rpc, &wpath).unwrap();
     let key = stake::keystore_key(&mut w2).unwrap();
     w2.save(&wpath).unwrap();
     drop((w, w2, keys));

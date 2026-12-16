@@ -175,7 +175,7 @@ fn bond_waits_for_the_next_epoch_and_stale_proofs_are_rebuilt_and_first_journal_
     assert_eq!(second.creation_epoch, 8);
     assert_eq!(mine(&node, &[]).stake.len(), 1, "the rebuilt creation is accepted");
     sync(&mut w, &mut rpc).unwrap();
-    stake::refresh_bonds(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
     assert!(w.staking().bonds.iter().all(|b| b.registered_height.is_some()), "both bonds registered");
 
     // A proof that is already too old after every attempt is refused, never submitted stale.
