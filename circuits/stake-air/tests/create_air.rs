@@ -610,7 +610,7 @@ fn setup_airs_have_the_preprocessed_traces_of_a_creation() {
 }
 
 #[test]
-#[should_panic(expected = "stake suites have no d2n key mode")]
+#[should_panic(expected = "stake suites have no d2n or d2g key mode")]
 fn d2n_key_mode_refused() {
     stake_air::create::create_program_m(1, stake_air::create::NOTE_V3, KeyMode::D2N);
 }
