@@ -119,7 +119,7 @@ The public network is a new `z0d genesis --network main` run with the same binar
 1. The launch-reserve, founder and development capabilities: from wallets created offline for `z0-main`.
 2. The anchor checkpoints and floors: from the public parent chains.
 3. The genesis time and the initial targets: from measured hashrate shortly before launch.
-4. The seed nodes and their P2P identities.
+4. The seed nodes and their P2P identities. Seeds and other public nodes listen on a public address (`0.0.0.0:9931`); z0d then advertises its address on its own once a peer has dialed it back (`--advertise auto`, the default for a public listen address; `--advertise host:port` names the address). Wallets get the seeds as `--seed` and leave them once they have other peers.
 
 Open before a public launch (`known-limitations.md`): multi-signature treasury keys per parent chain (the addresses in the source are single-key), signed and independently reproduced releases, seed nodes with pinned identities.
 
@@ -199,6 +199,7 @@ Open only 443 and the P2P port in the firewall; keep 9940 and the token RPC on l
 6. Proofs (payments and stakes) are verified without the node lock. Block bodies stay on disk; the node keeps only their offsets.
 7. `getblocks`: token RPC 500 blocks, 256 MiB read, 64 MiB answered; public RPC 200 blocks, 32 MiB read, 24 MiB answered, one large answer per client at a time and charged by size. A clipped answer says `more: true`; wallets continue from the next height.
 8. Block relay: a new block is announced by header, seal and 8-byte transaction ids. Nothing is forwarded or requested before the proof of work is checked. A node rebuilds one announced block per peer at a time and answers requests for transactions or the full block only for the last 4 blocks it announced, at the block serving rate. A malformed announcement, request or answer counts as a malformed message.
+9. Peer discovery: `GetAddr` answered once per inbound connection with at most 256 addresses; each peer may add 0.1 addresses per second after a burst of 1000; the address book holds at most 4096 entries, 32 per /16 (IPv6 /32) and 256 unconfirmed per source group. A node at its inbound limit that may not evict answers with up to 16 good addresses and closes (2 per second, 4 at once). Dial-backs for reachability checks: one per connection, 1 per second.
 
 ## 5c. When the tip does not move
 

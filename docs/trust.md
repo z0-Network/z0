@@ -6,9 +6,9 @@ A full node checks every block, proof and parent header it receives. The items b
 
 ## 1. Seed peers
 
-1. A node connects to the peers its operator lists on the command line (`z0d [data_dir] [rpc] [p2p] [peer ...]`, `crates/z0-node/src/bin/z0d.rs`). It has no built-in peer list.
-2. The desktop wallet starts its built-in node with two compiled seed hosts, `seed1.z0.network:9931` and `seed2.z0.network:9931` (`SEED_NODES` in `crates/z0-wallet-gui/src/lib.rs`, used in `src/main.rs`). The project runs both.
-3. The P2P protocol has no peer discovery message (`known-limitations.md` 4.1). A node knows only the peers it is given.
+1. A node keeps the peers its operator lists connected (`z0d [data_dir] [rpc] [p2p] [peer ...]`, `crates/z0-node/src/bin/z0d.rs`) and dials seeds (`--seed`) only to bootstrap. It has no built-in peer list.
+2. The desktop wallet starts its built-in node with two compiled seed hosts as `--seed`, `seed1.z0.network:9931` and `seed2.z0.network:9931` (`SEED_NODES` in `crates/z0-wallet-gui/src/lib.rs`, used in `src/main.rs`). The project runs both.
+3. Nodes exchange peer addresses and keep them in `<data_dir>/peers.txt`. A node holds about 8 outbound peers from that book, one per IPv4 /16 or IPv6 /32, preferring peers that worked before; it releases the seeds once 4 of them are connected and goes back to the seeds only when fewer than 2 are left. A seed that is full answers with addresses of other peers.
 4. A peer can be pinned to an identity: `host:port#<64 hex fingerprint>` (`PeerTarget` in `crates/z0-node/src/p2p.rs`). A pinned peer must present that ML-DSA-87 identity or the handshake fails. An unpinned peer is accepted on first use. A changed identity is logged and still accepted (`note_identity`, same file). Known identities are not kept between runs.
 5. The compiled seed entries carry no pin.
 6. A seed can refuse service. With control of the victim's network path it can show a new node a false view of the network. It cannot forge blocks, proofs or work.

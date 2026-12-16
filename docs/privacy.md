@@ -69,7 +69,9 @@ Opt-in disclosure: a payment proof (`z0pay1...`, `wallet.md`) reveals one note's
 
 **Proof system.** Soundness: a forged payment needs a forged STARK for the pinned verifying keys, whose manifest hashes are fixed in `profile.rs` and in the genesis parameters. Privacy: the zero-knowledge property as described under "Proof system and its status". Adversary: anyone who downloads blocks or relays payments.
 
-**Network (P2P).** Adversaries: (a) a passive observer on the path, including one who records traffic for a future quantum computer, (b) an active man in the middle, (c) one or many malicious peers trying to find which node first sent a payment, (d) a malicious relay that drops payments. (a) sees only encrypted records whose keys need both X25519 and ML-KEM-1024 broken. (b) can only present its own identity, which a pinned peer refuses and an unpinned connection logs. (c) sees a payment arrive along a random stem of expected length 10 and cannot tell the origin from a stem node by first-seen time alone, unless it controls the origin's stem relay. (d) is countered by the embargo timer. Not covered: traffic analysis by size and timing, an adversary that sees all links, eclipse attacks (the protocol has no peer discovery message, and a new node starts from two project-run seed hosts or the peers its operator lists), and inbound IP exposure (run an onion service).
+**Peer discovery.** Nodes learn addresses from each other (`GetAddr`, `Addr`; `crates/z0-node/src/p2p.rs`). A node advertises its own address only after a peer has dialed it back on request, never while it uses a proxy such as Tor, and never when advertising is off (the desktop wallet's "Help the network" setting off, or `--advertise off`). A node behind a proxy still learns and dials addresses, through the proxy. `GetAddr` is answered once per connection and only to inbound peers, from a sample kept for half an hour, so a peer cannot map a node's whole address book or tell which peers it dialed. Payment stems still go to one outbound peer per epoch; inbound peers are never stem relays.
+
+**Network (P2P).** Adversaries: (a) a passive observer on the path, including one who records traffic for a future quantum computer, (b) an active man in the middle, (c) one or many malicious peers trying to find which node first sent a payment, (d) a malicious relay that drops payments. (a) sees only encrypted records whose keys need both X25519 and ML-KEM-1024 broken. (b) can only present its own identity, which a pinned peer refuses and an unpinned connection logs. (c) sees a payment arrive along a random stem of expected length 10 and cannot tell the origin from a stem node by first-seen time alone, unless it controls the origin's stem relay. (d) is countered by the embargo timer. Not covered: traffic analysis by size and timing, an adversary that sees all links, an adversary that holds addresses in many network groups and fills a node's address book over time (eclipse: outbound peers are one per IPv4 /16 or IPv6 /32 group, the book caps entries per group and per source group and keeps the peers that worked, and seeds stay a fallback, which raises the cost but does not remove it), and inbound IP exposure (run an onion service).
 
 **Metadata (chain).** The statement shows input count, output count, fee, anchor and reference height, permanently.
 
@@ -180,8 +182,8 @@ outbound peers too.
 
 * The zero-knowledge argument of the masking and the soundness estimate under refereed bounds
   (`crypto-review.md`).
-* Traffic padding (fixed-size payment messages, cover traffic) and peer discovery with eclipse
-  resistance.
+* Traffic padding (fixed-size payment messages, cover traffic), and a tried/new split of the
+  address book with keyed bucket placement against a long-running eclipse.
 * Light-wallet privacy against a third-party node beyond decoys (today 1 of 8 per input; a
   private information retrieval scheme would hide the inputs completely), and verification of
   the chain view in light mode.

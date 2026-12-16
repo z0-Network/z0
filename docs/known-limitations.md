@@ -61,7 +61,7 @@ This page lists the known limitations of the release candidate that are not remo
 
 | # | Limitation | Status |
 |---|---|---|
-| 4.1 | The P2P protocol has no peer discovery message, and a new node starts from two project-run seed hosts without pinned identities or from peers its operator lists. | Open |
+| 4.1 | Peer discovery has no tried/new table split with keyed bucket placement (an adversary with addresses in many /16 groups can still fill an address book over time), and the compiled seeds carry no pinned identities. | Open |
 | 4.2 | P2P messages are JSON with hex-encoded proofs, so a proof travels at twice its size. Blocks are announced by transaction ids; a transaction the receiver lacks and the full-block fallback still travel as hex. | Open |
 | 4.3 | A node replays its stored blocks through validation at every start (stored proofs are not verified again), and there are no state snapshots, no proof pruning and no fast sync. | Open |
 | 4.4 | The node has no `getsyncstatus` method and no structured logging. Its optional `z0d.json` in the data directory sets peers, pins, proxy and Dandelion only. | Open |
