@@ -15,7 +15,7 @@ use z0_wallet::WalletError;
 
 use crate::Explorer;
 
-pub const COINS: [&str; 3] = ["DGB", "DOGE", "QTC"];
+pub const COINS: [&str; 4] = ["DGB", "DOGE", "LTC", "QTC"];
 const WEEK: u64 = 7 * 86_400;
 /// Heights read again on every sync, so a reorganization below the tip is picked up.
 const REREAD: u64 = 100;
@@ -56,7 +56,7 @@ impl Config {
             }
             explorers.insert(c.clone(), u.to_string());
         }
-        let mut decimals: BTreeMap<String, u32> = [("DGB", 8), ("DOGE", 8), ("QTC", 12)].iter().map(|(c, d)| (c.to_string(), *d)).collect();
+        let mut decimals: BTreeMap<String, u32> = [("DGB", 8), ("DOGE", 8), ("LTC", 8), ("QTC", 12)].iter().map(|(c, d)| (c.to_string(), *d)).collect();
         for (c, d) in v["decimals"].as_object().into_iter().flatten() {
             decimals.insert(c.clone(), d.as_u64().filter(|d| *d <= 18).ok_or("pool-share.json: decimals must be 0 to 18")? as u32);
         }

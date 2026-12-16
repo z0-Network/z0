@@ -51,7 +51,7 @@ Rules the pages follow:
 | Staking | `/staking` | Eligible and bonded weight; bonds by denomination and status; epoch and position in it; APR estimate; attestations per epoch with participation (from each epoch's eligible weight; the open window only on an older z0d); open staking budgets and claims; finality: mode, justified and final slots and heights, voting keys and weight of the key period, recent checkpoints with their vote links (weight of total, quorum), key registration windows. |
 | Supply | `/supply` | Circulating, issued, cap, burned, reserved staking budget, the supply consistency check. Burns: burn outputs and registration burns as separate subtotals, the burn address, the burn list (amount, kind, block, payment id). Issued by role: miners, stakers (claims), development, premine, founders. The emission schedule chart (scheduled against issued, 30 years) and the next twelve subsidy periods with the 60 / 30 / 10 split. |
 | Treasury | `/treasury` | The parent-chain treasury of each anchor chain from the registry: output script, the address it encodes, the treasury share. Burns: burned supply, burn outputs and registration burns as separate subtotals, burned fees, the burn address and the burn list (amount, kind, block, payment id). The revenue feed is a placeholder until the pool's public revenue log exists. |
-| Pools | `/pools` | The pools of `pool-share.json` (section Pool share): name or address, blocks this week, parent blocks still waiting, matured treasury revenue per parent coin (DGB, DOGE, QTC), the share due this week and the payouts so far. |
+| Pools | `/pools` | The pools of `pool-share.json` (section Pool share): name or address, blocks this week, parent blocks still waiting, matured treasury revenue per parent coin (DGB, DOGE, LTC, QTC), the share due this week and the payouts so far. |
 | Pool | `/pool/<payout address>` | One listed pool: weekly totals (blocks, revenue per coin, share due, payouts with their transaction linked to the coin's explorer), then its blocks (height, algorithm, parent coin and hash, status matured, waiting or orphaned, treasury amount, share). `/api/page/pool/<payout address>` is the JSON download. |
 | Network | `/network` | Network name and profile badge, chain id, node version and peers (when reported), protocol version, genesis time, the rules of the profile (block time, epoch, maturity, finality, anchoring), payment and stake proof suites with activation and sunset heights. |
 | API | `/api` | The documentation of every `/api/...` endpoint, by group (network pulse, blocks, mining, staking and finality, supply, treasury, network, search): parameters with defaults and limits, a curl line, and an example response; pagination, rate limits, units, errors, and what is private and never exposed. `/api/docs` serves the same as JSON. |
@@ -125,18 +125,18 @@ The explorer can list pools with the parent chain revenue their z0 blocks brough
 ```
 
 1. `pools`: the pools shown, in this order. `address` is the pool's payout address, short or long. `name` is optional. The pool page is `/pool/<address>` in either form.
-2. `paid`: one entry per payout. `week` is the Monday (UTC) that starts the week paid, `coin` is `DGB`, `DOGE` or `QTC`, `amount` is in the coin's base units, `txid` is the payout transaction (letters and digits).
+2. `paid`: one entry per payout. `week` is the Monday (UTC) that starts the week paid, `coin` is `DGB`, `DOGE`, `LTC` or `QTC`, `amount` is in the coin's base units, `txid` is the payout transaction (letters and digits).
 3. `share_bps`: a share in basis points, default 0. The share is `floor(treasury * share_bps / 10000)` per pool, week and coin.
 4. `weeks`: how many weeks the pool pages cover, default 4, at most 52.
-5. `explorers`: the transaction link of each coin, with `{txid}`. Defaults: DigiByte `https://digiexplorer.info/tx/{txid}`, Dogecoin `https://dogechain.info/tx/{txid}`. Quantus has no default and its txids are shown without a link.
-6. `decimals`: base unit decimals per coin. Defaults: DGB 8, DOGE 8, QTC 12.
+5. `explorers`: the transaction link of each coin, with `{txid}`. Defaults: DigiByte `https://digiexplorer.info/tx/{txid}`, Dogecoin `https://dogechain.info/tx/{txid}`. Litecoin and Quantus payouts show the txid without a link unless an explorer URL is configured.
+6. `decimals`: base unit decimals per coin. Defaults: DGB 8, DOGE 8, LTC 8, QTC 12.
 7. `status_file`: the parent block status written by `scripts/pool-share.sh --status-out`, relative to `pool-share.json`. `--pool-status FILE` on the command line takes its place.
 
 Weeks start Monday 00:00 UTC and a block belongs to the week of its header time. The explorer reads `getpoolshare` for the covered weeks in the background and reads the last 100 blocks again on every pass, so a reorganization replaces the rows it changed.
 
 The explorer has no parent chain nodes. The status of each parent block comes from the status file, read again whenever it changes:
 
-1. `matured`: on its main chain with enough confirmations (DGB 100, DOGE 240) or finalized (QTC). Only these count in the treasury columns and the share due.
+1. `matured`: on its main chain with enough confirmations (DGB 100, DOGE 240, LTC 100) or finalized (QTC). Only these count in the treasury columns and the share due.
 2. `waiting`: not yet mature, shown with its confirmations, or not in the status file yet.
 3. `orphaned`: no longer on its main chain. It counts nowhere.
 
@@ -151,8 +151,9 @@ The script runs next to the explorer with its own parent nodes (or the pool's) a
 [Service]
 Type=oneshot
 User=z0
-ExecStart=/opt/z0/scripts/pool-share.sh --token-file /var/lib/z0/rpc-token --days 35 \
+ExecStart=/bin/bash /opt/z0/scripts/pool-share.sh --token-file /var/lib/z0/rpc-token --days 35 \
   --dgb http://127.0.0.1:14022 --dgb-cookie FILE --doge http://127.0.0.1:22555 --doge-cookie FILE \
+  --ltc http://127.0.0.1:9332 --ltc-cookie FILE \
   --qtc http://127.0.0.1:9944 --status-out /var/lib/z0-explorer/pool-status.json
 
 # /etc/systemd/system/z0-pool-status.timer

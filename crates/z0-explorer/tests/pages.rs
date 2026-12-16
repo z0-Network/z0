@@ -724,7 +724,7 @@ fn pool_share_pages() {
     let config = format!(
         r#"{{"share_bps": 500, "weeks": 4, "status_file": "{}", "pools": [
             {{"name": "Alpha Pool", "address": "{POOL_A_SHORT}", "paid": [{{"week": "{week}", "coin": "DGB", "amount": 150000000, "txid": "{}"}}]}},
-            {{"address": "{POOL_B}"}}
+            {{"address": "{POOL_B}", "paid": [{{"week": "{week}", "coin": "LTC", "amount": 125000000, "txid": "abcd"}}]}}
         ]}}"#,
         status_file.display(),
         "ab".repeat(32)
@@ -751,6 +751,15 @@ fn pool_share_pages() {
     let pools = m["pools"].as_array().unwrap();
     assert_eq!(pools.len(), 2, "a pool nobody lists is not shown");
     let mine = |pool: &str, fam: &str| (1..=tip).filter(|h| chain.pool_of(*h) == pool && chain.family(*h) == fam && this_week(*h)).count() as u64;
+    let ltc = pool_sums(&chain, POOL_B, this_week, parent_status).0["LTC"];
+    assert!(ltc > 0);
+    assert_eq!(pools[1]["treasury"]["LTC"].as_u64(), Some(ltc));
+    assert_eq!(pools[1]["due"]["LTC"].as_u64(), Some(ltc / 20));
+    assert_eq!(pools[1]["paid"]["LTC"].as_u64(), Some(125_000_000));
+    let b = json(&ex, &format!("/api/page/pool/{POOL_B}"), "");
+    assert_eq!(b["weeks"][0]["treasury"]["LTC"].as_u64(), Some(ltc));
+    assert_eq!(b["weeks"][0]["paid"][0]["decimals"].as_u64(), Some(8));
+    assert!(html(&ex, "/pools", "").contains("1.25 LTC"));
     let a = &pools[0];
     assert_eq!(a["name"], "Alpha Pool");
     assert_eq!(a["blocks"].as_u64().unwrap(), mine(POOL_A, "sha256d") + mine(POOL_A, "scrypt") + mine(POOL_A, "qpow"));

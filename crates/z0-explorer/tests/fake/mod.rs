@@ -369,7 +369,7 @@ impl Chain {
         [POOL_A, POOL_B, POOL_C][(h / 3 % 3) as usize]
     }
 
-    /// `getpoolshare` rows of block h: SHA256d on a DigiByte parent, Scrypt under an
+    /// `getpoolshare` rows of block h: SHA256d on a DigiByte parent, Scrypt on Litecoin (pool B) or an
     /// unregistered parent with a Dogecoin co-child, QPoW on Quantus (amount from the node).
     pub fn pool_rows(&self, h: u64) -> Vec<Value> {
         let row = |chain: Value, id: Value, position: &str, hash: String, amount: Option<u64>| {
@@ -380,7 +380,11 @@ impl Chain {
         match self.family(h) {
             "sha256d" => vec![row(json!("DGB"), json!(1), "parent", format!("{:064x}", 0xd6b0_0000u64 + h), Some(DGB_REWARD))],
             "scrypt" => vec![
-                row(Value::Null, Value::Null, "parent", format!("{:064x}", 0x1c00_0000u64 + h), Some(1)),
+                if self.pool_of(h) == POOL_B {
+                    row(json!("LTC"), json!(4), "parent", format!("{:064x}", 0x1c00_0000u64 + h), Some(625_000_000))
+                } else {
+                    row(Value::Null, Value::Null, "parent", format!("{:064x}", 0x1c00_0000u64 + h), Some(1))
+                },
                 row(json!("DOGE"), json!(2), "cochild", format!("{:064x}", 0xd06e_0000u64 + h), Some(DOGE_REWARD)),
             ],
             _ => vec![row(json!("QTC"), json!(3), "parent", format!("{:064x}", 0x9c00_0000u64 + h), None)],
