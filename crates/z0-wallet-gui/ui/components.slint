@@ -142,8 +142,9 @@ export component Banner inherits Rectangle {
         padding-left: 14px;
         spacing: 12px;
         VerticalLayout {
-            alignment: start;
-            padding-top: 1px;
+            // Level with a lone line of text, or with the title when there is one.
+            alignment: root.title == "" ? LayoutAlignment.center : LayoutAlignment.start;
+            padding-top: root.title == "" ? 0px : 1px;
             Icon {
                 source: root.icon;
                 colorize: root.tone;
