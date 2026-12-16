@@ -193,22 +193,8 @@ fn cached_commitments_are_checked_and_rebuilt() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn gkr_suite_circuit_table() {
-    for n_in in 1..=8 {
-        for n_out in 1..=8 {
-            let s = Shape::new(n_in, n_out).unwrap();
-            let want = if (n_in, n_out) == (1, 1) || (n_in, n_out) == (2, 2) { KeyMode::D2N } else { KeyMode::D2G };
-            assert_eq!(KeyMode::D2G.circuit(s), want, "{n_in}x{n_out}");
-            for m in [KeyMode::V1, KeyMode::D2, KeyMode::D2N] {
-                assert_eq!(m.circuit(s), m);
-            }
-        }
-    }
-}
-
-/// Suite `pa2-d2g-pqzk` with keys for 1x1 (no GKR) and 1x2 (GKR): each shape verifies the
-/// proofs of its own circuit only, and the launch suite keeps verifying its own proofs.
+/// Suite `pa2-d2g-pqzk` with keys for 1x1 and 1x2: each shape verifies the
+/// proofs of the Keccak GKR circuit only, and the launch suite keeps verifying its own proofs.
 #[cfg(feature = "pqzk")]
 #[test]
 fn gkr_suite_verifies_each_shape_with_its_circuit() {
@@ -225,8 +211,7 @@ fn gkr_suite_verifies_each_shape_with_its_circuit() {
     for (n_in, n_out) in [(1, 1), (1, 2)] {
         let shape = Shape::new(n_in, n_out).unwrap();
         let a = build(&Keys::generate(n_in, n_out), 70 + n_out as u64, true, o);
-        let own = KeyMode::D2G.circuit(shape);
-        let other = if own == KeyMode::D2G { KeyMode::D2N } else { KeyMode::D2G };
+        let (own, other) = (KeyMode::D2G, KeyMode::D2N);
         let mut proofs = vec![];
         for (mode, out) in [(own, &dir), (other, &dir), (KeyMode::D2, &launch)] {
             let built = build_payment(&a.fields, &a.fields.context, mode).unwrap();

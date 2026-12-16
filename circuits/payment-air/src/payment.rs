@@ -94,16 +94,6 @@ impl KeyMode {
     pub fn d2(self) -> bool {
         matches!(self, KeyMode::D2 | KeyMode::D2N | KeyMode::D2G)
     }
-
-    /// The circuit a suite of this mode proves `shape` with. Consensus: the `pa2-d2g-pqzk`
-    /// suite proves 1x1 and 2x2 with the revision 2 circuit without the Keccak GKR (faster at
-    /// those shapes) and every other shape with the GKR. The suite's keys follow this table.
-    pub fn circuit(self, shape: Shape) -> KeyMode {
-        match (self, shape.n_in, shape.n_out) {
-            (KeyMode::D2G, 1, 1) | (KeyMode::D2G, 2, 2) => KeyMode::D2N,
-            (m, _, _) => m,
-        }
-    }
 }
 
 /// Reward maturity of the suites PA2-V1 / PA2-D2 (blocks; one week at 60 s blocks):
