@@ -358,11 +358,11 @@ export component StakePage inherits Rectangle {
                     SectionTitle {
                         title: @tr("Claims");
                         note: WalletState.claims.length;
-                        icon: @image-url("../icons/gift.svg");
+                        icon: @image-url("../icons/coins.svg");
                     }
                 }
                 if WalletState.claims.length == 0 : EmptyState {
-                    icon: @image-url("../icons/gift.svg");
+                    icon: @image-url("../icons/coins.svg");
                     title: @tr("No claims yet");
                 }
                 if WalletState.claims.length > 0 : VerticalLayout {
