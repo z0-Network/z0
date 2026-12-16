@@ -241,6 +241,10 @@ msgstr "Węzły publiczne nieosiągalne"
 msgid "Node offline: z0d is not reachable"
 msgstr "Węzeł offline: z0d nieosiągalny"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Węzeł offline: z0d nieosiągalny ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "Węzeł odrzucił token RPC"

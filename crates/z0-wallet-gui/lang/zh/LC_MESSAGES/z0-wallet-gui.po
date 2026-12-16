@@ -241,6 +241,10 @@ msgstr "公共节点无法连接"
 msgid "Node offline: z0d is not reachable"
 msgstr "节点离线:无法连接 z0d"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "节点离线:无法连接 z0d ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "节点拒绝了 RPC 令牌"

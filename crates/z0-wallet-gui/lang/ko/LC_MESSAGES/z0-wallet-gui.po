@@ -241,6 +241,10 @@ msgstr "공용 노드에 연결할 수 없음"
 msgid "Node offline: z0d is not reachable"
 msgstr "노드 오프라인: z0d에 연결할 수 없음"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "노드 오프라인: z0d에 연결할 수 없음 ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "노드가 RPC 토큰을 거부함"

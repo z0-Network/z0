@@ -241,6 +241,10 @@ msgstr "Nós públicos inacessíveis"
 msgid "Node offline: z0d is not reachable"
 msgstr "Nó offline: z0d inacessível"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Nó offline: z0d inacessível ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "O nó recusou o token RPC"

@@ -94,6 +94,8 @@ pub struct Settings {
     /// Display language code (`de`, `zh`, ...); empty follows the operating system.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub language: String,
+    /// Minutes without use before the open wallet signs itself out; 0 never.
+    pub auto_lock_minutes: u32,
 }
 
 impl Default for Settings {
@@ -112,11 +114,17 @@ impl Default for Settings {
             stake_prover: None,
             auto_register: true,
             language: String::new(),
+            auto_lock_minutes: crate::AUTO_LOCK_MINUTES,
         }
     }
 }
 
 impl Settings {
+    /// The idle time before the open wallet signs itself out.
+    pub fn idle_lock(&self) -> Option<std::time::Duration> {
+        (self.auto_lock_minutes > 0).then(|| std::time::Duration::from_secs(u64::from(self.auto_lock_minutes) * 60))
+    }
+
     /// Use the provers shipped with the wallet where the settings name none that exists (a first
     /// start, or a wallet moved to another folder) or one with other proving keys (an earlier
     /// release's). Proving keys are cached under `cache`.

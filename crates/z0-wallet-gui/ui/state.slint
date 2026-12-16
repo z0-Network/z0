@@ -250,12 +250,19 @@ export global WalletState {
     in property <bool> node-builtin;
     in property <bool> node-light;
     in property <string> public-urls;
+    // Unsaved node choices of Settings, kept while the page is closed.
+    in-out property <bool> node-edit;
+    in-out property <int> node-mode-draft;
+    in-out property <string> node-url-draft;
+    in-out property <string> token-file-draft;
+    in-out property <string> public-urls-draft;
     in property <string> node-provider;
     in property <int> theme-mode;
     // Display languages by native name; the selected one.
     in property <[string]> language-names;
     in property <int> language-index;
     in property <bool> auto-register;
+    in property <int> auto-lock-index;
     in property <string> settings-path;
 
     // Recovery phrase sheet (Create, Settings): the words while shown, whether the quiz runs,
@@ -297,6 +304,7 @@ export global WalletState {
     callback set-theme(int);
     callback set-language(int);
     callback set-auto-register(bool);
+    callback set-auto-lock(int);
     pure callback url-warning(string) -> string;
 
     // Receive: show address `index` (0 primary), or derive a new one.

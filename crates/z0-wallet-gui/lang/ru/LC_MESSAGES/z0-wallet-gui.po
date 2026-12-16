@@ -241,6 +241,10 @@ msgstr "Публичные узлы недоступны"
 msgid "Node offline: z0d is not reachable"
 msgstr "Узел не в сети: z0d недоступен"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Узел не в сети: z0d недоступен ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "Узел отклонил токен RPC"

@@ -7,23 +7,27 @@ import { Card, Icon, Heading, Muted, Caption, FieldLabel, PageHeader, Banner, Pi
     LinkButton, TextField, Field, SectionTitle, FingerprintText, KeyValue } from "../components.slint";
 
 component QrCard inherits Card {
-    // Two screen pixels per module keep the code crisp (the image has one pixel per module).
-    in property <int> scale: 2;
+    // The side of the code box: the card is as wide as the box plus its padding.
+    in property <length> side: 300px;
     pad: 18px;
     space: 12px;
+    // The code fills the card, square; the white margin is the quiet zone.
     HorizontalLayout {
         alignment: center;
         Rectangle {
-            width: WalletState.address-qr.width * root.scale * 1px + 16px;
-            height: WalletState.address-qr.height * root.scale * 1px + 16px;
+            width: root.side;
+            height: root.side;
             background: white;
             border-radius: Theme.radius;
             border-width: 1px;
             border-color: #E0E0E2;
             Image {
                 source: WalletState.address-qr;
-                width: WalletState.address-qr.width * root.scale * 1px;
-                height: WalletState.address-qr.height * root.scale * 1px;
+                x: parent.width * 0.05;
+                y: parent.height * 0.05;
+                width: parent.width * 0.9;
+                height: parent.height * 0.9;
+                image-fit: contain;
                 image-rendering: pixelated;
                 accessible-role: image;
                 accessible-label: @tr("QR code of {}", WalletState.receive-label);
@@ -561,13 +565,13 @@ export component ReceivePage inherits Rectangle {
                 VerticalLayout {
                     alignment: stretch;
                     spacing: Theme.gap;
-                    QrCard { vertical-stretch: 1; }
+                    QrCard { vertical-stretch: 1; side: 320px; }
                 }
                 AddressCard { horizontal-stretch: 1; }
             }
             if root.narrow : VerticalLayout {
                 spacing: Theme.gap;
-                QrCard { scale: root.width < 480px ? 2 : 2; }
+                QrCard { side: 280px; }
                 AddressCard { narrow: true; }
             }
 

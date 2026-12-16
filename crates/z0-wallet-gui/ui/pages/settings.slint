@@ -26,8 +26,8 @@ export component SettingsPage inherits Rectangle {
     callback open-contacts;
     callback open-about;
     property <bool> narrow: root.width < 760px;
-    property <string> url: WalletState.node-url;
-    property <string> token: WalletState.token-file;
+    property <string> url: WalletState.node-edit ? WalletState.node-url-draft : WalletState.node-url;
+    property <string> token: WalletState.node-edit ? WalletState.token-file-draft : WalletState.token-file;
     property <string> backup: WalletState.backup-path-for(WalletState.wallet-path);
     property <string> key: WalletState.key-path-for(WalletState.wallet-path);
     property <string> prover: WalletState.prover-path;
@@ -36,8 +36,20 @@ export component SettingsPage inherits Rectangle {
     property <string> backup-pass;
     property <string> phrase-pass;
     // 0 the built-in node, 1 public nodes only (light wallet), 2 your own node.
-    property <int> node-mode: WalletState.node-builtin ? 0 : WalletState.node-public ? 1 : 2;
-    property <string> public-urls: WalletState.public-urls;
+    property <int> saved-mode: WalletState.node-builtin ? 0 : WalletState.node-public ? 1 : 2;
+    property <int> node-mode: WalletState.node-edit ? WalletState.node-mode-draft : root.saved-mode;
+    property <string> public-urls: WalletState.node-edit ? WalletState.public-urls-draft : WalletState.public-urls;
+    // Keep what was typed or chosen but not saved, so leaving the page does not drop it.
+    function keep(mode: int) {
+        WalletState.node-mode-draft = mode;
+        WalletState.node-url-draft = root.url;
+        WalletState.token-file-draft = root.token;
+        WalletState.public-urls-draft = root.public-urls;
+        WalletState.node-edit = mode != root.saved-mode || root.url != WalletState.node-url || root.token != WalletState.token-file || root.public-urls != WalletState.public-urls;
+    }
+    changed url => { root.keep(root.node-mode); }
+    changed token => { root.keep(root.node-mode); }
+    changed public-urls => { root.keep(root.node-mode); }
     property <bool> view-full: false;
     property <string> view-path: WalletState.view-key-path-for(WalletState.wallet-path);
     property <string> view-pass;
@@ -90,7 +102,7 @@ export component SettingsPage inherits Rectangle {
                         label: @tr("How the wallet reaches the chain");
                         options: [@tr("Built-in node"), @tr("Public nodes only"), @tr("Your own node")];
                         selected: root.node-mode;
-                        select(i) => { root.node-mode = i; }
+                        select(i) => { root.keep(i); }
                     }
                     if root.node-mode == 0 : Caption { text: @tr("The wallet runs its own z0 node in the background. Until it has synced, the public nodes serve you."); }
                     if root.node-mode == 0 && !WalletState.node-builtin : HorizontalLayout {
@@ -121,6 +133,7 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                     if root.node-mode == 2 : Caption { text: @tr("The wallet reads the chain from a z0d you run, over its RPC. z0d writes rpc-token into its data directory."); }
+                    if root.node-mode == 2 && root.saved-mode == 2 && WalletState.node-state == NodeState.offline : Banner { kind: 1; text: @tr("No z0d answers at this address. Start z0d, or choose the built-in node."); }
                     if root.node-mode == 2 : Field {
                         label: @tr("RPC URL");
                         TextField { text <=> root.url; label: @tr("RPC URL"); placeholder: "http://127.0.0.1:9930"; mono: true; }
@@ -149,8 +162,16 @@ export component SettingsPage inherits Rectangle {
                     SectionTitle { title: @tr("Security"); icon: @image-url("../icons/shield.svg"); }
                     SettingRow {
                         title: @tr("Auto-lock");
-                        text: @tr("The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup.");
-                        VerticalLayout { alignment: center; Pill { text: @tr("15 min"); tone: 1; dot: true; } }
+                        text: @tr("The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved). The passphrase is asked for each payment, stake and backup.");
+                        VerticalLayout {
+                            alignment: center;
+                            ComboBox {
+                                width: root.narrow ? 140px : 180px;
+                                model: [@tr("15 minutes"), @tr("30 minutes"), @tr("1 hour"), @tr("2 hours"), @tr("4 hours"), @tr("Never")];
+                                current-index: WalletState.auto-lock-index;
+                                selected => { WalletState.set-auto-lock(self.current-index); }
+                            }
+                        }
                     }
                     Divider { }
                     VerticalLayout {

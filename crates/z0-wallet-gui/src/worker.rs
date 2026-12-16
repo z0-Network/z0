@@ -21,7 +21,7 @@
 //! Keys: the wallet file is encrypted at rest. Signing in derives its data key from the
 //! passphrase and the open [`Wallet`] keeps it in memory so sync progress and contact edits can
 //! be saved; it is zeroized when the wallet is dropped: on sign-out, and on the idle auto-lock
-//! ([`AUTO_LOCK_SECS`](crate::AUTO_LOCK_SECS) without a command, not while proving). The
+//! ([`AUTO_LOCK_MINUTES`](crate::AUTO_LOCK_MINUTES) by default, without a command, not while proving). The
 //! spending keys are unsealed from the passphrase only inside a single action (sign-in, send,
 //! backup export, unstake, withdraw) and dropped when it returns.
 //!
@@ -83,6 +83,8 @@ pub enum Command {
     SaveSettings { node: NodeConfig, theme: ThemeMode },
     /// Register the short address with the first funds (on by default).
     SetAutoRegister(bool),
+    /// Minutes of idle time before the open wallet signs out; 0 never.
+    SetAutoLock(u32),
     /// Display language code, empty for the system's.
     SetLanguage(String),
     AddContact { label: String, capability: String },
@@ -485,6 +487,7 @@ fn ensure_parent(path: &Path) -> Result<(), WalletError> {
 
 impl Core {
     pub fn new(settings: Settings, settings_path: Option<PathBuf>, provider: Box<dyn NodeProvider>, kdf: KdfParams, interval: Duration) -> Self {
+        let idle_lock = settings.idle_lock();
         Self {
             settings,
             settings_path,
@@ -495,7 +498,7 @@ impl Core {
             lock: AutoLock::new(),
             query: String::new(),
             job: None,
-            idle_lock: Some(Duration::from_secs(crate::AUTO_LOCK_SECS)),
+            idle_lock,
             last_activity: None,
             daemon: None,
             daemon_status: DaemonStatus::default(),
@@ -1584,6 +1587,13 @@ impl Core {
                 out.push(Event::Settings(self.settings.clone()));
                 out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
             }
+            Command::SetAutoLock(minutes) => {
+                self.settings.auto_lock_minutes = minutes;
+                self.idle_lock = self.settings.idle_lock();
+                let r = self.persist().map(|()| "Settings saved.".to_string());
+                out.push(Event::Settings(self.settings.clone()));
+                out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
+            }
             Command::AddContact { label, capability } => {
                 let r = self.edit_book(|book, chain| book.add(&label, &capability, chain).map(|_| "Contact added.".to_string()));
                 self.after_book(r, &mut out);
@@ -1806,7 +1816,7 @@ impl Core {
             None => None,
             Some(kind) => {
                 let exe = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone()).ok_or_else(|| {
-                    WalletError::Format("This network needs the payment prover to make a wallet. Set it up in Settings first".into())
+                    WalletError::Format("This network needs the payment prover to make a wallet, and none was found next to the wallet. Reinstall the wallet to restore it".into())
                 })?;
                 Some((exe, kind))
             }
@@ -1913,6 +1923,7 @@ impl Core {
                         false
                     }
                     Err(e) => {
+                        crate::log::line(&format!("node check failed: {e}"));
                         out.push(Event::Node(NodeStatus::from_error(&e)));
                         false
                     }
@@ -1966,6 +1977,7 @@ impl Core {
                         false
                     }
                     Err(e) => {
+                        crate::log::line(&format!("sync failed: {e}"));
                         let status = NodeStatus::from_error(&e);
                         let msg = match &status {
                             NodeStatus::Offline(_) => "node offline".to_string(),
@@ -2229,7 +2241,7 @@ mod tests {
         c.tick(t1);
         assert!(!c.is_signed_in() && c.is_staking());
         c.tick(t1 + Duration::from_secs(6));
-        assert!(c.daemon_status().text.contains("Checked at height 0"), "{:?}", c.daemon_status());
+        assert!(c.daemon_status().text.starts_with("Auto attest on."), "{:?}", c.daemon_status());
         assert!(c.wait(t1 + Duration::from_secs(6)) <= Duration::from_secs(5), "wakes up for the daemon while locked");
 
         // Signing out by hand keeps it too (the wallet in the tray, bonds still attesting).
@@ -2377,7 +2389,7 @@ mod tests {
         let ev = c.start(t0);
         assert!(ev.contains(&Event::Wallet(None)));
         let ev = c.tick(t0);
-        assert_eq!(ev, vec![Event::Node(NodeStatus::Offline("Node offline: z0d is not reachable".into()))]);
+        assert!(matches!(&ev[..], [Event::Node(NodeStatus::Offline(m))] if m.starts_with("Node offline: z0d is not reachable (nothing accepts connections at ")), "{ev:?}");
         assert_eq!(c.scheduler().failures(), 1);
         // Nothing more until the retry is due.
         assert!(c.tick(t0 + Duration::from_secs(1)).is_empty());
@@ -2669,6 +2681,22 @@ mod tests {
         c.tick(t0 + Duration::from_secs(100_000));
         assert!(c.is_signed_in());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The idle lock follows the setting: 30 minutes by default, 0 never.
+    #[test]
+    fn the_idle_lock_follows_the_setting() {
+        assert_eq!(Settings::default().auto_lock_minutes, 30);
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().idle_lock(), Some(Duration::from_secs(1800)));
+        let t0 = Instant::now();
+        let mut c = core(Box::new(Offline));
+        assert_eq!(c.idle_lock, Some(Duration::from_secs(1800)));
+        let ev = c.handle(Command::SetAutoLock(240), t0);
+        assert!(ev.iter().any(|e| matches!(e, Event::Settings(s) if s.auto_lock_minutes == 240)), "{ev:?}");
+        assert_eq!(c.idle_lock, Some(Duration::from_secs(4 * 3600)));
+        c.handle(Command::SetAutoLock(0), t0);
+        assert_eq!(c.idle_lock, None);
+        assert!(crate::AUTO_LOCK_CHOICES.contains(&crate::AUTO_LOCK_MINUTES));
     }
 
     #[test]

@@ -241,6 +241,10 @@ msgstr "Öffentliche Knoten nicht erreichbar"
 msgid "Node offline: z0d is not reachable"
 msgstr "Knoten offline: z0d nicht erreichbar"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Knoten offline: z0d nicht erreichbar ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "Knoten lehnte das RPC-Token ab"

@@ -5,6 +5,7 @@
 //!
 //! * [`bundle`]: z0d, the provers and the network bundle shipped next to the wallet;
 //! * [`instance`]: one wallet per user, a second launch raises the first;
+//! * [`log`]: the `wallet.log` next to the settings file;
 //! * [`format`]: how amounts, notes, heights and ages are shown;
 //! * [`i18n`]: display languages for the text made in Rust;
 //! * [`secret`]: the passphrase buffer (zeroizing) and the per-action key scope;
@@ -24,6 +25,7 @@ pub mod bundle;
 pub mod format;
 pub mod i18n;
 pub mod instance;
+pub mod log;
 pub mod model;
 pub mod network;
 pub mod platform;
@@ -90,6 +92,8 @@ pub fn public_nodes() -> Vec<String> {
 }
 /// Default auto-sync interval in seconds.
 pub const AUTO_SYNC_SECS: u64 = 30;
-/// Sign out (wiping the in-memory wallet data key) after this many seconds without a user
-/// command. Not while a payment is being proved.
-pub const AUTO_LOCK_SECS: u64 = 15 * 60;
+/// Sign out (wiping the in-memory wallet data key) after this many minutes without a user
+/// command, unless Settings say otherwise. Not while a payment is being proved.
+pub const AUTO_LOCK_MINUTES: u32 = 30;
+/// The idle times Settings offers, in minutes; 0 never signs out.
+pub const AUTO_LOCK_CHOICES: [u32; 6] = [15, 30, 60, 120, 240, 0];

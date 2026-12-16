@@ -241,6 +241,10 @@ msgstr "Nœuds publics injoignables"
 msgid "Node offline: z0d is not reachable"
 msgstr "Nœud hors ligne : z0d injoignable"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Nœud hors ligne : z0d injoignable ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "Le nœud a refusé le jeton RPC"

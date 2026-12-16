@@ -317,23 +317,40 @@ impl DaemonStatus {
         match r {
             Err(e) => Self { running: true, text: format!("Auto attest: {}", NodeStatus::from_error(e).label()), problem: true },
             Ok(s) => {
-                let mut parts = vec![format!("Checked at height {}", format::count(s.height))];
-                for (b, e, c) in &s.submitted {
-                    parts.push(format!("attested bond #{b} for epoch {e} (claim {} {})", format::amount(*c), z0_wallet::TICKER));
+                // One short line; the per-bond votes are counted, only failures are named.
+                let mut voted = 0;
+                let mut issues = Vec::new();
+                for m in &s.messages {
+                    if m.ends_with(" vote: voted") {
+                        voted += 1;
+                    } else {
+                        issues.push(m.replacen(" vote: ", " did not vote: ", 1));
+                    }
                 }
-                if let Some((b, h)) = s.waiting.first() {
-                    parts.push(format!("bond #{b} attests at height {} (random time in the window)", format::count(*h)));
+                let mut parts = vec!["Auto attest on.".to_string()];
+                if !s.submitted.is_empty() {
+                    parts.push(format!("Attested {} in epoch {}.", if s.submitted.len() == 1 { "1 bond".to_string() } else { format!("{} bonds", s.submitted.len()) }, s.epoch));
+                }
+                if let Some((_, h)) = s.waiting.first() {
+                    parts.push(format!("Next attestation around height {}.", format::count(*h)));
                 }
                 if s.active_bonds == 0 && s.submitted.is_empty() {
-                    parts.push("no active bond this epoch".into());
+                    parts.push("No active bond this epoch.".into());
+                }
+                let votes = voted + issues.iter().filter(|m| m.contains(" did not vote: ")).count();
+                if votes > 0 {
+                    parts.push(format!("{voted} of {votes} bonds voted this epoch."));
                 }
                 if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
-                    parts.push(format!("restore barrier: epoch {b} is skipped"));
+                    parts.push(format!("Epoch {b} is skipped after a restore."));
                 }
-                let problem = !s.messages.is_empty();
-                parts.extend(s.messages.iter().cloned());
-                let text = parts.iter().map(|p| crate::i18n::t(p)).collect::<Vec<_>>().join(", ");
-                Self { running: true, text, problem }
+                if let Some(first) = issues.first() {
+                    crate::log::line(&format!("auto attest: {}", issues.join("; ")));
+                    let more = if issues.len() > 1 { format!(" (and {} more)", issues.len() - 1) } else { String::new() };
+                    parts.push(format!("Warning: {first}{more}."));
+                }
+                let text = parts.iter().map(|p| crate::i18n::t(p)).collect::<Vec<_>>().join(" ");
+                Self { running: true, text, problem: !issues.is_empty() }
             }
         }
     }
@@ -1010,6 +1027,20 @@ fn sentence(m: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// The offline text, with what the transport reported when the message names an address.
+fn offline_label(m: &str) -> String {
+    const BASE: &str = "Node offline: z0d is not reachable";
+    let Some((_, rest)) = m.split_once("cannot reach ") else { return BASE.into() };
+    let cause = match rest.rsplit_once(": ") {
+        Some(("node", why)) => why.to_string(),
+        Some((url, "Connection Failed")) => format!("nothing accepts connections at {url}"),
+        Some((url, "Dns Failed")) => format!("{url} was not found"),
+        Some((url, why)) => format!("{url}: {why}"),
+        None => return BASE.into(),
+    };
+    format!("{BASE} ({cause})")
+}
+
 /// Connection to z0d, for the indicator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeStatus {
@@ -1027,7 +1058,7 @@ impl NodeStatus {
     pub fn from_error(e: &WalletError) -> Self {
         match e {
             WalletError::Node(m) if m.starts_with("no public node") => Self::Offline("Public nodes not reachable".into()),
-            WalletError::Node(m) if m.contains("cannot reach") => Self::Offline("Node offline: z0d is not reachable".into()),
+            WalletError::Node(m) if m.contains("cannot reach") => Self::Offline(offline_label(m)),
             WalletError::Node(m) if m.contains("unauthorized") => Self::Problem("Node refused the RPC token".into()),
             WalletError::Node(m) if m.contains("RPC token file") => Self::Problem("No RPC token: check the token file in Settings".into()),
             WalletError::Node(m) if m.starts_with("the node is syncing") => Self::Problem("Node syncing, balance kept".into()),
@@ -1254,8 +1285,12 @@ mod tests {
     #[test]
     fn node_status_mapping() {
         let off = NodeStatus::from_error(&WalletError::Node("cannot reach http://127.0.0.1:9930: Connection Failed".into()));
-        assert_eq!(off, NodeStatus::Offline("Node offline: z0d is not reachable".into()));
+        assert_eq!(off, NodeStatus::Offline("Node offline: z0d is not reachable (nothing accepts connections at http://127.0.0.1:9930)".into()));
         assert!(!off.is_online());
+        let bare = NodeStatus::from_error(&WalletError::Node("cannot reach node".into()));
+        assert_eq!(bare, NodeStatus::Offline("Node offline: z0d is not reachable".into()));
+        let slow = NodeStatus::from_error(&WalletError::Node("cannot reach node: timed out".into()));
+        assert_eq!(slow, NodeStatus::Offline("Node offline: z0d is not reachable (timed out)".into()));
         assert!(matches!(NodeStatus::from_error(&WalletError::Node("unauthorized (check the RPC token file)".into())), NodeStatus::Problem(m) if m.contains("refused")));
         let nt = NodeStatus::from_error(&WalletError::Node("cannot read the RPC token file x: not found".into()));
         assert!(matches!(nt, NodeStatus::Problem(m) if m.starts_with("No RPC token")));
@@ -1393,7 +1428,25 @@ mod tests {
         // Daemon status lines.
         let r: Result<StepReport, WalletError> = Ok(StepReport { height: 13_000, epoch: 9, submitted: vec![(0, 9, 123_456_789)], ..Default::default() });
         let d = DaemonStatus::from_step(&r, Some(9));
-        assert!(d.text.contains("attested bond #0 for epoch 9 (claim 1.23456789 Z0)") && d.text.contains("restore barrier"), "{}", d.text);
+        assert_eq!(d.text, "Auto attest on. Attested 1 bond in epoch 9. Epoch 9 is skipped after a restore.");
+        assert!(!d.problem);
+        let votes = |msgs: &[&str]| StepReport {
+            height: 11_846,
+            epoch: 9,
+            active_bonds: 3,
+            waiting: vec![(18, 12_268)],
+            messages: msgs.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        };
+        let ok = DaemonStatus::from_step(&Ok(votes(&["bond #18 vote: voted", "bond #19 vote: voted"])), None);
+        assert_eq!(ok.text, "Auto attest on. Next attestation around height 12,268. 2 of 2 bonds voted this epoch.");
+        assert!(!ok.problem);
+        let bad = DaemonStatus::from_step(&Ok(votes(&["bond #18 vote: voted", "bond #19 vote: not accepted: late"])), None);
+        assert_eq!(
+            bad.text,
+            "Auto attest on. Next attestation around height 12,268. 1 of 2 bonds voted this epoch. Warning: bond #19 did not vote: not accepted: late."
+        );
+        assert!(bad.problem);
         let off = DaemonStatus::from_step(&Err(WalletError::Node("cannot reach x".into())), None);
         assert!(off.problem && off.text.contains("offline"), "{}", off.text);
         assert_eq!(blocks_duration(30, 60), "~30 min");

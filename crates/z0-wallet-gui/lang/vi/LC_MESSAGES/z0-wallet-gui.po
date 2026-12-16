@@ -241,6 +241,10 @@ msgstr "Không truy cập được node công cộng"
 msgid "Node offline: z0d is not reachable"
 msgstr "Node ngoại tuyến: không truy cập được z0d"
 
+#: src/model.rs
+msgid "Node offline: z0d is not reachable ({})"
+msgstr "Node ngoại tuyến: không truy cập được z0d ({})"
+
 #: src/model.rs:1004
 msgid "Node refused the RPC token"
 msgstr "Node từ chối token RPC"
