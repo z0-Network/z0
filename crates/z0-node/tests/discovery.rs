@@ -169,31 +169,41 @@ fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
 }
 
 #[test]
-fn a_node_through_a_proxy_never_advertises_itself() {
+fn a_node_through_a_proxy_dials_discovered_peers_through_it_and_never_advertises_itself() {
     let seed = peer("proxy-seed", PeerLimits::default(), true);
+    let public = peer("proxy-public", PeerLimits::default(), true);
+    public.net.discover(vec![seed.target()]);
+    wait_for("the seed to learn the public node", 30, || seed.net.address_count() == 1);
     let hidden = peer("proxy-node", PeerLimits::default(), true);
+    let dialed = Arc::new(Mutex::new(Vec::<String>::new()));
     // A proxy that relays to the seed (stands in for Tor's SOCKS port).
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
+    let seen = dialed.clone();
     std::thread::spawn(move || {
         for c in proxy.incoming().flatten() {
-            std::thread::spawn(move || socks_relay(c));
+            let seen = seen.clone();
+            std::thread::spawn(move || socks_relay(c, &seen));
         }
     });
     hidden.net.set_proxy(Some(proxy_addr.to_string()));
     hidden.net.discover(vec![seed.target()]);
     wait_for("the proxied node to reach the seed", 30, || hidden.kinds(PeerKind::Seed) == 1);
+    wait_for("the proxied node to dial the public node it learned of", 30, || hidden.kinds(PeerKind::Discovered) == 1);
+    let dialed = dialed.lock().unwrap().clone();
+    assert!(dialed.contains(&seed.addr.to_string()) && dialed.contains(&public.addr.to_string()), "both through the proxy: {dialed:?}");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(hidden.net.advertised(), None);
-    assert_eq!(seed.net.address_count(), 0, "nothing of the proxied node reached the seed's book");
-    for p in [&seed, &hidden] {
+    assert_eq!(seed.net.address_count(), 1, "nothing of the proxied node reached the seed's book");
+    for p in [&seed, &public, &hidden] {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 }
 
-/// A minimal SOCKS5 server: no authentication, CONNECT to an IPv4 address or a name.
-fn socks_relay(mut c: std::net::TcpStream) {
+/// A minimal SOCKS5 server: no authentication, CONNECT to an IPv4 address or a name. Each
+/// target is noted in `seen`.
+fn socks_relay(mut c: std::net::TcpStream, seen: &Mutex<Vec<String>>) {
     use std::io::{Read, Write};
     let mut b = [0u8; 262];
     if c.read_exact(&mut b[..2]).is_err() {
@@ -228,6 +238,7 @@ fn socks_relay(mut c: std::net::TcpStream) {
         }
         _ => return,
     };
+    seen.lock().unwrap().push(target.clone());
     let Ok(up) = std::net::TcpStream::connect(target) else { return };
     if c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
         return;
@@ -289,6 +300,13 @@ fn a_node_not_upgraded_for_a_fork_is_dropped_at_the_fork_height_not_banned() {
     };
     assert!(closed, "an un-upgraded node is dropped past the fork");
     assert_eq!(seed.net.banned_count(), 0);
+
+    // A message of a later protocol closes the connection without blame.
+    let mut later = PeerConn::dial(new.addr, &Identity::generate().unwrap(), None).unwrap();
+    later.send_raw(&[200, 1, 2, 3]).unwrap();
+    later.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    while later.recv().is_ok() {}
+    assert_eq!(new.net.banned_count(), 0, "an unknown message is not misbehaviour");
     for p in [&seed, &new, &old] {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
