@@ -35,6 +35,10 @@ struct Cli {
     /// request. Balances older than two hours are not shown.
     #[arg(long)]
     treasury_balances: Option<PathBuf>,
+    /// Operator settings (explorer.toml, docs/explorer.md): site name, links, social preview,
+    /// parent chain explorers and labels. A missing file keeps the defaults.
+    #[arg(long, default_value = "explorer.toml")]
+    config: PathBuf,
     /// Pool names for the block lists: {"pools": [{"name": "...", "address": "z01..."}]}, the
     /// payout address short or long. A block paying another address shows as Solo.
     #[arg(long)]
@@ -50,6 +54,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    match z0_explorer::config::Settings::load(&cli.config) {
+        Ok(s) => z0_explorer::config::install(s),
+        Err(e) => {
+            eprintln!("z0-explorer: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     let url = cli.node.clone();
     let factory: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &token)) as Box<dyn NodeRpc>);
     eprintln!("z0-explorer: http://{} (node {})", cli.listen, cli.node);

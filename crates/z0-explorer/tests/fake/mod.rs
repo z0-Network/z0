@@ -217,7 +217,7 @@ impl Chain {
             let founder = self.emission.founder_reward(h).atomic();
             if founder > 0 {
                 for i in 0..2u64 {
-                    rewards.push(json!({"role": "founder", "amount": founder, "address": format!("z0test1founder{}", i + 1), "commitment": format!("{:0128x}", 0xc0_0000_0000u64 + h * 4 + 2 + i)}));
+                    rewards.push(json!({"role": "founder", "profile": format!("core{}", i + 1), "amount": founder, "address": format!("z0test1founder{}", i + 1), "commitment": format!("{:0128x}", 0xc0_0000_0000u64 + h * 4 + 2 + i)}));
                 }
             }
             let payments: Vec<Value> = (0..self.payments(h))

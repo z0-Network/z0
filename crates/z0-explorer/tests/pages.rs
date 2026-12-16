@@ -191,7 +191,7 @@ fn mainnet_rules_profile_pages() {
         assert_eq!(json(&ex, &format!("/api/page/block/{h}"), "")["finality_state"], state, "block {h}");
     }
     let page = html(&ex, "/block/8935", "");
-    assert!(page.contains("Justified") && page.contains(">Th0rigin<") && page.contains(">Trunov<") && !page.contains(">Founder<") && page.contains("0.39954338"));
+    assert!(page.contains("Justified") && page.contains(">Core 1<") && page.contains(">Core 2<") && !page.contains(">Founder<") && page.contains("0.39954338"));
     assert!(!page.contains("proof suites accepted"), "the block page lists no suites");
     let list = html(&ex, "/blocks", "from=8950&count=30");
     assert!(list.contains(">justified<") && list.contains(">final<") && list.contains(">settled<") && list.contains("/blocks?from=8920") && list.contains("/blocks?from=8980"));

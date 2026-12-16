@@ -14,6 +14,7 @@
 //! [`API_DOCS`]; the old single-page explorer is at `/classic`.
 
 pub mod addr;
+pub mod config;
 pub mod history;
 pub mod html;
 pub mod model;
@@ -457,9 +458,6 @@ impl Explorer {
     }
 }
 
-/// Seconds between history syncs of the server's background thread.
-pub const SYNC_SECONDS: u64 = 10;
-
 /// Serve the pages and the API on `addr` until the process exits. A background thread keeps
 /// the history store in step with the node.
 pub fn serve(explorer: Arc<Explorer>, addr: &str) -> std::io::Result<()> {
@@ -470,7 +468,7 @@ pub fn serve(explorer: Arc<Explorer>, addr: &str) -> std::io::Result<()> {
         let _ = follower.pool_sync();
         match follower.sync() {
             Ok(n) if n as u64 >= model::SYNC_BATCH_BLOCKS => continue,
-            _ => std::thread::sleep(std::time::Duration::from_secs(SYNC_SECONDS)),
+            _ => std::thread::sleep(std::time::Duration::from_secs(config::current().sync_seconds)),
         }
     });
     for req in server.incoming_requests() {

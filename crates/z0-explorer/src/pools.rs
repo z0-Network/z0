@@ -48,8 +48,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| format!("pool-share.json: {e}"))?;
         let text_of = |x: &Value, k: &str| x[k].as_str().map(str::to_string).ok_or_else(|| format!("pool-share.json: `{k}` must be text"));
-        let mut explorers: BTreeMap<String, String> =
-            [("DGB", "https://digiexplorer.info/tx/{txid}"), ("DOGE", "https://dogechain.info/tx/{txid}")].iter().map(|(c, u)| (c.to_string(), u.to_string())).collect();
+        let mut explorers: BTreeMap<String, String> = crate::config::current().parent_explorers.clone();
         for (c, u) in v["explorers"].as_object().into_iter().flatten() {
             let u = u.as_str().ok_or("pool-share.json: an explorer link must be text")?;
             if !u.starts_with("https://") || !u.contains("{txid}") {

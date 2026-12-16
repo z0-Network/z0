@@ -46,7 +46,7 @@ nav.pill a{display:block;padding:10px 0 11px;color:var(--text);font-size:13px;te
 nav.pill a:hover{color:var(--ink);border-color:var(--silver)}
 nav.pill a.on{color:var(--ink);border-color:var(--ink)}
 main{flex:1;display:block;padding:40px 0 60px}
-main>h1:first-child::before{content:"z0 explorer";display:flex;align-items:center;gap:10px;font:10px/1.6 var(--monof);letter-spacing:.12em;text-transform:uppercase;color:var(--mute);margin-bottom:14px;padding-left:16px;background:linear-gradient(var(--carbon),var(--carbon)) 0 50%/6px 6px no-repeat}
+main>h1:first-child::before{content:"__SITE__ explorer";display:flex;align-items:center;gap:10px;font:10px/1.6 var(--monof);letter-spacing:.12em;text-transform:uppercase;color:var(--mute);margin-bottom:14px;padding-left:16px;background:linear-gradient(var(--carbon),var(--carbon)) 0 50%/6px 6px no-repeat}
 h1{font-family:var(--serif);font-weight:400;font-size:clamp(32px,4vw,48px);line-height:1.08;letter-spacing:-.045em;margin:0 0 28px;overflow-wrap:anywhere}
 h2{font-family:var(--serif);font-weight:400;font-size:24px;line-height:1.2;letter-spacing:-.03em;margin:40px 0 14px}
 h3{font:600 11px/1.6 var(--monof);letter-spacing:.1em;text-transform:uppercase;color:var(--mute);margin:18px 0 8px}
@@ -261,10 +261,6 @@ fn arr(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
-const OG_DESC: &str = "Blocks, payments, mining, staking and supply of the z0 network. Public facts only.";
-const OG_IMAGE: &str = "https://z0.network/assets/z0-og-explorer.png";
-const OG_ALT: &str = "z0 Explorer. Every block. Public facts only.";
-
 /// The document around a page body.
 pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bool) -> String {
     let mut nav = String::new();
@@ -272,16 +268,21 @@ pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bo
         nav.push_str(&format!("<li><a href=\"{href}\"{}>{label}</a></li>", if href == active { " class=\"on\" aria-current=\"page\"" } else { "" }));
     }
     let profile = chrome["profile"].as_str().unwrap_or("dev");
+    let cfg = crate::config::current();
+    let (site, og_desc, og_image, og_alt, handle) = (esc(&cfg.site_name), esc(&cfg.social_description), esc(&cfg.social_image), esc(&cfg.social_alt), esc(&cfg.social_handle));
+    let (website, docs, pool) = (esc(&cfg.website), esc(&cfg.docs), esc(&cfg.pool));
+    let website_label = esc(cfg.website.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'));
+    let css = CSS.replace("__SITE__", &cfg.site_name.to_lowercase().replace(['"', '\\'], ""));
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#F5F5F6\">{refresh}<title>{title}</title><meta name=\"description\" content=\"{OG_DESC}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"z0\"><meta property=\"og:locale\" content=\"en_US\"><meta property=\"og:title\" content=\"z0 Explorer\"><meta property=\"og:description\" content=\"{OG_DESC}\"><meta property=\"og:image\" content=\"{OG_IMAGE}\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:alt\" content=\"{OG_ALT}\">\
-<meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:site\" content=\"@z0network\"><meta name=\"twitter:title\" content=\"z0 Explorer\"><meta name=\"twitter:description\" content=\"{OG_DESC}\"><meta name=\"twitter:image\" content=\"{OG_IMAGE}\"><meta name=\"twitter:image:alt\" content=\"{OG_ALT}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\"><style>{CSS}</style></head><body>\
-<header class=\"top\"><div class=\"wrap\"><div class=\"bar\"><a class=\"brand\" href=\"/\" aria-label=\"z0 explorer home\">{LOGO}<span class=\"bdiv\" aria-hidden=\"true\"></span><span class=\"bname\">Explorer</span></a>{badge_html}\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#F5F5F6\">{refresh}<title>{title}</title><meta name=\"description\" content=\"{og_desc}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"{site}\"><meta property=\"og:locale\" content=\"en_US\"><meta property=\"og:title\" content=\"{site} Explorer\"><meta property=\"og:description\" content=\"{og_desc}\"><meta property=\"og:image\" content=\"{og_image}\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:alt\" content=\"{og_alt}\">\
+<meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:site\" content=\"{handle}\"><meta name=\"twitter:title\" content=\"{site} Explorer\"><meta name=\"twitter:description\" content=\"{og_desc}\"><meta name=\"twitter:image\" content=\"{og_image}\"><meta name=\"twitter:image:alt\" content=\"{og_alt}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\"><style>{css}</style></head><body>\
+<header class=\"top\"><div class=\"wrap\"><div class=\"bar\"><a class=\"brand\" href=\"/\" aria-label=\"{site} explorer home\">{LOGO}<span class=\"bdiv\" aria-hidden=\"true\"></span><span class=\"bname\">Explorer</span></a>{badge_html}\
 <form class=\"search\" action=\"/search\" method=\"get\" role=\"search\"><input name=\"q\" aria-label=\"Search\" placeholder=\"Height, block id, payment id, commitment, nullifier or z0pay1 proof\" autocomplete=\"off\"><button type=\"submit\">Search</button></form></div>\
 <nav class=\"pill\" aria-label=\"Sections\"><ul>{nav}</ul></nav></div></header><div class=\"wrap\"><main>{body}</main></div>\
-<footer class=\"foot\"><div class=\"wrap fmain\"><a href=\"https://z0.network/\" aria-label=\"z0.network\">{LOGO}</a><nav class=\"flinks\" aria-label=\"z0 network\"><a href=\"https://z0.network/\">z0.network</a><a href=\"https://pool.z0.network/\">Mining pool</a><a href=\"https://z0.network/docs/\">Documentation</a><a href=\"/api\">Explorer API</a></nav></div>\
+<footer class=\"foot\"><div class=\"wrap fmain\"><a href=\"{website}\" aria-label=\"{website_label}\">{LOGO}</a><nav class=\"flinks\" aria-label=\"{site} network\"><a href=\"{website}\">{website_label}</a><a href=\"{pool}\">Mining pool</a><a href=\"{docs}\">Documentation</a><a href=\"/api\">Explorer API</a></nav></div>\
 </footer></body></html>",
         refresh = if refresh { "<meta http-equiv=\"refresh\" content=\"30\">" } else { "" },
-        title = if title == "Home" { "z0 Explorer".to_string() } else { format!("{} | z0 Explorer", esc(title)) },
+        title = if title == "Home" { format!("{site} Explorer") } else { format!("{} | {site} Explorer", esc(title)) },
         badge_html = match chrome["badge"].as_str().unwrap_or("") {
             "" => String::new(),
             b => format!("<span class=\"badge {profile}\" title=\"{}\">{}</span><span class=\"mute\">{}</span>", esc(chrome["profile_note"].as_str().unwrap_or("")), esc(b), esc(chrome["network"].as_str().unwrap_or(""))),
@@ -697,8 +698,6 @@ pub fn render_blocks(m: &Value) -> String {
     layout("/blocks", "Blocks", c, &b, false)
 }
 
-const FOUNDER_NAMES: [&str; 2] = ["Th0rigin", "Trunov"];
-
 fn role_label(role: &Value) -> &'static str {
     match role.as_str() {
         Some("miner") => "Miner",
@@ -762,7 +761,9 @@ pub fn render_block(m: &Value) -> String {
         let cm = r["commitment"].as_str().unwrap_or("");
         let role = if r["role"] == "founder" {
             founder += 1;
-            r["name"].as_str().map_or_else(|| FOUNDER_NAMES.get(founder - 1).copied().unwrap_or("Founder").to_string(), esc)
+            let code = r["profile"].as_str().map_or_else(|| format!("core{founder}"), str::to_string);
+            let settings = crate::config::current();
+            settings.founder_label(&code).map_or_else(|| "Founder".to_string(), esc)
         } else {
             role_label(&r["role"]).to_string()
         };

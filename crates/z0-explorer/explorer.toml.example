@@ -1,0 +1,30 @@
+# explorer.toml: operator settings of z0-explorer. Every key is optional.
+# Pass the file with --config (default: explorer.toml in the working directory).
+
+site_name = "Example"
+
+[links]
+website = "https://example.org/"
+docs = "https://example.org/docs/"
+pool = "https://pool.example.org/"
+
+[social]
+image = "https://example.org/assets/explorer.png"
+description = "Blocks, payments, mining, staking and supply. Public facts only."
+alt = "Example Explorer"
+x_handle = "@example"
+
+# Transaction links of the parent chains; {txid} is replaced by the transaction id.
+[parent_explorers]
+DGB = "https://dgb.example.org/tx/{txid}"
+DOGE = "https://doge.example.org/tx/{txid}"
+
+# Labels of the two founder reward profiles.
+[founder_profile]
+core1 = "Label one"
+core2 = "Label two"
+
+[sync]
+interval_seconds = 10
+max_blocks = 120000
+max_snapshots = 20000

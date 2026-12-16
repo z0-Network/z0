@@ -13,10 +13,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-/// Most blocks kept (about 41 days at 30 s blocks).
-pub const MAX_BLOCKS: usize = 120_000;
-/// Most snapshots kept (about 69 days at one per 5 minutes).
-pub const MAX_SNAPSHOTS: usize = 20_000;
 
 /// One best-chain block, as `getblocksummary` reports it.
 #[derive(Clone, Debug, PartialEq)]
@@ -168,7 +164,7 @@ impl History {
             self.payment_index.insert(id.clone(), b.height);
         }
         self.blocks.push_back(b);
-        while self.blocks.len() > MAX_BLOCKS {
+        while self.blocks.len() > crate::config::current().max_blocks {
             if let Some(old) = self.blocks.pop_front() {
                 for id in &old.payment_ids {
                     self.payment_index.remove(id);
@@ -179,7 +175,7 @@ impl History {
 
     fn push_snapshot_mem(&mut self, s: Snapshot) {
         self.snapshots.push_back(s);
-        while self.snapshots.len() > MAX_SNAPSHOTS {
+        while self.snapshots.len() > crate::config::current().max_snapshots {
             self.snapshots.pop_front();
         }
     }
