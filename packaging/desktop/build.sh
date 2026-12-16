@@ -76,7 +76,7 @@ tdir="${CARGO_TARGET_DIR:-$root/target}"
 one_day="${Z0_ONE_DAY:-0}"
 pa2_cuda="${Z0_PA2_CUDA:-}"
 no_gpu="${Z0_NO_GPU:-0}"
-prep="${Z0_PREP-1x2 2x2}"
+prep="${Z0_PREP-}"
 no_cache="${Z0_NO_CACHE:-0}"
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -296,6 +296,7 @@ linux)
     install -m 755 "$tdir/avx512/$t/release/pa2-prover" "$d/bin/pa2-prover-avx512"
     install -m 755 "$tdir/avx512/$t/release/sa2-prover" "$d/bin/sa2-prover-avx512"
     stage_cuda "$d/bin/pa2-prover-cuda" '177ELF' Linux
+    strip --strip-all "$d"/bin/*
     stage_network "$d/share/z0-wallet/network"
     install -m 644 "$here/z0-wallet.desktop" "$d/share/applications/"
     install -m 644 "$here/z0-wallet-256.png" "$d/share/icons/hicolor/256x256/apps/z0-wallet.png"
@@ -303,7 +304,7 @@ linux)
     install -m 644 "$here/z0-wallet.svg" "$d/share/icons/hicolor/scalable/apps/z0-wallet.svg"
     install -m 644 "$here/THIRD-PARTY.txt" "$notices/OFL.txt" -t "$d/" 2>/dev/null || { cp "$here/THIRD-PARTY.txt" "$d/"; cp "$notices/OFL.txt" "$d/"; }
     sums "$d"
-    tar -C "$dist" -czf "$d.tar.gz" "$(basename "$d")"
+    tar -C "$dist" -cf - "$(basename "$d")" | gzip -9n > "$d.tar.gz"
     check_archive "$d.tar.gz" "$(basename "$d")/share/z0-wallet/network"
     echo "$d.tar.gz";;
 windows)
