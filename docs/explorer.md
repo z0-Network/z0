@@ -189,7 +189,7 @@ z0d reports these since the explorer fields were added. The explorer reads each 
 | Field | Where | Used for |
 |---|---|---|
 | `target_hex` (big-endian, as `getblocktemplate`) per block | `getblocksummary`, `getblockinfo` | hashrate and difficulty per algorithm, the hashrate chart |
-| `anchors`: `[{chain, chain_name, kind: "parent", "cochild" or "vacant", parent_hash, parent_height}]` per block, from the seal's anchor list (`parent_hash` in the byte order of `getanchorstate` `tip_hash`; `parent_height` null when that header is not relayed; a vacant anchor has no parent block, both null) | `getblockinfo` | "anchor chain and parent block" on the block page; a vacant anchor shows as "vacant" |
+| `anchors`: `[{chain, chain_name, kind, parent_hash, parent_height}]` per block, from the seal's anchor list (`kind` "parent", "cochild" or "vacant"; `parent_hash` in the byte order of `getanchorstate` `tip_hash`; `parent_height` null when that header is not relayed; a vacant anchor has no parent block, both null) | `getblockinfo` | "anchor chain and parent block" on the block page; a vacant anchor shows as "vacant" |
 | `proof_suite` per payment and per stake transaction | `getblockinfo` | proof suites used by a block |
 | `version` (crate version plus `git describe` of the build when known) and `profile` (main / test / dev) | `getinfo` | node version; the profile badge (derived from the network and emission names on an older z0d) |
 | `peers`: `{count, inbound, outbound}` (null when the RPC has no P2P network); `getpeerinfo` lists directions, with the configured address of outbound peers only | `getinfo`, `getpeerinfo` | Network page |
