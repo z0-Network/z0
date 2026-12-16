@@ -112,8 +112,9 @@ fn payments_cross_the_suite_fork() {
     let d = dir("fork-pqzk");
     let exe = PathBuf::from(var("Z0_PA2_PROVER"));
     let (keys2, keys3) = (PathBuf::from(var("Z0_PA2_KEYS")), PathBuf::from(var("Z0_PA2N_KEYS")));
-    let mut p = params().with_dev_development();
+    let mut p = params();
     p.note_version = Some(3);
+    let mut p = p.with_dev_development();
     p.payment_window = WINDOW;
     p.payment_suites = vec![suite_pins(2, "pa2-d2-pqzk", &keys2, 0)];
     p.payment_forks = vec![PaymentSuiteFork { suite: suite_pins(3, "pa2-d2n-pqzk", &keys3, ACTIVATION), retires: 2, retirement_height: Some(RETIREMENT) }];
