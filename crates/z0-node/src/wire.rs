@@ -14,7 +14,7 @@ use z0_ledger::stake::{MAX_ANY_STAKE_STATEMENT_BYTES, MAX_BLOCK_STAKE_TXS};
 use z0_ledger::MAX_BLOCK_PAYMENTS;
 use z0_relation::MAX_STATEMENT_BYTES;
 
-use crate::compact::{BlockKey, Compact, ShortId, WireTx, SHORT_ID_BYTES};
+use crate::compact::{BlockKey, Compact, ShortId, TxRef, WireTx, SHORT_ID_BYTES};
 use crate::p2p::{Msg, PeerAddr, WireBlock, BATCH};
 
 /// Longest network name in `Hello`.
@@ -120,7 +120,7 @@ impl Writer {
             self.u64(a.seen);
         }
     }
-    fn tx(&mut self, t: &WireTx) {
+    fn tx(&mut self, t: TxRef) {
         self.u32(t.index);
         self.u8(t.kind);
         self.payment(&t.statement, &t.proof, t.reference_height, t.proof_suite);
@@ -243,10 +243,7 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.count(blocks.len());
             blocks.iter().for_each(|b| w.block(b));
         }
-        Msg::NewBlock { block } => {
-            w.u8(NEW_BLOCK);
-            w.block(block);
-        }
+        Msg::NewBlock { block } => return encode_new_block(&block.header, &block.seal, &block.body),
         Msg::CompactBlock(c) => {
             // Announcements of blocks with an aggregate section have their own tag, so every
             // other announcement keeps its bytes.
@@ -259,7 +256,7 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.count(c.stake.len());
             c.stake.iter().for_each(|id| w.raw(id));
             w.count(c.prefilled.len());
-            c.prefilled.iter().for_each(|t| w.tx(t));
+            c.prefilled.iter().for_each(|t| w.tx(t.borrowed()));
             if let Some(a) = &c.aggregate {
                 a.encode_into(&mut w.0);
             }
@@ -270,12 +267,7 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.count(indexes.len());
             indexes.iter().for_each(|i| w.u32(*i));
         }
-        Msg::BlockTxs { block, txs } => {
-            w.u8(BLOCK_TXS);
-            w.raw(block);
-            w.count(txs.len());
-            txs.iter().for_each(|t| w.tx(t));
-        }
+        Msg::BlockTxs { block, txs } => return encode_block_txs(block, &txs.iter().map(WireTx::borrowed).collect::<Vec<_>>()),
         Msg::GetBlock { block } => {
             w.u8(GET_BLOCK);
             w.raw(block);
@@ -313,6 +305,34 @@ pub fn encode(m: &Msg) -> Vec<u8> {
         }
     }
     w.0
+}
+
+/// `encode(&Msg::NewBlock { .. })` of borrowed parts.
+pub fn encode_new_block(header: &[u8], seal: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(new_block_len(header, seal, body)));
+    w.u8(NEW_BLOCK);
+    w.bytes(header);
+    w.bytes(seal);
+    w.bytes(body);
+    w.0
+}
+
+pub fn new_block_len(header: &[u8], seal: &[u8], body: &[u8]) -> usize {
+    1 + 12 + header.len() + seal.len() + body.len()
+}
+
+/// `encode(&Msg::BlockTxs { .. })` of borrowed transactions.
+pub fn encode_block_txs(block: &BlockKey, txs: &[TxRef]) -> Vec<u8> {
+    let mut w = Writer(Vec::with_capacity(block_txs_len(txs)));
+    w.u8(BLOCK_TXS);
+    w.raw(block);
+    w.count(txs.len());
+    txs.iter().for_each(|t| w.tx(*t));
+    w.0
+}
+
+pub fn block_txs_len(txs: &[TxRef]) -> usize {
+    1 + 64 + 4 + txs.iter().map(|t| 5 + 4 + t.statement.len() + 4 + t.proof.len() + 8 + 2).sum::<usize>()
 }
 
 /// The length of `encode(m)`, without encoding.

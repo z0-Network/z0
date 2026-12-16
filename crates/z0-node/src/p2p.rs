@@ -795,7 +795,7 @@ impl Rate {
 /// not read what it asked for (or cannot keep up); it is disconnected instead of buffered.
 #[derive(Clone)]
 struct PeerTx {
-    tx: SyncSender<(Msg, usize, Option<Served>)>,
+    tx: SyncSender<(Out, usize, Option<Served>)>,
     queued: Arc<AtomicUsize>,
     max_bytes: usize,
     conn: Arc<TcpStream>,
@@ -828,6 +828,10 @@ impl PeerTx {
                 return true;
             }
         }
+        self.queue(Out::Msg(m), served)
+    }
+
+    fn queue(&self, m: Out, served: Option<Served>) -> bool {
         let size = m.wire_size();
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
         // One message always fits an empty queue (the message cap bounds it).
@@ -848,6 +852,39 @@ impl PeerTx {
         let _ = self.conn.shutdown(std::net::Shutdown::Both);
     }
 }
+/// What a peer's writer sends. Answers from a held block keep a handle on it and are encoded
+/// when written, so the same block queued for many peers is not copied for each.
+enum Out {
+    Msg(Msg),
+    /// `NewBlock` of the block.
+    Block(Arc<RelayBlock>),
+    /// `BlockTxs` with the block's transactions at these positions (checked when queued).
+    Txs(Arc<RelayBlock>, Vec<u32>),
+}
+
+impl Out {
+    fn txs<'a>(b: &'a RelayBlock, indexes: &[u32]) -> Vec<crate::compact::TxRef<'a>> {
+        indexes.iter().map(|i| b.tx_ref(*i).expect("positions checked when queued")).collect()
+    }
+
+    fn wire_size(&self) -> usize {
+        match self {
+            Out::Msg(m) => m.wire_size(),
+            Out::Block(b) => crate::wire::new_block_len(&b.header, &b.seal, b.encoded_body()),
+            Out::Txs(b, indexes) => crate::wire::block_txs_len(&Self::txs(b, indexes)),
+        }
+    }
+
+    fn encode(&self, max: u32) -> std::io::Result<Vec<u8>> {
+        match self {
+            Out::Msg(m) => encode_msg(m, max),
+            _ if self.wire_size() as u64 > max as u64 => Err(std::io::Error::other("message too large")),
+            Out::Block(b) => Ok(crate::wire::encode_new_block(&b.header, &b.seal, b.encoded_body())),
+            Out::Txs(b, indexes) => Ok(crate::wire::encode_block_txs(&b.key, &Self::txs(b, indexes))),
+        }
+    }
+}
+
 /// Stored bytes of `Blocks` answers queued for all peers together: a `GetBlocks` waits while
 /// the answers already queued and its own would pass this (one answer is always allowed).
 pub const SERVE_QUEUE_BYTES: usize = 128 * 1024 * 1024;
@@ -1174,13 +1211,13 @@ pub struct RelayStats {
 }
 
 impl RelayStats {
-    fn count(&mut self, m: &Msg, bytes: usize) {
+    fn count(&mut self, m: &Out, bytes: usize) {
         let n = match m {
-            Msg::CompactBlock(_) => &mut self.compact_blocks,
-            Msg::NewBlock { .. } => &mut self.full_blocks,
-            Msg::GetBlockTxs { .. } => &mut self.tx_requests,
-            Msg::BlockTxs { .. } => &mut self.tx_answers,
-            Msg::GetBlock { block } if *block != ADDR_SIGNAL => &mut self.block_requests,
+            Out::Msg(Msg::CompactBlock(_)) => &mut self.compact_blocks,
+            Out::Msg(Msg::NewBlock { .. }) | Out::Block(_) => &mut self.full_blocks,
+            Out::Msg(Msg::GetBlockTxs { .. }) => &mut self.tx_requests,
+            Out::Msg(Msg::BlockTxs { .. }) | Out::Txs(..) => &mut self.tx_answers,
+            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL => &mut self.block_requests,
             _ => return,
         };
         *n += 1;
@@ -2670,7 +2707,7 @@ impl Network {
         };
         let limits = self.limits();
         let (Ok(mut writer), Ok(conn)) = (stream.try_clone(), stream.try_clone()) else { return };
-        let (sender, rx) = sync_channel::<(Msg, usize, Option<Served>)>(limits.send_queue_messages.max(1));
+        let (sender, rx) = sync_channel::<(Out, usize, Option<Served>)>(limits.send_queue_messages.max(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let max_bytes = limits.send_queue_bytes.unwrap_or(2 * self.max_message as usize);
         let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
@@ -2678,7 +2715,7 @@ impl Network {
         let stats = self.stats.clone();
         thread::spawn(move || {
             for (m, size, served) in rx {
-                let ok = encode_msg(&m, max).and_then(|bytes| {
+                let ok = m.encode(max).and_then(|bytes| {
                     stats.lock().unwrap_or_else(|e| e.into_inner()).count(&m, bytes.len());
                     transport::write_message(&mut writer, &mut send, &bytes)
                 });
@@ -3030,23 +3067,21 @@ impl Network {
                         return "malformed transaction request".into();
                     }
                     // No longer held: the empty answer sends the peer to `GetBlocks`.
-                    let txs = match self.recent_block(&block) {
-                        Some(b) => match indexes.iter().map(|i| b.wire_tx(*i)).collect::<Option<Vec<_>>>() {
-                            Some(txs) => txs,
-                            None => {
-                                self.misbehaved(id, key, SCORE_MALFORMED, "transaction request out of range");
-                                return "transaction request out of range".into();
-                            }
-                        },
-                        None => vec![],
+                    let Some(b) = self.recent_block(&block) else {
+                        tx.send(Msg::BlockTxs { block, txs: vec![] });
+                        continue;
                     };
-                    let wait = serve.take_debt(txs.iter().map(|t| t.wire_size() as f64).sum());
+                    let Some(bytes) = indexes.iter().map(|i| b.tx_ref(*i).map(|t| t.wire_size())).sum::<Option<usize>>() else {
+                        self.misbehaved(id, key, SCORE_MALFORMED, "transaction request out of range");
+                        return "transaction request out of range".into();
+                    };
+                    let wait = serve.take_debt(bytes as f64);
                     if !wait.is_zero() {
                         thread::sleep(wait);
                     }
-                    served = !txs.is_empty();
-                    let held = self.reserve_serving(txs.iter().map(|t| t.wire_size()).sum());
-                    if !tx.send_with(Msg::BlockTxs { block, txs }, Some(held)) {
+                    served = true;
+                    let held = self.reserve_serving(bytes);
+                    if !tx.queue(Out::Txs(b, indexes), Some(held)) {
                         return "send queue full".into();
                     }
                 }
@@ -3106,15 +3141,14 @@ impl Network {
                 }
                 Msg::GetBlock { block } => {
                     if let Some(b) = self.recent_block(&block) {
-                        let body = b.body_bytes();
-                        let wait = serve.take_debt(body.len() as f64);
+                        let len = b.encoded_body().len();
+                        let wait = serve.take_debt(len as f64);
                         if !wait.is_zero() {
                             thread::sleep(wait);
                         }
                         served = true;
-                        let held = self.reserve_serving(body.len());
-                        let full = WireBlock { header: b.header.clone(), seal: b.seal.clone(), body };
-                        if !tx.send_with(Msg::NewBlock { block: full }, Some(held)) {
+                        let held = self.reserve_serving(len);
+                        if !tx.queue(Out::Block(b), Some(held)) {
                             return "send queue full".into();
                         }
                     }

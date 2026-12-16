@@ -6,6 +6,7 @@
 //! verified. Short ids only select candidates; they are never trusted.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use sha3::{Digest, Sha3_256};
 use z0_ledger::aggregate::{is_aggregated, AggregateSection};
@@ -55,11 +56,45 @@ pub struct WireTx {
 
 impl WireTx {
     fn payment(index: u32, tx: &PaymentTx) -> Self {
-        Self { index, kind: 0, statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+        TxRef::payment(index, tx).to_wire()
     }
 
     fn stake(index: u32, tx: &StakeTx) -> Self {
-        Self { index, kind: tx.kind as u8, statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+        TxRef::stake(index, tx).to_wire()
+    }
+
+    pub fn borrowed(&self) -> TxRef<'_> {
+        TxRef { index: self.index, kind: self.kind, statement: &self.statement, proof: &self.proof, reference_height: self.reference_height, proof_suite: self.proof_suite }
+    }
+
+    /// Statement and proof bytes (serve-rate accounting).
+    pub fn wire_size(&self) -> usize {
+        self.statement.len() + self.proof.len()
+    }
+}
+
+/// A [`WireTx`] borrowed from a held block.
+#[derive(Clone, Copy, Debug)]
+pub struct TxRef<'a> {
+    pub index: u32,
+    pub kind: u8,
+    pub statement: &'a [u8],
+    pub proof: &'a [u8],
+    pub reference_height: u64,
+    pub proof_suite: u16,
+}
+
+impl<'a> TxRef<'a> {
+    fn payment(index: u32, tx: &'a PaymentTx) -> Self {
+        Self { index, kind: 0, statement: &tx.statement, proof: &tx.proof, reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+    }
+
+    fn stake(index: u32, tx: &'a StakeTx) -> Self {
+        Self { index, kind: tx.kind as u8, statement: &tx.statement, proof: &tx.proof, reference_height: tx.reference_height, proof_suite: tx.proof_suite }
+    }
+
+    pub fn to_wire(self) -> WireTx {
+        WireTx { index: self.index, kind: self.kind, statement: self.statement.to_vec(), proof: self.proof.to_vec(), reference_height: self.reference_height, proof_suite: self.proof_suite }
     }
 
     /// Statement and proof bytes (serve-rate accounting).
@@ -94,6 +129,8 @@ pub struct RelayBlock {
     pub stake: Vec<StakeTx>,
     pub payment_digests: Vec<TxDigests>,
     pub stake_digests: Vec<TxDigests>,
+    /// The body encoding, made on the first `GetBlock` and shared by every answer.
+    encoded: OnceLock<Vec<u8>>,
 }
 
 impl RelayBlock {
@@ -106,7 +143,7 @@ impl RelayBlock {
         let or_hash = |known: &[Option<TxDigests>], i: usize, statement: &[u8], proof: &[u8]| known.get(i).copied().flatten().unwrap_or_else(|| TxDigests::of(statement, proof));
         let payment_digests = body.payments.iter().enumerate().map(|(i, tx)| or_hash(&p, i, &tx.statement, &tx.proof)).collect();
         let stake_digests = stake.iter().enumerate().map(|(i, tx)| or_hash(&s, i, &tx.statement, &tx.proof)).collect();
-        Some(Self { key: header.commitment(), parent: header.parent, header: b.header.clone(), seal: b.seal.clone(), body, stake, payment_digests, stake_digests })
+        Some(Self { key: header.commitment(), parent: header.parent, header: b.header.clone(), seal: b.seal.clone(), body, stake, payment_digests, stake_digests, encoded: OnceLock::new() })
     }
 
     /// Statement and proof bytes held.
@@ -117,7 +154,12 @@ impl RelayBlock {
     }
 
     pub fn body_bytes(&self) -> Vec<u8> {
-        encode_block_body(&self.body, &self.stake)
+        self.encoded_body().to_vec()
+    }
+
+    /// The body encoding, made once.
+    pub fn encoded_body(&self) -> &[u8] {
+        self.encoded.get_or_init(|| encode_block_body(&self.body, &self.stake))
     }
 
     /// The announcement. Vote batches and aggregated payments travel whole: the miner
@@ -145,10 +187,15 @@ impl RelayBlock {
 
     /// The transaction at `index` (payments first, then stake transactions).
     pub fn wire_tx(&self, index: u32) -> Option<WireTx> {
+        self.tx_ref(index).map(TxRef::to_wire)
+    }
+
+    /// [`Self::wire_tx`] without a copy.
+    pub fn tx_ref(&self, index: u32) -> Option<TxRef<'_>> {
         let i = index as usize;
         match self.body.payments.get(i) {
-            Some(tx) => Some(WireTx::payment(index, tx)),
-            None => self.stake.get(i - self.body.payments.len()).map(|tx| WireTx::stake(index, tx)),
+            Some(tx) => Some(TxRef::payment(index, tx)),
+            None => self.stake.get(i - self.body.payments.len()).map(|tx| TxRef::stake(index, tx)),
         }
     }
 }
@@ -349,7 +396,7 @@ impl Partial {
         if root != self.header.body_root {
             return None;
         }
-        Some(RelayBlock { key: self.key, parent: self.header.parent, header: self.header_bytes, seal: self.seal_bytes, body, stake, payment_digests, stake_digests })
+        Some(RelayBlock { key: self.key, parent: self.header.parent, header: self.header_bytes, seal: self.seal_bytes, body, stake, payment_digests, stake_digests, encoded: OnceLock::new() })
     }
 }
 
@@ -408,6 +455,54 @@ mod tests {
         let rebuilt = p.complete().expect("the body root of the header");
         assert_eq!((rebuilt.key, rebuilt.body_bytes(), &rebuilt.header, &rebuilt.seal), (whole.key, stored.body.clone(), &stored.header, &stored.seal));
         assert_eq!(rebuilt.payment_digests, whole.payment_digests);
+    }
+
+    #[test]
+    fn answers_from_a_held_block_have_the_bytes_of_the_messages() {
+        use crate::p2p::{Msg, WireBlock};
+        use crate::wire::{block_txs_len, decode, encode, encode_block_txs, encode_new_block, encoded_len, new_block_len};
+        let stored = block(vec![payment(1), payment(2)], vec![stake(4, StakeKind::Attestation), stake(5, StakeKind::VoteBatch)]);
+        let whole = relay(&stored);
+        let len = |v: &[u8]| (v.len() as u32).to_be_bytes();
+
+        // NewBlock: tag 4, then header, seal and body, each with its length
+        let mut want = vec![4];
+        for part in [&stored.header, &stored.seal, &stored.body] {
+            want.extend(len(part));
+            want.extend(part.iter());
+        }
+        let msg = Msg::NewBlock { block: WireBlock::from_stored(&stored) };
+        let bytes = encode_new_block(&whole.header, &whole.seal, whole.encoded_body());
+        assert_eq!(bytes, want);
+        assert_eq!(encode(&msg), want);
+        assert_eq!((new_block_len(&whole.header, &whole.seal, whole.encoded_body()), encoded_len(&msg)), (want.len(), want.len()));
+        assert!(std::ptr::eq(whole.encoded_body(), whole.encoded_body()), "encoded once");
+        assert_eq!(whole.body_bytes(), stored.body);
+
+        // BlockTxs: tag 7, key, count, then index, kind, statement, proof, height and suite
+        for indexes in [vec![0], vec![1, 2], vec![0, 1, 2, 3]] {
+            let mut want = vec![7];
+            want.extend(whole.key);
+            want.extend((indexes.len() as u32).to_be_bytes());
+            for i in &indexes {
+                let t = whole.wire_tx(*i).unwrap();
+                want.extend(t.index.to_be_bytes());
+                want.push(t.kind);
+                want.extend(len(&t.statement));
+                want.extend(&t.statement);
+                want.extend(len(&t.proof));
+                want.extend(&t.proof);
+                want.extend(t.reference_height.to_be_bytes());
+                want.extend(t.proof_suite.to_be_bytes());
+            }
+            let refs: Vec<_> = indexes.iter().map(|i| whole.tx_ref(*i).unwrap()).collect();
+            let msg = Msg::BlockTxs { block: whole.key, txs: indexes.iter().map(|i| whole.wire_tx(*i).unwrap()).collect() };
+            assert_eq!(encode_block_txs(&whole.key, &refs), want);
+            assert_eq!(encode(&msg), want);
+            assert_eq!((block_txs_len(&refs), encoded_len(&msg)), (want.len(), want.len()));
+            assert_eq!(decode(&want).unwrap(), msg);
+        }
+        assert!(whole.tx_ref(4).is_none());
     }
 
     #[test]
