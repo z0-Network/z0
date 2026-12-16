@@ -9,7 +9,7 @@
 use std::fmt;
 
 use z0_ledger::aggregate::{self, AggregateSection};
-use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
+use z0_ledger::stake::{MAX_ANY_STAKE_STATEMENT_BYTES, MAX_BLOCK_STAKE_TXS};
 use z0_ledger::MAX_BLOCK_PAYMENTS;
 use z0_relation::MAX_STATEMENT_BYTES;
 
@@ -156,12 +156,14 @@ impl<'a> Reader<'a> {
     fn block(&mut self) -> Result<WireBlock, Malformed> {
         Ok(WireBlock { header: self.bytes(MAX_HEADER, "header")?, seal: self.bytes(usize::MAX, "seal")?, body: self.bytes(usize::MAX, "body")? })
     }
-    fn payment(&mut self) -> Result<(Vec<u8>, Vec<u8>, u64, u16), Malformed> {
-        Ok((self.bytes(MAX_STATEMENT_BYTES, "statement")?, self.bytes(usize::MAX, "proof")?, self.u64("reference height")?, self.u16("proof suite")?))
+    /// `stake`: vote batches, evidence and governance statements are larger than payments.
+    fn payment(&mut self, stake: bool) -> Result<(Vec<u8>, Vec<u8>, u64, u16), Malformed> {
+        let max = if stake { MAX_ANY_STAKE_STATEMENT_BYTES } else { MAX_STATEMENT_BYTES };
+        Ok((self.bytes(max, "statement")?, self.bytes(usize::MAX, "proof")?, self.u64("reference height")?, self.u16("proof suite")?))
     }
     fn tx(&mut self) -> Result<WireTx, Malformed> {
         let (index, kind) = (self.u32("transaction index")?, self.u8("transaction kind")?);
-        let (statement, proof, reference_height, proof_suite) = self.payment()?;
+        let (statement, proof, reference_height, proof_suite) = self.payment(kind != 0)?;
         Ok(WireTx { index, kind, statement, proof, reference_height, proof_suite })
     }
     fn aggregate(&mut self) -> Result<AggregateSection, Malformed> {
@@ -305,7 +307,7 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
         BLOCK_TXS => Msg::BlockTxs { block: r.key("block")?, txs: r.list(MAX_TXS, TX_MIN, "transactions", Reader::tx)? },
         GET_BLOCK => Msg::GetBlock { block: r.key("block")? },
         tag @ (NEW_PAYMENT | NEW_STEM_PAYMENT) => {
-            let (statement, proof, reference_height, proof_suite) = r.payment()?;
+            let (statement, proof, reference_height, proof_suite) = r.payment(false)?;
             if tag == NEW_PAYMENT {
                 Msg::NewPayment { statement, proof, reference_height, proof_suite }
             } else {
@@ -314,7 +316,7 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
         }
         tag @ (NEW_STAKE | NEW_STEM_STAKE) => {
             let kind = r.u8("stake kind")?;
-            let (statement, proof, reference_height, proof_suite) = r.payment()?;
+            let (statement, proof, reference_height, proof_suite) = r.payment(true)?;
             if tag == NEW_STAKE {
                 Msg::NewStake { kind, statement, proof, reference_height, proof_suite }
             } else {
@@ -409,6 +411,15 @@ mod tests {
         // A statement above its maximum, with the bytes there.
         let long = Msg::NewPayment { statement: vec![0; MAX_STATEMENT_BYTES + 1], proof: vec![], reference_height: 0, proof_suite: 1 };
         assert_eq!(decode(&encode(&long)), Err(Malformed("statement")));
+        // A vote batch or evidence statement may be larger than any payment statement, as
+        // a stake message or inside a block.
+        let vote = vec![7; MAX_STATEMENT_BYTES * 4];
+        let stake = Msg::NewStake { kind: 6, statement: vote.clone(), proof: vec![1], reference_height: 0, proof_suite: 1 };
+        assert_eq!(decode(&encode(&stake)), Ok(stake));
+        let txs = Msg::BlockTxs { block: [0; 64], txs: vec![WireTx { index: 3, kind: 6, statement: vote, proof: vec![1], reference_height: 0, proof_suite: 1 }] };
+        assert_eq!(decode(&encode(&txs)), Ok(txs));
+        let too_long = Msg::NewStemStake { kind: 6, statement: vec![0; MAX_ANY_STAKE_STATEMENT_BYTES + 1], proof: vec![], reference_height: 0, proof_suite: 1 };
+        assert_eq!(decode(&encode(&too_long)), Err(Malformed("statement")));
         // A count within the maximum but above what the bytes left can hold.
         let mut many = vec![BLOCK_TXS];
         many.extend_from_slice(&[0; 64]);

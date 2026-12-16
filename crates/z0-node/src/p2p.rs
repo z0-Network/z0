@@ -244,6 +244,15 @@ enum BanKey {
     Identity(Fingerprint),
 }
 
+impl std::fmt::Display for BanKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BanKey::Addr(k) => write!(f, "{}", k.ip()),
+            BanKey::Identity(id) => write!(f, "identity {}", hex::encode(id)),
+        }
+    }
+}
+
 fn ban_key(addr: Option<SocketAddr>, identity: &Fingerprint) -> BanKey {
     match addr {
         Some(a) if !a.ip().is_loopback() => BanKey::Addr(ClientKey::of(a.ip())),
@@ -256,6 +265,8 @@ fn ban_key(addr: Option<SocketAddr>, identity: &Fingerprint) -> BanKey {
 struct Conduct {
     scores: HashMap<BanKey, (f64, Instant)>,
     banned: HashMap<BanKey, Instant>,
+    /// Banned keys whose refused connection was logged (once per ban).
+    noted: HashSet<BanKey>,
 }
 
 impl Conduct {
@@ -264,10 +275,24 @@ impl Conduct {
             Some(until) if *until > now => true,
             Some(_) => {
                 self.banned.remove(key);
+                self.noted.remove(key);
                 false
             }
             None => false,
         }
+    }
+
+    /// How long `key` stays banned, the first time a connection of it is refused during
+    /// this ban; `None` when not banned or already logged.
+    fn refusal(&mut self, key: &BanKey, now: Instant) -> Option<Duration> {
+        if !self.is_banned(key, now) || self.noted.contains(key) {
+            return None;
+        }
+        if self.noted.len() >= MAX_TRACKED {
+            self.noted.clear();
+        }
+        self.noted.insert(*key);
+        Some(self.banned[key].saturating_duration_since(now))
     }
 
     /// Add `points` to `key`'s decaying score; true when it reaches `limits.ban_score` (the key
@@ -291,6 +316,7 @@ impl Conduct {
         }
         if self.banned.len() < MAX_TRACKED {
             self.banned.insert(key, now + limits.ban_duration);
+            self.noted.remove(&key);
         }
         true
     }
@@ -985,9 +1011,18 @@ impl Network {
         let limits = self.limits();
         let banned = self.conduct.lock().unwrap().add(key, points, &limits, Instant::now());
         if banned {
-            eprintln!("z0d: peer {id} banned for {} h: {why}", limits.ban_duration.as_secs() / 3600);
+            eprintln!("z0d: peer {id} ({key}) banned for {} h: {why}", limits.ban_duration.as_secs() / 3600);
         }
         banned
+    }
+
+    /// Log an inbound connection refused for a ban, once per key and ban.
+    fn note_refused(&self, key: BanKey) {
+        let left = self.conduct.lock().unwrap().refusal(&key, Instant::now());
+        if let Some(left) = left {
+            let mins = left.as_secs().div_ceil(60);
+            eprintln!("z0d: inbound {key} refused: banned until unix time {} ({mins} min left)", (self.now)() + left.as_secs());
+        }
     }
 
     pub fn identity(&self) -> &Identity {
@@ -1039,7 +1074,8 @@ impl Network {
                 };
                 let peer = stream.peer_addr().ok();
                 // Bans and inbound caps apply before the (costly) handshake.
-                if peer.is_some_and(|p| net.is_banned(p.ip())) {
+                if let Some(p) = peer.filter(|p| net.is_banned(p.ip())) {
+                    net.note_refused(BanKey::Addr(ClientKey::of(p.ip())));
                     continue;
                 }
                 let limits = net.limits();
@@ -1098,7 +1134,9 @@ impl Network {
     fn accept(&self, stream: TcpStream, slot: InboundSlot) -> std::io::Result<()> {
         let session = transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey)?;
         let addr = stream.peer_addr().ok();
-        if self.conduct.lock().unwrap().is_banned(&ban_key(addr, &session.peer), Instant::now()) {
+        let key = ban_key(addr, &session.peer);
+        if self.conduct.lock().unwrap().is_banned(&key, Instant::now()) {
+            self.note_refused(key);
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Err(std::io::Error::other("banned"));
         }
@@ -1694,7 +1732,7 @@ impl Network {
                     // so it is left without blame and an upgrade never gets honest nodes banned.
                     Err(e) if e == crate::wire::UNKNOWN_TAG => return format!("decode: {e} (a later protocol?)"),
                     Err(e) => {
-                        self.misbehaved(id, key, SCORE_MALFORMED, "malformed message");
+                        self.misbehaved(id, key, SCORE_MALFORMED, &format!("malformed message ({e})"));
                         return format!("decode: {e}");
                     }
                 },
@@ -2167,6 +2205,22 @@ mod tests {
         assert!(c.add(key, SCORE_INVALID_PROOF, &limits, t + Duration::from_secs(601)));
         assert!(c.is_banned(&key, t + Duration::from_secs(602)));
         assert!(!c.is_banned(&key, t + Duration::from_secs(601) + limits.ban_duration), "bans expire");
+    }
+
+    #[test]
+    fn a_refused_banned_peer_is_logged_once_per_ban() {
+        let limits = PeerLimits::default();
+        let mut c = Conduct::default();
+        let key = BanKey::Addr(ClientKey::of("203.0.113.9".parse().unwrap()));
+        assert_eq!(key.to_string(), "203.0.113.9");
+        let t = Instant::now();
+        assert_eq!(c.refusal(&key, t), None, "not banned");
+        assert!(c.add(key, 100, &limits, t));
+        assert_eq!(c.refusal(&key, t + Duration::from_secs(60)), Some(limits.ban_duration - Duration::from_secs(60)));
+        assert_eq!(c.refusal(&key, t + Duration::from_secs(120)), None, "once per ban");
+        let later = t + limits.ban_duration + Duration::from_secs(1);
+        assert!(c.add(key, 100, &limits, later));
+        assert!(c.refusal(&key, later).is_some(), "a new ban is logged again");
     }
 
     #[test]

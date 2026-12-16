@@ -229,6 +229,12 @@ impl ClientKey {
         }
     }
 
+    /// The address this key stands for (for IPv6 the start of its /64).
+    pub fn ip(&self) -> IpAddr {
+        let v6 = std::net::Ipv6Addr::from(self.0);
+        v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
+    }
+
     /// The /48 of an IPv6 client, as a key of its own; `None` for IPv4.
     fn net(&self) -> Option<Self> {
         let mut o = self.0;
