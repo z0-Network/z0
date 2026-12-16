@@ -2128,7 +2128,7 @@ impl Network {
         let became = {
             let mut r = self.reach.lock().unwrap();
             let ok = ok && book_ok && Some(dialed.port()) == self.public_port(&d);
-            if ok && (matches!(d.advertise, Advertise::Fixed(_)) || agreed(&mut *r)) {
+            if ok && (matches!(d.advertise, Advertise::Fixed(_)) || agreed(&mut r)) {
                 let addr = match d.advertise {
                     Advertise::Fixed(a) => a,
                     _ => dialed,
@@ -2838,7 +2838,7 @@ impl Network {
             served = false;
             let mut timed = Timed::new(s, limits.message_grace, limits.min_message_rate);
             let cap = if hello_seen { self.max_message } else { PRE_HELLO_MESSAGE };
-            let msg = match transport::read_message(&mut timed, recv, cap) {
+            let msg = match transport::read_message_budgeted(&mut timed, recv, cap, !outbound) {
                 Ok(bytes) => match crate::wire::decode(&bytes) {
                     Ok(m) => m,
                     // A message this release does not know: the peer may run a later protocol,

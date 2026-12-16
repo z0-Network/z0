@@ -382,28 +382,42 @@ fn write_record<W: Write + ?Sized>(w: &mut W, state: &mut CipherState, data: &[u
 /// Bytes of inbound messages being read, all connections together, and the most allowed.
 static REASSEMBLING: AtomicUsize = AtomicUsize::new(0);
 static REASSEMBLY_LIMIT: AtomicUsize = AtomicUsize::new(768 << 20);
+/// The first bytes of every message are read outside that budget: a peer sending ordinary
+/// messages is never refused because others hold large ones half sent.
+pub const UNBUDGETED_BYTES: usize = 2 << 20;
 
 /// Allow at least `bytes` of inbound messages in memory at once (never lowered).
 pub fn raise_reassembly_limit(bytes: usize) {
     REASSEMBLY_LIMIT.fetch_max(bytes, Ordering::SeqCst);
 }
 
-struct Held(usize);
+/// One message being read: its bytes so far, and those counted in the budget.
+struct Held {
+    budgeted: bool,
+    read: usize,
+    counted: usize,
+}
 
 impl Held {
     fn take(&mut self, n: usize) -> std::io::Result<()> {
+        let before = self.read.saturating_sub(UNBUDGETED_BYTES);
+        self.read += n;
+        let n = if self.budgeted { self.read.saturating_sub(UNBUDGETED_BYTES) - before } else { 0 };
+        if n == 0 {
+            return Ok(());
+        }
         if REASSEMBLING.fetch_add(n, Ordering::SeqCst) + n > REASSEMBLY_LIMIT.load(Ordering::SeqCst) {
             REASSEMBLING.fetch_sub(n, Ordering::SeqCst);
             return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "inbound messages fill their memory budget"));
         }
-        self.0 += n;
+        self.counted += n;
         Ok(())
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        REASSEMBLING.fetch_sub(self.0, Ordering::SeqCst);
+        REASSEMBLING.fetch_sub(self.counted, Ordering::SeqCst);
     }
 }
 
@@ -411,8 +425,14 @@ impl Drop for Held {
 /// tampered, replayed, reordered or truncated record is an error (drop the connection), and
 /// so is a record that would take the messages being read past their memory budget.
 pub fn read_message<R: Read + ?Sized>(r: &mut R, state: &mut CipherState, max: u32) -> std::io::Result<Vec<u8>> {
+    read_message_budgeted(r, state, max, true)
+}
+
+/// [`read_message`]; with `budgeted` false the message is not counted in the budget (a peer
+/// this node dialed: few, and chosen by this node).
+pub fn read_message_budgeted<R: Read + ?Sized>(r: &mut R, state: &mut CipherState, max: u32, budgeted: bool) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut held = Held(0);
+    let mut held = Held { budgeted, read: 0, counted: 0 };
     loop {
         let mut len = [0u8; 4];
         r.read_exact(&mut len)?;
@@ -774,6 +794,33 @@ mod tests {
         assert!(matches!(server.join().unwrap(), Err(HandshakeError::BadMagic)));
         // And our magic, read by an old node as a length prefix, exceeds every message cap.
         assert!(u32::from_be_bytes(MAGIC) > 1536 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_full_budget_refuses_only_the_large_inbound_messages() {
+        let limit = REASSEMBLY_LIMIT.load(Ordering::SeqCst);
+        let mut hog = Held { budgeted: true, read: 0, counted: 0 };
+        hog.take(UNBUDGETED_BYTES).unwrap();
+        hog.take(limit.saturating_sub(REASSEMBLING.load(Ordering::SeqCst))).unwrap();
+        // the budget is full: the first bytes of any message still read, larger inbound ones do not
+        let mut small = Held { budgeted: true, read: 0, counted: 0 };
+        small.take(UNBUDGETED_BYTES / 2).unwrap();
+        small.take(UNBUDGETED_BYTES / 2).unwrap();
+        assert_eq!(small.take(1).unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+        let mut dialed = Held { budgeted: false, read: 0, counted: 0 };
+        dialed.take(48 << 20).unwrap();
+        // a whole message under the uncounted size reads through the budget
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (rc, rs, _c, _s) = pair(a, b, None, RekeyLimits::default());
+        let (client, server) = (rc.unwrap(), rs.unwrap());
+        let msg = vec![7u8; UNBUDGETED_BYTES - 1000];
+        let mut wire = Vec::new();
+        SecureWriter::new(&mut wire, client.send).write_message(&msg).unwrap();
+        let mut r = SecureReader::new(std::io::Cursor::new(wire), server.recv);
+        assert_eq!(r.read_message(4 << 20).unwrap(), msg);
+        drop(hog);
+        let mut later = Held { budgeted: true, read: 0, counted: 0 };
+        later.take(4 << 20).unwrap();
     }
 
     #[test]
