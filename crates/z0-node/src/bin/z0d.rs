@@ -312,7 +312,7 @@ fn main() {
     let network = network.unwrap_or(Profile::Main);
     let (rpc_port, p2p_port) = network.default_ports();
     let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
-    let p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
+    let mut p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
     // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
     // invents genesis values. A dev network.json is created with dev defaults on first start.
     let opened = match network {
@@ -428,6 +428,10 @@ fn main() {
     }
     let proxied = proxy.is_some();
     net.set_proxy(proxy);
+    if proxied && !p2p_addr.starts_with("127.") && !p2p_addr.starts_with("[::1]") && !p2p_addr.starts_with("localhost") {
+        eprintln!("z0d: outbound peers go through a proxy: this node accepts no inbound peers");
+        p2p_addr = format!("127.0.0.1:{}", p2p_addr.rsplit(':').next().unwrap_or("0"));
+    }
     let listen = match net.listen(&p2p_addr) {
         Ok(a) => {
             eprintln!("z0d: P2P on {a} (encrypted transport v{})", z0_node::transport::PROTOCOL_VERSION);

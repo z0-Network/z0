@@ -1420,6 +1420,10 @@ impl Network {
                     thread::sleep(Duration::from_millis(50));
                     continue;
                 };
+                // Behind a proxy the node takes no inbound connections.
+                if net.proxy().is_some() {
+                    continue;
+                }
                 let peer = stream.peer_addr().ok();
                 // Bans and inbound caps apply before the (costly) handshake.
                 if let Some(p) = peer.filter(|p| net.is_banned(p.ip())) {

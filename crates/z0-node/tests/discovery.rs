@@ -312,3 +312,30 @@ fn a_node_not_upgraded_for_a_fork_is_dropped_at_the_fork_height_not_banned() {
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 }
+
+#[test]
+fn a_node_behind_a_proxy_takes_no_inbound_peers() {
+    let open = peer("noin-open", PeerLimits::default(), true);
+    let hidden = peer("noin-hidden", PeerLimits::default(), true);
+    hidden.net.set_proxy(Some("127.0.0.1:1".to_string()));
+    let dialer = peer("noin-dialer", PeerLimits::default(), false);
+    dialer.net.connect(open.addr).unwrap();
+    assert!(dialer.net.connect(hidden.addr).is_err());
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(open.kinds(PeerKind::Inbound), 1);
+    assert_eq!(hidden.kinds(PeerKind::Inbound), 0);
+    assert_eq!(hidden.net.advertised(), None);
+    for p in [&open, &hidden, &dialer] {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+#[test]
+fn a_node_advertises_its_address_only_after_a_peer_reached_it() {
+    let lone = peer("lone", PeerLimits::default(), true);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(lone.net.advertised(), None, "nobody dialed it back");
+    lone.net.shutdown();
+    let _ = std::fs::remove_dir_all(&lone.dir);
+}
