@@ -166,11 +166,21 @@ impl ShapeVerifier {
 
     /// [`Self::verify`] for proof bytes off the wire.
     pub fn verify_bytes(&self, bytes: &[u8], statement: &ExpectedStatement) -> Result<(), VerifyError> {
+        self.verify_bytes_with(bytes, statement, self.prep.as_ref())
+    }
+
+    /// [`Self::verify_bytes`] against the preprocessed tree `prep` instead of `self.prep`.
+    pub fn verify_bytes_with(
+        &self,
+        bytes: &[u8],
+        statement: &ExpectedStatement,
+        prep: Option<&crate::wire::Prep>,
+    ) -> Result<(), VerifyError> {
         let public_values = expected_public_values(&self.program, &self.names, self.extra_airs, statement)?;
-        let wire = crate::wire::decode(&self.engine, &self.vk, bytes, public_values, self.prep.as_ref(), self.encoding)
+        let wire = crate::wire::decode(&self.engine, &self.vk, bytes, public_values, prep, self.encoding)
             .map_err(|e| VerifyError::Proof(format!("proof decode: {e}")))?;
         self.check_statement(&wire.proof, statement)?;
-        crate::wire::verify(&self.engine, &self.vk, &wire, self.prep.as_ref()).map_err(VerifyError::Proof)
+        crate::wire::verify(&self.engine, &self.vk, &wire, prep).map_err(VerifyError::Proof)
     }
 
     /// Wire bytes of a proof that verifies under this key.

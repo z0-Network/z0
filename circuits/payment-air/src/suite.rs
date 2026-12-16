@@ -20,7 +20,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use openvm_stark_backend::keygen::types::MultiStarkVerifyingKey;
+use openvm_stark_backend::{keygen::types::MultiStarkVerifyingKey, AirRef};
 use sha3::{Digest, Sha3_512};
 use z0_relation::{TransportContext, PaymentStatement};
 
@@ -108,14 +108,34 @@ impl PaymentVerifier {
         note_version: u16,
         cache: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::from_vk_airs(engine, mode, shape, vk, maturity, note_version, cache, None)
+    }
+
+    /// [`Self::from_vk_cached`] with the shape's AIRs when the caller has them already.
+    #[allow(clippy::too_many_arguments)]
+    fn from_vk_airs(
+        engine: Engine,
+        mode: KeyMode,
+        shape: Shape,
+        vk: MultiStarkVerifyingKey<SC>,
+        maturity: u64,
+        note_version: u16,
+        cache: Option<&Path>,
+        airs: Option<Vec<AirRef<SC>>>,
+    ) -> Result<Self, String> {
         if note_version != NOTE_V2 && note_version != NOTE_V3 {
             return Err(format!("note version {note_version} is not supported"));
         }
         let (program, ids) = payment_program_v(mode, shape, note_version);
+        let airs = || airs.map_or_else(|| setup_airs(mode, shape, note_version), Ok);
         let inner = ShapeVerifier::from_vk(engine, program, vk)?
-            .with_prep_cached(|| setup_airs(mode, shape, note_version), cache)?
+            .with_prep_cached(airs, cache)?
             .with_encoding(crate::wire::Encoding::of(mode));
-        Ok(Self { inner, ids, maturity })
+        let rebuild = (cache.is_some() && inner.prep.is_some()).then(|| crate::payment::PrepRebuild {
+            airs: Box::new(move || setup_airs(mode, shape, note_version)),
+            tree: Default::default(),
+        });
+        Ok(Self { inner, ids, maturity, rebuild })
     }
 }
 
@@ -124,17 +144,43 @@ pub fn encode_vk(vk: &MultiStarkVerifyingKey<SC>) -> Vec<u8> {
 }
 
 pub fn decode_vk(bytes: &[u8]) -> Result<MultiStarkVerifyingKey<SC>, String> {
-    postcard::from_bytes(bytes).map_err(|e| format!("verifying key decode: {e}"))
+    let vk = match postcard::take_from_bytes(bytes) {
+        Ok((vk, [])) => vk,
+        Ok((_, rest)) => return Err(format!("verifying key decode: {} trailing bytes", rest.len())),
+        Err(e) => return Err(format!("verifying key decode: {e}")),
+    };
+    // the Keccak links are an optional last element: a key has one encoding only
+    if encode_vk(&vk) != bytes {
+        return Err("verifying key decode: not the key's own encoding".into());
+    }
+    Ok(vk)
 }
 
-/// A key proves with the Keccak GKR exactly when its shape's circuit does.
-fn check_circuit(vk: &MultiStarkVerifyingKey<SC>, mode: KeyMode) -> Result<(), String> {
+/// A key proves with the Keccak GKR exactly when its shape's circuit does, and then links the
+/// sponge columns of that circuit. Returns the shape's AIRs when they were built for the check.
+fn check_circuit(
+    vk: &MultiStarkVerifyingKey<SC>,
+    mode: KeyMode,
+    shape: Shape,
+    note_version: u16,
+) -> Result<Option<Vec<AirRef<SC>>>, String> {
     #[cfg(feature = "keccak-gkr")]
-    if vk.inner.keccak.is_empty() == (mode == KeyMode::D2G) {
-        return Err(format!("the key is not of the {mode:?} circuit of this shape"));
+    {
+        let wrong = || format!("the key is not of the {mode:?} circuit of this shape");
+        if mode != KeyMode::D2G {
+            return if vk.inner.keccak.is_empty() { Ok(None) } else { Err(wrong()) };
+        }
+        let airs = setup_airs(mode, shape, note_version)?;
+        if vk.inner.keccak.is_empty() || vk.inner.keccak != crate::keccak_links(&airs) {
+            return Err(wrong());
+        }
+        Ok(Some(airs))
     }
-    let _ = (vk, mode);
-    Ok(())
+    #[cfg(not(feature = "keccak-gkr"))]
+    {
+        let _ = (vk, mode, shape, note_version);
+        Ok(None)
+    }
 }
 
 pub fn sha3_hex(bytes: &[u8]) -> String {
@@ -291,9 +337,9 @@ impl SuiteVerifier {
             let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
             let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
             let mode = self.mode;
-            check_circuit(&vk, mode)?;
+            let airs = check_circuit(&vk, mode, shape, self.note_version)?;
             let engine = crate::engine_of(&vk, mode)?;
-            PaymentVerifier::from_vk_cached(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref())
+            PaymentVerifier::from_vk_airs(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref(), airs)
         });
         built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))
     }

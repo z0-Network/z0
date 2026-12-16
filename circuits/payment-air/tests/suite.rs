@@ -8,7 +8,7 @@ use payment_air::{
     payment::{build_payment, KeyMode, Shape, DEV_MATURITY},
     prove_raw,
     prover::Prover,
-    suite::{encode_vk, note_line, read_suite_manifest, sha3_hex, SuiteVerifier, MANIFEST},
+    suite::{decode_vk, encode_vk, note_line, read_suite_manifest, sha3_hex, SuiteVerifier, MANIFEST},
 };
 
 #[test]
@@ -60,6 +60,12 @@ fn shape_key_sets_stacked_height() {
     off.inner.params.max_constraint_degree += 1;
     assert!(payment_air::stacked_height_of(&off, KeyMode::D2).is_err(), "parameters other than the preset");
     let bytes = encode_vk(&vk);
+    assert!(decode_vk(&bytes).is_ok());
+    let mut long = bytes.clone();
+    long.push(0);
+    assert!(decode_vk(&long).is_err(), "a byte after the key");
+    long.extend([1, 0]);
+    assert!(decode_vk(&long).is_err(), "bytes after the key");
     std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
     let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
     std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
@@ -174,6 +180,22 @@ fn cached_commitments_are_checked_and_rebuilt() {
     drop(s);
     load().verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies from the cache");
 
+    // the file changes under a loaded verifier: the tree is rebuilt and the proof checked again
+    #[cfg(unix)]
+    {
+        let s = load();
+        s.verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies from the cache");
+        let mut bad = written.clone();
+        bad[written.len() / 4..written.len() * 3 / 4].iter_mut().for_each(|b| *b ^= 0x55);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        std::io::Write::write_all(&mut f, &bad).unwrap();
+        drop(f);
+        s.verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies with a rebuilt tree");
+        s.verify(&a.fields.statement, &wire, &a.fields.context).expect("and keeps it");
+        drop(s);
+        std::fs::write(&file, &written).unwrap();
+    }
+
     // a damaged file and a file of another key are rebuilt, then verify again
     let mut bad = written.clone();
     bad[written.len() / 3] ^= 1;
@@ -262,5 +284,17 @@ fn gkr_suite_verifies_each_shape_with_its_circuit() {
         let e = w.verify(&a.fields.statement, &proofs[1].0, &a.fields.context).unwrap_err();
         assert!(e.contains("circuit of this shape"), "{e}");
     }
+
+    // a key of the circuit whose Keccak links are not its sponges
+    let (shape, a, proofs) = &cases[1];
+    let mut vk = proofs[0].1.clone();
+    vk.inner.keccak[0].pre.swap(0, 1);
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("unlinked.bin"), &bytes).unwrap();
+    let unlinked = format!("{} {} {} unlinked.bin\n", shape.n_in, shape.n_out, sha3_hex(&bytes));
+    std::fs::write(dir.join(MANIFEST), &unlinked).unwrap();
+    let u = SuiteVerifier::load(&dir, &sha3_hex(unlinked.as_bytes()), KeyMode::D2G).expect("key decodes");
+    let e = u.verify(&a.fields.statement, &proofs[0].0, &a.fields.context).unwrap_err();
+    assert!(e.contains("circuit of this shape"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }

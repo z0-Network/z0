@@ -79,8 +79,9 @@ pub fn read(engine: &Engine, vk: &MultiStarkVerifyingKey<SC>, path: &Path) -> Re
     if digest(&f, len).map_err(|e| e.to_string())? != sum {
         return Err("checksum failed".into());
     }
-    // SAFETY: the file is private to this node; a change after the check above fails the
-    // Merkle check of every proof that opens it, which is no worse than a missing cache.
+    // SAFETY: the file is private to this node. A change after the check above makes proofs
+    // fail their Merkle check against it; the payment verifier then rebuilds the tree from the
+    // AIRs and checks the proof again.
     let map = unsafe { memmap2::Mmap::map(&f) }.map_err(|e| e.to_string())?;
     let len = usize::try_from(len).map_err(|_| "too long")?;
     Prep::from_cache(engine.config(), vk, Arc::new(map), len)

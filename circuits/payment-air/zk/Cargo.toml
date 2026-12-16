@@ -41,4 +41,4 @@ default = ["pqzk", "keccak-gkr"]
 # selects the zero-knowledge configuration in ../src/lib.rs (always on for this package)
 pqzk = []
 # the suite pa2-d2g-pqzk: Keccak-f instances proven by the Keccak GKR of the engine
-keccak-gkr = ["pqzk"]
+keccak-gkr = ["pqzk", "openvm-stark-backend/keccak-gkr", "openvm-cpu-backend/keccak-gkr"]
