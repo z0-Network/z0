@@ -126,7 +126,7 @@ fn dev_profile_pages() {
     assert_eq!((b["scheduled"]["miner"].as_u64(), b["scheduled"]["staking_budget"].as_u64(), b["scheduled"]["development"].as_u64()), (Some(miner), Some(staking), Some(dev)));
     let page = html(&ex, "/block/7", "");
     check_document("/block/7", &page, "DEV");
-    for text in ["Block 7", "Reward outputs", ">Miner<", ">Development<", "Staking budget", "Reserved for its epoch", "Private payments", &chain.payment_id(7, 1)[..12], "not reported by this node version", "Final"] {
+    for text in ["Block 7", "Reward outputs", ">Miner<", ">Treasury<", "Staking budget", "Reserved for its epoch", "Private payments", &chain.payment_id(7, 1)[..12], "not reported by this node version", "Final"] {
         assert!(page.contains(text), "block: {text}");
     }
     assert!(!page.contains(">Founder<"), "the dev has no founders' reward");

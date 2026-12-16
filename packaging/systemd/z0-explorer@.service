@@ -2,7 +2,8 @@
 #
 # Serves the explorer page and its read-only JSON API on localhost. Put a reverse proxy (TLS)
 # in front of it for a public instance. Stateless: no StateDirectory. The node's RPC token
-# reaches it as a systemd credential and is never sent to browsers.
+# reaches it as a systemd credential and is never sent to browsers. Site settings: optional
+# /etc/z0/explorer-%i.toml (see crates/z0-explorer/explorer.toml.example).
 
 [Unit]
 Description=z0 block explorer (%i)
@@ -18,7 +19,8 @@ LoadCredential=node-token:/var/lib/z0d/%i/rpc-token
 ExecStart=/usr/local/bin/z0-explorer \
     --listen ${Z0_EXPLORER_LISTEN} \
     --node ${Z0_NODE_URL} \
-    --token-file ${CREDENTIALS_DIRECTORY}/node-token
+    --token-file ${CREDENTIALS_DIRECTORY}/node-token \
+    --config /etc/z0/explorer-%i.toml
 Restart=on-failure
 RestartSec=10
 

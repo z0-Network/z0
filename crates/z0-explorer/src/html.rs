@@ -103,6 +103,24 @@ footer.foot{border-top:1px solid var(--line)}
 @media (max-width:360px){.tiles{grid-template-columns:1fr}}
 "#;
 
+/// Text for inside a quoted CSS string in the <style> block.
+fn css_text(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\22 "),
+            '\\' => o.push_str("\\5c "),
+            '<' => o.push_str("\\3c "),
+            '>' => o.push_str("\\3e "),
+            '\n' => o.push_str("\\a "),
+            '\r' => o.push_str("\\d "),
+            c if c.is_control() => {}
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -272,7 +290,7 @@ pub fn layout(active: &str, title: &str, chrome: &Value, body: &str, refresh: bo
     let (site, og_desc, og_image, og_alt, handle) = (esc(&cfg.site_name), esc(&cfg.social_description), esc(&cfg.social_image), esc(&cfg.social_alt), esc(&cfg.social_handle));
     let (website, docs, pool) = (esc(&cfg.website), esc(&cfg.docs), esc(&cfg.pool));
     let website_label = esc(cfg.website.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'));
-    let css = CSS.replace("__SITE__", &cfg.site_name.to_lowercase().replace(['"', '\\'], ""));
+    let css = CSS.replace("__SITE__", &css_text(&cfg.site_name.to_lowercase()));
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"theme-color\" content=\"#F5F5F6\">{refresh}<title>{title}</title><meta name=\"description\" content=\"{og_desc}\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:site_name\" content=\"{site}\"><meta property=\"og:locale\" content=\"en_US\"><meta property=\"og:title\" content=\"{site} Explorer\"><meta property=\"og:description\" content=\"{og_desc}\"><meta property=\"og:image\" content=\"{og_image}\"><meta property=\"og:image:type\" content=\"image/png\"><meta property=\"og:image:width\" content=\"1200\"><meta property=\"og:image:height\" content=\"630\"><meta property=\"og:image:alt\" content=\"{og_alt}\">\
 <meta name=\"twitter:card\" content=\"summary_large_image\"><meta name=\"twitter:site\" content=\"{handle}\"><meta name=\"twitter:title\" content=\"{site} Explorer\"><meta name=\"twitter:description\" content=\"{og_desc}\"><meta name=\"twitter:image\" content=\"{og_image}\"><meta name=\"twitter:image:alt\" content=\"{og_alt}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"{FAVICON}\"><style>{css}</style></head><body>\
@@ -698,14 +716,16 @@ pub fn render_blocks(m: &Value) -> String {
     layout("/blocks", "Blocks", c, &b, false)
 }
 
-fn role_label(role: &Value) -> &'static str {
-    match role.as_str() {
-        Some("miner") => "Miner",
-        Some("development") => "Development",
-        Some("staking") => "Staking",
-        Some("founder") => "Founder",
-        Some("launch-reserve") => "Premine (launch reserve)",
-        _ => "Unreadable",
+/// The label of a reward output; a role this explorer does not know shows the node's name for it.
+fn role_label(reward: &Value) -> String {
+    match reward["role"].as_str() {
+        Some("miner") => "Miner".into(),
+        Some("development") => "Treasury".into(),
+        Some("staking") => "Staking".into(),
+        Some("claim") => "Claim".into(),
+        Some("founder") => "Founder".into(),
+        Some("launch-reserve") => "Premine (launch reserve)".into(),
+        _ => reward["name"].as_str().filter(|n| !n.trim().is_empty()).map_or_else(|| "Unreadable".into(), esc),
     }
 }
 
@@ -732,6 +752,9 @@ pub fn render_block(m: &Value) -> String {
             .iter()
             .map(|x| {
                 let chain = if x["chain_name"].is_null() { format!("chain {}", s(&x["chain"])) } else { s(&x["chain_name"]) };
+                if x["kind"] == "vacant" {
+                    return format!("{chain} (vacant) &middot; no parent block");
+                }
                 let kind = if x["kind"] == "cochild" { "co-child" } else { "parent" };
                 let height = if x["parent_height"].is_null() { "height not relayed".into() } else { format!("height {}", n(&x["parent_height"])) };
                 format!("{chain} ({kind}) &middot; block {height} &middot; <span class=\"mono\">{}</span>", s(&x["parent_hash"]))
@@ -765,7 +788,7 @@ pub fn render_block(m: &Value) -> String {
             let settings = crate::config::current();
             settings.founder_label(&code).map_or_else(|| "Founder".to_string(), esc)
         } else {
-            role_label(&r["role"]).to_string()
+            role_label(r)
         };
         b.push_str(&format!("<tr><td>{}</td><td class=\"n\">{}</td><td class=\"mono\">{}</td><td class=\"mono\"><a href=\"/tx/{}\">{}</a></td></tr>", role, z(&r["amount"]), s(&r["address"]), esc(cm), short(cm)));
     }

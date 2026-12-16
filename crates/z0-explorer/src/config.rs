@@ -1,7 +1,8 @@
 //! Operator settings of the explorer: `explorer.toml` (see `explorer.toml.example`). Every key is
-//! optional; a missing file or key keeps its default.
+//! optional; a missing file or key keeps its default. A key or table given twice, a link that is
+//! not https:// and a site name outside letters, digits, space and `.-_` are refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -47,8 +48,10 @@ impl Default for Settings {
 
 impl Settings {
     pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut s = Self::default();
         let mut table = String::new();
+        let (mut tables, mut keys) = (BTreeSet::new(), BTreeSet::new());
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -57,18 +60,37 @@ impl Settings {
             let at = |e: &str| format!("explorer.toml line {}: {e}", i + 1);
             if let Some(t) = line.strip_prefix('[') {
                 table = t.strip_suffix(']').ok_or_else(|| at("a table header must end with ]"))?.trim().to_string();
+                if !tables.insert(table.clone()) {
+                    return Err(at(&format!("[{table}] is given twice")));
+                }
                 continue;
             }
             let (key, value) = line.split_once('=').ok_or_else(|| at("expected key = value"))?;
             let (key, value) = (key.trim(), value.trim());
+            if !keys.insert((table.clone(), key.to_string())) {
+                return Err(at(&format!("{key} is given twice")));
+            }
             let text = || unquote(value).ok_or_else(|| at(&format!("{key} must be a quoted text")));
+            let link = || {
+                let url = text()?;
+                if !url.starts_with("https://") || url.len() == "https://".len() {
+                    return Err(at(&format!("{key} must start with https://")));
+                }
+                Ok(url)
+            };
             let number = || value.replace('_', "").parse::<u64>().map_err(|_| at(&format!("{key} must be a whole number")));
             match (table.as_str(), key) {
-                ("", "site_name") => s.site_name = text()?,
-                ("links", "website") => s.website = text()?,
-                ("links", "docs") => s.docs = text()?,
-                ("links", "pool") => s.pool = text()?,
-                ("social", "image") => s.social_image = text()?,
+                ("", "site_name") => {
+                    let name = text()?;
+                    if !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_')) {
+                        return Err(at("site_name may hold only letters, digits, spaces and . - _"));
+                    }
+                    s.site_name = name;
+                }
+                ("links", "website") => s.website = link()?,
+                ("links", "docs") => s.docs = link()?,
+                ("links", "pool") => s.pool = link()?,
+                ("social", "image") => s.social_image = link()?,
                 ("social", "description") => s.social_description = text()?,
                 ("social", "alt") => s.social_alt = text()?,
                 ("social", "x_handle") => s.social_handle = text()?,
@@ -163,6 +185,41 @@ mod tests {
         let s = Settings::load(Path::new("/nonexistent/explorer.toml")).unwrap();
         assert_eq!(s, Settings::default());
         assert_eq!((s.founder_label("core1"), s.founder_label("core2")), (Some("Core 1"), Some("Core 2")));
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_ignored() {
+        let s = Settings::parse("\u{feff}site_name = \"Demo\"\n").unwrap();
+        assert_eq!(s.site_name, "Demo");
+    }
+
+    #[test]
+    fn links_must_be_https() {
+        for key in ["[links]\nwebsite", "[links]\ndocs", "[links]\npool", "[social]\nimage"] {
+            for url in ["http://example.org/", "javascript:alert(1)", "//example.org/", "https://", "ftp://example.org/"] {
+                assert!(Settings::parse(&format!("{key} = \"{url}\"")).is_err(), "{key} {url}");
+            }
+            assert!(Settings::parse(&format!("{key} = \"https://example.org/x\"")).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn keys_and_tables_are_given_once() {
+        assert!(Settings::parse("site_name = \"A\"\nsite_name = \"B\"").unwrap_err().contains("given twice"));
+        assert!(Settings::parse("[links]\ndocs = \"https://a/\"\n[links]\npool = \"https://b/\"").unwrap_err().contains("given twice"));
+        assert!(Settings::parse("[parent_explorers]\nLTC = \"https://a/{txid}\"\nLTC = \"https://b/{txid}\"").is_err());
+        // The same key in different tables is fine.
+        assert!(Settings::parse("[founder_profile]\ncore1 = \"A\"\n[parent_explorers]\ncore1 = \"https://a/{txid}\"").is_ok());
+    }
+
+    #[test]
+    fn site_name_is_plain_text() {
+        for good in ["z0", "Demo Explorer", "z0.network", "my-site_2", "Z\u{fc}rich"] {
+            assert!(Settings::parse(&format!("site_name = \"{good}\"")).is_ok(), "{good}");
+        }
+        for bad in ["a</style><script>", "x\\ny", "a;b", "a{b}", "a\\\"b", "x\\ty", "a:b", "a'b"] {
+            assert!(Settings::parse(&format!("site_name = \"{bad}\"")).is_err(), "{bad}");
+        }
     }
 
     #[test]

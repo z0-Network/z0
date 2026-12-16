@@ -22,7 +22,11 @@ process; bind to localhost (the default) or run it behind a reverse proxy.
 links, the social preview (image, description, alt text, X handle), the parent chain transaction
 links, the labels of the two founder reward profiles (`core1`, `core2`; default "Core 1" and
 "Core 2") and the sync interval and history limits. Every key is optional and a missing file keeps
-the defaults. `explorer.toml.example` lists all keys with placeholder values.
+the defaults. Links must be https://, the site name holds only letters, digits, spaces and `.-_`,
+and a key given twice is refused. `explorer.toml.example` lists all keys with placeholder values.
+
+The systemd unit `packaging/systemd/z0-explorer@.service` reads `/etc/z0/explorer-<instance>.toml`
+(`/etc/z0/explorer-main.toml` for `z0-explorer@main`); without that file the defaults apply.
 
 ## Tests
 
