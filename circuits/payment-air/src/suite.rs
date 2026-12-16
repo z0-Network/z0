@@ -49,7 +49,7 @@ pub const KINDS: [(&str, crate::payment::KeyMode); 4] = [
 ];
 
 /// The key binding of a suite kind of this build (`None`: a kind of another build or unknown).
-/// `pa2-d2g-pqzk` belongs to builds with the Keccak GKR only (not the CUDA prover).
+/// `pa2-d2g-pqzk` belongs to builds with the Keccak GKR only.
 pub fn kind_mode(kind: &str) -> Option<crate::payment::KeyMode> {
     KINDS
         .iter()
@@ -125,6 +125,16 @@ pub fn encode_vk(vk: &MultiStarkVerifyingKey<SC>) -> Vec<u8> {
 
 pub fn decode_vk(bytes: &[u8]) -> Result<MultiStarkVerifyingKey<SC>, String> {
     postcard::from_bytes(bytes).map_err(|e| format!("verifying key decode: {e}"))
+}
+
+/// A key proves with the Keccak GKR exactly when its shape's circuit does.
+fn check_circuit(vk: &MultiStarkVerifyingKey<SC>, mode: KeyMode) -> Result<(), String> {
+    #[cfg(feature = "keccak-gkr")]
+    if vk.inner.keccak.is_empty() == (mode == KeyMode::D2G) {
+        return Err(format!("the key is not of the {mode:?} circuit of this shape"));
+    }
+    let _ = (vk, mode);
+    Ok(())
 }
 
 pub fn sha3_hex(bytes: &[u8]) -> String {
@@ -280,8 +290,10 @@ impl SuiteVerifier {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
             let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
             let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
-            let engine = crate::engine_of(&vk, self.mode)?;
-            PaymentVerifier::from_vk_cached(engine, self.mode, shape, vk, self.maturity, self.note_version, path.as_deref())
+            let mode = self.mode.circuit(shape);
+            check_circuit(&vk, mode)?;
+            let engine = crate::engine_of(&vk, mode)?;
+            PaymentVerifier::from_vk_cached(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref())
         });
         built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))
     }

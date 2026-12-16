@@ -192,3 +192,90 @@ fn cached_commitments_are_checked_and_rebuilt() {
     assert_eq!(std::fs::read(&file).unwrap(), written);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn gkr_suite_circuit_table() {
+    for n_in in 1..=8 {
+        for n_out in 1..=8 {
+            let s = Shape::new(n_in, n_out).unwrap();
+            let want = if (n_in, n_out) == (1, 1) || (n_in, n_out) == (2, 2) { KeyMode::D2N } else { KeyMode::D2G };
+            assert_eq!(KeyMode::D2G.circuit(s), want, "{n_in}x{n_out}");
+            for m in [KeyMode::V1, KeyMode::D2, KeyMode::D2N] {
+                assert_eq!(m.circuit(s), m);
+            }
+        }
+    }
+}
+
+/// Suite `pa2-d2g-pqzk` with keys for 1x1 (no GKR) and 1x2 (GKR): each shape verifies the
+/// proofs of its own circuit only, and the launch suite keeps verifying its own proofs.
+#[cfg(feature = "pqzk")]
+#[test]
+fn gkr_suite_verifies_each_shape_with_its_circuit() {
+    use payment_air::{engine_for, payment::PaymentVerifier};
+
+    let dir = std::env::temp_dir().join(format!("pa2-gkr-suite-{}", std::process::id()));
+    let launch = dir.join("d2");
+    std::fs::create_dir_all(&launch).unwrap();
+    assert_eq!(payment_air::suite::kind_mode("pa2-d2g-pqzk"), Some(KeyMode::D2G));
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let mut manifest = String::new();
+    let mut launch_manifest = String::new();
+    let mut cases = vec![];
+    for (n_in, n_out) in [(1, 1), (1, 2)] {
+        let shape = Shape::new(n_in, n_out).unwrap();
+        let a = build(&Keys::generate(n_in, n_out), 70 + n_out as u64, true, o);
+        let own = KeyMode::D2G.circuit(shape);
+        let other = if own == KeyMode::D2G { KeyMode::D2N } else { KeyMode::D2G };
+        let mut proofs = vec![];
+        for (mode, out) in [(own, &dir), (other, &dir), (KeyMode::D2, &launch)] {
+            let built = build_payment(&a.fields, &a.fields.context, mode).unwrap();
+            let e = engine_for(mode, 20);
+            let (_, vk) = payment_air::keygen(&e, &built.airs);
+            if mode != other {
+                let bytes = encode_vk(&vk);
+                let name = format!("vk_{n_in}x{n_out}.bin");
+                std::fs::write(out.join(&name), &bytes).unwrap();
+                let line = format!("{n_in} {n_out} {} {name}\n", sha3_hex(&bytes));
+                if mode == KeyMode::D2 { launch_manifest.push_str(&line) } else { manifest.push_str(&line) }
+            }
+            let proof = prove_raw(&e, built.airs, built.traces).unwrap();
+            let v = PaymentVerifier::from_vk(e, mode, shape, vk.clone()).unwrap();
+            proofs.push((v.encode(&proof).unwrap(), vk));
+        }
+        cases.push((shape, a, proofs));
+    }
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    std::fs::write(launch.join(MANIFEST), &launch_manifest).unwrap();
+    let s = SuiteVerifier::load(&dir, &sha3_hex(manifest.as_bytes()), KeyMode::D2G).expect("suite loads");
+    let l = SuiteVerifier::load(&launch, &sha3_hex(launch_manifest.as_bytes()), KeyMode::D2).expect("launch suite loads");
+    for (shape, a, proofs) in &cases {
+        let (st, ctx) = (&a.fields.statement, &a.fields.context);
+        let name = format!("{}x{}", shape.n_in, shape.n_out);
+        s.verify(st, &proofs[0].0, ctx).unwrap_or_else(|e| panic!("{name}: its own circuit verifies: {e}"));
+        assert!(s.verify(st, &proofs[1].0, ctx).is_err(), "{name}: the other circuit is refused");
+        assert!(s.verify(st, &proofs[2].0, ctx).is_err(), "{name}: a launch proof is refused");
+        let mut bad = proofs[0].0.clone();
+        let k = bad.len() / 2;
+        bad[k] ^= 1;
+        assert!(s.verify(st, &bad, ctx).is_err(), "{name}: tampered proof");
+        l.verify(st, &proofs[2].0, ctx).unwrap_or_else(|e| panic!("{name}: the launch suite verifies: {e}"));
+        assert!(l.verify(st, &proofs[0].0, ctx).is_err(), "{name}: the launch suite refuses the new circuits");
+    }
+
+    // keys swapped against the table: each shape is refused when first used
+    let mut swapped = String::new();
+    for (shape, _, proofs) in &cases {
+        let bytes = encode_vk(&proofs[1].1);
+        let name = format!("wrong_{}x{}.bin", shape.n_in, shape.n_out);
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+        swapped.push_str(&format!("{} {} {} {name}\n", shape.n_in, shape.n_out, sha3_hex(&bytes)));
+    }
+    std::fs::write(dir.join(MANIFEST), &swapped).unwrap();
+    let w = SuiteVerifier::load(&dir, &sha3_hex(swapped.as_bytes()), KeyMode::D2G).expect("keys decode");
+    for (_, a, proofs) in &cases {
+        let e = w.verify(&a.fields.statement, &proofs[1].0, &a.fields.context).unwrap_err();
+        assert!(e.contains("circuit of this shape"), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

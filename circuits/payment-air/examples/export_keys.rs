@@ -1,5 +1,5 @@
 //! Export a suite key directory (DESIGN 15): one verifying key per shape and the manifest.
-//! Usage: export_keys <v1|d2|d2n> <out dir> [--maturity <blocks>] [--note <2|3>] <n_in>x<n_out>[@<h>] [...]   (prints SHA3-512
+//! Usage: export_keys <v1|d2|d2n|d2g> <out dir> [--maturity <blocks>] [--note <2|3>] <n_in>x<n_out>[@<h>] [...]   (prints SHA3-512
 //! of the manifest). The maturity (default `SUITE_MATURITY`: 10,080 for the build,
 //! 20,160 for `pqzk`) is the suite's, fixed here: a `maturity` line heads the manifest unless it is
 //! the 10,080. `--note 3` exports the keys of the note version 3 programs (418-byte openings with
@@ -20,7 +20,7 @@ fn main() {
         "d2n" => KeyMode::D2N,
         "d2g" => KeyMode::D2G,
         m => {
-            eprintln!("unknown key mode {m} (v1, d2 or d2n)");
+            eprintln!("unknown key mode {m} (v1, d2, d2n or d2g)");
             std::process::exit(2);
         }
     };
@@ -51,8 +51,10 @@ fn main() {
         let keys = fixture::Keys::generate(n_in, n_out);
         let opts = fixture::Opts { reward: false, fee: 1, multi_asset: false, skew: 0 };
         let fx = fixture::build_v(&keys, 7, mode.d2(), opts, 10_080, fixture::PARENT, note);
-        let built = build_payment(&fx.fields, &fx.fields.context, mode).expect("setup build");
-        let (_, vk) = payment_air::keygen(&payment_air::engine_for(mode, h), &built.airs);
+        // a d2g suite keys 1x1 and 2x2 with the circuit without the GKR
+        let circuit = mode.circuit(fx.fields.shape());
+        let built = build_payment(&fx.fields, &fx.fields.context, circuit).expect("setup build");
+        let (_, vk) = payment_air::keygen(&payment_air::engine_for(circuit, h), &built.airs);
         let bytes = encode_vk(&vk);
         let name = format!("vk_{}x{}.bin", n_in, n_out);
         std::fs::write(dir.join(&name), &bytes).unwrap();

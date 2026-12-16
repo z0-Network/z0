@@ -121,7 +121,7 @@ impl Prover {
 
     /// The CPU engine of `shape`: the parameters of its pinned key ([`crate::stacked_height_of`]).
     pub fn shape_engine(&self, shape: Shape) -> Result<crate::Engine, String> {
-        crate::engine_of(&self.pinned_vk(shape)?, self.mode)
+        crate::engine_of(&self.pinned_vk(shape)?, self.mode.circuit(shape))
     }
 
     /// The proving key of `shape` for `airs` (the shape's AIRs, witness-independent): from the
@@ -269,7 +269,7 @@ impl Prover {
         // the suite's maturity and note version come from the pinned manifest (the node reads
         // the same lines); an input whose openings have another note version is refused
         let manifest = read_suite_manifest(&self.keys, &self.manifest_sha3_512);
-        let built = manifest.and_then(|m| build_payment_v(&fields, ctx, self.mode, m.maturity, m.note_version));
+        let built = manifest.and_then(|m| build_payment_v(&fields, ctx, self.mode.circuit(shape), m.maturity, m.note_version));
         let statement = fields.statement.clone();
         zero_fields(&mut fields);
         let built = built?;
@@ -317,7 +317,7 @@ impl Prover {
     {
         let started = Instant::now();
         let m = read_suite_manifest(&self.keys, &self.manifest_sha3_512)?;
-        let airs = crate::payment::setup_airs(self.mode, shape, m.note_version)?;
+        let airs = crate::payment::setup_airs(self.mode.circuit(shape), shape, m.note_version)?;
         self.load(engine, upload, shape, &airs, m.maturity, m.note_version, progress, started, keep)
     }
 
@@ -356,8 +356,8 @@ impl Prover {
             let prep = self.cache.join(name);
             let vk = pk.get_vk();
             let verifier = crate::payment::PaymentVerifier::from_vk_cached(
-                crate::engine_of(&vk, self.mode)?,
-                self.mode,
+                crate::engine_of(&vk, self.mode.circuit(shape))?,
+                self.mode.circuit(shape),
                 shape,
                 vk,
                 maturity,
