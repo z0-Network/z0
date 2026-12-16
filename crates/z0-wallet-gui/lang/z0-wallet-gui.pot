@@ -1490,7 +1490,7 @@ msgid "Copy link"
 msgstr ""
 
 #: ui/pages/receive.slint:234
-msgid "Send the link as text (chat, e-mail, invoice). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
+msgid "Send the link as text (chat or e-mail). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
 msgstr ""
 
 #: ui/pages/receive.slint:249 ui/pages/settings.slint:391

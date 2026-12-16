@@ -1491,8 +1491,8 @@ msgid "Copy link"
 msgstr "Salin tautan"
 
 #: ui/pages/receive.slint:234
-msgid "Send the link as text (chat, e-mail, invoice). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
-msgstr "Kirim tautan sebagai teks (obrolan, e-mail, faktur). Kode QR di atas hanya memuat alamat: dengan jumlah dan pesan, tautan terlalu panjang untuk satu kode QR."
+msgid "Send the link as text (chat or e-mail). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
+msgstr "Kirim tautan sebagai teks (obrolan atau e-mail). Kode QR di atas hanya memuat alamat: dengan jumlah dan pesan, tautan terlalu panjang untuk satu kode QR."
 
 #: ui/pages/receive.slint:249 ui/pages/settings.slint:391
 msgid "Short address"

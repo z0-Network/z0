@@ -1491,8 +1491,8 @@ msgid "Copy link"
 msgstr "Kopiuj link"
 
 #: ui/pages/receive.slint:234
-msgid "Send the link as text (chat, e-mail, invoice). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
-msgstr "Wyślij link jako tekst (czat, e-mail, faktura). Kod QR powyżej zawiera tylko adres: z kwotą i wiadomością link jest za długi na jeden kod QR."
+msgid "Send the link as text (chat or e-mail). The QR code above holds the address only: with an amount and a message the link is too long for one QR code."
+msgstr "Wyślij link jako tekst (czat lub e-mail). Kod QR powyżej zawiera tylko adres: z kwotą i wiadomością link jest za długi na jeden kod QR."
 
 #: ui/pages/receive.slint:249 ui/pages/settings.slint:391
 msgid "Short address"
