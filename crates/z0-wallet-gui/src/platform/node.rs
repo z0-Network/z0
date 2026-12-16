@@ -565,6 +565,17 @@ mod tests {
     }
 
     #[test]
+    fn the_compiled_seeds_are_pinned() {
+        for s in crate::SEED_NODES {
+            let (addr, fp) = s.split_once('#').expect("pinned");
+            assert!(addr.ends_with(":9931"), "{s}");
+            assert!(fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{s}");
+        }
+        let args = node_args(&BuiltinSetup { exe: None, bundle: None, data: PathBuf::from("d"), network: "main", peers: crate::SEED_NODES.iter().map(|s| s.to_string()).collect(), rpc_port: 1, p2p_port: 9931 }, false);
+        assert!(crate::SEED_NODES.iter().all(|s| args.windows(2).any(|w| w[0] == "--seed" && w[1] == *s)));
+    }
+
+    #[test]
     fn tasklist_rows() {
         let out = "\"z0d.exe\",\"4312\",\"Console\",\"1\",\"181,204 K\"\r\n";
         assert!(tasklist_row(out, "z0d.exe", 4312) && tasklist_row(out, "Z0D.EXE", 4312));

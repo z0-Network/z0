@@ -92,6 +92,26 @@ fn wait_for(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// A pinned seed that shows another identity is skipped; the node bootstraps from the other.
+#[test]
+fn a_seed_with_another_identity_than_its_pin_is_skipped() {
+    let good = peer("pin-good", PeerLimits::default(), true);
+    let moved = peer("pin-moved", PeerLimits::default(), true);
+    mine(&good, now() + 1, 61);
+    let other = Identity::generate().unwrap().fingerprint();
+    let wallet = peer("pin-wallet", PeerLimits::default(), false);
+    let pinned = |p: &Peer, pin| PeerTarget { addr: p.addr.to_string(), pin: Some(pin) };
+    wallet.net.discover(vec![pinned(&moved, other), pinned(&good, good.net.identity().fingerprint())]);
+    wait_for("the wallet to sync from the seed it can verify", 30, || tip(&wallet) == tip(&good));
+    let moved_id = moved.net.identity().fingerprint();
+    assert!(wallet.net.peers().iter().all(|p| p.identity != moved_id), "the seed with another identity is not connected");
+    assert_eq!(wallet.kinds(PeerKind::Seed), 1);
+    for p in [good, moved, wallet] {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
 #[test]
 fn a_new_node_finds_the_others_through_one_seed_and_syncs_without_it() {
     let seed = peer("seed", PeerLimits::default(), true);
