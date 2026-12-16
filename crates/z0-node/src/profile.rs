@@ -337,13 +337,13 @@ pub mod rules {
     pub const PA2_MAIN_D2G: SuitePackage = SuitePackage {
         name: "PA2-MAIN-D2G",
         keys: "payment-suites/pa2-main-d2g",
-        manifest_sha3_512: "b66c0545fb780e2fe11591637a9004897988528acfa95c27344b10ed79723d879493cee6353d8836f687209fae0f002a1807f89ed3c348579a66aa96784f0e12",
+        manifest_sha3_512: "4545677fa459f3e6fa32e448b71c64ae79190804cc2c505a7d921ae5a4772f549467edfa723aafd73a3d741378d7f2669a77e540bb0f9f02b14a3df494fcd815",
     };
     /// PA2-TEST-D2G: the same shapes with test's reward maturity 2,880.
     pub const PA2_TEST_D2G: SuitePackage = SuitePackage {
         name: "PA2-TEST-D2G",
         keys: "payment-suites/pa2-test-d2g",
-        manifest_sha3_512: "3b4bbf9da58423e033f403f8dd4fe27bdbc618f9a6f0c6306688d3c61ba1f4563d4d6af491441db275abb7f230512480e3a6c1220a9bda41022ac4e122c4f3d3",
+        manifest_sha3_512: "cc915027a30aa9f75d6a470f200a48e0edebd8000e3fcdb6f329ecf655302a12cdc40f6023c719e6a82c4402e10c3686ea6aa0e0992a55b0ef1637c0b65e252e",
     };
     /// One-day build: main takes the PA2-TEST-D2G package under the main names.
     #[cfg(feature = "one-day")]

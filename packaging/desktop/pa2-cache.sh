@@ -3,7 +3,7 @@
 # (build.sh --pa2-cache). A wallet without them generates each shape's key on its first payment
 # of that shape: two to four minutes per shape on a desktop CPU.
 #
-#   packaging/desktop/pa2-cache.sh <pa2-prover> <key package> <out dir> [shapes]
+#   [Z0_PA2_KIND=pa2-d2g-pqzk] packaging/desktop/pa2-cache.sh <pa2-prover> <key package> <out dir> [shapes]
 #
 # Each shape is proven once from a fixture input (payment-air examples/make_input, built here),
 # which makes the prover generate the key, check it against the manifest and cache it in <out>.
@@ -32,7 +32,7 @@ trap 'rm -rf "$work"' EXIT
 for s in "${shapes[@]}"; do
     "$make_input" d2 "$s" "$work/in_$s.bin" "$maturity" "${note:-2}"
     start=$(date +%s)
-    "$prover" prove --kind pa2-d2-pqzk --keys "$keys" --manifest "$manifest" --cache "$out" --input "$work/in_$s.bin" --out "$work/proof_$s.bin" | tail -1
+    "$prover" prove --kind "${Z0_PA2_KIND:-pa2-d2-pqzk}" --keys "$keys" --manifest "$manifest" --cache "$out" --input "$work/in_$s.bin" --out "$work/proof_$s.bin" | tail -1
     [ -s "$out/pk2_$s.bin" ] && [ -s "$out/pk2_$s.sha3" ] || { echo "pa2-cache.sh: no proving key for $s" >&2; exit 1; }
     echo "$s $(( $(date +%s) - start )) s $(stat -c %s "$out/pk2_$s.bin") bytes"
 done

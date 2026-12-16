@@ -39,6 +39,7 @@
 #   --sa2-test-keys <dir>   SA2-TEST key package [Z0_SA2_TEST_KEYS] (optional)
 #   --pa2-fork-keys <dir>   key package of the payment suite fork, main [Z0_PA2_FORK_KEYS] (optional)
 #   --pa2-fork-test-keys <dir>  the same for the test network [Z0_PA2_FORK_TEST_KEYS] (optional)
+#   --pa2-fork-cache <dir>  proving keys of the fork suite, made by pa2-cache.sh with Z0_PA2_KIND=pa2-d2g-pqzk [Z0_PA2_FORK_CACHE]
 #   --pa2-cache <dir>       proving keys of the payment shapes, made by pa2-cache.sh [Z0_PA2_CACHE]
 #   --sa2-cache <dir>       proving keys of the stake programs, made by sa2-cache.sh [Z0_SA2_CACHE]
 #   --prep "<shapes>"       payment shapes whose verifier tree (prep_<shape>.bin, 47-113 MB each)
@@ -66,6 +67,7 @@ pa2_test_keys="${Z0_PA2_TEST_KEYS:-}"
 sa2_test_keys="${Z0_SA2_TEST_KEYS:-}"
 pa2_fork_keys="${Z0_PA2_FORK_KEYS:-}"
 pa2_fork_test_keys="${Z0_PA2_FORK_TEST_KEYS:-}"
+pa2_fork_cache="${Z0_PA2_FORK_CACHE:-}"
 pa2_cache="${Z0_PA2_CACHE:-}"
 sa2_cache="${Z0_SA2_CACHE:-}"
 network="${Z0_NETWORK:-}"
@@ -84,6 +86,7 @@ while [ $# -gt 0 ]; do
         --sa2-test-keys) sa2_test_keys="$2"; shift 2 ;;
         --pa2-fork-keys) pa2_fork_keys="$2"; shift 2 ;;
         --pa2-fork-test-keys) pa2_fork_test_keys="$2"; shift 2 ;;
+        --pa2-fork-cache) pa2_fork_cache="$2"; shift 2 ;;
         --pa2-cache) pa2_cache="$2"; shift 2 ;;
         --sa2-cache) sa2_cache="$2"; shift 2 ;;
         --network) network="$2"; shift 2 ;;
@@ -210,6 +213,12 @@ stage_network() {
     fi
     if [ -n "$pa2_fork_test_keys" ]; then
         cp -rL "$pa2_fork_test_keys" "$1/payment-suites/pa2-test-d2g"
+    fi
+    if [ -n "$pa2_fork_cache" ] && [ "$no_cache" != 1 ]; then
+        for k in "$1"/payment-suites/*-d2g; do
+            mkdir -p "$k/cache"
+            cp "$pa2_fork_cache"/pk2_*.bin "$pa2_fork_cache"/pk2_*.sha3 "$k/cache/"
+        done
     fi
     ship_cache "$pa2_cache" "$1"/payment-suites pa2 "$prep"
     ship_cache "$sa2_cache" "$1"/stake-suites sa2
@@ -344,5 +353,5 @@ macos)
     check_archive "$dist/$z.zip" "$z/z0 Wallet.app/Contents/Resources/network"
     echo "$dist/$z.zip";;
 *)
-    echo "usage: $0 linux|windows|macos [--pa2-keys DIR] [--sa2-keys DIR] [--pa2-test-keys DIR] [--sa2-test-keys DIR] [--pa2-fork-keys DIR] [--pa2-fork-test-keys DIR] [--pa2-cache DIR] [--sa2-cache DIR] [--network DIR] [--test-network DIR] [--target-dir DIR] [--one-day] [--pa2-cuda FILE | --no-gpu] [--prep SHAPES] [--no-cache]" >&2; exit 2;;
+    echo "usage: $0 linux|windows|macos [--pa2-keys DIR] [--sa2-keys DIR] [--pa2-test-keys DIR] [--sa2-test-keys DIR] [--pa2-fork-keys DIR] [--pa2-fork-test-keys DIR] [--pa2-fork-cache DIR] [--pa2-cache DIR] [--sa2-cache DIR] [--network DIR] [--test-network DIR] [--target-dir DIR] [--one-day] [--pa2-cuda FILE | --no-gpu] [--prep SHAPES] [--no-cache]" >&2; exit 2;;
 esac
