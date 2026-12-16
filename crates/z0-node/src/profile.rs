@@ -370,13 +370,13 @@ pub mod rules {
         }
     }
 
-    /// Payment suite forks of main and test: none yet. A release that schedules the fork lists
-    /// `PaymentForkRule::d2g(activation, Some(retirement))` here.
+    /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
+    /// payment window later.
     pub const PAYMENT_FORKS: [PaymentForkRule; 1] = [PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))];
 
     /// The height of the hard fork: the payment suite fork (suite 3 accepted from here, suite 2
     /// retired one payment window later) and the merged-mining lock start together.
-    pub const FORK_HEIGHT: u64 = 18_200;
+    pub const FORK_HEIGHT: u64 = 18_750;
 
     /// The aggregation rule of main and test: the root suite, its key packages, its
     /// activation height and size cap, and the leaf suites the root key covers.
@@ -396,8 +396,8 @@ pub mod rules {
 
     /// The merged-mining lock of main and test (`z0_mining::anchor::AuxLock`): from this height
     /// a Dogecoin block mined in z0's merged-mining tree is declared as a co-child (or its slot
-    /// shown vacant), so every anchor chain a seal mines pays its treasury. Not scheduled yet:
-    /// the release that schedules it sets the height, announced like a protocol activation.
+    /// shown vacant), so every anchor chain a seal mines pays its treasury. It starts with the
+    /// payment fork, at [`FORK_HEIGHT`].
     pub const AUX_LOCK_HEIGHT: Option<u64> = Some(FORK_HEIGHT);
     /// With the lock, whether a seal may anchor on a Dogecoin co-child alone under a parent of
     /// a chain outside the registry (whose reward is the miner's). Off: a co-child needs a
@@ -406,7 +406,7 @@ pub mod rules {
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.
-    pub const FORK_FLOOR: u64 = 10_000;
+    pub const FORK_FLOOR: u64 = 12_800;
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
