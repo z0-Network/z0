@@ -211,7 +211,7 @@ pools keep running:
 Watch `z0d status` until `waiting headers` is zero and every lane is `moving`. A stall of all
 lanes longer than about 19 hours (17 h of Dogecoin headers plus the 2 h tip age) leaves every parent tip out of reach of one block and more than
 2 h older than any block a pool can stamp; that case is not handled by the shipped tools
-(see `docs/parent-chains.md`). The recovery is tested in
+(`docs/known-limitations.md` 2.9). The recovery is tested in
 `crates/z0-node/tests/anchoring.rs` (`an_anchored_lane_recovers_from_a_full_stall_by_itself`:
 45 minutes and 3 hours, a Litecoin parent with a Dogecoin co-child).
 

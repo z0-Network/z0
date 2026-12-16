@@ -14,7 +14,8 @@ command line, RPC server and desktop GUI, and the block explorer. The payment an
 openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 
 The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC. The open questions
-of the proof system are listed in `docs/privacy.md`.
+of the proof system are listed in `docs/privacy.md`, known limitations in
+`docs/known-limitations.md`.
 
 ## At a glance
 

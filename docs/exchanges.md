@@ -1,6 +1,6 @@
 # Exchange integration guide
 
-This guide describes the main network (`z0-main`), live since 12 December 2026. The open questions of the proof system are listed in docs/privacy.md.
+This guide describes the main network (`z0-main`), live since 12 December 2026. The open questions of the proof system are listed in docs/privacy.md and docs/known-limitations.md.
 
 This guide covers deposits, withdrawals, confirmations, proofs and supply checks for an exchange, a payment processor or a pool. Everything runs on your own machines: a z0 node and a wallet server. No third-party server is involved.
 

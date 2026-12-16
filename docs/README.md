@@ -5,7 +5,7 @@ they say otherwise. A specification page states rules the code enforces; where a
 code differ, the code is authoritative. Measured results name the hardware they were taken on.
 
 Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-model.md`,
-`issuance.md`, `parent-chains.md`, `payments.md`, `finality.md`.
+`issuance.md`, `parent-chains.md`, `payments.md`, `finality.md`, `known-limitations.md`.
 
 ## Specification
 
@@ -33,6 +33,7 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | [threat-model.md](threat-model.md) | assets, attackers, trusted and privileged parties |
 | [trust.md](trust.md) | what a node or wallet trusts at start |
 | [privacy.md](privacy.md) | what a payment hides, what is public, network privacy |
+| [known-limitations.md](known-limitations.md) | known limitations of the current release |
 | [../SECURITY.md](../SECURITY.md) | reporting a vulnerability |
 
 ## API

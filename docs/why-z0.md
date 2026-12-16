@@ -1,6 +1,6 @@
 # Why z0
 
-An overview for users and exchanges. Every number on this page is the value of the `main` profile in the source tree (`crates/z0-core/src/params.rs`, `crates/z0-node/src/profile.rs`). Where a property is not implemented or not measured, the text says so. The trust assumptions are in `threat-model.md`.
+An overview for users and exchanges. Every number on this page is the value of the `main` profile in the source tree (`crates/z0-core/src/params.rs`, `crates/z0-node/src/profile.rs`). Where a property is not implemented or not measured, the text says so. The open items are collected in `known-limitations.md` and the trust assumptions in `threat-model.md`.
 
 ## Status
 
@@ -37,7 +37,7 @@ Public on purpose:
 2. Block rewards: the miner, development, founder and launch-reserve outputs publish amount and recipient.
 3. Staking: bond denomination, session keys, votes and the full opening of every staking reward claim (`privacy.md`, "Staking").
 
-The zero-knowledge property of the proofs rests on a masking construction that is the project's own addition to the proof system.
+The zero-knowledge property of the proofs rests on a masking construction that is the project's own addition to the proof system (`known-limitations.md` 1.4).
 
 ### 2. Post-quantum primitives
 
@@ -95,7 +95,7 @@ Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i
 2. A 1x2 payment on the GPU uses 2.4 GB of video memory. The wallet starts the prover and loads the proving keys while you sign in, so the first payment is not slower than the next.
 3. An 8x2 payment does not fit in 6 GB of video memory, so the CUDA build proves it on the CPU.
 4. Verification is measured on the CPU of a node. Proof sizes are the same on every prover.
-5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds.
+5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds (`known-limitations.md` 1.1).
 
 ### 7. Exchange integration
 
@@ -126,6 +126,7 @@ What an exchange gets (`exchanges.md`):
 1. Proof compression.
 2. Signed releases and independently reproduced builds.
 3. Forfeiture of a bond for conflicting checkpoint votes (built, switched off).
+4. The remaining entries of `known-limitations.md`.
 
 ## FAQ
 
@@ -133,7 +134,7 @@ What an exchange gets (`exchanges.md`):
 Yes. The main network has been live since 12 December 2026. Use the desktop wallet, or run `z0d` and the wallet tools from a release (`packaging/release/QUICKSTART.md`).
 
 **Is z0 private?**
-Payments hide sender, recipient and amount behind a zero-knowledge proof. Rewards, staking actions, fees and transaction shapes are public. The open questions of the zero-knowledge construction are listed in `privacy.md`.
+Payments hide sender, recipient and amount behind a zero-knowledge proof. Rewards, staking actions, fees and transaction shapes are public. The open questions of the zero-knowledge construction are listed in `privacy.md` and `known-limitations.md`.
 
 **Why post-quantum now?**
 Data recorded today can be attacked later. z0 uses the NIST post-quantum standards for signatures and key encapsulation from genesis, so keys and addresses need no later migration.
