@@ -201,12 +201,15 @@ fn fork_schedule_checks() {
 
 #[test]
 fn main_and_test_take_forks_only_from_the_release() {
-    assert!(z0_node::profile::rules::PAYMENT_FORKS.is_empty(), "no fork is scheduled in this release");
-    assert!(z0_node::profile::fork_pins(z0_node::profile::Profile::Main).is_empty());
+    let table = z0_node::profile::rules::PAYMENT_FORKS;
+    assert_eq!(table.len(), 1);
+    assert_eq!((table[0].suite, table[0].activation_height), (3, z0_node::profile::rules::FORK_HEIGHT));
+    assert_eq!(z0_node::profile::rules::AUX_LOCK_HEIGHT, Some(z0_node::profile::rules::FORK_HEIGHT), "one height for both rules");
+    assert_eq!(z0_node::profile::fork_pins(z0_node::profile::Profile::Main).len(), 1);
     let mut p = params(true);
     p.profile = Some(z0_node::profile::ProfilePins { name: "main".into(), launch_reserve: String::new(), founders: [String::new(), String::new()], dev_options: vec![] });
     p.network = "z0-main".into();
-    assert!(p.payment_forks().unwrap().is_empty(), "a genesis file's forks are never used on main");
+    assert_eq!(p.payment_forks().unwrap().len(), 1, "main takes the compiled forks, not a genesis file's");
     p.profile.as_mut().unwrap().name = "mian".into();
     assert!(p.payment_forks().is_err(), "an unknown profile is an error, not a dev network");
 }
