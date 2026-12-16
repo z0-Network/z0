@@ -22,12 +22,14 @@
 //!   `z0d status`).
 //! * [`staking`]: epoch clock, stake transaction pool and admission. Stake transactions need a
 //!   verifier from [`stake_verifier`].
-//! * [`p2p`]: peer sync, block and payment relay (no discovery) over [`transport`]: a hybrid
-//!   X25519 + ML-KEM-1024 handshake, ML-DSA-87 node identities and AES-256-GCM records,
+//! * [`p2p`]: peer sync, block and payment relay, peer discovery ([`addrbook`], [`portmap`])
+//!   over [`transport`]: a hybrid X25519 + ML-KEM-1024 handshake, ML-DSA-87 node identities
+//!   and AES-256-GCM records,
 //!   carrying binary messages ([`wire`]). Blocks relay compactly ([`compact`]); payments relay
 //!   Dandelion++-style ([`dandelion`]); outbound peers can go through a SOCKS5 proxy such as
 //!   Tor ([`socks`]). [`config`]: optional `z0d.json` (peers, pins, proxy).
 
+pub mod addrbook;
 pub mod aggregation;
 pub mod anchoring;
 pub mod checkpoint;
@@ -41,6 +43,8 @@ pub mod node;
 pub mod p2p;
 pub mod params;
 pub mod pool_share;
+pub mod portmap;
+pub mod rules;
 pub mod profile;
 pub mod public_rpc;
 pub mod rpc;

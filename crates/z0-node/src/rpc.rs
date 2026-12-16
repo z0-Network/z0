@@ -8,8 +8,10 @@
 //!   known), `profile` (main | test | dev), chain_id, protocol_version, height,
 //!   tip, per-family block counts (`family_blocks`, named in the same order by `family_names`),
 //!   `peers` ({count, inbound, outbound}, null without a P2P network), genesis time
-//! * `getpeerinfo` -> `{p2p, count, inbound, outbound, peers: [{direction, address?}]}`: only an
-//!   outbound peer's configured address is shown, never an inbound peer's
+//! * `getpeerinfo` -> `{p2p, count, inbound, outbound, addresses, advertised, peers: [{direction,
+//!   kind?, address?}]}`: only an outbound peer's address (as configured or dialed) and kind
+//!   (`peer`, `seed`, `discovered`) are shown, never an inbound peer's; `addresses` counts the
+//!   address book, `advertised` says whether this node advertises itself
 //! * `getblockcount` -> best-chain height (number)
 //! * `getblocks` {from: height, count: 1..=500 (default 100)} -> read-only, for wallets:
 //!   `{tip_height, tip, blocks: [{height, id, parent, family, time, reward_outputs: [hex],
@@ -943,13 +945,15 @@ fn peer_info(net: Option<&Network>) -> Value {
         .peers()
         .iter()
         .map(|p| match p.outbound {
-            true => json!({"direction": "outbound", "address": p.target}),
+            true => json!({"direction": "outbound", "kind": p.kind.name(), "address": p.target}),
             false => json!({"direction": "inbound"}),
         })
         .collect();
     let mut v = peer_counts(net);
     v["p2p"] = json!(true);
     v["peers"] = json!(list);
+    v["addresses"] = json!(net.address_count());
+    v["advertised"] = json!(net.advertised().is_some());
     v
 }
 
@@ -1361,6 +1365,9 @@ pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option
         let status = if response.get("error") == Some(&json!("unauthorized")) { 401 } else { 200 };
         let _ = req.respond(tiny_http::Response::from_string(response.to_string()).with_status_code(status));
         if stop {
+            if let Some(net) = &net {
+                net.shutdown();
+            }
             // Every block write happens under this lock and is synced, so nothing is half written.
             let _held = node.lock().unwrap_or_else(|e| e.into_inner());
             eprintln!("z0d: stopped by RPC");

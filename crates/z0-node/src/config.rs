@@ -19,6 +19,10 @@
 //!   the peer: the connection is refused unless the peer proves that identity (the fingerprint
 //!   z0d logs at start, or the full hex ML-DSA-87 public key). Inbound peers are never pinned.
 //! * `dandelion`: payment relay parameters (`crate::dandelion`); all fields optional.
+//! * `seeds` (same form as `peers`): bootstrap peers, used only while the node knows too few
+//!   others (`crate::p2p` discovery). `discovery` (default true), `outbound` (default 8),
+//!   `advertise` (`auto`, `off` or `host:port`) and `upnp` (default false) as the z0d options
+//!   of the same names.
 
 use std::path::Path;
 use std::time::Duration;
@@ -59,9 +63,45 @@ pub struct NodeConfig {
     pub peers: Vec<PeerConfig>,
     #[serde(default)]
     pub dandelion: DandelionConfig,
+    /// Bootstrap peers, dialed only while too few other peers are known (`--seed`).
+    #[serde(default)]
+    pub seeds: Vec<PeerConfig>,
+    /// Learn and dial peers from the address book (default true; `--no-discovery`).
+    #[serde(default)]
+    pub discovery: Option<bool>,
+    /// Outbound peers to keep from the address book (default 8; `--outbound`).
+    #[serde(default)]
+    pub outbound: Option<usize>,
+    /// `auto`, `off` or `host:port` (`--advertise`).
+    #[serde(default)]
+    pub advertise: Option<String>,
+    /// Ask the router to open the P2P port (`--upnp`).
+    #[serde(default)]
+    pub upnp: Option<bool>,
+}
+
+fn targets(list: &[PeerConfig]) -> Result<Vec<PeerTarget>, String> {
+    list.iter()
+        .map(|p| {
+            let mut t = PeerTarget::parse(&p.addr)?;
+            if let Some(k) = &p.pubkey {
+                let k = k.trim();
+                t.pin = Some(if k.len() == 2 * IDENTITY_KEY_BYTES {
+                    fingerprint(&hex::decode(k).map_err(|_| format!("peer {}: pubkey is not hex", p.addr))?)
+                } else {
+                    parse_fingerprint(k)?
+                });
+            }
+            Ok(t)
+        })
+        .collect()
 }
 
 impl NodeConfig {
+    pub fn seed_targets(&self) -> Result<Vec<PeerTarget>, String> {
+        targets(&self.seeds)
+    }
+
     /// `<dir>/z0d.json`, or the defaults if it does not exist.
     pub fn load(dir: &Path) -> Result<Self, String> {
         let path = dir.join(CONFIG_FILE);
@@ -73,21 +113,7 @@ impl NodeConfig {
     }
 
     pub fn peer_targets(&self) -> Result<Vec<PeerTarget>, String> {
-        self.peers
-            .iter()
-            .map(|p| {
-                let mut t = PeerTarget::parse(&p.addr)?;
-                if let Some(k) = &p.pubkey {
-                    let k = k.trim();
-                    t.pin = Some(if k.len() == 2 * IDENTITY_KEY_BYTES {
-                        fingerprint(&hex::decode(k).map_err(|_| format!("peer {}: pubkey is not hex", p.addr))?)
-                    } else {
-                        parse_fingerprint(k)?
-                    });
-                }
-                Ok(t)
-            })
-            .collect()
+        targets(&self.peers)
     }
 
     pub fn dandelion_params(&self) -> Result<DandelionParams, String> {
@@ -134,5 +160,12 @@ mod tests {
         let bad: NodeConfig = serde_json::from_value(serde_json::json!({"dandelion": {"fluff_probability": 2.0}})).unwrap();
         assert!(bad.dandelion_params().is_err());
         assert_eq!(NodeConfig::load(Path::new("/nonexistent-z0")).unwrap(), NodeConfig::default());
+        let d: NodeConfig = serde_json::from_value(serde_json::json!({
+            "seeds": [{"addr": "seed1.example:9931", "pubkey": hex::encode(id.fingerprint())}],
+            "discovery": false, "outbound": 4, "advertise": "off", "upnp": true
+        }))
+        .unwrap();
+        assert_eq!(d.seed_targets().unwrap()[0].pin, Some(id.fingerprint()));
+        assert_eq!((d.discovery, d.outbound, d.advertise.as_deref(), d.upnp), (Some(false), Some(4), Some("off"), Some(true)));
     }
 }

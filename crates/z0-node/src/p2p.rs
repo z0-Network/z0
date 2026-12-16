@@ -94,14 +94,46 @@
 //!   banned for [`PeerLimits::ban_duration`] (inbound connections refused; configured
 //!   outbound peers are still dialed).
 //!
-//! Open (stated plainly): no peer discovery, no header-first sync, and message sizes and timing
-//! are visible to a network observer.
+//! Peer discovery ([`Discovery`], `crate::addrbook`): nodes exchange addresses (`GetAddr`,
+//! `Addr`) and keep them in `<datadir>/peers.txt`. A node keeps about
+//! [`Discovery::target_outbound`] outbound peers from its address book, at most one per network
+//! group (IPv4 /16, IPv6 /32), weighted towards addresses that recently worked. Configured
+//! peers (`peer` arguments, `z0d.json` `peers`) are kept connected as before; seeds
+//! (`--seed`) are the last resort: dialed only while the node has fewer than two other
+//! outbound peers and its book offers nothing (or has offered nothing that connected for
+//! [`Discovery::seed_wait`]), and released once half the target is reached. Outbound peers
+//! that gave nothing new for [`Discovery::stall`] while others did are rotated out.
+//!
+//! The address messages are only sent to a peer that announced them: right after `Hello`
+//! every node sends `GetBlock` for the reserved key [`ADDR_SIGNAL`], which earlier releases
+//! leave unanswered. Address rules:
+//! * `GetAddr` is answered once per connection and only on inbound connections, with at most
+//!   [`ADDR_ANSWER`] addresses from a sample kept for half an hour;
+//! * `Addr` carries at most `wire::MAX_ADDRS`; each peer may add addresses at
+//!   [`ADDR_RATE`] per second after a burst of [`ADDR_BURST`] (beyond, they are dropped), and
+//!   the book caps entries per group and per source group; a short `Addr` of fresh new
+//!   addresses (a node advertising itself) is passed on to two other peers;
+//! * a node advertises its own address only when it is reachable: a peer dialed it back on
+//!   request (`CheckReach`, answered by `Reach` with the address it dialed, one per connection
+//!   and [`REACH_RATE`] per second per node), and never while it uses a proxy;
+//! * a node at its inbound limit that may not evict anyone answers a newcomer with `Full`:
+//!   up to [`REDIRECT_ADDRS`] addresses that recently worked, then closes ([`REDIRECT_RATE`]
+//!   per second, [`REDIRECT_PARALLEL`] handshakes at once). The newcomer dials those.
+//!
+//! With the signal each node also sends `Rules`, the consensus changes it schedules
+//! ([`crate::rules`]); a peer without the signal has the genesis rules. Once the chain reaches
+//! the first height where a peer's rules differ (a node not upgraded for a fork), the peer
+//! is dropped and its address kept out for a day, not scored as misbehaving.
+//!
+//! Open (stated plainly): no header-first sync, and message sizes and timing are visible to a
+//! network observer.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -114,6 +146,7 @@ use z0_mining::{ChainError, Submitted};
 
 use z0_relation::Digest64;
 
+use crate::addrbook::{AddrBook, Group};
 use crate::compact::{BlockKey, Compact, Partial, RelayBlock, WireTx};
 use crate::dandelion::{Dandelion, DandelionParams, Route};
 use crate::mempool::{payment_id, PaymentId, PaymentRefusal};
@@ -199,6 +232,8 @@ pub struct PeerLimits {
     /// `eviction_interval`.
     pub eviction_protect: Duration,
     pub eviction_interval: Duration,
+    /// `false`: a full node never evicts; newcomers are redirected (`Full`).
+    pub evict: bool,
 }
 
 impl Default for PeerLimits {
@@ -221,8 +256,172 @@ impl Default for PeerLimits {
             min_message_rate: 64 * 1024,
             eviction_protect: Duration::from_secs(30 * 60),
             eviction_interval: Duration::from_secs(10),
+            evict: true,
         }
     }
+}
+
+/// The reserved block key a node asks for right after `Hello` to say it speaks the address
+/// messages. Earlier nodes do not hold such a block and leave the request unanswered.
+pub const ADDR_SIGNAL: BlockKey = {
+    let tag = b"z0 peer address exchange, version 1";
+    let mut k = [0u8; 64];
+    let mut i = 0;
+    while i < tag.len() {
+        k[i] = tag[i];
+        i += 1;
+    }
+    k
+};
+/// Addresses in a `GetAddr` answer.
+pub const ADDR_ANSWER: usize = 256;
+/// Addresses each peer may add to the book: per second, and the burst.
+pub const ADDR_RATE: f64 = 0.1;
+pub const ADDR_BURST: f64 = 1000.0;
+/// An `Addr` this short, of addresses seen this recently, is a node advertising itself and is
+/// passed on to [`ADDR_RELAY_PEERS`] other peers.
+const ADDR_RELAY_MAX: usize = 10;
+const ADDR_RELAY_FRESH: u64 = 600;
+const ADDR_RELAY_PEERS: usize = 2;
+/// Addresses sent to a node turned away, redirects per second (burst 4x), and handshakes for
+/// redirects at once.
+pub const REDIRECT_ADDRS: usize = 16;
+pub const REDIRECT_RATE: f64 = 2.0;
+pub const REDIRECT_PARALLEL: usize = 4;
+/// Dial-backs for `CheckReach` per second (burst 4x).
+pub const REACH_RATE: f64 = 1.0;
+/// Outbound dials in progress at once, besides the configured peers.
+const MAX_DIALING: usize = 3;
+/// Other outbound peers below which seeds are dialed.
+const SEED_FLOOR: usize = 2;
+/// Longest wait between two dials of a configured peer or seed.
+const MAX_REDIAL: Duration = Duration::from_secs(300);
+/// The address book is saved this often (and when the node stops).
+const BOOK_SAVE: Duration = Duration::from_secs(300);
+
+/// Whether and how this node advertises its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advertise {
+    Off,
+    /// The address a peer dialed back.
+    Auto,
+    /// This address, once a peer dialed back the port.
+    Fixed(SocketAddr),
+}
+
+/// Peer discovery settings (module docs). `Default` is z0d's for a node that does not listen
+/// publicly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Discovery {
+    /// Learn addresses and dial peers from the book.
+    pub enabled: bool,
+    pub target_outbound: usize,
+    pub advertise: Advertise,
+    /// Accept addresses that are not publicly routable (local test networks).
+    pub local: bool,
+    /// The port peers reach this node on, if it differs from the listening port (a router
+    /// mapping).
+    pub external_port: Option<u16>,
+    pub tick: Duration,
+    pub seed_wait: Duration,
+    pub rotate_every: Duration,
+    pub stall: Duration,
+    pub reach_every: Duration,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_outbound: 8,
+            advertise: Advertise::Off,
+            local: false,
+            external_port: None,
+            tick: Duration::from_secs(1),
+            seed_wait: Duration::from_secs(20),
+            rotate_every: Duration::from_secs(600),
+            stall: Duration::from_secs(1200),
+            reach_every: Duration::from_secs(1800),
+        }
+    }
+}
+
+/// An advertised peer address and when it was last seen (unix seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAddr {
+    pub addr: SocketAddr,
+    pub seen: u64,
+}
+
+/// Why this node holds a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerKind {
+    Inbound,
+    /// A configured peer, kept connected.
+    Manual,
+    /// A seed, held until enough other peers are connected.
+    Seed,
+    /// An address from the book.
+    Discovered,
+}
+
+impl PeerKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Manual => "peer",
+            Self::Seed => "seed",
+            Self::Discovered => "discovered",
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// This node's reachability as peers saw it.
+#[derive(Default)]
+struct Reach {
+    /// The address a peer dialed back, and when.
+    public: Option<(SocketAddr, Instant)>,
+    last_ask: Option<Instant>,
+    failures: u32,
+}
+
+/// Retry times of configured peers and seeds: doubling from `every` to [`MAX_REDIAL`].
+#[derive(Default)]
+struct Redial(HashMap<String, (Instant, u32)>);
+
+impl Redial {
+    fn due(&self, t: &str, now: Instant) -> bool {
+        self.0.get(t).is_none_or(|(at, _)| now >= *at)
+    }
+
+    fn failed(&mut self, t: &str, every: Duration, now: Instant) {
+        let e = self.0.entry(t.to_string()).or_insert((now, 0));
+        e.1 = e.1.saturating_add(1);
+        e.0 = now + (every * 2u32.saturating_pow(e.1 - 1)).min(MAX_REDIAL.max(every));
+    }
+
+    fn wait(&mut self, t: &str, until: Instant) {
+        self.0.insert(t.to_string(), (until, 0));
+    }
+}
+
+/// State of the discovery loop.
+#[derive(Default)]
+struct Outbound {
+    dialing: Arc<Mutex<HashSet<SocketAddr>>>,
+    seed_dialing: Arc<AtomicBool>,
+    next_seed: usize,
+    redial: Redial,
+    /// Since when fewer than [`SEED_FLOOR`] other outbound peers are connected.
+    low_since: Option<Instant>,
+    last_rotate: Option<Instant>,
+    last_save: Option<Instant>,
+    saved_once: bool,
+    anchors_done: bool,
 }
 
 /// Misbehaviour points (module docs).
@@ -548,6 +747,8 @@ struct PeerTx {
     conn: Arc<TcpStream>,
     /// When the peer last gave this node a new block or transaction.
     useful: Arc<Mutex<Option<Instant>>>,
+    /// This node asked the peer to dial it back (once per connection).
+    asked_reach: Arc<AtomicBool>,
 }
 
 impl PeerTx {
@@ -666,6 +867,18 @@ pub enum Msg {
     NewStake { kind: u8, statement: Vec<u8>, proof: Vec<u8>, reference_height: u64, proof_suite: u16 },
     /// A stake transaction the sender admitted, Dandelion STEM phase. Same fields as `NewStake`.
     NewStemStake { kind: u8, statement: Vec<u8>, proof: Vec<u8>, reference_height: u64, proof_suite: u16 },
+    /// Ask for peer addresses (answered once per inbound connection).
+    GetAddr,
+    /// Peer addresses: an answer to `GetAddr`, or a node advertising itself.
+    Addr { addrs: Vec<PeerAddr> },
+    /// The sender is at its inbound limit: try these instead. The connection then closes.
+    Full { addrs: Vec<PeerAddr> },
+    /// Dial this node back on `port` at the address the connection comes from.
+    CheckReach { port: u16 },
+    /// The answer: whether the dial-back reached this node, and the address it dialed.
+    Reach { ok: bool, addr: SocketAddr },
+    /// The consensus changes the sender schedules after genesis ([`crate::rules`]).
+    Rules { changes: Vec<(u64, [u8; 32])> },
 }
 
 impl Msg {
@@ -739,6 +952,7 @@ pub struct PeerInfo {
     /// The configured address this node dialed (outbound), as written.
     pub target: Option<String>,
     pub outbound: bool,
+    pub kind: PeerKind,
     /// The peer's authenticated identity.
     pub identity: Fingerprint,
 }
@@ -746,6 +960,26 @@ pub struct PeerInfo {
 struct Peer {
     info: PeerInfo,
     tx: PeerTx,
+    since: Instant,
+    /// The peer announced the address messages ([`ADDR_SIGNAL`]).
+    addr_ok: Arc<AtomicBool>,
+}
+
+/// What the message loop of one connection knows about it.
+struct Conn {
+    id: PeerId,
+    key: BanKey,
+    kind: PeerKind,
+    addr: Option<SocketAddr>,
+    target: Option<String>,
+    identity: Fingerprint,
+    addr_ok: Arc<AtomicBool>,
+}
+
+impl Conn {
+    fn outbound(&self) -> bool {
+        self.kind != PeerKind::Inbound
+    }
 }
 
 type PeerList = Arc<Mutex<Vec<Peer>>>;
@@ -856,7 +1090,7 @@ impl RelayStats {
             Msg::NewBlock { .. } => &mut self.full_blocks,
             Msg::GetBlockTxs { .. } => &mut self.tx_requests,
             Msg::BlockTxs { .. } => &mut self.tx_answers,
-            Msg::GetBlock { .. } => &mut self.block_requests,
+            Msg::GetBlock { block } if *block != ADDR_SIGNAL => &mut self.block_requests,
             _ => return,
         };
         *n += 1;
@@ -920,6 +1154,21 @@ pub struct Network {
     stats: Arc<Mutex<RelayStats>>,
     /// Bytes of `Blocks` answers queued for all peers ([`SERVE_QUEUE_BYTES`]).
     serving: Arc<AtomicUsize>,
+    book: Arc<Mutex<AddrBook>>,
+    book_path: Arc<Mutex<Option<PathBuf>>>,
+    discovery: Arc<Mutex<Discovery>>,
+    reach: Arc<Mutex<Reach>>,
+    listening: Arc<Mutex<Option<SocketAddr>>>,
+    stopped: Arc<AtomicBool>,
+    redirects: Arc<Mutex<Rate>>,
+    redirecting: Arc<AtomicUsize>,
+    dialbacks: Arc<Mutex<Rate>>,
+    /// Addresses of seeds this node connected to: never dialed as book peers.
+    seed_addrs: Arc<Mutex<HashSet<SocketAddr>>>,
+    /// Configured peers and seeds that turned this node away (`Full`).
+    turned_away: Arc<Mutex<HashSet<String>>>,
+    /// The consensus changes this node schedules, compared with each peer's.
+    rules: Arc<crate::rules::Rules>,
 }
 
 impl Network {
@@ -930,9 +1179,9 @@ impl Network {
     }
 
     pub fn with_identity(node: Arc<Mutex<Node>>, now: fn() -> u64, identity: Identity) -> Self {
-        let max_message = {
+        let (max_message, rules) = {
             let n = node.lock().unwrap();
-            message_cap(n.chain().ledger().block_limits().max_block_bytes, n.payments_enabled())
+            (message_cap(n.chain().ledger().block_limits().max_block_bytes, n.payments_enabled()), crate::rules::Rules::of(n.params()))
         };
         Self {
             node,
@@ -955,7 +1204,102 @@ impl Network {
             seen: Arc::default(),
             stats: Arc::default(),
             serving: Arc::default(),
+            book: Arc::new(Mutex::new(AddrBook::new(false))),
+            book_path: Arc::default(),
+            discovery: Arc::new(Mutex::new(Discovery::default())),
+            reach: Arc::default(),
+            listening: Arc::default(),
+            stopped: Arc::default(),
+            redirects: Arc::new(Mutex::new(Rate::new(REDIRECT_RATE, 4.0 * REDIRECT_RATE))),
+            redirecting: Arc::default(),
+            dialbacks: Arc::new(Mutex::new(Rate::new(REACH_RATE, 4.0 * REACH_RATE))),
+            seed_addrs: Arc::default(),
+            turned_away: Arc::default(),
+            rules: Arc::new(rules),
         }
+    }
+
+    /// Replace the discovery settings. A change of `local` rebuilds the address book.
+    pub fn set_discovery(&self, d: Discovery) {
+        let mut book = self.book.lock().unwrap();
+        if book.allows_local() != d.local {
+            let anchors = book.anchors.clone();
+            *book = AddrBook::from_text(&book.to_text(), d.local, unix_now());
+            book.anchors = anchors;
+        }
+        drop(book);
+        *self.discovery.lock().unwrap() = d;
+    }
+
+    pub fn discovery(&self) -> Discovery {
+        *self.discovery.lock().unwrap()
+    }
+
+    /// Keep the address book in `path`: read it now, write it every few minutes and when the
+    /// node stops.
+    pub fn set_book_path(&self, path: PathBuf) {
+        let local = self.discovery().local;
+        *self.book.lock().unwrap() = AddrBook::load(&path, local, unix_now());
+        *self.book_path.lock().unwrap() = Some(path);
+    }
+
+    /// Addresses in the book.
+    pub fn address_count(&self) -> usize {
+        self.book.lock().unwrap().len()
+    }
+
+    /// Learn an address as if a peer had advertised it (tests, tools).
+    pub fn add_address(&self, addr: SocketAddr) -> bool {
+        let mut book = self.book.lock().unwrap();
+        let source = book.group(&addr);
+        book.add(addr, unix_now(), source, unix_now())
+    }
+
+    /// The address this node advertises: a peer dialed it back, no proxy is set and
+    /// advertising is on.
+    pub fn advertised(&self) -> Option<SocketAddr> {
+        let d = self.discovery();
+        if d.advertise == Advertise::Off || self.proxy().is_some() {
+            return None;
+        }
+        self.reach.lock().unwrap().public.map(|(a, _)| a)
+    }
+
+    fn save_book(&self) {
+        let Some(path) = self.book_path.lock().unwrap().clone() else { return };
+        let anchors: Vec<SocketAddr> =
+            self.peers.lock().unwrap().iter().filter(|p| p.info.kind == PeerKind::Discovered).filter_map(|p| p.info.addr).take(2).collect();
+        let mut book = self.book.lock().unwrap();
+        if !anchors.is_empty() {
+            book.anchors = anchors;
+        }
+        if let Err(e) = book.save(&path) {
+            eprintln!("z0d: cannot write {}: {e}", path.display());
+        }
+    }
+
+    /// Stop: no new connections, every peer disconnected, the address book saved. The
+    /// listening port is closed.
+    pub fn shutdown(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.save_book();
+        for p in self.peers.lock().unwrap().iter() {
+            p.tx.disconnect();
+        }
+        if let Some(a) = *self.listening.lock().unwrap() {
+            let ip: IpAddr = match a.ip() {
+                IpAddr::V4(v4) if v4.is_unspecified() => [127, 0, 0, 1].into(),
+                IpAddr::V6(v6) if v6.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+                ip => ip,
+            };
+            let _ = TcpStream::connect_timeout(&SocketAddr::new(ip, a.port()), Duration::from_secs(1));
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
     }
 
     /// Count `bytes` of a `Blocks` answer in the serving total, first waiting while the
@@ -1064,9 +1408,13 @@ impl Network {
     pub fn listen(&self, addr: &str) -> std::io::Result<SocketAddr> {
         let listener = TcpListener::bind(addr)?;
         let local = listener.local_addr()?;
+        *self.listening.lock().unwrap() = Some(local);
         let net = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
+                if net.is_stopped() {
+                    break;
+                }
                 let Ok(stream) = stream else {
                     // Out of file descriptors and the like: back off instead of spinning.
                     thread::sleep(Duration::from_millis(50));
@@ -1086,7 +1434,8 @@ impl Network {
                     // Full, or this address is at its own cap. Only when full is a peer evicted.
                     None => {
                         let Some(keys) = net.inbound.lock().unwrap().keys_for(ip, &limits) else { continue };
-                        if !net.evict(&limits, ip.map(subnet)) {
+                        if !(limits.evict && net.evict(&limits, ip.map(subnet))) {
+                            net.redirect(stream);
                             continue;
                         }
                         net.inbound.lock().unwrap().add(keys);
@@ -1131,6 +1480,42 @@ impl Network {
         true
     }
 
+    /// Turn a newcomer away with addresses that recently worked (`Full`), within the redirect
+    /// rate and the handshakes allowed at once; beyond, it is just closed.
+    fn redirect(&self, stream: TcpStream) {
+        if self.is_stopped() || !self.redirects.lock().unwrap().try_take(1.0) {
+            return;
+        }
+        if self.redirecting.fetch_add(1, Ordering::SeqCst) >= REDIRECT_PARALLEL {
+            self.redirecting.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let net = self.clone();
+        thread::spawn(move || {
+            let _ = net.send_full(&stream);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            net.redirecting.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    fn send_full(&self, stream: &TcpStream) -> std::io::Result<()> {
+        let mut timed = Timed::new(stream, self.limits().handshake_timeout, 0);
+        let mut session = transport::handshake_responder(&mut timed, &self.identity, self.rekey)?;
+        let addr = stream.peer_addr().ok();
+        if self.conduct.lock().unwrap().is_banned(&ban_key(addr, &session.peer), Instant::now()) {
+            return Ok(());
+        }
+        let addrs = {
+            let book = self.book.lock().unwrap();
+            let except = addr.map(|a| book.group(&a));
+            book.good(REDIRECT_ADDRS, unix_now(), except)
+        };
+        let me = self.advertised();
+        let addrs: Vec<PeerAddr> = addrs.into_iter().filter(|(a, _)| Some(*a) != me && Some(*a) != addr).map(|(addr, seen)| PeerAddr { addr, seen }).collect();
+        let bytes = encode_msg(&Msg::Full { addrs }, self.max_message)?;
+        transport::write_message(&mut timed, &mut session.send, &bytes)
+    }
+
     fn accept(&self, stream: TcpStream, slot: InboundSlot) -> std::io::Result<()> {
         let session = transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey)?;
         let addr = stream.peer_addr().ok();
@@ -1140,12 +1525,16 @@ impl Network {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Err(std::io::Error::other("banned"));
         }
+        if session.peer == self.identity.fingerprint() || self.is_stopped() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Ok(());
+        }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         if let Some(a) = addr {
             self.note_identity(&a.ip().to_string(), &session.peer, false);
         }
-        self.start_peer(stream, session.send, session.recv, addr, None, false, session.peer, Some(slot));
+        self.start_peer(stream, session.send, session.recv, addr, None, PeerKind::Inbound, session.peer, Some(slot));
         Ok(())
     }
 
@@ -1195,20 +1584,31 @@ impl Network {
         self.maintain_peers(parsed, every);
     }
 
+    /// Keep the configured peers connected: a peer that is not is dialed again after `every`,
+    /// doubling with each failure up to [`MAX_REDIAL`].
     pub fn maintain_peers(&self, targets: Vec<PeerTarget>, every: Duration) {
         let net = self.clone();
         thread::spawn(move || {
             let mut last_error: HashMap<String, String> = HashMap::new();
-            loop {
+            let mut redial = Redial::default();
+            let tick = every.min(Duration::from_secs(1)).max(Duration::from_millis(50));
+            while !net.is_stopped() {
+                let now = Instant::now();
                 for t in &targets {
-                    if net.is_connected_target(&t.addr) {
+                    if net.turned_away.lock().unwrap().remove(&t.addr) {
+                        redial.failed(&t.addr, every, now);
+                    }
+                    if net.is_connected_target(&t.addr) || !redial.due(&t.addr, now) {
                         continue;
                     }
-                    match net.connect_target(t) {
+                    match net.connect_kind(t, PeerKind::Manual) {
                         Ok(_) => {
                             last_error.remove(&t.addr);
+                            // Not dialed again before `every`, however soon it drops.
+                            redial.wait(&t.addr, now + every);
                         }
                         Err(e) => {
+                            redial.failed(&t.addr, every, now);
                             let e = e.to_string();
                             if last_error.get(&t.addr) != Some(&e) {
                                 eprintln!("z0d: peer {}: {e}", t.addr);
@@ -1217,7 +1617,7 @@ impl Network {
                         }
                     }
                 }
-                thread::sleep(every);
+                thread::sleep(tick);
             }
         });
     }
@@ -1226,12 +1626,16 @@ impl Network {
     pub fn connect(&self, addr: impl ToSocketAddrs) -> std::io::Result<Fingerprint> {
         let addr = addr.to_socket_addrs()?.next().ok_or_else(|| std::io::Error::other("no address"))?;
         let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-        self.dial(stream, addr.to_string(), None)
+        self.dial(stream, addr.to_string(), None, PeerKind::Manual)
     }
 
     /// Dial a configured peer: through the proxy if one is set (the proxy resolves names,
     /// `.onion` included), directly otherwise. A pinned peer must present that identity.
     pub fn connect_target(&self, t: &PeerTarget) -> std::io::Result<Fingerprint> {
+        self.connect_kind(t, PeerKind::Manual)
+    }
+
+    fn connect_kind(&self, t: &PeerTarget, kind: PeerKind) -> std::io::Result<Fingerprint> {
         let stream = match self.proxy() {
             Some(proxy) => crate::socks::connect(&proxy, &t.addr, PROXY_CONNECT_TIMEOUT)?,
             None => {
@@ -1242,10 +1646,19 @@ impl Network {
                 TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?
             }
         };
-        self.dial(stream, t.addr.clone(), t.pin)
+        self.dial(stream, t.addr.clone(), t.pin, kind)
     }
 
-    fn dial(&self, stream: TcpStream, target: String, pin: Option<Fingerprint>) -> std::io::Result<Fingerprint> {
+    /// Dial an address from the book, through the proxy if one is set.
+    fn connect_addr(&self, a: SocketAddr) -> std::io::Result<Fingerprint> {
+        let stream = match self.proxy() {
+            Some(proxy) => crate::socks::connect(&proxy, &a.to_string(), PROXY_CONNECT_TIMEOUT)?,
+            None => TcpStream::connect_timeout(&a, CONNECT_TIMEOUT)?,
+        };
+        self.dial(stream, a.to_string(), None, PeerKind::Discovered)
+    }
+
+    fn dial(&self, stream: TcpStream, target: String, pin: Option<Fingerprint>, kind: PeerKind) -> std::io::Result<Fingerprint> {
         let mut timed = Timed::new(&stream, self.limits().handshake_timeout, 0);
         let session = match transport::handshake_initiator(&mut timed, &self.identity, pin.as_ref(), self.rekey) {
             Ok(s) => s,
@@ -1254,15 +1667,326 @@ impl Network {
                 return Err(e.into());
             }
         };
+        let peer = session.peer;
+        // Not to itself, and a book peer not twice (a node reachable at two addresses).
+        let refuse = if peer == self.identity.fingerprint() {
+            Some("this node itself")
+        } else if kind != PeerKind::Manual && self.peers.lock().unwrap().iter().any(|p| p.info.identity == peer) {
+            Some("already connected")
+        } else if self.is_stopped() {
+            Some("stopped")
+        } else {
+            None
+        };
+        if let Some(why) = refuse {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(std::io::Error::other(why));
+        }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-        if pin.is_none() {
-            self.note_identity(&target, &session.peer, true);
+        if pin.is_none() && kind != PeerKind::Discovered {
+            self.note_identity(&target, &peer, true);
         }
-        let peer = session.peer;
         let addr = stream.peer_addr().ok();
-        self.start_peer(stream, session.send, session.recv, addr, Some(target), true, peer, None);
+        self.start_peer(stream, session.send, session.recv, addr, Some(target), kind, peer, None);
         Ok(peer)
+    }
+
+    /// Discover peers in a background thread (module docs): fill the outbound slots from the
+    /// address book, dial `seeds` only as the last resort and release them once enough other
+    /// peers are connected, rotate stalled peers, keep the book on disk.
+    pub fn discover(&self, seeds: Vec<PeerTarget>) {
+        let net = self.clone();
+        thread::spawn(move || {
+            let mut st = Outbound::default();
+            while !net.is_stopped() {
+                let d = net.discovery();
+                thread::sleep(d.tick);
+                if d.enabled && !net.is_stopped() {
+                    net.outbound_step(&d, &seeds, &mut st);
+                }
+            }
+        });
+    }
+
+    fn outbound_step(&self, d: &Discovery, seeds: &[PeerTarget], st: &mut Outbound) {
+        let now = Instant::now();
+        let unow = unix_now();
+        let peers: Vec<(PeerInfo, Instant, Option<Instant>)> = self.peers.lock().unwrap().iter().map(|p| (p.info.clone(), p.since, p.tx.last_useful())).collect();
+        let count = |k: PeerKind| peers.iter().filter(|(i, _, _)| i.kind == k).count();
+        let (discovered, manual) = (count(PeerKind::Discovered), count(PeerKind::Manual));
+        let seeds_up: Vec<PeerId> = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Seed).map(|(i, _, _)| i.id).collect();
+        let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap().iter().copied().collect();
+        let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
+        let seed_addrs = self.seed_addrs.lock().unwrap().clone();
+        let me = (self.advertised(), *self.listening.lock().unwrap());
+        let skip = |a: &SocketAddr| connected.contains(a) || seed_addrs.contains(a) || dialing.contains(a) || Some(*a) == me.0 || Some(*a) == me.1;
+        let (used, has_candidate) = {
+            let book = self.book.lock().unwrap();
+            let used: HashSet<Group> = peers.iter().filter(|(i, _, _)| i.outbound).filter_map(|(i, _, _)| i.addr).chain(dialing.iter().copied()).map(|a| book.group(&a)).collect();
+            let has = book.has_candidate(unow, &used, &skip);
+            (used, has)
+        };
+
+        if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING {
+            let pick = {
+                let book = self.book.lock().unwrap();
+                let anchor = (!st.anchors_done).then(|| book.anchors.iter().copied().find(|a| !skip(a) && !used.contains(&book.group(a)))).flatten();
+                if anchor.is_none() {
+                    st.anchors_done = true;
+                }
+                anchor.or_else(|| book.select(unow, &used, &skip))
+            };
+            if let Some(a) = pick {
+                self.book.lock().unwrap().attempt(&a, unow);
+                st.dialing.lock().unwrap().insert(a);
+                let (net, dialing) = (self.clone(), st.dialing.clone());
+                thread::spawn(move || {
+                    let r = net.connect_addr(a);
+                    let mut book = net.book.lock().unwrap();
+                    match r {
+                        Ok(_) => book.connected(&a, unix_now()),
+                        Err(e) if e.to_string() == "this node itself" => {
+                            book.remove(&a);
+                        }
+                        Err(_) => book.failed(&a, unix_now()),
+                    }
+                    drop(book);
+                    dialing.lock().unwrap().remove(&a);
+                });
+            }
+        }
+
+        // Seeds: the last resort.
+        let others = discovered + manual;
+        if others >= SEED_FLOOR || seeds.is_empty() {
+            st.low_since = None;
+        } else if st.low_since.is_none() {
+            st.low_since = Some(now);
+        }
+        for t in seeds {
+            if self.turned_away.lock().unwrap().remove(&t.addr) {
+                st.redial.failed(&t.addr, Duration::from_secs(5), now);
+            }
+        }
+        let waited = st.low_since.is_some_and(|t| now.duration_since(t) >= d.seed_wait);
+        if others < SEED_FLOOR && seeds_up.is_empty() && !st.seed_dialing.load(Ordering::SeqCst) && (!has_candidate || waited) && !seeds.is_empty() {
+            let n = seeds.len();
+            if let Some(t) = (0..n).map(|i| &seeds[(st.next_seed + i) % n]).find(|t| st.redial.due(&t.addr, now)).cloned() {
+                st.next_seed = (seeds.iter().position(|s| s.addr == t.addr).unwrap_or(0) + 1) % n;
+                st.redial.failed(&t.addr, Duration::from_secs(5), now);
+                st.seed_dialing.store(true, Ordering::SeqCst);
+                let (net, flag) = (self.clone(), st.seed_dialing.clone());
+                thread::spawn(move || {
+                    match net.connect_kind(&t, PeerKind::Seed) {
+                        Ok(id) => {
+                            if let Some(a) = net.peers.lock().unwrap().iter().find(|p| p.info.identity == id).and_then(|p| p.info.addr) {
+                                let mut known = net.seed_addrs.lock().unwrap();
+                                // Seeds behind changing DNS answers: bounded all the same.
+                                if known.len() >= 64 {
+                                    known.clear();
+                                }
+                                known.insert(a);
+                            }
+                        }
+                        Err(e) => eprintln!("z0d: seed {}: {e}", t.addr),
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+        if !seeds_up.is_empty() && discovered >= (d.target_outbound / 2).max(1) {
+            for p in self.peers.lock().unwrap().iter().filter(|p| seeds_up.contains(&p.info.id)) {
+                eprintln!("z0d: {discovered} other peers connected: seed {} released", p.info.target.as_deref().unwrap_or("?"));
+                p.tx.disconnect();
+            }
+        }
+
+        // Rotate a peer that gave nothing new for `stall` while another one did.
+        if st.last_rotate.is_none_or(|t| now.duration_since(t) >= d.rotate_every) {
+            st.last_rotate = Some(now);
+            let fresh = |u: &Option<Instant>| u.is_some_and(|u| now.duration_since(u) < d.stall);
+            if discovered >= d.target_outbound && peers.iter().any(|(_, _, u)| fresh(u)) {
+                let victim = peers
+                    .iter()
+                    .filter(|(i, since, u)| i.kind == PeerKind::Discovered && now.duration_since(*since) >= d.stall && !fresh(u))
+                    .min_by_key(|(_, since, u)| (*u, *since))
+                    .map(|(i, _, _)| i.id);
+                if let Some(id) = victim {
+                    if let Some(p) = self.peers.lock().unwrap().iter().find(|p| p.info.id == id) {
+                        eprintln!("z0d: peer {id} gave nothing new for {} min: replaced", d.stall.as_secs() / 60);
+                        p.tx.disconnect();
+                    }
+                }
+            }
+        }
+
+        // Ask a peer to dial this node back.
+        if self.wants_reach_check(d) {
+            let asked = self
+                .peers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.addr_ok.load(Ordering::SeqCst) && !p.tx.asked_reach.load(Ordering::SeqCst))
+                .max_by_key(|p| p.info.outbound)
+                .map(|p| p.tx.clone());
+            if let Some(tx) = asked {
+                self.ask_reach(&tx);
+            }
+        }
+
+        // Saved soon after the first addresses arrive, then every few minutes.
+        let every = if st.saved_once { BOOK_SAVE } else { Duration::from_secs(30) };
+        if st.last_save.is_none_or(|t| now.duration_since(t) >= every) {
+            st.last_save = Some(now);
+            if self.book.lock().unwrap().changed() {
+                st.saved_once = true;
+                self.save_book();
+            }
+        }
+    }
+
+    /// The port peers reach this node on.
+    fn public_port(&self, d: &Discovery) -> Option<u16> {
+        match d.advertise {
+            Advertise::Fixed(a) => Some(a.port()),
+            _ => d.external_port.or_else(|| self.listening.lock().unwrap().map(|a| a.port())),
+        }
+    }
+
+    /// Whether to ask a peer to dial this node back now.
+    fn wants_reach_check(&self, d: &Discovery) -> bool {
+        if d.advertise == Advertise::Off || self.proxy().is_some() || self.is_stopped() {
+            return false;
+        }
+        let Some(listen) = *self.listening.lock().unwrap() else { return false };
+        if listen.ip().is_loopback() && !d.local {
+            return false;
+        }
+        let r = self.reach.lock().unwrap();
+        let every = if r.public.is_some() { d.reach_every } else { (d.reach_every / 30).max(Duration::from_secs(5)) };
+        r.last_ask.is_none_or(|t| t.elapsed() >= every)
+    }
+
+    fn ask_reach(&self, tx: &PeerTx) {
+        let d = self.discovery();
+        let Some(port) = self.public_port(&d) else { return };
+        if tx.asked_reach.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.reach.lock().unwrap().last_ask = Some(Instant::now());
+        tx.send(Msg::CheckReach { port });
+    }
+
+    /// A peer answered `CheckReach`.
+    fn reach_result(&self, ok: bool, dialed: SocketAddr) {
+        let d = self.discovery();
+        let book_ok = self.book.lock().unwrap().acceptable(&dialed);
+        let became = {
+            let mut r = self.reach.lock().unwrap();
+            if ok && book_ok && Some(dialed.port()) == self.public_port(&d) {
+                let addr = match d.advertise {
+                    Advertise::Fixed(a) => a,
+                    _ => dialed,
+                };
+                r.failures = 0;
+                let new = r.public.is_none_or(|(a, _)| a != addr);
+                r.public = Some((addr, Instant::now()));
+                new.then_some(addr)
+            } else {
+                r.failures += 1;
+                if r.failures >= 3 && r.public.is_some() {
+                    eprintln!("z0d: peers cannot reach this node any more: no longer advertised");
+                    r.public = None;
+                }
+                None
+            }
+        };
+        if let Some(a) = became {
+            if self.advertised().is_some() {
+                eprintln!("z0d: reachable from other nodes; advertising {a}");
+                let msg = Msg::Addr { addrs: vec![PeerAddr { addr: a, seen: unix_now() }] };
+                for p in self.peers.lock().unwrap().iter().filter(|p| p.addr_ok.load(Ordering::SeqCst)) {
+                    p.tx.send(msg.clone());
+                }
+            }
+        }
+    }
+
+    /// Dial `requester` back on `port` and prove it is the node behind `conn`.
+    fn dial_back(&self, conn: &Conn, port: u16, tx: &PeerTx) {
+        let Some(from) = conn.addr else { return };
+        let target = SocketAddr::new(from.ip(), port);
+        let allowed = self.proxy().is_none() && port != 0 && self.book.lock().unwrap().acceptable(&target) && self.dialbacks.lock().unwrap().try_take(1.0);
+        if !allowed {
+            return;
+        }
+        let (identity, net, tx) = (conn.identity, self.clone(), tx.clone());
+        thread::spawn(move || {
+            let ok = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT).is_ok_and(|s| {
+                let mut timed = Timed::new(&s, net.limits().handshake_timeout, 0);
+                let ok = transport::handshake_initiator(&mut timed, &net.identity, Some(&identity), net.rekey).is_ok();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                ok
+            });
+            tx.send(Msg::Reach { ok, addr: target });
+        });
+    }
+
+    /// Addresses a peer sent: into the book within its rate, and a node advertising itself
+    /// passed on to two other peers.
+    fn learn(&self, conn: &Conn, addrs: Vec<PeerAddr>, rate: &mut Rate, most: usize, pass_on: bool) {
+        let unow = unix_now();
+        let short = pass_on && addrs.len() <= ADDR_RELAY_MAX;
+        let me = (self.advertised(), *self.listening.lock().unwrap());
+        let mut relay = Vec::new();
+        {
+            let mut book = self.book.lock().unwrap();
+            let source = conn.addr.map_or_else(|| book.group(&SocketAddr::from(([127, 0, 0, 1], 0))), |a| book.group(&a));
+            for a in addrs.into_iter().take(most) {
+                if !rate.try_take(1.0) {
+                    break;
+                }
+                if Some(a.addr) == me.0 || Some(a.addr) == me.1 {
+                    continue;
+                }
+                let new = book.add(a.addr, a.seen, source, unow);
+                if new && short && a.seen + ADDR_RELAY_FRESH >= unow {
+                    relay.push(PeerAddr { addr: crate::addrbook::normalize(a.addr), seen: a.seen.min(unow) });
+                }
+            }
+        }
+        if relay.is_empty() {
+            return;
+        }
+        let others: Vec<PeerTx> =
+            self.peers.lock().unwrap().iter().filter(|p| p.info.id != conn.id && p.addr_ok.load(Ordering::SeqCst)).map(|p| p.tx.clone()).collect();
+        let mut picked: Vec<usize> = Vec::new();
+        while picked.len() < ADDR_RELAY_PEERS.min(others.len()) {
+            let i = ((crate::dandelion::unit_random() * others.len() as f64) as usize).min(others.len() - 1);
+            if !picked.contains(&i) {
+                picked.push(i);
+            }
+        }
+        for i in picked {
+            others[i].send(Msg::Addr { addrs: relay.clone() });
+        }
+    }
+
+    /// The peer announced the address messages.
+    fn addr_announced(&self, conn: &Conn, tx: &PeerTx) {
+        tx.send(Msg::Rules { changes: self.rules.0.clone() });
+        let d = self.discovery();
+        if conn.outbound() && d.enabled {
+            tx.send(Msg::GetAddr);
+        }
+        if let Some(me) = self.advertised() {
+            tx.send(Msg::Addr { addrs: vec![PeerAddr { addr: me, seen: unix_now() }] });
+        }
+        if self.wants_reach_check(&d) {
+            self.ask_reach(tx);
+        }
     }
 
     /// Relay a block this node accepted (from RPC or a peer) to every peer except `except`,
@@ -1609,10 +2333,11 @@ impl Network {
         mut recv: CipherState,
         addr: Option<SocketAddr>,
         target: Option<String>,
-        outbound: bool,
+        kind: PeerKind,
         identity: Fingerprint,
         slot: Option<InboundSlot>,
     ) {
+        let outbound = kind != PeerKind::Inbound;
         let id = {
             let mut n = self.next_id.lock().unwrap();
             *n += 1;
@@ -1623,7 +2348,7 @@ impl Network {
         let (sender, rx) = sync_channel::<(Msg, usize, Option<Served>)>(limits.send_queue_messages.max(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let max_bytes = limits.send_queue_bytes.unwrap_or(2 * self.max_message as usize);
-        let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default(), asked_reach: Arc::default() };
         let max = self.max_message;
         let stats = self.stats.clone();
         thread::spawn(move || {
@@ -1641,14 +2366,17 @@ impl Network {
             let _ = writer.shutdown(std::net::Shutdown::Both);
         });
         tx.send(self.hello());
+        tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
         let key = ban_key(addr, &identity);
-        let info = PeerInfo { id, addr, target, outbound, identity };
-        self.peers.lock().unwrap().push(Peer { info, tx: tx.clone() });
+        let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
+        let addr_ok = Arc::new(AtomicBool::new(false));
+        self.peers.lock().unwrap().push(Peer { info, tx: tx.clone(), since: Instant::now(), addr_ok: addr_ok.clone() });
+        let conn = Conn { id, key, kind, addr, target, identity, addr_ok };
         let net = self.clone();
         thread::spawn(move || {
             let _slot = slot;
             let mut reader = stream;
-            let reason = net.serve_peer(id, key, outbound, &mut reader, &mut recv, &tx);
+            let reason = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
             net.peers.lock().unwrap().retain(|p| p.info.id != id);
             let _ = reader.shutdown(std::net::Shutdown::Both);
             let _ = reason;
@@ -1660,6 +2388,17 @@ impl Network {
         let tip = self.node.lock().unwrap().height();
         let points = if r != 0 && r + REORG_SLACK > tip { SCORE_INVALID_PROOF_NEAR_TIP } else { SCORE_INVALID_PROOF };
         self.misbehaved(id, key, points, what)
+    }
+
+    /// A peer that follows other consensus rules from `at`, a height the chain has reached:
+    /// most likely a node that was not upgraded for a fork. Dropped and kept out of the
+    /// address book for a while, not scored.
+    fn other_rules(&self, conn: &Conn, at: u64) -> String {
+        if let Some(a) = conn.addr.filter(|_| conn.kind != PeerKind::Manual && conn.kind != PeerKind::Seed) {
+            self.book.lock().unwrap().shun(a, unix_now());
+        }
+        eprintln!("z0d: peer {} follows other consensus rules from height {at} (not upgraded?); disconnecting", conn.id);
+        format!("other consensus rules from height {at}")
     }
 
     /// Log (once per connection) that a peer is on a fork this node cannot move to: below our
@@ -1703,9 +2442,16 @@ impl Network {
     }
 
     /// Message loop for one peer. Returns the disconnect reason.
-    fn serve_peer(&self, id: PeerId, key: BanKey, outbound: bool, s: &mut TcpStream, recv: &mut CipherState, tx: &PeerTx) -> String {
+    fn serve_peer(&self, conn: &Conn, s: &mut TcpStream, recv: &mut CipherState, tx: &PeerTx) -> String {
+        let (id, key, outbound) = (conn.id, conn.key, conn.outbound());
+        // Address exchange: what this connection already did, and the peer's address budget.
+        let (mut answered_getaddr, mut dialed_back, mut reach_answered) = (false, false, false);
+        let mut addr_budget = Rate::new(ADDR_RATE, ADDR_BURST);
         // Set once the peer is known to be on a fork below our finality.
         let mut below_finality = false;
+        // The peer's scheduled rules once known (a peer without the signal has none), the
+        // first height they differ from ours at, and the height the peer said it has.
+        let (mut first, mut theirs, mut split, mut peer_height) = (true, None::<crate::rules::Rules>, None::<u64>, 0u64);
         // The last block this peer gave us (`get_blocks_from`).
         let mut hint = None;
         // Set while the peer works on blocks this node sent it.
@@ -1717,6 +2463,10 @@ impl Network {
         // Proof bytes this peer may have verified now: false drops the transaction.
         let mut may_verify = |proof: &[u8]| proofs.try_take(proof.len() as f64);
         loop {
+            // Checked again here: the chain may have reached the height while serving it.
+            if let Some(at) = split.filter(|at| *at <= (self.node.lock().unwrap().height() + 1).max(peer_height)) {
+                return self.other_rules(conn, at);
+            }
             // A peer on a fork below our finality is not asked for blocks again; if we dialed
             // it, it is kept however silent (dropping it would only have us dial it again).
             let idle = (!(outbound && below_finality)).then_some(limits.idle_timeout * if served { SERVED_PATIENCE } else { 1 });
@@ -1744,7 +2494,35 @@ impl Network {
                     return format!("read: {e}");
                 }
             };
+            let signal = matches!(&msg, Msg::GetBlock { block } if *block == ADDR_SIGNAL);
+            if !matches!(msg, Msg::Hello { .. }) && std::mem::take(&mut first) && !signal {
+                theirs = Some(crate::rules::Rules::default());
+                split = self.rules.diverge(&crate::rules::Rules::default());
+            }
+            if let Msg::Rules { changes } = &msg {
+                if theirs.is_none() {
+                    let r = crate::rules::Rules(changes.clone());
+                    split = self.rules.diverge(&r);
+                    theirs = Some(r);
+                }
+            }
+            if let Msg::Hello { height, .. } = &msg {
+                peer_height = peer_height.max(*height);
+            }
+            if let Some(at) = split {
+                let next = self.node.lock().unwrap().height() + 1;
+                if at <= next.max(peer_height) {
+                    return self.other_rules(conn, at);
+                }
+            }
+            if below_finality && conn.kind == PeerKind::Discovered {
+                if let Some(a) = conn.addr {
+                    self.book.lock().unwrap().shun(a, unix_now());
+                }
+                return "on a branch below the finalized height".into();
+            }
             match msg {
+                Msg::Rules { .. } => {}
                 Msg::Hello { network, genesis, height } => {
                     let (ours, our_height) = {
                         let n = self.node.lock().unwrap();
@@ -1950,6 +2728,54 @@ impl Network {
                     }
                     if let Some(reason) = self.finish(partial, id, tx, &mut relay, &mut below_finality) {
                         return reason;
+                    }
+                }
+                Msg::GetBlock { block } if block == ADDR_SIGNAL => {
+                    if !conn.addr_ok.swap(true, Ordering::SeqCst) {
+                        self.addr_announced(conn, tx);
+                    }
+                }
+                Msg::GetAddr => {
+                    // Inbound only and once: an outbound peer cannot map this node's book by
+                    // asking, and the sample changes only every half hour.
+                    if outbound || std::mem::replace(&mut answered_getaddr, true) {
+                        continue;
+                    }
+                    let mut addrs: Vec<PeerAddr> =
+                        self.book.lock().unwrap().answer(ADDR_ANSWER, unix_now(), 1800).into_iter().filter(|(a, _)| Some(*a) != conn.addr).map(|(addr, seen)| PeerAddr { addr, seen }).collect();
+                    if let Some(me) = self.advertised() {
+                        addrs.truncate(ADDR_ANSWER - 1);
+                        addrs.insert(0, PeerAddr { addr: me, seen: unix_now() });
+                    }
+                    tx.send(Msg::Addr { addrs });
+                }
+                Msg::Addr { addrs } => self.learn(conn, addrs, &mut addr_budget, usize::MAX, true),
+                Msg::Full { addrs } => {
+                    self.learn(conn, addrs, &mut addr_budget, REDIRECT_ADDRS, false);
+                    if let Some(t) = &conn.target {
+                        match conn.kind {
+                            PeerKind::Discovered => {
+                                if let Ok(a) = t.parse::<SocketAddr>() {
+                                    self.book.lock().unwrap().failed(&a, unix_now());
+                                }
+                            }
+                            PeerKind::Manual | PeerKind::Seed => {
+                                self.turned_away.lock().unwrap().insert(t.clone());
+                            }
+                            PeerKind::Inbound => {}
+                        }
+                        eprintln!("z0d: peer {t} is full; trying the peers it named");
+                    }
+                    return "peer full".into();
+                }
+                Msg::CheckReach { port } => {
+                    if !std::mem::replace(&mut dialed_back, true) {
+                        self.dial_back(conn, port, tx);
+                    }
+                }
+                Msg::Reach { ok, addr } => {
+                    if tx.asked_reach.load(Ordering::SeqCst) && !std::mem::replace(&mut reach_answered, true) {
+                        self.reach_result(ok, addr);
                     }
                 }
                 Msg::GetBlock { block } => {
@@ -2229,7 +3055,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default() };
         let msg = |n: usize| Msg::NewPayment { statement: vec![0], proof: vec![0xab; n], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
         assert!(tx.send(msg(2000)));
@@ -2241,7 +3067,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default() };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -2386,9 +3212,11 @@ mod tests {
         first.send(&Msg::GetBlocks { locator: vec![] }).unwrap();
         first.stream().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         while !matches!(first.recv().unwrap(), Msg::Blocks { .. }) {}
-        // One eviction per interval: the next newcomer is refused as before.
-        let refused = PeerConn::dial(addr, &Identity::generate().unwrap(), None);
-        assert!(refused.is_err(), "no second eviction within the interval");
+        // One eviction per interval: the next newcomer is turned away with addresses to try.
+        let mut refused = PeerConn::dial(addr, &Identity::generate().unwrap(), None).expect("handshake, then the redirect");
+        refused.stream().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(refused.recv().unwrap(), Msg::Full { .. }), "no second eviction within the interval");
+        assert!(refused.recv().is_err(), "then closed");
         assert_eq!(net.peer_count(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2441,6 +3269,131 @@ mod tests {
         assert_eq!(eviction_for(&peers, net(crowded), now, &limits, just_now), None);
         assert!(eviction_for(&peers, net(crowded), now, &limits, Some(limits.eviction_interval)).is_some_and(|(_, spreads)| !spreads));
         assert!(eviction_for(&peers, net(crowded), now, &limits, None).is_some());
+    }
+
+    /// What a raw peer receives within `for_`, answering `GetBlocks` as a node does.
+    fn received(c: &mut PeerConn, for_: Duration) -> Vec<Msg> {
+        let start = Instant::now();
+        let mut out = Vec::new();
+        c.stream().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        while start.elapsed() < for_ {
+            match c.recv() {
+                Ok(Msg::GetBlocks { .. }) => c.send(&Msg::Blocks { blocks: vec![], more: false }).unwrap(),
+                Ok(m) => out.push(m),
+                Err(_) => {}
+            }
+        }
+        out
+    }
+
+    fn is_addr_msg(m: &Msg) -> bool {
+        matches!(m, Msg::GetAddr | Msg::Addr { .. } | Msg::Full { .. } | Msg::CheckReach { .. } | Msg::Reach { .. } | Msg::Rules { .. })
+    }
+
+    #[test]
+    fn address_messages_go_only_to_peers_that_announced_them() {
+        let (net, addr, dir) = quiet_node("signal", PeerLimits::default());
+        // An earlier node: it never asks for the signal block, and gets no address message.
+        let mut old = raw(addr);
+        let got = received(&mut old, Duration::from_millis(800));
+        assert!(matches!(got.first(), Some(Msg::Hello { .. })));
+        assert!(got.contains(&Msg::GetBlock { block: ADDR_SIGNAL }), "the signal is a request earlier nodes leave unanswered");
+        assert!(!got.iter().any(is_addr_msg), "{got:?}");
+        // A peer this node dialed that announces them is asked for addresses, once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let accepting = thread::spawn(move || PeerConn::accept(&listener, &Identity::generate().unwrap()).unwrap());
+        net.connect(peer_addr).unwrap();
+        let mut new = accepting.join().unwrap();
+        new.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+        new.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+        let got = received(&mut new, Duration::from_millis(800));
+        assert_eq!(got.iter().filter(|m| **m == Msg::GetAddr).count(), 1, "{got:?}");
+        // It answers with addresses: public ones enter the book, local ones do not.
+        let a = |s: &str| PeerAddr { addr: s.parse().unwrap(), seen: unix_now() };
+        new.send(&Msg::Addr { addrs: vec![a("8.8.8.8:9931"), a("10.0.0.1:9931"), a("[2a01:4f8::1]:9931")] }).unwrap();
+        wait_for("two addresses", || net.address_count() == 2);
+        // An outbound peer asking for addresses is not answered (it could map the book).
+        new.send(&Msg::GetAddr).unwrap();
+        assert!(!received(&mut new, Duration::from_millis(500)).iter().any(|m| matches!(m, Msg::Addr { .. })));
+        // An inbound one is, once.
+        let mut inbound = raw(addr);
+        inbound.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+        inbound.send(&Msg::GetAddr).unwrap();
+        inbound.send(&Msg::GetAddr).unwrap();
+        let got = received(&mut inbound, Duration::from_millis(800));
+        let answers: Vec<&Msg> = got.iter().filter(|m| matches!(m, Msg::Addr { .. })).collect();
+        assert_eq!(answers.len(), 1, "{got:?}");
+        assert!(matches!(answers[0], Msg::Addr { addrs } if addrs.len() == 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_peer_adds_addresses_only_within_its_budget() {
+        let (net, addr, dir) = quiet_node("budget", PeerLimits::default());
+        let mut c = raw(addr);
+        // Six full messages of distinct public addresses: the source cap keeps 256 of them.
+        for m in 0..6u32 {
+            let addrs = (0..crate::wire::MAX_ADDRS as u32)
+                .map(|i| {
+                    let n = m * 256 + i;
+                    PeerAddr { addr: SocketAddr::from(([(n % 200) as u8 + 1, (n / 200) as u8 + 1, 7, 7], 9931)), seen: unix_now() }
+                })
+                .collect();
+            c.send(&Msg::Addr { addrs }).unwrap();
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert!(net.address_count() <= crate::addrbook::MAX_PER_SOURCE, "{}", net.address_count());
+        assert!(net.address_count() > 200);
+        // A message above the cap is malformed: scored and disconnected.
+        let mut bytes = vec![15u8];
+        bytes.extend_from_slice(&(crate::wire::MAX_ADDRS as u32 + 1).to_be_bytes());
+        bytes.extend(std::iter::repeat_n(0u8, 26 * (crate::wire::MAX_ADDRS + 1)));
+        c.send_raw(&bytes).unwrap();
+        assert!(closed_after(&mut c).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stem_relays_are_outbound_peers_only() {
+        let (net, addr, dir) = quiet_node("stem", PeerLimits::default());
+        let _inbound = raw(addr);
+        let _inbound2 = raw(addr);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let accepting = thread::spawn(move || PeerConn::accept(&listener, &Identity::generate().unwrap()).unwrap());
+        net.connect(peer_addr).unwrap();
+        let _outbound = accepting.join().unwrap();
+        wait_for("three peers", || net.peer_count() == 3);
+        let out = net.outbound_ids();
+        let outbound: Vec<PeerId> = net.peers().iter().filter(|p| p.kind != PeerKind::Inbound).map(|p| p.id).collect();
+        assert_eq!(out, outbound);
+        assert_eq!(out.len(), 1);
+        // Every own payment of the epoch takes that one relay, whichever inbound peers exist.
+        let mut d: Dandelion<PeerId> = Dandelion::new(DandelionParams::default());
+        let t = Instant::now();
+        for i in 0..20 {
+            assert_eq!(d.route(t + Duration::from_secs(i), &out, None), Route::Stem(out[0]));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn redial_waits_double_up_to_the_limit() {
+        let mut r = Redial::default();
+        let t = Instant::now();
+        let every = Duration::from_secs(15);
+        assert!(r.due("a", t));
+        r.failed("a", every, t);
+        assert!(!r.due("a", t + Duration::from_secs(14)) && r.due("a", t + every));
+        r.failed("a", every, t);
+        assert!(!r.due("a", t + Duration::from_secs(29)) && r.due("a", t + Duration::from_secs(30)));
+        for _ in 0..20 {
+            r.failed("a", every, t);
+        }
+        assert!(r.due("a", t + MAX_REDIAL));
+        r.wait("a", t + every);
+        assert!(!r.due("a", t) && r.due("a", t + every));
     }
 
     #[test]

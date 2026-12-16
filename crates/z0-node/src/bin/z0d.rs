@@ -2,6 +2,8 @@
 //! Usage: z0d [--network main|test|dev] [--proxy host:port] [--public-rpc addr:port
 //!            [--public-rpc-trust-proxy] [--public-rpc-max-request-mib N] [--public-rpc-rate R]]
 //!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
+//!            [--seed host:port ...] [--no-discovery] [--outbound N]
+//!            [--advertise auto|off|host:port] [--upnp]
 //!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
 //!        z0d status [--network main|test|dev] [--json] [data_dir] [rpc_addr]
 //!        z0d genesis --network main|test --premine X --founder1 X --founder2 X --development X
@@ -39,6 +41,13 @@
 //! `--proxy` sends every outbound peer connection through a SOCKS5 proxy (e.g. Tor's
 //! 127.0.0.1:9050; `.onion` peers then work). `<data_dir>/z0d.json` may add peers, pins, the
 //! proxy and Dandelion parameters (`z0_node::config`).
+//! Discovery (`z0_node::p2p`): z0d learns peer addresses from its peers, keeps them in
+//! `<data_dir>/peers.txt` and holds `--outbound` (default 8) outbound peers from them, one per
+//! network group. `peer` arguments stay connected always; `--seed` peers only bootstrap and are
+//! released once enough others are connected. `--no-discovery` keeps only the configured
+//! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
+//! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
+//! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
 //! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
 //! the P2P identity (ML-DSA-87) in `<data_dir>/p2p-identity` (mode 0600). Its fingerprint is
@@ -63,7 +72,7 @@ use std::sync::{Arc, Mutex};
 
 use z0_node::config::NodeConfig;
 use z0_node::profile::{GenesisOptions, Profile, GENESIS_FILE, NETWORK_FILE};
-use z0_node::p2p::{Network, PeerTarget};
+use z0_node::p2p::{Advertise, Discovery, Network, PeerTarget};
 use z0_node::transport::Identity;
 use z0_node::{public_rpc, rpc, Node};
 
@@ -236,6 +245,7 @@ fn main() {
     let mut public = PublicArgs::default();
     let mut max_inbound: Option<usize> = None;
     let mut min_relay_fee: Option<u64> = None;
+    let mut net_args = NetArgs::default();
     let mut args: Vec<String> = Vec::new();
     let mut raw = std::env::args().skip(1);
     let first = raw.next();
@@ -273,6 +283,18 @@ fn main() {
         } else if a == "--min-relay-fee" || a.starts_with("--min-relay-fee=") {
             let v = a.strip_prefix("--min-relay-fee=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
             min_relay_fee = Some(v.parse().unwrap_or_else(|_| fail("--min-relay-fee needs atoms per MiB (an integer)".into())));
+        } else if a == "--seed" || a.starts_with("--seed=") {
+            let v = a.strip_prefix("--seed=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            net_args.seeds.push(PeerTarget::parse(&v).unwrap_or_else(|e| fail(format!("--seed: {e}"))));
+        } else if a == "--no-discovery" {
+            net_args.no_discovery = true;
+        } else if a == "--upnp" {
+            net_args.upnp = true;
+        } else if a == "--outbound" || a.starts_with("--outbound=") {
+            let v = a.strip_prefix("--outbound=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            net_args.outbound = Some(v.parse().ok().filter(|n| (1..=32).contains(n)).unwrap_or_else(|| fail("--outbound needs 1..=32".into())));
+        } else if a == "--advertise" || a.starts_with("--advertise=") {
+            net_args.advertise = Some(a.strip_prefix("--advertise=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default()));
         } else if a == "--public-rpc-trust-proxy" {
             public.trust_proxy = true;
         } else if a == "--public-rpc-max-request-mib" || a.starts_with("--public-rpc-max-request-mib=") {
@@ -404,10 +426,69 @@ fn main() {
     if let Some(p) = &proxy {
         eprintln!("z0d: outbound peers through SOCKS5 proxy {p}");
     }
+    let proxied = proxy.is_some();
     net.set_proxy(proxy);
-    match net.listen(&p2p_addr) {
-        Ok(a) => eprintln!("z0d: P2P on {a} (encrypted transport v{})", z0_node::transport::PROTOCOL_VERSION),
+    let listen = match net.listen(&p2p_addr) {
+        Ok(a) => {
+            eprintln!("z0d: P2P on {a} (encrypted transport v{})", z0_node::transport::PROTOCOL_VERSION);
+            a
+        }
         Err(e) => fail(format!("P2P listen {p2p_addr} failed: {e}")),
+    };
+    let mut seeds = net_args.seeds;
+    seeds.extend(config.seed_targets().unwrap_or_else(|e| fail(e)));
+    let mut discovery = Discovery { local: network == Profile::Dev, ..Discovery::default() };
+    discovery.enabled = !net_args.no_discovery && config.discovery.unwrap_or(true);
+    if let Some(n) = net_args.outbound.or(config.outbound) {
+        discovery.target_outbound = n.clamp(1, 32);
+    }
+    discovery.advertise = match net_args.advertise.or(config.advertise.clone()).as_deref() {
+        None | Some("auto") if listen.ip().is_loopback() => Advertise::Off,
+        None | Some("auto") => Advertise::Auto,
+        Some("off") => Advertise::Off,
+        Some(hp) => Advertise::Fixed(
+            std::net::ToSocketAddrs::to_socket_addrs(hp).ok().and_then(|mut a| a.next()).unwrap_or_else(|| fail(format!("--advertise {hp}: not host:port"))),
+        ),
+    };
+    if proxied && discovery.advertise != Advertise::Off {
+        eprintln!("z0d: outbound peers go through a proxy: this node does not advertise its address");
+        discovery.advertise = Advertise::Off;
+    }
+    net.set_discovery(discovery);
+    if discovery.enabled {
+        net.set_book_path(dir.join(z0_node::addrbook::ADDR_FILE));
+        eprintln!(
+            "z0d: peer discovery on: {} outbound peers from {} known addresses, {} seeds as the last resort; address {}",
+            discovery.target_outbound,
+            net.address_count(),
+            seeds.len(),
+            match discovery.advertise {
+                Advertise::Off => "not advertised".to_string(),
+                Advertise::Auto => "advertised once a peer reaches this node".to_string(),
+                Advertise::Fixed(a) => format!("{a} advertised once a peer reaches it"),
+            }
+        );
+        net.discover(seeds);
+    } else {
+        eprintln!("z0d: peer discovery off: only the configured peers{}", if seeds.is_empty() { "" } else { " and seeds" });
+        peers.extend(seeds);
+    }
+    if (net_args.upnp || config.upnp == Some(true)) && !proxied && !listen.ip().is_loopback() && discovery.advertise != Advertise::Off {
+        let net = net.clone();
+        std::thread::spawn(move || loop {
+            match z0_node::portmap::map(listen.port(), std::time::Duration::from_secs(3600)) {
+                Some(m) => {
+                    let mut d = net.discovery();
+                    if d.external_port != Some(m.external_port) {
+                        eprintln!("z0d: router opened port {} ({})", m.external_port, m.how);
+                        d.external_port = Some(m.external_port);
+                        net.set_discovery(d);
+                    }
+                }
+                None => eprintln!("z0d: no router answered a port mapping request (UPnP, NAT-PMP)"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1800));
+        });
     }
     if !peers.is_empty() {
         let shown: Vec<String> = peers.iter().map(|p| if p.pin.is_some() { format!("{} (pinned)", p.addr) } else { p.addr.clone() }).collect();
@@ -440,6 +521,16 @@ fn main() {
     if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
         fail(format!("RPC server failed: {e}"));
     }
+}
+
+/// Peer discovery options (`z0_node::p2p` discovery).
+#[derive(Default)]
+struct NetArgs {
+    seeds: Vec<PeerTarget>,
+    no_discovery: bool,
+    upnp: bool,
+    outbound: Option<usize>,
+    advertise: Option<String>,
 }
 
 /// `--public-rpc` options (`z0_node::public_rpc`).

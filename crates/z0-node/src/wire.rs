@@ -7,6 +7,7 @@
 //! Every message therefore has one encoding.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use z0_ledger::aggregate::{self, AggregateSection};
 use z0_ledger::stake::{MAX_ANY_STAKE_STATEMENT_BYTES, MAX_BLOCK_STAKE_TXS};
@@ -14,7 +15,7 @@ use z0_ledger::MAX_BLOCK_PAYMENTS;
 use z0_relation::MAX_STATEMENT_BYTES;
 
 use crate::compact::{BlockKey, Compact, ShortId, WireTx, SHORT_ID_BYTES};
-use crate::p2p::{Msg, WireBlock, BATCH};
+use crate::p2p::{Msg, PeerAddr, WireBlock, BATCH};
 
 /// Longest network name in `Hello`.
 pub const MAX_NETWORK_NAME: usize = 64;
@@ -24,6 +25,10 @@ pub const MAX_LOCATOR: usize = 128;
 pub const MAX_HEADER: usize = 1024;
 /// Most transactions of one block: positions in `GetBlockTxs`, `BlockTxs` and prefilled.
 pub const MAX_TXS: usize = MAX_BLOCK_PAYMENTS + MAX_BLOCK_STAKE_TXS;
+/// Most addresses in `Addr` and `Full`.
+pub const MAX_ADDRS: usize = 256;
+/// An address: IPv6 (IPv4 mapped), port and the time it was last seen.
+const ADDR_BYTES: usize = 16 + 2 + 8;
 
 const HELLO: u8 = 1;
 const GET_BLOCKS: u8 = 2;
@@ -38,6 +43,12 @@ const NEW_STEM_PAYMENT: u8 = 10;
 const NEW_STAKE: u8 = 11;
 const NEW_STEM_STAKE: u8 = 12;
 const COMPACT_BLOCK_AGGREGATE: u8 = 13;
+const GET_ADDR: u8 = 14;
+const ADDR: u8 = 15;
+const FULL: u8 = 16;
+const CHECK_REACH: u8 = 17;
+const REACH: u8 = 18;
+const RULES: u8 = 19;
 
 /// Smallest encodings, for the count check of a list.
 const BLOCK_MIN: usize = 12;
@@ -93,6 +104,21 @@ impl Writer {
         self.bytes(proof);
         self.u64(reference_height);
         self.u16(proof_suite);
+    }
+    fn socket(&mut self, a: &SocketAddr) {
+        let ip = match a.ip() {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            IpAddr::V6(v6) => v6,
+        };
+        self.raw(&ip.octets());
+        self.u16(a.port());
+    }
+    fn addrs(&mut self, v: &[PeerAddr]) {
+        self.count(v.len());
+        for a in v {
+            self.socket(&a.addr);
+            self.u64(a.seen);
+        }
     }
     fn tx(&mut self, t: &WireTx) {
         self.u32(t.index);
@@ -181,6 +207,14 @@ impl<'a> Reader<'a> {
         }
         Ok(AggregateSection { version, root_suite, count, root_proof })
     }
+    fn socket(&mut self) -> Result<SocketAddr, Malformed> {
+        let ip = Ipv6Addr::from(self.array::<16>("address")?);
+        let port = self.u16("port")?;
+        Ok(SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), port))
+    }
+    fn addrs(&mut self) -> Result<Vec<PeerAddr>, Malformed> {
+        self.list(MAX_ADDRS, ADDR_BYTES, "addresses", |r| Ok(PeerAddr { addr: r.socket()?, seen: r.u64("seen")? }))
+    }
     fn key(&mut self, what: &'static str) -> Result<BlockKey, Malformed> {
         self.array(what)
     }
@@ -255,6 +289,28 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.u8(*kind);
             w.payment(statement, proof, *reference_height, *proof_suite);
         }
+        Msg::GetAddr => w.u8(GET_ADDR),
+        Msg::Addr { addrs } | Msg::Full { addrs } => {
+            w.u8(if matches!(m, Msg::Addr { .. }) { ADDR } else { FULL });
+            w.addrs(addrs);
+        }
+        Msg::CheckReach { port } => {
+            w.u8(CHECK_REACH);
+            w.u16(*port);
+        }
+        Msg::Reach { ok, addr } => {
+            w.u8(REACH);
+            w.u8(u8::from(*ok));
+            w.socket(addr);
+        }
+        Msg::Rules { changes } => {
+            w.u8(RULES);
+            w.u32(changes.len() as u32);
+            for (h, c) in changes {
+                w.u64(*h);
+                w.0.extend_from_slice(c);
+            }
+        }
     }
     w.0
 }
@@ -278,6 +334,11 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::GetBlock { .. } => 64,
         Msg::NewPayment { statement, proof, .. } | Msg::NewStemPayment { statement, proof, .. } => payment(statement, proof),
         Msg::NewStake { statement, proof, .. } | Msg::NewStemStake { statement, proof, .. } => 1 + payment(statement, proof),
+        Msg::GetAddr => 0,
+        Msg::Addr { addrs } | Msg::Full { addrs } => 4 + ADDR_BYTES * addrs.len(),
+        Msg::CheckReach { .. } => 2,
+        Msg::Reach { .. } => 1 + 18,
+        Msg::Rules { changes } => 4 + 40 * changes.len(),
     }
 }
 
@@ -323,6 +384,12 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
                 Msg::NewStemStake { kind, statement, proof, reference_height, proof_suite }
             }
         }
+        GET_ADDR => Msg::GetAddr,
+        ADDR => Msg::Addr { addrs: r.addrs()? },
+        FULL => Msg::Full { addrs: r.addrs()? },
+        CHECK_REACH => Msg::CheckReach { port: r.u16("port")? },
+        REACH => Msg::Reach { ok: r.bool("reach")?, addr: r.socket()? },
+        RULES => Msg::Rules { changes: r.list(crate::rules::MAX_CHANGES, 40, "rules", |r| Ok((r.u64("rule height")?, r.array("rule")?)))? },
         _ => return Err(UNKNOWN_TAG),
     };
     if !r.0.is_empty() {
@@ -375,6 +442,13 @@ mod tests {
             Msg::NewStemPayment { statement: payment.0.clone(), proof: payment.1.clone(), reference_height: payment.2, proof_suite: 3 },
             Msg::NewStake { kind: 3, statement: payment.0.clone(), proof: payment.1.clone(), reference_height: 0, proof_suite: 1 },
             Msg::NewStemStake { kind: 5, statement: payment.0, proof: payment.1, reference_height: 4, proof_suite: 1 },
+            Msg::GetAddr,
+            Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:9931".parse().unwrap(), seen: 5 }, PeerAddr { addr: "[2a01:4f8::1]:9931".parse().unwrap(), seen: 6 }] },
+            Msg::Addr { addrs: vec![] },
+            Msg::Full { addrs: vec![PeerAddr { addr: "1.2.3.4:1".parse().unwrap(), seen: 0 }] },
+            Msg::CheckReach { port: 9931 },
+            Msg::Reach { ok: true, addr: "8.8.8.8:9931".parse().unwrap() },
+            Msg::Rules { changes: vec![(10_000, [4; 32]), (20_000, [5; 32])] },
         ]
     }
 
@@ -443,7 +517,10 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[14]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[20]), Err(UNKNOWN_TAG));
+        let many = Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:1".parse().unwrap(), seen: 0 }; MAX_ADDRS + 1] };
+        assert_eq!(decode(&encode(&many)), Err(Malformed("addresses")));
+        assert_eq!(decode(&[REACH, 2]), Err(Malformed("reach")));
         // An aggregated announcement without aggregated payments or without a root proof.
         let agg = |count: u32, proof: Vec<u8>| {
             Msg::CompactBlock(Compact {

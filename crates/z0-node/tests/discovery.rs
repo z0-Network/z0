@@ -1,0 +1,296 @@
+//! Peer discovery with several local nodes: a new node finds the others through one seed and
+//! keeps syncing after the seed goes down; a full seed redirects a newcomer to wallet nodes
+//! that accept connections; the address book survives a restart; a node that was not
+//! upgraded for a fork is dropped at the fork height, not banned.
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use z0_mining::parents::ProofFamily;
+use z0_mining::treasury::TreasuryParams;
+use z0_mining::Seal;
+use z0_node::p2p::{Advertise, Discovery, Msg, Network, PeerConn, PeerKind, PeerLimits, PeerTarget};
+use z0_node::params::AuxLockPins;
+use z0_node::transport::Identity;
+use z0_node::store::StoredBlock;
+use z0_node::{NetworkParams, Node};
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn params() -> NetworkParams {
+    let mut p = NetworkParams::dev(1_700_000_000);
+    p.qpow_target_bits = 244;
+    p
+}
+
+struct Peer {
+    node: Arc<Mutex<Node>>,
+    net: Network,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Peer {
+    fn kinds(&self, k: PeerKind) -> usize {
+        self.net.peers().iter().filter(|p| p.kind == k).count()
+    }
+
+    fn target(&self) -> PeerTarget {
+        PeerTarget::parse(&self.addr.to_string()).unwrap()
+    }
+}
+
+/// A node on a local test network that discovers peers. `advertise`: it accepts connections
+/// and says so once a peer has dialed it back (a public node, or a wallet that is reachable).
+fn peer(tag: &str, limits: PeerLimits, advertise: bool) -> Peer {
+    peer_with(tag, limits, advertise, params())
+}
+
+fn peer_with(tag: &str, limits: PeerLimits, advertise: bool, params: NetworkParams) -> Peer {
+    let dir = std::env::temp_dir().join(format!("z0disc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let node = Arc::new(Mutex::new(Node::open_with(&dir, params).unwrap().0));
+    let net = Network::new(node.clone(), now);
+    net.set_limits(limits);
+    net.set_discovery(Discovery {
+        local: true,
+        advertise: if advertise { Advertise::Auto } else { Advertise::Off },
+        tick: Duration::from_millis(100),
+        seed_wait: Duration::from_secs(1),
+        ..Discovery::default()
+    });
+    net.set_book_path(dir.join("peers.txt"));
+    let addr = net.listen("127.0.0.1:0").unwrap();
+    Peer { node, net, addr, dir }
+}
+
+fn mine(p: &Peer, time: u64, salt: u8) {
+    let (t, seal) = {
+        let node = p.node.lock().unwrap();
+        let t = node.template(ProofFamily::QuantusQpow, &format!("m{salt}"), time).unwrap();
+        let s = z0_qpow::mine(z0_qpow::test_header(salt, TreasuryParams::dev().quantus_rewards_preimage), t.commitment, &t.target_be, 1 << 24).unwrap();
+        (t, Seal::Qpow(s))
+    };
+    let b = StoredBlock { header: t.header.to_bytes().to_vec(), seal: seal.to_bytes(), body: Node::encode_body(&t.body) };
+    p.node.lock().unwrap().submit(&b.header, &b.seal, &b.body, time.max(now())).unwrap();
+    p.net.relay(&b, None);
+}
+
+fn tip(p: &Peer) -> (u64, [u8; 64]) {
+    let n = p.node.lock().unwrap();
+    (n.height(), n.chain().ledger().tip_id())
+}
+
+fn wait_for(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_new_node_finds_the_others_through_one_seed_and_syncs_without_it() {
+    let seed = peer("seed", PeerLimits::default(), true);
+    let t0 = now();
+    for i in 1..=4 {
+        mine(&seed, t0 + i, 10 + i as u8);
+    }
+    let others: Vec<Peer> = ["a", "b", "c"].iter().map(|t| peer(t, PeerLimits::default(), true)).collect();
+    for o in &others {
+        o.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to learn the three public nodes", 30, || seed.net.address_count() >= 3);
+    wait_for("the three to sync", 30, || others.iter().all(|o| tip(o) == tip(&seed)));
+    assert!(others.iter().all(|o| o.net.advertised() == Some(o.addr)), "each was dialed back and advertises its address");
+
+    // A wallet node behind NAT: it accepts nothing and advertises nothing.
+    let wallet = peer("wallet", PeerLimits::default(), false);
+    wallet.net.discover(vec![seed.target()]);
+    wait_for("the wallet to dial the three it learned from the seed", 30, || wallet.kinds(PeerKind::Discovered) == 3);
+    wait_for("the wallet to sync", 30, || tip(&wallet) == tip(&seed));
+    assert_eq!(wallet.net.advertised(), None);
+
+    // The seed goes down; blocks keep coming through the discovered peers.
+    seed.net.shutdown();
+    wait_for("the seed connection gone", 30, || wallet.kinds(PeerKind::Seed) == 0);
+    mine(&others[0], t0 + 10, 40);
+    wait_for("the wallet to follow without the seed", 30, || tip(&wallet).0 == 5 && tip(&wallet) == tip(&others[0]));
+    wait_for("the block to reach the others through the wallet", 30, || others.iter().all(|o| tip(o) == tip(&wallet)));
+    assert_eq!(wallet.kinds(PeerKind::Discovered), 3);
+
+    // Its book survives a restart and lists the three.
+    wallet.net.shutdown();
+    let text = std::fs::read_to_string(wallet.dir.join("peers.txt")).unwrap();
+    for o in &others {
+        assert!(text.contains(&format!("addr {} ", o.addr)), "{text}");
+    }
+    for p in others.iter().chain([&seed, &wallet]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+#[test]
+fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
+    // A seed with two inbound slots that never evicts.
+    let seed = peer("full-seed", PeerLimits { max_inbound: 2, evict: false, ..PeerLimits::default() }, true);
+    let t0 = now();
+    for i in 1..=5 {
+        mine(&seed, t0 + i, 50 + i as u8);
+    }
+    // Two wallets that accept a few connections and are reachable take both slots.
+    let wallet_limits = PeerLimits { max_inbound: 16, ..PeerLimits::default() };
+    let wallets: Vec<Peer> = ["w1", "w2"].iter().map(|t| peer(t, wallet_limits, true)).collect();
+    for w in &wallets {
+        w.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to know both wallets", 30, || seed.net.address_count() >= 2);
+    wait_for("both wallets to sync", 30, || wallets.iter().all(|w| tip(w) == tip(&seed)));
+    assert_eq!(seed.kinds(PeerKind::Inbound), 2);
+
+    // A newcomer that knows only the seed: turned away with the wallets' addresses, it syncs
+    // from them.
+    let newcomer = peer("newcomer", PeerLimits::default(), false);
+    newcomer.net.discover(vec![seed.target()]);
+    wait_for("the newcomer to reach the wallets", 30, || newcomer.kinds(PeerKind::Discovered) == 2);
+    wait_for("the newcomer to sync through the wallets", 30, || tip(&newcomer) == tip(&seed));
+    assert_eq!(newcomer.kinds(PeerKind::Seed), 0);
+    assert_eq!(seed.kinds(PeerKind::Inbound), 2, "the seed kept its two peers");
+    mine(&wallets[0], t0 + 20, 70);
+    wait_for("a new block to reach the newcomer", 30, || tip(&newcomer) == tip(&wallets[0]) && tip(&newcomer).0 == 6);
+    for p in wallets.iter().chain([&seed, &newcomer]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+#[test]
+fn a_node_through_a_proxy_never_advertises_itself() {
+    let seed = peer("proxy-seed", PeerLimits::default(), true);
+    let hidden = peer("proxy-node", PeerLimits::default(), true);
+    // A proxy that relays to the seed (stands in for Tor's SOCKS port).
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in proxy.incoming().flatten() {
+            std::thread::spawn(move || socks_relay(c));
+        }
+    });
+    hidden.net.set_proxy(Some(proxy_addr.to_string()));
+    hidden.net.discover(vec![seed.target()]);
+    wait_for("the proxied node to reach the seed", 30, || hidden.kinds(PeerKind::Seed) == 1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(hidden.net.advertised(), None);
+    assert_eq!(seed.net.address_count(), 0, "nothing of the proxied node reached the seed's book");
+    for p in [&seed, &hidden] {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+/// A minimal SOCKS5 server: no authentication, CONNECT to an IPv4 address or a name.
+fn socks_relay(mut c: std::net::TcpStream) {
+    use std::io::{Read, Write};
+    let mut b = [0u8; 262];
+    if c.read_exact(&mut b[..2]).is_err() {
+        return;
+    }
+    let methods = b[1] as usize;
+    if c.read_exact(&mut b[..methods]).is_err() || c.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    if c.read_exact(&mut b[..4]).is_err() {
+        return;
+    }
+    let target = match b[3] {
+        1 => {
+            let mut a = [0u8; 6];
+            if c.read_exact(&mut a).is_err() {
+                return;
+            }
+            format!("{}.{}.{}.{}:{}", a[0], a[1], a[2], a[3], u16::from_be_bytes([a[4], a[5]]))
+        }
+        3 => {
+            let mut n = [0u8; 1];
+            if c.read_exact(&mut n).is_err() {
+                return;
+            }
+            let mut name = vec![0u8; n[0] as usize + 2];
+            if c.read_exact(&mut name).is_err() {
+                return;
+            }
+            let port = u16::from_be_bytes([name[name.len() - 2], name[name.len() - 1]]);
+            format!("{}:{port}", String::from_utf8_lossy(&name[..name.len() - 2]))
+        }
+        _ => return,
+    };
+    let Ok(up) = std::net::TcpStream::connect(target) else { return };
+    if c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
+        return;
+    }
+    let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut c2, &mut up2);
+    });
+    let mut up = up;
+    let _ = std::io::copy(&mut up, &mut c);
+}
+
+#[test]
+fn a_node_not_upgraded_for_a_fork_is_dropped_at_the_fork_height_not_banned() {
+    const FORK: u64 = 4;
+    let upgraded = || {
+        let mut p = params();
+        p.aux_lock = Some(AuxLockPins { height: FORK, free_parents: false });
+        p
+    };
+    let seed = peer_with("rules-seed", PeerLimits::default(), true, upgraded());
+    let new = peer_with("rules-new", PeerLimits::default(), true, upgraded());
+    let old = peer_with("rules-old", PeerLimits::default(), true, params());
+    let t0 = now();
+    for i in 1..FORK - 1 {
+        mine(&seed, t0 + i, 70 + i as u8);
+    }
+    new.net.discover(vec![seed.target()]);
+    old.net.discover(vec![seed.target()]);
+    wait_for("both to sync before the fork", 30, || tip(&new) == tip(&seed) && tip(&old) == tip(&seed));
+    wait_for("the new node to dial the old one it learned of", 30, || new.kinds(PeerKind::Discovered) == 1);
+    let has = |p: &Peer, other: &Peer| p.net.peers().iter().any(|i| i.identity == other.net.identity().fingerprint());
+    assert!(has(&seed, &old) && has(&new, &old), "before the fork the old node is a peer like any other");
+
+    // The next block is at the fork height: the old node no longer follows the same rules.
+    mine(&seed, t0 + 10, 80);
+    wait_for("the old node dropped by both", 30, || !has(&seed, &old) && !has(&new, &old));
+    mine(&seed, t0 + 11, 81);
+    wait_for("the new node to follow past the fork", 30, || tip(&new) == tip(&seed) && tip(&new).0 == FORK);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!has(&new, &old), "the old node is not dialed again");
+    assert!(has(&new, &seed));
+    assert_eq!((seed.net.banned_count(), new.net.banned_count(), old.net.banned_count()), (0, 0, 0), "dropped, not banned");
+
+    // A node of the release before the address exchange sends no signal and no rules.
+    let mut raw = PeerConn::dial(seed.addr, &Identity::generate().unwrap(), None).unwrap();
+    let (network, genesis) = {
+        let n = seed.node.lock().unwrap();
+        (n.params().network.clone(), n.chain().ledger().genesis_id())
+    };
+    raw.send(&Msg::Hello { network, genesis, height: FORK - 1 }).unwrap();
+    raw.send(&Msg::GetBlocks { locator: vec![genesis] }).unwrap();
+    raw.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let closed = loop {
+        match raw.recv() {
+            Ok(_) => continue,
+            Err(e) => break !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        }
+    };
+    assert!(closed, "an un-upgraded node is dropped past the fork");
+    assert_eq!(seed.net.banned_count(), 0);
+    for p in [&seed, &new, &old] {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}

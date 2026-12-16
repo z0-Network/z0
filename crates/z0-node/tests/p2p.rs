@@ -377,7 +377,7 @@ fn getinfo_and_getpeerinfo_report_connections_without_inbound_addresses() {
     assert_eq!(pa["p2p"], true);
     assert_eq!(pa["peers"], json!([{"direction": "inbound"}]), "no address for an inbound peer");
     let pb = call(&b, &net_b, "getpeerinfo");
-    assert_eq!(pb["peers"], json!([{"direction": "outbound", "address": addr_a.to_string()}]));
+    assert_eq!(pb["peers"], json!([{"direction": "outbound", "kind": "peer", "address": addr_a.to_string()}]));
     // Without a network (tests, embedded nodes): null counts and an empty list.
     assert!(rpc::handle(&a, &json!({"method": "getinfo"}))["result"]["peers"].is_null());
     assert_eq!(rpc::handle(&a, &json!({"method": "getpeerinfo"}))["result"]["p2p"], false);
