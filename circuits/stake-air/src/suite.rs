@@ -31,6 +31,7 @@ use z0_stake::StakeParams;
 use payment_air::{
     program::Program,
     suite::{decode_vk, sha3_hex},
+    prep_cache::Rebuild,
     verifier::ShapeVerifier,
     SC,
 };
@@ -40,7 +41,7 @@ use crate::{
     create::{self, create_program_m, parse_create_input, CreateVerifier, KeyMode, NOTE_V2, NOTE_V3},
     exit::{self, exit_program_v, parse_exit_input, ExitVerifier},
     unbond::{self, parse_unbond_input, unbond_program, UnbondVerifier},
-    verifier::{PrepRebuild, StakeVerifier},
+    verifier::StakeVerifier,
 };
 
 pub const MANIFEST: &str = "manifest.txt";
@@ -255,7 +256,7 @@ pub fn add_verifier_cached(
     // the preprocessed commitment is rebuilt from the program's AIRs and must be the key's;
     // a tree read from the cache file is rebuilt again if a proof fails against it
     let keep = |inner: &ShapeVerifier, airs: Box<dyn Fn() -> Result<Vec<AirRef<SC>>, String> + Send + Sync>| {
-        (cache.is_some() && inner.prep.is_some()).then(|| PrepRebuild::new(airs))
+        cache.filter(|_| inner.prep.is_some()).map(|file| Rebuild::new(airs, file))
     };
     let rebuild = match program {
         StakeProgram::Attest => {

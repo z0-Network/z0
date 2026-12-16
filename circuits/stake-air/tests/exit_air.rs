@@ -412,6 +412,11 @@ fn cached_tree_is_rebuilt_when_a_proof_fails_against_it() {
     let written = std::fs::read(&file).expect("the tree is cached");
     let bytes = v.exit.as_ref().unwrap().inner.encode(&proof).unwrap();
     v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("verifies from the cache");
+    let mut wrong = bytes.clone();
+    let at = wrong.len() / 2;
+    wrong[at] ^= 1;
+    assert!(v.verify_bond_exit(&e.f.statement, &wrong, &e.ctx).is_err());
+    assert!(!v.prep_rebuilt(StakeProgram::Exit), "a wrong proof alone leaves an intact file in place");
 
     let mut bad = written.clone();
     bad[written.len() / 4..written.len() * 3 / 4].iter_mut().for_each(|b| *b ^= 0x55);
@@ -419,10 +424,8 @@ fn cached_tree_is_rebuilt_when_a_proof_fails_against_it() {
     std::io::Write::write_all(&mut f, &bad).unwrap();
     drop(f);
     v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("verifies with a rebuilt tree");
+    assert!(v.prep_rebuilt(StakeProgram::Exit));
     v.verify_bond_exit(&e.f.statement, &bytes, &e.ctx).expect("and keeps it");
-    let mut wrong = bytes.clone();
-    let at = wrong.len() / 2;
-    wrong[at] ^= 1;
     assert!(v.verify_bond_exit(&e.f.statement, &wrong, &e.ctx).is_err(), "a changed proof is still refused");
 
     // without a cache directory nothing is rebuilt and nothing is written

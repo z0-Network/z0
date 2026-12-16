@@ -9,13 +9,10 @@
 //! exit tags), anchor/snapshot/origin authority, `B`/`W_elig` authority and the canonical
 //! checkpoint id stay ledger rules, exactly as for the P2 OpenVM verifier.
 
-use std::sync::OnceLock;
-
-use openvm_stark_backend::AirRef;
 use payment_air::{
+    prep_cache::Rebuild,
     verifier::{ShapeVerifier, VerifyError},
     wire::Prep,
-    SC,
 };
 use z0_stake::{TransportAttestationContext, TransportBondCreateContext, TransportBondExitContext, TransportUnbondContext, StakeParams};
 
@@ -26,19 +23,6 @@ use crate::{
     suite::StakeProgram,
     unbond::UnbondVerifier,
 };
-
-/// A tree read from the cache file is rebuilt from the AIRs the first time a proof fails
-/// against it, and that proof is checked once more.
-pub(crate) struct PrepRebuild {
-    airs: Box<dyn Fn() -> Result<Vec<AirRef<SC>>, String> + Send + Sync>,
-    tree: OnceLock<Result<Option<Prep>, String>>,
-}
-
-impl PrepRebuild {
-    pub(crate) fn new(airs: impl Fn() -> Result<Vec<AirRef<SC>>, String> + Send + Sync + 'static) -> Self {
-        Self { airs: Box::new(airs), tree: OnceLock::new() }
-    }
-}
 
 pub struct StakeVerifier {
     pub attestation: Option<AttestationVerifier>,
@@ -56,7 +40,7 @@ pub struct StakeVerifier {
     /// `binding` line; `suite::add_verifier` builds the creation programs with it).
     pub key_mode: KeyMode,
     /// Programs whose tree came from the cache file.
-    pub(crate) rebuild: Vec<(StakeProgram, PrepRebuild)>,
+    pub(crate) rebuild: Vec<(StakeProgram, Rebuild)>,
 }
 
 impl Default for StakeVerifier {
@@ -110,31 +94,22 @@ impl StakeVerifier {
             .map_err(|e| format!("bond creation proof refused: {e:?}"))
     }
 
-    /// `verify` against the program's tree. A tree read from the cache file that fails a proof
-    /// is rebuilt from the AIRs once, and from then on used instead.
+    /// `verify` against the program's tree; a tree read from the cache file is rebuilt once if
+    /// the file changed (`payment_air::prep_cache::Rebuild`).
     fn checked(
         &self,
         program: StakeProgram,
         inner: &ShapeVerifier,
         verify: impl Fn(Option<&Prep>) -> Result<(), VerifyError>,
     ) -> Result<(), VerifyError> {
-        let Some((_, r)) = self.rebuild.iter().find(|(p, _)| *p == program) else {
-            return verify(inner.prep.as_ref());
-        };
-        if let Some(Ok(prep)) = r.tree.get() {
-            return verify(prep.as_ref());
+        match self.rebuild.iter().find(|(p, _)| *p == program) {
+            Some((_, r)) => r.verify(inner, &format!("stake {}", program.name()), verify),
+            None => verify(inner.prep.as_ref()),
         }
-        let first = verify(inner.prep.as_ref());
-        let Err(VerifyError::Proof(_)) = first else {
-            return first;
-        };
-        let tree = r.tree.get_or_init(|| {
-            eprintln!("stake {}: proof failed against the cached tree; rebuilding it", program.name());
-            (r.airs)().and_then(|airs| payment_air::wire::prep_tree(&inner.engine, &inner.vk, &airs))
-        });
-        match tree {
-            Ok(prep) => verify(prep.as_ref()),
-            Err(_) => first,
-        }
+    }
+
+    /// Whether the tree of `program` read from the cache file was rebuilt.
+    pub fn prep_rebuilt(&self, program: StakeProgram) -> bool {
+        self.rebuild.iter().any(|(p, r)| *p == program && r.rebuilt())
     }
 }

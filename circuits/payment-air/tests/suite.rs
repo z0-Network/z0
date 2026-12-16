@@ -185,12 +185,19 @@ fn cached_commitments_are_checked_and_rebuilt() {
     {
         let s = load();
         s.verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies from the cache");
+        // a wrong proof alone leaves the tree as it is
+        let mut wrong = wire.clone();
+        let at = wrong.len() / 2;
+        wrong[at] ^= 1;
+        assert!(s.verify(&a.fields.statement, &wrong, &a.fields.context).is_err());
+        assert!(!s.shape(Shape::new(1, 2).unwrap()).unwrap().prep_rebuilt(), "an intact file is kept");
         let mut bad = written.clone();
         bad[written.len() / 4..written.len() * 3 / 4].iter_mut().for_each(|b| *b ^= 0x55);
         let mut f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         std::io::Write::write_all(&mut f, &bad).unwrap();
         drop(f);
         s.verify(&a.fields.statement, &wire, &a.fields.context).expect("verifies with a rebuilt tree");
+        assert!(s.shape(Shape::new(1, 2).unwrap()).unwrap().prep_rebuilt());
         s.verify(&a.fields.statement, &wire, &a.fields.context).expect("and keeps it");
         drop(s);
         std::fs::write(&file, &written).unwrap();

@@ -15,10 +15,7 @@
 //! commitments, envelope encodings) and rebuilds every public value of the proof from the
 //! canonical statement bytes and the ledger-supplied context before verifying.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use openvm_circuit_primitives::var_range::VariableRangeCheckerChip;
 use openvm_stark_backend::{p3_matrix::dense::RowMajorMatrix, proof::Proof, AirRef};
@@ -838,14 +835,7 @@ pub struct PaymentVerifier {
     /// the suite's reward maturity (blocks): public value `t1` is rebuilt with it
     pub maturity: u64,
     /// set when `inner.prep` was read from the cache file
-    pub(crate) rebuild: Option<PrepRebuild>,
-}
-
-/// A tree read from the cache file is rebuilt from the AIRs the first time a proof fails
-/// against it, and that proof is checked once more.
-pub(crate) struct PrepRebuild {
-    pub(crate) airs: Box<dyn Fn() -> Result<Vec<AirRef<SC>>, String> + Send + Sync>,
-    pub(crate) tree: OnceLock<Result<Option<crate::wire::Prep>, String>>,
+    pub(crate) rebuild: Option<crate::prep_cache::Rebuild>,
 }
 
 impl PaymentVerifier {
@@ -870,21 +860,13 @@ impl PaymentVerifier {
         let Some(rebuild) = &self.rebuild else {
             return self.inner.verify_bytes(proof, &expected);
         };
-        if let Some(Ok(prep)) = rebuild.tree.get() {
-            return self.inner.verify_bytes_with(proof, &expected, prep.as_ref());
-        }
-        let first = self.inner.verify_bytes(proof, &expected);
-        let Err(VerifyError::Proof(_)) = first else {
-            return first;
-        };
-        let tree = rebuild.tree.get_or_init(|| {
-            eprintln!("payment {}x{}: proof failed against the cached tree; rebuilding it", self.ids.shape.n_in, self.ids.shape.n_out);
-            (rebuild.airs)().and_then(|airs| crate::wire::prep_tree(&self.inner.engine, &self.inner.vk, &airs))
-        });
-        match tree {
-            Ok(prep) => self.inner.verify_bytes_with(proof, &expected, prep.as_ref()),
-            Err(_) => first,
-        }
+        let what = format!("payment {}x{}", self.ids.shape.n_in, self.ids.shape.n_out);
+        rebuild.verify(&self.inner, &what, |prep| self.inner.verify_bytes_with(proof, &expected, prep))
+    }
+
+    /// Whether the tree read from the cache file was rebuilt.
+    pub fn prep_rebuilt(&self) -> bool {
+        self.rebuild.as_ref().is_some_and(|r| r.rebuilt())
     }
 
     /// Wire bytes of a proof that verifies under this key.

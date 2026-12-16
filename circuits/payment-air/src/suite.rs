@@ -131,10 +131,7 @@ impl PaymentVerifier {
         let inner = ShapeVerifier::from_vk(engine, program, vk)?
             .with_prep_cached(airs, cache)?
             .with_encoding(crate::wire::Encoding::of(mode));
-        let rebuild = (cache.is_some() && inner.prep.is_some()).then(|| crate::payment::PrepRebuild {
-            airs: Box::new(move || setup_airs(mode, shape, note_version)),
-            tree: Default::default(),
-        });
+        let rebuild = cache.filter(|_| inner.prep.is_some()).map(|file| crate::prep_cache::Rebuild::new(move || setup_airs(mode, shape, note_version), file));
         Ok(Self { inner, ids, maturity, rebuild })
     }
 }
