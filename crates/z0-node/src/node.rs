@@ -181,6 +181,10 @@ impl PaymentProofVerifier for Remembering {
 /// peer network drop an announcement of a block this node has without rebuilding it.
 const RECENT_HEADERS: usize = 4096;
 
+/// Most disconnected blocks whose payments a reorganization hands back to the mempool. Past
+/// that the wallets resubmit their own.
+const RETURNED_BLOCKS: usize = 64;
+
 #[derive(Default)]
 struct RecentHeaders {
     set: HashSet<[u8; 64]>,
@@ -1344,6 +1348,30 @@ impl Node {
         self.folded_back.extend(back);
     }
 
+    /// After a reorganization: the payments of the blocks it disconnected (from `old_tip` down
+    /// to the fork), oldest first, for `return_folded` to admit again against the new tip.
+    /// Folded payments have no proof in the body; `take_folded_back` covers this node's own.
+    fn take_disconnected(&mut self, old_tip: &BlockId, fork_height: u64) {
+        let mut ids = vec![];
+        let mut at = *old_tip;
+        while let Some((parent, height)) = self.chain.header_link(&at) {
+            if height <= fork_height || ids.len() == RETURNED_BLOCKS {
+                break;
+            }
+            ids.push(at);
+            at = parent;
+        }
+        for id in ids.iter().rev() {
+            let Some((_, r)) = self.blocks.get(id) else { continue };
+            let Some((body, _)) = self.read(&r).and_then(|b| decode_block_body(&b.body)) else { continue };
+            for tx in body.payments {
+                if !tx.proof.is_empty() && !self.mempool.contains(&crate::mempool::payment_id(&tx)) && !self.folded_back.contains(&tx) {
+                    self.folded_back.push(tx);
+                }
+            }
+        }
+    }
+
     /// Whether a root for a template is being proved.
     pub fn root_proof_pending(&self) -> bool {
         self.root_worker.as_ref().is_some_and(|w| w.busy())
@@ -1455,6 +1483,7 @@ impl Node {
         }
         let Incoming { header: h, seal: s, body: b, stake, digest, record, .. } = block;
         let votes: Vec<StakeTx> = stake.iter().filter(|t| t.kind == z0_ledger::StakeKind::VoteBatch).cloned().collect();
+        let old_tip = self.chain.ledger().tip_id();
         let submitted = self.chain.submit_block_digested(&h, &s, b, stake, digest, now);
         if !votes.is_empty() && self.chain.ledger().finality_params().is_some() {
             self.watch.watch_votes(self.chain.ledger(), &votes);
@@ -1490,7 +1519,7 @@ impl Node {
             sync
         };
         drop(record);
-        self.note_outcome(&outcome);
+        self.note_outcome(&outcome, &old_tip);
         if self.chain.beats_tip(&id) && !self.chain.missing_bodies(&id).is_empty() {
             self.following = Some(id);
         }
@@ -1550,11 +1579,12 @@ impl Node {
         NodeError::Store(StoreError::Io(e))
     }
 
-    fn note_outcome(&mut self, outcome: &Submitted) {
+    fn note_outcome(&mut self, outcome: &Submitted, old_tip: &BlockId) {
         match outcome {
             Submitted::Reorganized => {
                 self.take_folded_back();
                 let Some(r) = self.chain.last_reorg() else { return };
+                self.take_disconnected(old_tip, r.fork_height);
                 self.reorgs.count += 1;
                 self.reorgs.deepest = self.reorgs.deepest.max(r.depth);
                 self.reorgs.last = Some(r);
@@ -1593,8 +1623,9 @@ impl Node {
                 self.following = None;
                 return;
             };
+            let old_tip = self.chain.ledger().tip_id();
             match self.chain.submit_block(&h, &s, body, stake, now) {
-                Ok((_, outcome)) => self.note_outcome(&outcome),
+                Ok((_, outcome)) => self.note_outcome(&outcome, &old_tip),
                 Err(ChainError::Ledger(LedgerError::DuplicateBlock)) => {}
                 Err(e) => {
                     eprintln!("z0d: stored block of a heavier branch not connected: {e:?}");
@@ -1604,8 +1635,9 @@ impl Node {
             }
         }
         self.following = None;
+        let old_tip = self.chain.ledger().tip_id();
         let outcome = self.chain.reconsider(&target);
-        self.note_outcome(&outcome);
+        self.note_outcome(&outcome, &old_tip);
     }
 
     /// The block after which peers are to be asked for blocks, once: a branch beats the tip
@@ -2116,17 +2148,20 @@ pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), No
     if let Err(e) = sync.run() {
         return Err(node.lock().unwrap().poison(e));
     }
-    if outcome == Submitted::Reorganized {
-        return_folded(node);
-    }
+    // A reorganization may also come from a followed branch, whatever this block's outcome.
+    return_folded(node);
     Ok(outcome)
 }
 
-/// Give the mempool back the payments this node folded into blocks a reorganization
-/// disconnected, through the usual admission (proofs checked without the node lock). One the
-/// new chain no longer allows is refused like any other payment.
+/// Give the mempool back the payments of blocks a reorganization disconnected, and the ones
+/// this node folded into them, through the usual admission (proofs checked without the node
+/// lock). One the new chain no longer allows (spent, expired, anchor gone) is refused like any
+/// other payment.
 pub fn return_folded(node: &Mutex<Node>) -> usize {
     let back = std::mem::take(&mut node.lock().unwrap().folded_back);
+    if back.is_empty() {
+        return 0;
+    }
     back.into_iter().filter(|tx| submit_payment(node, tx.statement.clone(), tx.proof.clone(), Some(tx.reference_height), tx.proof_suite).is_ok()).count()
 }
 

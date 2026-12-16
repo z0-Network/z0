@@ -408,6 +408,39 @@ fn reorg_drops_payments_and_replay_reproduces_the_state() {
     assert_eq!(node.chain().ledger().state_digest(), digest);
 }
 
+#[test]
+fn reorg_returns_payments_the_new_chain_still_allows() {
+    // Y mines A with payments 1 and 3. X spends 3 another way in B, then builds B2 on it.
+    let x = open("return-x");
+    let y = open("return-y");
+    submit(&y, &payment(&y, &[1], 3)).unwrap();
+    submit(&y, &payment(&y, &[3], 3)).unwrap();
+    let a = template(&y, T0 + 60);
+    assert_eq!(a.body.payments.len(), 2);
+    assert_eq!(mine_template(&y, &a, T0 + 60), Submitted::Extended);
+    submit(&x, &payment(&x, &[3], 9)).unwrap();
+    for h in 1..=2 {
+        assert_eq!(mine_template(&x, &template(&x, T0 + 60 * h + 1), T0 + 60 * h + 1), Submitted::Extended);
+    }
+    for h in 1..=2 {
+        let b = x.lock().unwrap().best_block_at(h).unwrap().1;
+        let block = z0_node::node::Incoming::decode(&b.header, &b.seal, &b.body).unwrap();
+        z0_node::node::submit_block(&y, block, test_now()).unwrap();
+    }
+    let n = y.lock().unwrap();
+    assert_eq!(n.chain().ledger().tip_id(), x.lock().unwrap().chain().ledger().tip_id());
+    // Payment 1 is pending again, checked against the new tip; payment 3 is spent by B.
+    assert_eq!(n.mempool().len(), 1);
+    assert!(n.mempool().spends(&[1; 64]) && !n.chain().ledger().is_spent(&[1; 64]));
+    assert!(!n.mempool().spends(&[3; 64]) && n.chain().ledger().is_spent(&[3; 64]));
+    drop(n);
+    // It is mined on the new chain like any other.
+    let t = template(&y, T0 + 240);
+    assert_eq!(t.body.payments.len(), 1);
+    assert_eq!(mine_template(&y, &t, T0 + 240), Submitted::Extended);
+    assert!(y.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
+}
+
 /// Peers' local clock for the relay test (the test chain's times are in the future).
 fn test_now() -> u64 {
     T0 + 10_000
