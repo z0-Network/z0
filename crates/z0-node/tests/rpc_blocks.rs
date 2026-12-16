@@ -149,6 +149,16 @@ fn explorer_fields_on_dev_blocks() {
     let b2 = call(&node, "getblockinfo", json!({"height": 2}))["result"].clone();
     assert_eq!(b2["target_hex"], hex::encode(be));
     assert_eq!(b2["anchors"], json!([]), "a dev block without an anchor section");
+    for field in ["height", "id", "parent", "family", "time", "target_hex", "anchors", "size", "payment_fees", "rewards", "payments", "stake", "confirmations", "tip_height", "finalized_height", "final"] {
+        assert!(b2.get(field).is_some(), "getblockinfo keeps `{field}`");
+    }
+    for reward in b2["rewards"].as_array().unwrap() {
+        for field in ["role", "amount", "name", "address", "commitment"] {
+            assert!(reward.get(field).is_some(), "a reward entry keeps `{field}`");
+        }
+    }
+    let miner = b2["rewards"].as_array().unwrap().iter().find(|r| r["role"] == "miner").expect("a miner reward");
+    assert_eq!((miner["name"].as_str(), miner["profile"].is_null()), (Some("Miner"), true));
     let summary = call(&node, "getblocksummary", json!({"from": 3, "count": 4}))["result"].clone();
     let rows = summary["blocks"].as_array().unwrap();
     assert_eq!(rows[1]["height"], 2);

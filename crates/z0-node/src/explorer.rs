@@ -405,10 +405,8 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
     let (body, stake) = decode_block_body(&stored.body).ok_or("bad body")?;
     let chain_id = n.params().chain().chain_id;
     let openings = n.chain().ledger().expand_reward_openings(&body.reward_openings).unwrap_or_else(|_| body.reward_openings.clone());
-    // Founder outputs carry the founder's name (from the profile), others none.
     let founders = n.params().v2_capabilities().ok().flatten().map(|(_, f)| f);
-    let names = crate::profile::founder_names(n.params());
-    let founder_name = |cap: &[u8]| founders.as_ref().and_then(|f| f.iter().position(|c| c[..] == *cap)).map(|i| names[i].clone());
+    let founder_profile = |cap: &[u8]| founders.as_ref().and_then(|f| f.iter().position(|c| c[..] == *cap)).map(|i| format!("core{}", i + 1));
     let rewards: Vec<Value> = openings
         .iter()
         .zip(&body.reward_outputs)
@@ -416,7 +414,15 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
             Ok(o) => json!({
                 "role": match o.role { RewardRole::Miner => "miner", RewardRole::Development => "development", RewardRole::Staking => "staking", RewardRole::Founder => "founder", RewardRole::LaunchReserve => "launch-reserve", RewardRole::Claim => "claim" },
                 "amount": o.amount,
-                "name": if o.role == RewardRole::Founder { founder_name(&o.capability) } else { None },
+                "name": match o.role {
+                    RewardRole::Founder => founder_profile(&o.capability).map(|p| format!("Core {}", &p[4..])).unwrap_or_else(|| "Founder".into()),
+                    RewardRole::Miner => "Miner".into(),
+                    RewardRole::Development => "Treasury".into(),
+                    RewardRole::Staking => "Staking".into(),
+                    RewardRole::LaunchReserve => "Launch reserve".into(),
+                    RewardRole::Claim => "Claim".into(),
+                },
+                "profile": if o.role == RewardRole::Founder { founder_profile(&o.capability) } else { None },
                 "address": z0_address::encode(&o.capability, chain_id).ok(),
                 "commitment": hex::encode(c),
             }),

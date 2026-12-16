@@ -204,8 +204,6 @@ pub mod rules {
     /// genesis set each family's first target from it (one block per 90 s at that rate);
     /// `z0d genesis --initial-hashrate` overrides a family.
     pub const LAUNCH_HASHRATE: [f64; 3] = [104e12, 700e6, 1.124e9];
-    /// Display names of founder 1 and founder 2 on main and test (block explorer).
-    pub const FOUNDER_NAMES: [&str; 2] = ["Th0rigin", "Trunov"];
     /// Each family's block time with all three mining: 30 s blocks x 3 families.
     pub const FAMILY_SPACING_SECONDS: u64 = 90;
     /// ASERT half-life: 10 minutes (`z0_mining::work::MAINNET_HALF_LIFE`).
@@ -585,15 +583,6 @@ const DEV_CAPABILITY_LABELS: [&str; 3] = ["development", "dev-founder-1", "dev-f
 ///   anchor set with the owner's treasuries.
 ///
 /// Returns the notices to print (dev options).
-/// Display names of founder 1 and founder 2 (`getblockinfo` reward `name`): the owners on main
-/// and test, "Founder 1" and "Founder 2" elsewhere.
-pub fn founder_names(params: &NetworkParams) -> [String; 2] {
-    match Profile::of(params) {
-        Ok(Profile::Main | Profile::Test) => rules::FOUNDER_NAMES.map(String::from),
-        _ => ["Founder 1".into(), "Founder 2".into()],
-    }
-}
-
 pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     let profile = Profile::of(params)?;
     let Some(pins) = params.profile.as_ref() else {
