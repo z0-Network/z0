@@ -219,6 +219,9 @@ stage_network() {
             mkdir -p "$k/cache"
             cp "$pa2_fork_cache"/pk2_*.bin "$pa2_fork_cache"/pk2_*.sha3 "$k/cache/"
         done
+        for s in $prep; do
+            [ -s "$pa2_fork_cache/prep_$s.bin" ] && cp "$pa2_fork_cache/prep_$s.bin" "$1/payment-suites/pa2-main-d2g/cache/"
+        done
     fi
     ship_cache "$pa2_cache" "$1"/payment-suites pa2 "$prep"
     ship_cache "$sa2_cache" "$1"/stake-suites sa2
