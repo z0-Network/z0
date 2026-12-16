@@ -14,7 +14,7 @@ use z0_mining::parents::{push_script_num, ProofFamily};
 use z0_mining::registry::*;
 use z0_mining::relay::{compact_to_target, RelayBatch};
 use z0_mining::treasury::TreasuryParams;
-use z0_mining::{AnchorError, Chain, ChainError, FamilyParams, Seal, Submitted, WorkParams, U320};
+use z0_mining::{AnchorError, Chain, ChainError, ChildHeader, FamilyParams, Seal, Submitted, WorkParams, U320};
 use z0_relation::{Digest64, TransportContext};
 
 const Z0_ID: u32 = 0x7A30;
@@ -262,6 +262,11 @@ struct Built {
 
 /// Template with `declared`, seal with what `make` builds, submit.
 fn submit(c: &mut Chain, parent: [u8; 64], family: usize, time: u64, relay: Vec<RelayBatch>, declared: &[(u8, u8)], make: impl FnOnce([u8; 32], &U320) -> Built) -> Result<([u8; 64], Submitted), ChainError> {
+    let (header, bs, body) = build(c, parent, family, time, relay, declared, make)?;
+    c.submit_block(&header, &bs, body, vec![], time)
+}
+
+fn build(c: &mut Chain, parent: [u8; 64], family: usize, time: u64, relay: Vec<RelayBatch>, declared: &[(u8, u8)], make: impl FnOnce([u8; 32], &U320) -> Built) -> Result<(ChildHeader, BlockSeal, BlockBody), ChainError> {
     let mut reward = [0x5A; 64];
     reward[..8].copy_from_slice(&time.to_be_bytes());
     reward[8] = family as u8;
@@ -273,7 +278,7 @@ fn submit(c: &mut Chain, parent: [u8; 64], family: usize, time: u64, relay: Vec<
     assert_eq!(section.declarations(), declared);
     let bs = BlockSeal { seal: b.seal, anchors: (!section.is_empty()).then_some(section) };
     assert_eq!(BlockSeal::from_bytes(&bs.to_bytes()).as_ref(), Some(&bs), "block seal round-trips");
-    c.submit_block(&header, &bs, body, vec![], time)
+    Ok((header, bs, body))
 }
 
 fn err(r: Result<([u8; 64], Submitted), ChainError>) -> AnchorError {
@@ -622,4 +627,38 @@ fn by_default_a_cochild_alone_is_refused() {
         Built { seal: seal(t, Some((ltc, ltc_pay())), &tree, 0x2000_0000), anchors: vec![AnchorProof::Parent { chain: LTC }, cochild(&tree, &good)] }
     })
     .unwrap();
+}
+
+#[test]
+fn relayed_copies_must_carry_the_seal_the_miner_made() {
+    let mut n = net(registry(REG, G - 3600, REG), lock(2, true), true);
+    let ltc = n.ltc;
+    let doge_pair: fn(&Tree) -> bool = |t| t.slot(FREE_ODD) / 2 == t.slot(DOGE_AUX_CHAIN_ID) / 2;
+    let (header, honest, body) = build(&mut n.c, n.b1, SCRYPT, G + 120, vec![], &[(0, LTC)], |aux, t| {
+        let tree = Tree::find(2, &[(Z0_ID, aux), (FREE_ODD, [5; 32])], doge_pair);
+        Built { seal: seal(t, Some((ltc, ltc_pay())), &tree, 0x2000_0000), anchors: vec![AnchorProof::Parent { chain: LTC }, vacant(&tree, SlotLeaf::Empty)] }
+    })
+    .unwrap();
+    let section = honest.anchors.clone().unwrap();
+    let copy = |anchors: Vec<AnchorProof>| BlockSeal { seal: honest.seal.clone(), anchors: Some(AnchorSection { relay: vec![], anchors }) };
+    let junk = AnchorProof::Vacant { chain: DOGE, leaf: SlotLeaf::Empty, chain_branch: vec![] };
+    // Vacant proofs are outside the block key: one swapped for junk, or the list reordered, keeps it.
+    let extra = copy(vec![section.anchors[0].clone(), junk]);
+    let swapped = copy(vec![section.anchors[1].clone(), section.anchors[0].clone()]);
+    for bad in [&extra, &swapped] {
+        assert_eq!(bad.anchors.as_ref().unwrap().digest(), section.digest());
+    }
+    assert!(!swapped.anchors.as_ref().unwrap().is_canonical());
+    assert!(matches!(n.c.check_seal(&header, &extra, G + 120), Err(ChainError::Anchor(AnchorError::VacantSlot))));
+    assert!(matches!(n.c.check_seal(&header, &swapped, G + 120), Err(ChainError::Anchor(AnchorError::NotCanonical))));
+    // The miner's copy still passes after them, and connects.
+    n.c.check_seal(&header, &honest, G + 120).unwrap();
+    n.c.submit_block(&header, &honest, body, vec![], G + 120).unwrap();
+    // A junk vacant proof before the lock fails the seal check too.
+    let mut m = net(registry(REG, G - 3600, REG), lock(100, true), true);
+    let ltc = m.ltc;
+    let (header, honest, _) = build(&mut m.c, m.b1, SCRYPT, G + 120, vec![], &[(0, LTC)], |aux, t| Built { seal: seal(t, Some((ltc, ltc_pay())), &solo(aux), 0x2000_0000), anchors: vec![AnchorProof::Parent { chain: LTC }] }).unwrap();
+    let extra = BlockSeal { seal: honest.seal.clone(), anchors: Some(AnchorSection { relay: vec![], anchors: vec![AnchorProof::Parent { chain: LTC }, AnchorProof::Vacant { chain: DOGE, leaf: SlotLeaf::Empty, chain_branch: vec![] }] }) };
+    assert!(matches!(m.c.check_seal(&header, &extra, G + 120), Err(ChainError::Anchor(AnchorError::VacantBeforeLock))));
+    m.c.check_seal(&header, &honest, G + 120).unwrap();
 }

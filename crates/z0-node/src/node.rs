@@ -1838,6 +1838,12 @@ impl Node {
         self.chain.check_work(&block.header, &block.seal, now)
     }
 
+    /// `check_work` and the seal rules that need no body (`Chain::check_seal`): a block that
+    /// fails is not passed on.
+    pub fn check_seal(&mut self, header: &ChildHeader, seal: &BlockSeal, now: u64) -> Result<(), ChainError> {
+        self.chain.check_seal(header, seal, now)
+    }
+
     /// Whether a block with this header commitment was stored recently (the last
     /// `RECENT_HEADERS` blocks; an older block may be reported as unknown).
     pub fn has_header(&self, commitment: &[u8; 64]) -> bool {

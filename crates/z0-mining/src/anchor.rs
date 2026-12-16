@@ -146,6 +146,17 @@ impl AnchorSection {
         self.anchors.iter().filter(|a| !matches!(a, AnchorProof::Vacant { .. })).map(AnchorProof::declaration).collect()
     }
 
+    /// Declared anchors first, in the order the header binds, then at most one `Vacant` proof
+    /// per chain in ascending chain order. The body root does not bind the vacant proofs, so
+    /// this is the one order a relayed copy may carry.
+    pub fn is_canonical(&self) -> bool {
+        let first_vacant = self.anchors.iter().position(|a| matches!(a, AnchorProof::Vacant { .. })).unwrap_or(self.anchors.len());
+        let (declared, vacant) = self.anchors.split_at(first_vacant);
+        declared.iter().all(|a| !matches!(a, AnchorProof::Vacant { .. }))
+            && vacant.iter().all(|a| matches!(a, AnchorProof::Vacant { .. }))
+            && vacant.windows(2).all(|w| w[0].chain() < w[1].chain())
+    }
+
     /// The digest bound into the z0 body root (None for an empty section).
     pub fn digest(&self) -> Option<[u8; 64]> {
         anchor_digest(&self.relay, &self.declarations())
@@ -347,6 +358,8 @@ pub enum AnchorError {
     Bip34,
     /// A `Vacant` proof below the lock height.
     VacantBeforeLock,
+    /// Vacant proofs before a declared anchor, out of chain order or repeated.
+    NotCanonical,
     /// The slot this co-child chain takes in z0's tree is neither declared nor shown vacant.
     HiddenChild(u8),
     /// A `Vacant` proof that does not lead to z0's tree root, or for a slot z0 itself holds.

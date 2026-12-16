@@ -1164,6 +1164,69 @@ impl Chain {
         headers::check_seal(&self.work, header, &block_seal.seal, &target)
     }
 
+    /// `check_work` plus the seal rules of `submit_block` (anchors and treasury output): what a
+    /// node checks before it passes an announced block on. The anchor list must also be in its
+    /// canonical form (`AnchorSection::is_canonical`), which the body root does not bind.
+    /// Relayed headers of the section that pass are kept, as `submit_block` keeps them.
+    pub fn check_seal(&mut self, header: &ChildHeader, block_seal: &BlockSeal, local_utc: u64) -> Result<(), ChainError> {
+        self.check_work(header, block_seal, local_utc)?;
+        if block_seal.anchors.as_ref().is_some_and(|s| !s.is_canonical()) {
+            return Err(ChainError::Anchor(AnchorError::NotCanonical));
+        }
+        let parent = self.parent_node(&header.parent)?.clone();
+        self.seal_rules(&parent, header, block_seal).map(|_| ())
+    }
+    /// The seal rules that need the parent's branch but not the body: the relay section (R2),
+    /// the anchors (R1, R3-R5) and the treasury output. Returns the relay view after this block.
+    fn seal_rules(&mut self, parent: &HeaderNode, header: &ChildHeader, block_seal: &BlockSeal) -> Result<Option<Arc<BranchRelay>>, ChainError> {
+        let seal = &block_seal.seal;
+        let section = block_seal.anchors.as_ref();
+        // The registry in force at this height on the parent's branch (genesis plus applied
+        // registry updates; an update of this block activates `delay` blocks later at the
+        // earliest), then this block's own updates for its children.
+        let registry = match &self.rules {
+            Some(rules) => rules.at(&parent.gov, header.height),
+            None => Registry {
+                treasury: std::borrow::Cow::Borrowed(&self.work.treasury),
+                anchoring: self.anchoring.as_ref().map(|(p, _)| std::borrow::Cow::Borrowed(p)),
+            },
+        };
+        let lock = self.aux_lock.filter(|l| l.active_at(header.height));
+        let treasury_params = registry.treasury.into_owned();
+        let anchor_params = registry.anchoring.map(std::borrow::Cow::into_owned);
+        // Parent anchoring: relay section (R2), then the anchors (R1, R3-R5).
+        let mut parent_anchored = false;
+        let relay = match (&mut self.anchoring, anchor_params.as_ref()) {
+            (Some((_, store)), Some(params)) => {
+                for c in &params.chains {
+                    store.add_checkpoint(c);
+                }
+                let before = parent.relay.as_ref().expect("every node has a relay view under anchoring");
+                let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
+                let budget = relay_budget(&self.work, parent.time, header.time);
+                let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
+                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), lock };
+                parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
+                Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
+            }
+            _ => None,
+        };
+        // The network-wide SOAP rule, unless a parent-position anchor passed: then the parent
+        // IS a registry chain and its per-chain treasury rule (R5) already governed this
+        // coinbase (one treasury script per chain). Under the aux lock an undeclared parent is
+        // not an anchor chain's block and its coinbase is the miner's. Without anchoring:
+        // always. Neither from the treasury end height on.
+        if !parent_anchored && self.work.treasury_due(header.height) {
+            match seal {
+                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),
+                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q),
+                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a),
+            }
+            .map_err(ChainError::Treasury)?;
+        }
+        Ok(relay)
+    }
+
     /// As `submit_full`, for a block seal that may carry a parent-anchoring section.
     pub fn submit_block(
         &mut self,
@@ -1207,54 +1270,12 @@ impl Chain {
             return Err(ChainError::HeaderCommitmentMismatch);
         }
         headers::check_seal(&self.work, header, seal, &target)?;
-        // The registry in force at this height on the parent's branch (genesis plus applied
-        // registry updates; an update of this block activates `delay` blocks later at the
-        // earliest), then this block's own updates for its children.
-        let registry = match &self.rules {
-            Some(rules) => rules.at(&parent.gov, header.height),
-            None => Registry {
-                treasury: std::borrow::Cow::Borrowed(&self.work.treasury),
-                anchoring: self.anchoring.as_ref().map(|(p, _)| std::borrow::Cow::Borrowed(p)),
-            },
-        };
-        let lock = self.aux_lock.filter(|l| l.active_at(header.height));
-        let treasury_params = registry.treasury.into_owned();
-        let anchor_params = registry.anchoring.map(std::borrow::Cow::into_owned);
         let gov = if stake.iter().any(|t| t.kind == z0_ledger::StakeKind::RegistryUpdate) {
             Arc::new(self.ledger.governance_after(&parent.gov, header.height, &stake).map_err(ChainError::Governance)?)
         } else {
             parent.gov.clone()
         };
-        // Parent anchoring: relay section (R2), then the anchors (R1, R3-R5).
-        let mut parent_anchored = false;
-        let relay = match (&mut self.anchoring, anchor_params.as_ref()) {
-            (Some((_, store)), Some(params)) => {
-                for c in &params.chains {
-                    store.add_checkpoint(c);
-                }
-                let before = parent.relay.as_ref().expect("every node has a relay view under anchoring");
-                let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
-                let budget = relay_budget(&self.work, parent.time, header.time);
-                let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
-                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), lock };
-                parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
-                Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
-            }
-            _ => None,
-        };
-        // The network-wide SOAP rule, unless a parent-position anchor passed: then the parent
-        // IS a registry chain and its per-chain treasury rule (R5) already governed this
-        // coinbase (one treasury script per chain). Under the aux lock an undeclared parent is
-        // not an anchor chain's block and its coinbase is the miner's. Without anchoring:
-        // always. Neither from the treasury end height on.
-        if !parent_anchored && self.work.treasury_due(header.height) {
-            match seal {
-                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),
-                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q),
-                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a),
-            }
-            .map_err(ChainError::Treasury)?;
-        }
+        let relay = self.seal_rules(&parent, header, block_seal)?;
 
         let headers::Advance { families, family_work, references, recent, weight, score } = headers::advance(&self.work, &parent.ancestry(), header, fam, target)?;
 
