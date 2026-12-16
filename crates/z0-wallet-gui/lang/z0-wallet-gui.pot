@@ -2654,3 +2654,27 @@ msgstr ""
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr ""
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr ""
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr ""
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr ""
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr ""
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr ""
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr ""

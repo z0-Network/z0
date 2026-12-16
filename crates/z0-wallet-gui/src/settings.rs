@@ -108,6 +108,10 @@ pub struct Settings {
     pub language: String,
     /// Minutes without use before the open wallet signs itself out; 0 never.
     pub auto_lock_minutes: u32,
+    /// The one-time note that the built-in node now accepts peers, for a wallet upgraded from
+    /// settings without that choice; cleared once the user closes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub peers_notice: bool,
 }
 
 impl Default for Settings {
@@ -129,6 +133,7 @@ impl Default for Settings {
             auto_register: true,
             language: String::new(),
             auto_lock_minutes: crate::AUTO_LOCK_MINUTES,
+            peers_notice: false,
         }
     }
 }
@@ -188,6 +193,10 @@ impl Settings {
                     }
                     if n.public_urls.is_empty() {
                         n.public_urls = crate::public_nodes();
+                    }
+                    // Settings from before "Help the network": it is on now, say so once.
+                    if raw["node"].get("accept_peers").is_none() {
+                        s.peers_notice = true;
                     }
                     (s, None)
                 }
@@ -348,6 +357,16 @@ mod tests {
         assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
         std::fs::write(&p, br#"{"node":{"url":"http://127.0.0.1:9930","token_file":"t","builtin":false}}"#).unwrap();
         assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
+        // From before "Help the network": it is on, and the wallet says so once. A new install
+        // has nothing to announce.
+        let up = Settings::load(&p).0;
+        assert!(up.node.accept_peers && up.peers_notice);
+        up.save(&p).unwrap();
+        assert!(Settings::load(&p).0.peers_notice, "kept until the user closes it");
+        Settings { peers_notice: false, ..up }.save(&p).unwrap();
+        let later = Settings::load(&p).0;
+        assert!(later.node.accept_peers && !later.peers_notice);
+        assert!(!Settings::default().peers_notice && Settings::default().node.accept_peers);
         std::fs::write(&p, b"{not json").unwrap();
         let (s4, warn) = Settings::load(&p);
         assert_eq!(s4, Settings::default());

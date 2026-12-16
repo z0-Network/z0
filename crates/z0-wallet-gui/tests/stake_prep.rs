@@ -452,15 +452,44 @@ fn a_send_never_hides_funds_and_queues_on_change() {
     let ev = c.handle(Command::CancelSend, Instant::now());
     assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Cancelled))), "{ev:?}");
     assert!(Wallet::open(&path, PASS).unwrap().scan().queued_sends.is_empty());
-    let ev = c.handle(send("2"), Instant::now());
+    // Queued again to a contact: the address it has now is the one paid, whatever the
+    // contact says later.
+    let ev = c.handle(Command::AddContact { label: "Payee".into(), capability: to.clone() }, Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::Contact, result: Ok(_) })), "{ev:?}");
+    let ev = c.handle(Command::Send { recipient: "payee".into(), amount: "2".into(), fee: String::new(), pass: pass(pw) }, Instant::now());
     assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Queued { .. }))), "{ev:?}");
+    let stranger = Wallet::create("z0-dev", b"a stranger", KdfParams::insecure_for_tests()).unwrap();
+    let ev = c.handle(Command::UpdateContact { index: 0, label: "Payee".into(), capability: stranger.capability_hex().into() }, Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::Contact, result: Ok(_) })), "{ev:?}");
+    let q = Wallet::open(&path, PASS).unwrap().scan().queued_sends.clone();
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0].to.as_str(), q[0].label.as_str(), q[0].tag.as_str()), (to.as_str(), "Payee", "00000000"));
 
-    // The wallet closes; at the next sign-in the queued payment is sent once the change is
-    // spendable.
+    // The wallet closes. Queued more than two days before the next sign-in, the payment
+    // waits for the passphrase again.
     drop(c);
+    let mut w = Wallet::open(&path, PASS).unwrap();
+    w.scan_mut().queued_sends[0].created_unix -= z0_wallet_gui::worker::QUEUE_RECONFIRM_SECS + 60;
+    w.save(&path).unwrap();
+    drop(w);
     let mut c = core(&node);
-    sign_in(&mut c);
-    let mut blocks = 0;
+    c.start(Instant::now());
+    let ev = c.handle(Command::SignIn { path: path.clone(), pass: pass(pw) }, Instant::now());
+    assert!(ev.contains(&Event::QueueHeld(true)), "{ev:?}");
+    assert!(c.queue_held());
+    for _ in 0..30 {
+        mine(&node, "someone-else");
+        c.handle(Command::SyncNow, Instant::now());
+        c.tick(Instant::now());
+        assert!(!c.is_proving(), "a held queue does not run");
+    }
+    let ev = c.handle(Command::ResumeQueue { pass: pass("wrong") }, Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Failed(_)))) && c.queue_held(), "{ev:?}");
+    let ev = c.handle(Command::ResumeQueue { pass: pass(pw) }, Instant::now());
+    assert!(ev.contains(&Event::QueueHeld(false)) && !c.queue_held(), "{ev:?}");
+
+    // Confirmed again, it is sent once the change is spendable.
+    let (mut blocks, mut sent) = (0, false);
     let t = Instant::now();
     loop {
         assert!(blocks < 40 && t.elapsed() < Duration::from_secs(120), "the queued payment never went out");
@@ -469,13 +498,26 @@ fn a_send_never_hides_funds_and_queues_on_change() {
         c.handle(Command::SyncNow, Instant::now());
         let ev = c.tick(Instant::now());
         assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Failed(_)))), "{ev:?}");
-        if c.is_proving() || ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. }))) {
+        if ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. }))) {
+            sent = true;
+            break;
+        }
+        if c.is_proving() {
             break;
         }
     }
-    until_sent(&mut c);
+    if !sent {
+        until_sent(&mut c);
+    }
     assert_eq!(mine(&node, "someone-else"), 1, "the queued payment");
     eprintln!("{}", json!({"case": "queued send", "blocks_after_queue": blocks}));
+    // It reached the address confirmed with it, not the one the contact holds now.
+    let mut rpc = wallet_flow::InProcess(&node);
+    let mut m = Wallet::open(&d.join("m.json"), PASS).unwrap();
+    let keys = m.unlock(PASS).unwrap();
+    sync(&mut m, &mut rpc).unwrap();
+    z0_wallet::receive(&mut m, &keys, &mut rpc).unwrap();
+    assert!(m.scan().notes.iter().any(|n| n.amount == 2 * COIN), "the payee got the queued payment");
 
     // Without signing in again, the change of the queued payment becomes spendable once it
     // is deep enough, and Activity lists the payments sent.

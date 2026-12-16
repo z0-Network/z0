@@ -229,13 +229,24 @@ pub struct ScanState {
     pub queued_sends: Vec<QueuedSend>,
 }
 
-/// A payment the user confirmed that waits for a spendable note (recipient, amount and fee as
-/// typed).
+/// A payment the user confirmed that waits for a spendable note. The recipient is kept as it
+/// was resolved when the user confirmed it, so later contact edits cannot redirect it; amount
+/// and fee as typed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedSend {
-    pub recipient: String,
+    /// The recipient capability (hex). Empty in a payment queued by an older wallet: it is
+    /// dropped, not sent.
+    #[serde(default)]
+    pub to: String,
+    /// The recipient's subaddress tag (hex, zero: none).
+    #[serde(default)]
+    pub tag: String,
+    /// Contact label or fingerprint, for display only.
+    #[serde(default)]
+    pub label: String,
     pub amount: String,
     pub fee: String,
+    /// When the user confirmed it (unix seconds).
     pub created_unix: u64,
 }
 

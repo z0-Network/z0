@@ -194,6 +194,7 @@ export component SendPage inherits Rectangle {
     property <string> fee: WalletState.fee-tiers.length > root.fee-index ? WalletState.fee-tiers[root.fee-index].amount : "0";
     property <RecipientCheck> amount-check: WalletState.check-amount(root.amount-text, root.fee);
     property <string> pass-text;
+    property <string> queue-pass;
 
     function pick(c: ContactRow) {
         root.picked = c.index;
@@ -268,6 +269,52 @@ export component SendPage inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     ZButton { text: @tr("Open Settings"); small: true; clicked => { root.open-settings(); } }
+                }
+            }
+
+            if WalletState.queued-held : Banner {
+                kind: 1;
+                title: @tr("Confirm your queued payments");
+                text: @tr("They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them.");
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    TextField {
+                        text <=> root.queue-pass;
+                        label: @tr("Passphrase");
+                        input-type: password;
+                        icon: @image-url("../icons/lock.svg");
+                        placeholder: @tr("Your wallet passphrase");
+                        accepted => {
+                            if root.queue-pass != "" {
+                                WalletState.resume-queue(root.queue-pass);
+                                root.queue-pass = "";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        ZButton {
+                            text: @tr("Cancel them");
+                            small: true;
+                            kind: ButtonKind.ghost;
+                            clicked => {
+                                root.queue-pass = "";
+                                WalletState.cancel-send();
+                            }
+                        }
+                        ZButton {
+                            text: @tr("Send them");
+                            small: true;
+                            kind: ButtonKind.primary;
+                            enabled: root.queue-pass != "";
+                            clicked => {
+                                WalletState.resume-queue(root.queue-pass);
+                                root.queue-pass = "";
+                            }
+                        }
+                    }
                 }
             }
 

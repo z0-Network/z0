@@ -2653,3 +2653,27 @@ msgstr "ネットワークに協力 (接続を受け入れる)"
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "ピアに接続中 ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "ウォレットは他のウォレットからの接続を受け入れてネットワークを支えるようになりました。支払いのプライバシーは保たれます。設定でオフにできます。"
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "待機中の支払いを確認してください"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "これらは2日以上前に確認されたものです。送信するにはパスフレーズを入力するか、キャンセルしてください。"
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "キャンセル"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "送信"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "OK"

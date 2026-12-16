@@ -2653,3 +2653,27 @@ msgstr "네트워크 돕기 (연결 허용)"
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "피어에 연결 중 ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "이제 지갑이 다른 지갑의 연결을 받아 네트워크를 돕습니다. 결제는 계속 비공개입니다. 설정에서 끌 수 있습니다."
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "대기 중인 결제를 확인하세요"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "이 결제는 이틀 이상 전에 확인되었습니다. 보내려면 암호 문구를 입력하거나 취소하세요."
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "취소"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "보내기"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "확인"

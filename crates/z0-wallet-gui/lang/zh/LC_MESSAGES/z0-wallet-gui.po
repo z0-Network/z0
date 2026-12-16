@@ -2653,3 +2653,27 @@ msgstr "帮助网络 (接受连接)"
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "正在连接节点 ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "您的钱包现在会接受其他钱包的连接来帮助网络。付款仍然保密。您可以在设置中关闭此功能。"
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "确认排队中的付款"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "这些付款是两天多以前确认的。输入密码短语以发送,或取消它们。"
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "取消"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "发送"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "确定"

@@ -4,7 +4,12 @@
 //! the UI clears the field right after submitting). It is copied once into a [`Secret`]
 //! (`Zeroizing<String>`), moved to the worker, used for exactly one action inside
 //! [`AutoLock::run`] and dropped (wiped) when that action returns. The worker never keeps a
-//! passphrase or unlocked keys between actions, and nothing here is ever logged.
+//! passphrase between actions, and nothing here is ever logged.
+//!
+//! The spending keys are another matter: sign-in unseals them once and the worker holds them
+//! for the session (`Held` in the worker), so that queued payments and stake preparations can
+//! run without asking again. They are wiped at sign-out, at the idle auto-lock and on quit.
+//! [`AutoLock::is_unlocked`] reports only the passphrase of a running action, not those keys.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};

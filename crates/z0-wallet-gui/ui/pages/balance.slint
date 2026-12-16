@@ -4,7 +4,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { WalletState, SyncState, NoteRow } from "../state.slint";
 import { Card, Icon, Heading, Muted, Caption, FieldLabel, PageHeader, Amount, Pill, NodeIndicator, ZButton, ButtonKind,
-    EmptyState, Skeleton, Dots, SectionTitle, StatusDot, IconButton } from "../components.slint";
+    EmptyState, Skeleton, Dots, SectionTitle, StatusDot, IconButton, Banner } from "../components.slint";
 
 // A translucent button on the brand gradient.
 component HeroAction inherits Rectangle {
@@ -411,6 +411,15 @@ export component BalancePage inherits Rectangle {
                         clicked => { WalletState.sync-now(); }
                     }
                 }
+            }
+        }
+
+        if WalletState.peers-notice : Banner {
+            kind: 0;
+            text: @tr("Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings.");
+            VerticalLayout {
+                alignment: center;
+                ZButton { text: @tr("OK"); small: true; clicked => { WalletState.dismiss-peers-notice(); } }
             }
         }
 

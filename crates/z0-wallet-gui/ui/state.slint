@@ -174,6 +174,8 @@ export global WalletState {
     in property <int> queued-count;
     in property <string> queued-out: "0.00000000";
     in property <string> after-queue: "0.00000000";
+    // Queued payments from more than two days before this sign-in: they wait for the passphrase.
+    in property <bool> queued-held;
     in property <string> largest-note: "0.00000000";
     // Stake: the most a new stake can take (empty below the smallest bond), in whole Z0 too.
     in property <string> stake-max;
@@ -335,6 +337,10 @@ export global WalletState {
     // Contacts matching a search (recipient picker).
     pure callback filter-contacts(string) -> [ContactRow];
     callback cancel-send();
+    callback resume-queue(/* pass */ string);
+    // Shown once after an upgrade: the built-in node now accepts peers.
+    in property <bool> peers-notice;
+    callback dismiss-peers-notice();
     // Back to an idle Send page after a payment finished, failed or was cancelled.
     callback send-reset();
     callback save-prover(/* prover */ string, /* openvm.toml */ string, /* vmexe */ string);

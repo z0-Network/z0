@@ -1120,7 +1120,6 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             drop(pass);
             report_migration(w.migration_notice());
             let book = AddressBook::load_or_new(&cli.wallet, &w)?;
-            report_migration(book.migration_notice());
             // `--to self`: this wallet's own address (e.g. to make an exact note for a bond).
             let request = if z0_wallet::uri::is_uri(to) { Some(z0_wallet::uri::parse(to)?) } else { None };
             let mut tag = [0u8; 4];

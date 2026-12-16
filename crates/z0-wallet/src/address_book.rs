@@ -16,9 +16,8 @@
 //! The `capability` field holds the contact's z0 address (see `address`). Older books held hex
 //! capabilities there; [`AddressBook::load_or_new`] converts them.
 //!
-//! A version 1 book (plaintext `{format, version: 1, network, chain_id, contacts}`) is
-//! rewritten as version 2 by [`AddressBook::load_or_new`], with the same `.v1.bak` procedure as
-//! the wallet file. Unknown versions are refused.
+//! Only version 2 is read. A version 1 book (plaintext) is refused: the wallet never writes
+//! one, so it can only have been put there by hand.
 //!
 //! Every address is checked (checksum, prefix, then `RecipientCapability::from_bytes` against
 //! the wallet's chain id) when added and when the file is loaded, and stored in canonical form.
@@ -30,12 +29,11 @@ use z0_relation::RecipientCapability;
 use zeroize::Zeroizing;
 
 use crate::address;
-use crate::store::{probe_version, rewrite_v1, write_private};
+use crate::store::{probe_version, write_private};
 use crate::{Wallet, WalletError};
 
 const FORMAT: &str = "z0-address-book";
 const VERSION: u32 = 2;
-const V1: u32 = 1;
 /// Longest label accepted, in characters.
 pub const MAX_LABEL_CHARS: usize = 64;
 /// Most contacts one book holds.
@@ -66,7 +64,6 @@ pub struct AddressBook {
     network: String,
     chain_id: String,
     contacts: Vec<Contact>,
-    migration_notice: Option<String>,
 }
 
 /// Version 2 file (header + encrypted payload).
@@ -84,16 +81,6 @@ struct BookFile {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BookPayload {
-    chain_id: String,
-    contacts: Vec<Contact>,
-}
-
-/// Version 1 (legacy plaintext), read only for migration.
-#[derive(Deserialize)]
-struct BookV1 {
-    format: String,
-    version: u32,
-    network: String,
     chain_id: String,
     contacts: Vec<Contact>,
 }
@@ -159,7 +146,7 @@ fn check_label(label: &str) -> Result<String, WalletError> {
 impl AddressBook {
     /// An empty book for `wallet`'s network.
     pub fn new(wallet: &Wallet) -> Self {
-        Self { network: wallet.network().into(), chain_id: hex::encode(wallet.chain_id()), contacts: Vec::new(), migration_notice: None }
+        Self { network: wallet.network().into(), chain_id: hex::encode(wallet.chain_id()), contacts: Vec::new() }
     }
 
     /// `<dir>/<stem>.contacts.json` next to `wallet_path`.
@@ -169,44 +156,30 @@ impl AddressBook {
     }
 
     /// Load the book next to `wallet_path`, or an empty one if there is none yet. Refuses a
-    /// book for another chain and re-checks every capability. A version 1 (plaintext) book is
-    /// rewritten encrypted (see [`migration_notice`](Self::migration_notice)).
+    /// book for another chain or in another format, and re-checks every capability.
     pub fn load_or_new(wallet_path: &Path, wallet: &Wallet) -> Result<Self, WalletError> {
         let path = Self::path_for(wallet_path);
         if !path.exists() {
             return Ok(Self::new(wallet));
         }
         let bytes = Zeroizing::new(std::fs::read(&path)?);
-        let (mut book, v1, converted) = Self::parse(&bytes, wallet)?;
-        if converted && !v1 {
+        let (book, converted) = Self::parse(&bytes, wallet)?;
+        if converted {
             // Hex entries from before the address format: store them as addresses.
             book.save(wallet_path, wallet)?;
-        }
-        if v1 {
-            let new = book.to_bytes(wallet)?;
-            let notice = rewrite_v1(&path, &bytes, &new, |back| match Self::parse(back, wallet)? {
-                (b, false, false) if b == book => Ok(()),
-                _ => Err(WalletError::Format("the rewritten address book does not read back identically".into())),
-            })?;
-            book.migration_notice = Some(notice);
         }
         Ok(book)
     }
 
-    /// When [`load_or_new`](Self::load_or_new) upgraded a version 1 book: what was done.
-    pub fn migration_notice(&self) -> Option<&str> {
-        self.migration_notice.as_deref()
-    }
-
-    /// Decrypt (v2) or read (v1) a book file for `wallet`; v1 is converted in memory only.
+    /// Decrypt a book file for `wallet`.
     pub fn from_bytes(bytes: &[u8], wallet: &Wallet) -> Result<Self, WalletError> {
-        Self::parse(bytes, wallet).map(|(b, _, _)| b)
+        Self::parse(bytes, wallet).map(|(b, _)| b)
     }
 
-    /// The book, whether it was version 1, and whether any entry was converted from hex.
-    fn parse(bytes: &[u8], wallet: &Wallet) -> Result<(Self, bool, bool), WalletError> {
+    /// The book, and whether any entry was converted from hex.
+    fn parse(bytes: &[u8], wallet: &Wallet) -> Result<(Self, bool), WalletError> {
         let fmt = |e: serde_json::Error| WalletError::Format(format!("address book: {e}"));
-        let (network, chain_id, contacts, v1) = match probe_version(bytes, FORMAT, "address book")? {
+        let (network, chain_id, contacts) = match probe_version(bytes, FORMAT, "address book")? {
             VERSION => {
                 let f: BookFile = serde_json::from_slice(bytes).map_err(fmt)?;
                 if f.network != wallet.network() {
@@ -219,13 +192,9 @@ impl AddressBook {
                     WalletError::Format("address book: does not decrypt with this wallet's key (another wallet's book, or altered)".into())
                 })?;
                 let p: BookPayload = serde_json::from_slice(&plain).map_err(fmt)?;
-                (f.network, p.chain_id, p.contacts, false)
+                (f.network, p.chain_id, p.contacts)
             }
-            V1 => {
-                let b: BookV1 = serde_json::from_slice(bytes).map_err(fmt)?;
-                debug_assert!(b.format == FORMAT && b.version == V1);
-                (b.network, b.chain_id, b.contacts, true)
-            }
+            1 => return Err(WalletError::Format("address book: version 1 (unencrypted) is not supported. Move the contacts file aside and add the contacts again".into())),
             v => return Err(WalletError::Format(format!("address book: unsupported version {v}"))),
         };
         if chain_id != hex::encode(wallet.chain_id()) {
@@ -234,12 +203,12 @@ impl AddressBook {
         if contacts.len() > MAX_CONTACTS {
             return Err(WalletError::Format("address book: too many contacts".into()));
         }
-        let mut checked = Self { network, chain_id, contacts: Vec::with_capacity(contacts.len()), migration_notice: None };
+        let mut checked = Self { network, chain_id, contacts: Vec::with_capacity(contacts.len()) };
         for c in &contacts {
             checked.add(&c.label, &c.capability, wallet.chain_id()).map_err(|e| WalletError::Format(format!("address book entry {:?}: {e}", c.label)))?;
         }
         let converted = checked.contacts.iter().zip(&contacts).any(|(new, old)| new.capability != old.capability);
-        Ok((checked, v1, converted))
+        Ok((checked, converted))
     }
 
     /// The encrypted file contents for `wallet` (fresh nonce).
@@ -468,8 +437,8 @@ mod tests {
     }
 
     #[test]
-    fn v1_book_is_migrated() {
-        let d = dir("migrate");
+    fn v1_book_is_refused() {
+        let d = dir("v1");
         let wp = d.join("wallet.json");
         let me = wallet("z0-dev");
         let friend = wallet("z0-dev");
@@ -480,16 +449,12 @@ mod tests {
         }))
         .unwrap();
         std::fs::write(&path, &v1).unwrap();
-        let book = AddressBook::load_or_new(&wp, &me).unwrap();
-        assert!(book.migration_notice().unwrap().contains("verified and deleted"));
-        assert_eq!(book.contacts()[0].label, "Old Friend");
-        assert_eq!(book.contacts()[0].capability, friend.address());
+        let e = AddressBook::load_or_new(&wp, &me).unwrap_err().to_string();
+        assert!(e.contains("version 1"), "{e}");
+        assert!(AddressBook::from_bytes(&v1, &me).is_err());
+        // Left as it was: nothing is rewritten or deleted.
+        assert_eq!(std::fs::read(&path).unwrap(), v1);
         assert!(!crate::store::v1_backup_path(&path).exists());
-        let now = std::fs::read(&path).unwrap();
-        assert!(!String::from_utf8_lossy(&now).contains("Old Friend"));
-        let again = AddressBook::load_or_new(&wp, &me).unwrap();
-        assert!(again.migration_notice().is_none());
-        assert_eq!(again.contacts(), book.contacts());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -504,11 +469,10 @@ mod tests {
         old.contacts.push(Contact { label: "Hex Friend".into(), capability: friend.capability_hex().into() });
         std::fs::write(AddressBook::path_for(&wp), old.to_bytes(&me).unwrap()).unwrap();
         let book = AddressBook::load_or_new(&wp, &me).unwrap();
-        assert!(book.migration_notice().is_none(), "silent");
         assert_eq!(book.contacts()[0].capability, friend.address());
         // Rewritten on disk: a raw read (no conversion) already has the address.
         let raw = AddressBook::parse(&std::fs::read(AddressBook::path_for(&wp)).unwrap(), &me).unwrap();
-        assert!(!raw.2, "nothing left to convert");
+        assert!(!raw.1, "nothing left to convert");
         assert_eq!(raw.0, book);
         // Hex keeps working wherever an identity is pasted.
         assert_eq!(check_address(friend.capability_hex(), me.chain_id()).unwrap(), friend.address());

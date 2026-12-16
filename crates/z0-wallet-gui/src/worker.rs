@@ -22,8 +22,11 @@
 //! passphrase and the open [`Wallet`] keeps it in memory so sync progress and contact edits can
 //! be saved; it is zeroized when the wallet is dropped: on sign-out, and on the idle auto-lock
 //! ([`AUTO_LOCK_MINUTES`](crate::AUTO_LOCK_MINUTES) by default, without a command, not while proving). The
-//! spending keys are unsealed from the passphrase only inside a single action (sign-in, send,
-//! backup export, unstake, withdraw) and dropped when it returns.
+//! spending keys are unsealed at sign-in and held for the session ([`Held`]): queued payments
+//! and stake preparations use them without asking. They are wiped with the open wallet. Every
+//! action the user starts still asks for the passphrase, checked against the held keys.
+//! Payments queued more than [`QUEUE_RECONFIRM_SECS`] before a sign-in wait for the passphrase
+//! again before they run.
 //!
 //! Stake: the amount is split into open-ended bonds and queued in the wallet
 //! ([`stake::queue_stake`]), then [`stake::run_stake_queue`] prepares their exact notes and
@@ -89,6 +92,8 @@ pub enum Command {
     SetAcceptPeers(bool),
     /// Display language code, empty for the system's.
     SetLanguage(String),
+    /// The user closed the "Help the network" note.
+    DismissPeersNotice,
     AddContact { label: String, capability: String },
     UpdateContact { index: usize, label: String, capability: String },
     DeleteContact { index: usize },
@@ -101,6 +106,8 @@ pub enum Command {
     /// burns the registry fee (note version 3 chains).
     Register { pass: Secret },
     CancelSend,
+    /// Confirm again the queued payments a sign-in held back as too old.
+    ResumeQueue { pass: Secret },
     SaveProver(ProverConfig),
     /// Stake `amount` atoms as open-ended bonds (`None`: resume the stake queue).
     Stake { amount: Option<u64>, pass: Secret },
@@ -184,6 +191,8 @@ pub enum Event {
     Local(LocalNode),
     /// The mainnet address of a test network wallet, or why not.
     MainnetAddress(Result<crate::model::MainnetAddress, String>),
+    /// Whether the queued payments wait for a fresh confirmation (see [`Command::ResumeQueue`]).
+    QueueHeld(bool),
     /// An action finished: a message for the user, or an error.
     Done { op: Op, result: Result<String, String> },
 }
@@ -233,6 +242,13 @@ fn unlock_with(held: Option<&Held>, wallet: &Wallet, pass: &[u8]) -> Result<Arc<
         Some(h) if h.opens(wallet, pass) => Ok(h.keys.clone()),
         _ => wallet.unlock(pass).map(Arc::new),
     }
+}
+
+/// Queued payments confirmed longer ago than this before a sign-in need the passphrase again.
+pub const QUEUE_RECONFIRM_SECS: u64 = 48 * 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// Seconds per block on main and test (three families, 60 s each).
@@ -365,6 +381,8 @@ pub struct Core {
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
     held: Option<Held>,
+    /// The queued payments wait for the passphrase again (old when the wallet was signed in).
+    queue_held: bool,
     /// The amount on the Stake page whose bond notes are prepared ahead.
     prep: Option<u64>,
     /// A Stake pressed while its note was being prepared: it starts once that is sent.
@@ -493,6 +511,11 @@ fn stake_step(notice: &str) -> String {
     }
 }
 
+/// Amount and fee as typed (an empty fee is none).
+fn parse_amounts(amount: &str, fee: &str) -> Result<(u64, u64), WalletError> {
+    Ok((parse_amount(amount)?, parse_amount(if fee.trim().is_empty() { "0" } else { fee })?))
+}
+
 fn ensure_parent(path: &Path) -> Result<(), WalletError> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -529,6 +552,7 @@ impl Core {
             local: LocalNode::default(),
             reg_ready: None,
             held: None,
+            queue_held: false,
             prep: None,
             stake_after: None,
         }
@@ -853,6 +877,9 @@ impl Core {
         }
         self.open = None;
         self.held = None;
+        if std::mem::take(&mut self.queue_held) {
+            out.push(Event::QueueHeld(false));
+        }
         self.prep = None;
         self.stake_after = None;
         self.query.clear();
@@ -918,7 +945,7 @@ impl Core {
         }
         if self.queue_covers(req.amount.saturating_add(req.fee)) {
             self.confirm(pass)?;
-            return self.queue_send(recipient, amount, fee, out);
+            return self.queue_send(&req, &opts, amount, fee, out);
         }
         let inputs = crate::model::SEND_INPUTS.min(self.settings.prover.max_inputs()).max(1);
         if let Some(need) = self.merge_need(&req, inputs)? {
@@ -967,27 +994,52 @@ impl Core {
         (v.largest_spendable < need || v.queued_sends > 0) && v.queue_largest >= need
     }
 
-    /// Keep a confirmed payment until a note covers it ([`Self::run_queued`]).
-    fn queue_send(&mut self, recipient: &str, amount: &str, fee: &str, out: &mut Vec<Event>) -> Result<(), WalletError> {
+    /// Keep a confirmed payment until a note covers it ([`Self::run_queued`]). The recipient is
+    /// stored as `req` resolved it: what the user confirmed is what gets paid.
+    fn queue_send(&mut self, req: &SendRequest, opts: &SendOptions, amount: &str, fee: &str, out: &mut Vec<Event>) -> Result<(), WalletError> {
         let o = self.open.as_mut().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
-        let created_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        o.wallet.scan_mut().queued_sends.push(z0_wallet::scan::QueuedSend { recipient: recipient.into(), amount: amount.into(), fee: fee.into(), created_unix });
+        o.wallet.scan_mut().queued_sends.push(z0_wallet::scan::QueuedSend {
+            to: hex::encode(&req.recipient),
+            tag: hex::encode(opts.tag),
+            label: req.label.clone(),
+            amount: amount.into(),
+            fee: fee.into(),
+            created_unix: unix_now(),
+        });
         o.wallet.save(&o.path)?;
         let at = WalletView::new(&o.wallet, &o.path).queue_at;
         out.push(Event::Send(SendStatus::Queued { at }));
         Ok(())
     }
 
+    /// The payment a queued entry stands for, to exactly the recipient stored with it.
+    fn queued_request(&mut self, q: &z0_wallet::scan::QueuedSend) -> Result<(SendRequest, SendOptions), WalletError> {
+        self.ready_to_send()?;
+        let o = self.open.as_ref().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
+        let lost = || WalletError::Format("its recipient was not kept with it, send it again".into());
+        if q.to.is_empty() {
+            return Err(lost());
+        }
+        let cap = z0_wallet::address_book::check_capability(&q.to, o.wallet.chain_id()).map_err(|_| lost())?;
+        let recipient = hex::decode(cap).map_err(|_| lost())?;
+        let tag: [u8; 4] = match q.tag.as_str() {
+            "" => [0; 4],
+            t => hex::decode(t).ok().and_then(|v| v.try_into().ok()).ok_or_else(lost)?,
+        };
+        let (amount, fee) = parse_amounts(&q.amount, &q.fee)?;
+        Ok((SendRequest { recipient, label: q.label.clone(), amount, fee }, SendOptions { tag, register: false, others: vec![] }))
+    }
+
     /// Send the first queued payment once the wallet can pay it (the user confirmed it with
     /// the passphrase when it was queued; the keys are held since sign-in). One that nothing
     /// will cover any more is dropped.
     fn run_queued(&mut self, out: &mut Vec<Event>) {
-        if self.is_proving() {
+        if self.is_proving() || self.queue_held {
             return;
         }
         let (Some(o), Some(held)) = (self.open.as_ref(), self.held.clone()) else { return };
         let Some(q) = o.wallet.scan().queued_sends.first().cloned() else { return };
-        let req = self.send_request(&q.recipient, &q.amount, &q.fee);
+        let req = self.queued_request(&q);
         let o = self.open.as_mut().expect("checked");
         let b = o.wallet.balance();
         let failed = match &req {
@@ -1052,9 +1104,8 @@ impl Core {
         out.push(Event::Registration(view));
     }
 
-    /// The payment request to `recipient` (contact label or identity), checked against nothing
-    /// running yet and a usable prover.
-    fn send_request(&mut self, recipient: &str, amount: &str, fee: &str) -> Result<(SendRequest, SendOptions), WalletError> {
+    /// Nothing is being proved and the prover is usable.
+    fn ready_to_send(&mut self) -> Result<(), WalletError> {
         if self.is_proving() {
             return Err(WalletError::Format("a payment is already being proved".into()));
         }
@@ -1067,7 +1118,14 @@ impl Core {
                 check_suite(&self.settings.prover, rpc.as_mut())?;
             }
         }
-        let (amount, fee) = (parse_amount(amount)?, parse_amount(if fee.trim().is_empty() { "0" } else { fee })?);
+        Ok(())
+    }
+
+    /// The payment request to `recipient` (contact label or identity), checked against nothing
+    /// running yet and a usable prover.
+    fn send_request(&mut self, recipient: &str, amount: &str, fee: &str) -> Result<(SendRequest, SendOptions), WalletError> {
+        self.ready_to_send()?;
+        let (amount, fee) = parse_amounts(amount, fee)?;
         // A short address is resolved by the node's registry (and checked against its handle).
         if z0_wallet::address::short::is_short_address(recipient.trim()) {
             let mut rpc = self.provider.connect(&self.settings.node)?;
@@ -1419,9 +1477,21 @@ impl Core {
         self.open.is_some()
     }
 
-    /// True only while an action holds the passphrase (never between commands).
+    /// True only while an action holds the passphrase (never between commands). The spending
+    /// keys held for the session are [`Self::keys_held`].
     pub fn keys_unlocked(&self) -> bool {
         self.lock.is_unlocked()
+    }
+
+    /// Whether the spending keys from sign-in are held (signed in, until sign-out or the idle
+    /// lock).
+    pub fn keys_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Whether queued payments wait for a fresh confirmation.
+    pub fn queue_held(&self) -> bool {
+        self.queue_held
     }
 
     pub fn scheduler(&self) -> &SyncScheduler {
@@ -1490,7 +1560,7 @@ impl Core {
         self.held = None;
         self.prep = None;
         let book = AddressBook::load_or_new(&path, &wallet)?;
-        let notices: Vec<String> = [wallet.migration_notice(), book.migration_notice()].into_iter().flatten().map(str::to_string).collect();
+        let notices: Vec<String> = wallet.migration_notice().into_iter().map(str::to_string).collect();
         out.push(Event::Wallet(Some(WalletView::new(&wallet, &path))));
         self.settings.wallet_path = Some(path.clone());
         // The wallet is open even if the settings file cannot be written.
@@ -1571,6 +1641,12 @@ impl Core {
                     self.held = Some(held);
                     self.warm_prover();
                     let mut msg = if notices.is_empty() { "Signed in.".to_string() } else { format!("Signed in. {}.", notices.join(". ")) };
+                    // Payments queued long ago wait until the user confirms them again.
+                    let old = |q: &z0_wallet::scan::QueuedSend| q.created_unix.saturating_add(QUEUE_RECONFIRM_SECS) < unix_now();
+                    self.queue_held = self.open.as_ref().is_some_and(|o| o.wallet.scan().queued_sends.iter().any(old));
+                    if self.queue_held {
+                        out.push(Event::QueueHeld(true));
+                    }
                     // Auto-attest was on: the sign-in is the once-per-session unlock.
                     if auto && self.daemon.is_none() {
                         match self.start_daemon(now) {
@@ -1629,6 +1705,13 @@ impl Core {
                 out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
                 self.sched.request_now(now);
             }
+            Command::DismissPeersNotice => {
+                self.settings.peers_notice = false;
+                if let Err(e) = self.persist() {
+                    out.push(Event::Done { op: Op::Settings, result: Err(e.to_string()) });
+                }
+                out.push(Event::Settings(self.settings.clone()));
+            }
             Command::AddContact { label, capability } => {
                 let r = self.edit_book(|book, chain| book.add(&label, &capability, chain).map(|_| "Contact added.".to_string()));
                 self.after_book(r, &mut out);
@@ -1683,6 +1766,28 @@ impl Core {
                     o.wallet.scan_mut().queued_sends.clear();
                     let _ = o.wallet.save(&o.path);
                     out.push(Event::Send(SendStatus::Cancelled));
+                }
+                if std::mem::take(&mut self.queue_held) {
+                    out.push(Event::QueueHeld(false));
+                }
+            }
+            Command::ResumeQueue { pass } => {
+                let r = self.confirm(pass).and_then(|_| {
+                    let o = self.open.as_mut().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
+                    let now = unix_now();
+                    for q in &mut o.wallet.scan_mut().queued_sends {
+                        q.created_unix = now;
+                    }
+                    o.wallet.save(&o.path)?;
+                    Ok(())
+                });
+                match r {
+                    Ok(()) => {
+                        self.queue_held = false;
+                        out.push(Event::QueueHeld(false));
+                        self.run_queued(&mut out);
+                    }
+                    Err(e) => out.push(Event::Send(SendStatus::Failed(e.to_string()))),
                 }
             }
             Command::SaveProver(cfg) => {
@@ -2275,7 +2380,7 @@ mod tests {
         assert!(!c.is_staking());
         let ev = c.handle(Command::SetAutoAttest { on: true, pass: Some(Secret::new(pass)) }, t0);
         assert!(done(&ev, Op::Stake).is_ok(), "{ev:?}");
-        assert!(c.is_staking() && !c.keys_unlocked(), "the daemon holds only K_s. The spending keys are dropped");
+        assert!(c.is_staking() && !c.keys_unlocked() && !c.keys_held(), "the daemon holds only K_s. The spending keys are dropped");
         assert!(ev.iter().any(|e| matches!(e, Event::Stake(v) if v.auto_attest)));
         assert!(z0_wallet::stake::journal_path(&path).exists(), "anti-double-sign journal created");
 
@@ -2452,6 +2557,7 @@ mod tests {
         assert!(done(&ev, Op::Create).unwrap().contains("Backup written"), "{ev:?}");
         assert!(c.is_signed_in());
         assert!(!c.keys_unlocked(), "auto-lock after create");
+        assert!(!c.keys_held(), "a new wallet holds no spending keys until it is signed in");
         assert!(bp.exists() && kp.exists());
         assert_eq!(std::fs::read_to_string(&kp).unwrap().trim().len(), 64);
         let view = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
@@ -2462,7 +2568,7 @@ mod tests {
         assert!(done(&ev, Op::Address).is_err());
         let ev = c.handle(Command::NewAddress { label: "Shop".into(), pass: Secret::new("a good passphrase") }, t0);
         assert!(done(&ev, Op::Address).unwrap().contains("#1"), "{ev:?}");
-        assert!(!c.keys_unlocked());
+        assert!(!c.keys_unlocked() && !c.keys_held());
         let v2 = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
         assert_eq!((v2.addresses.len(), v2.addresses[1].label.as_str()), (2, "Shop"));
         assert_ne!(v2.addresses[1].address, view.address);
@@ -2497,7 +2603,7 @@ mod tests {
         assert!(!d.join("b2.json").exists());
         let ev = c.handle(Command::ExportBackup { pass: Secret::new("a good passphrase"), backup: d.join("b2.json"), recovery_key: d.join("k2") }, t0);
         assert!(done(&ev, Op::Backup).is_ok());
-        assert!(!c.keys_unlocked());
+        assert!(!c.keys_unlocked() && !c.keys_held());
 
         // Sign out, then sign in: wrong passphrase refused.
         let ev = c.handle(Command::SignOut, t0);
@@ -2507,18 +2613,21 @@ mod tests {
         assert!(!c.is_signed_in());
         let ev = c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
         assert!(done(&ev, Op::SignIn).is_ok());
+        // Signed in, the spending keys are held for the session; no action holds the passphrase.
+        assert!(c.keys_held() && !c.keys_unlocked());
         assert!(ev.iter().any(|e| matches!(e, Event::Contacts { shown: rows, .. } if rows.len() == 1 && rows[0].label == "Best friend")));
         let ev = c.handle(Command::DeleteContact { index: 0 }, t0);
         assert!(done(&ev, Op::Contact).is_ok());
 
         // Restore from the backup into a new file: same identity.
         c.handle(Command::SignOut, t0);
+        assert!(!c.keys_held(), "sign-out wipes the held keys");
         let rp = d.join("restored.json");
         let ev = c.handle(Command::Restore { path: rp.clone(), backup: bp.clone(), recovery_key: kp.clone(), pass: Secret::new("another passphrase") }, t0);
         assert!(done(&ev, Op::Restore).is_ok(), "{ev:?}");
         let restored = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
         assert_eq!(restored.fingerprint, view.fingerprint);
-        assert!(!c.keys_unlocked());
+        assert!(!c.keys_unlocked() && !c.keys_held());
         let _ = std::fs::remove_dir_all(&d);
     }
 

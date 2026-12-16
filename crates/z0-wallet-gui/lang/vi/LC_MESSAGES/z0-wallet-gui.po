@@ -2653,3 +2653,27 @@ msgstr "Giúp mạng lưới (nhận kết nối)"
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "Đang kết nối tới các peer ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "Ví của bạn giờ giúp mạng lưới bằng cách nhận kết nối từ các ví khác. Thanh toán vẫn riêng tư. Bạn có thể tắt tính năng này trong Cài đặt."
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "Xác nhận các khoản thanh toán đang chờ"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "Chúng đã được xác nhận hơn hai ngày trước. Nhập cụm mật khẩu để gửi, hoặc hủy chúng."
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "Hủy"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "Gửi"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "OK"

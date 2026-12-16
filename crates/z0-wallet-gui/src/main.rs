@@ -473,6 +473,7 @@ fn apply(ui: &AppWindow, ev: Event) {
             s.set_auto_register(set.auto_register);
             s.set_auto_lock_index(z0_wallet_gui::AUTO_LOCK_CHOICES.iter().position(|m| *m == set.auto_lock_minutes).unwrap_or(1) as i32);
             s.set_accept_peers(set.node.accept_peers);
+            s.set_peers_notice(set.peers_notice);
             if let Some(p) = &set.wallet_path {
                 s.set_last_wallet_path(p.display().to_string().into());
             }
@@ -516,6 +517,7 @@ fn apply(ui: &AppWindow, ev: Event) {
             let words: Vec<SharedString> = words.iter().map(|w| w.as_str().into()).collect();
             s.set_phrase_words(ModelRc::new(VecModel::from(words)));
         }
+        Event::QueueHeld(h) => s.set_queued_held(h),
         Event::Stake(v) => show_stake(&s, &v),
         Event::StakePrep(t) => s.set_stake_prep(i18n::t(&t).into()),
         Event::StakeProgress(p) => {
@@ -973,6 +975,14 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let w = worker.clone();
         s.on_cancel_send(move || w.send(Command::CancelSend));
+    }
+    {
+        let w = worker.clone();
+        s.on_resume_queue(move |pass| w.send(Command::ResumeQueue { pass: Secret::new(&pass) }));
+    }
+    {
+        let w = worker.clone();
+        s.on_dismiss_peers_notice(move || w.send(Command::DismissPeersNotice));
     }
     {
         // Back to an idle Send page once a payment is done (UI state only).

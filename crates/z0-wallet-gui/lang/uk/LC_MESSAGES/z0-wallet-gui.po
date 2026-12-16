@@ -2657,3 +2657,27 @@ msgstr "Допомагати мережі (приймати підключенн
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "Підключення до вузлів ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "Тепер ваш гаманець допомагає мережі, приймаючи з'єднання від інших гаманців. Платежі залишаються приватними. Це можна вимкнути в налаштуваннях."
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "Підтвердьте платежі в черзі"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "Їх було підтверджено більше двох днів тому. Введіть пароль, щоб надіслати їх, або скасуйте їх."
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "Скасувати їх"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "Надіслати їх"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "OK"

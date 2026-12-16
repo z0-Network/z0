@@ -2655,3 +2655,27 @@ msgstr "Dem Netzwerk helfen (Verbindungen annehmen)"
 #, c-format
 msgid "Connecting to peers ({})"
 msgstr "Verbindung zu Peers ({})"
+
+#: ui/pages/balance.slint
+msgid "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings."
+msgstr "Ihre Wallet hilft jetzt dem Netzwerk und nimmt Verbindungen anderer Wallets an. Zahlungen bleiben privat. Sie können das in den Einstellungen ausschalten."
+
+#: ui/pages/send.slint
+msgid "Confirm your queued payments"
+msgstr "Bestätigen Sie Ihre wartenden Zahlungen"
+
+#: ui/pages/send.slint
+msgid "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them."
+msgstr "Sie wurden vor mehr als zwei Tagen bestätigt. Geben Sie Ihre Passphrase ein, um sie zu senden, oder brechen Sie sie ab."
+
+#: ui/pages/send.slint
+msgid "Cancel them"
+msgstr "Abbrechen"
+
+#: ui/pages/send.slint
+msgid "Send them"
+msgstr "Senden"
+
+#: ui/pages/balance.slint
+msgid "OK"
+msgstr "OK"
