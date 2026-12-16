@@ -27,11 +27,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 |---|---|
 | [why-z0.md](why-z0.md) | overview of the design and its status |
 | [finality-design.md](finality-design.md) | staking-checkpoint finality, with the as-built section |
-| [staking-proposal.md](staking-proposal.md) | the staking relations and their rationale |
-| [staking-ux.md](staking-ux.md) | any-amount staking, open-ended bonds, reward maturity |
-| [crypto-research-proof-size.md](crypto-research-proof-size.md) | proof size: list decoding, digest length, QROM model |
-| [roadmap.md](roadmap.md) | work before and after the first release |
-| [history.md](history.md) | earlier names, renames and dates |
 
 ## Security
 
@@ -40,7 +35,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | [threat-model.md](threat-model.md) | assets, attackers, trusted and privileged parties |
 | [trust.md](trust.md) | what a node or wallet trusts at start |
 | [privacy.md](privacy.md) | what a payment hides, what is public, network privacy |
-| [crypto-review.md](crypto-review.md) | the questions put to an external cryptographer |
 | [../SECURITY.md](../SECURITY.md) | reporting a vulnerability |
 
 ## API
@@ -59,7 +53,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | [deployment.md](deployment.md) | initialising a network, running nodes and dev networks |
 | [POOL-OPERATORS.md](POOL-OPERATORS.md) | running a pool or solo mining |
 | [exchanges.md](exchanges.md) | exchange integration |
-| [mainnet-plan.md](mainnet-plan.md) | network profiles, launch parameters and launch status |
 
 ## Build
 
@@ -75,7 +68,6 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 | Document | Subject |
 |---|---|
 | [../packaging/release/QUICKSTART.md](../packaging/release/QUICKSTART.md) | contents and use of the release archives |
-| [mainnet-plan.md](mainnet-plan.md) | release gate, signing and build state |
 | [../CHANGELOG.md](../CHANGELOG.md) | changes per release |
 
 The release process, signing keys and the verifier `z0-verify-release` are in the
