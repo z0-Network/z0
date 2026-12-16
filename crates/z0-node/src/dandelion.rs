@@ -192,6 +192,11 @@ impl<P: Copy + Eq> Dandelion<P> {
     pub fn embargoed_count(&self) -> usize {
         self.embargo.len()
     }
+
+    /// True with probability `p`.
+    pub fn coin(&self, p: f64) -> bool {
+        (self.rand)() < p
+    }
 }
 
 #[cfg(test)]

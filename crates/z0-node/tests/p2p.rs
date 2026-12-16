@@ -207,12 +207,18 @@ fn a_peer_that_was_sent_blocks_gets_time_to_validate_them() {
 
 #[test]
 fn large_frames_pass_and_oversized_messages_disconnect() {
-    let (_a, net_a, _) = node("large");
+    let (a, net_a, _) = node("large");
     let addr = net_a.listen("127.0.0.1:0").unwrap();
+    let genesis = a.lock().unwrap().chain().ledger().genesis_id();
+    let hello = Msg::Hello { network: "z0-dev".into(), genesis, height: 0 };
+    // Before its Hello a peer is held to small messages.
+    let mut s = raw_peer(addr, &[]);
+    let _ = s.send(&Msg::NewPayment { statement: vec![0], proof: vec![0xab; 3 << 20], reference_height: 0, proof_suite: 1 });
+    assert!(is_disconnected(s));
     // A 40 MiB payment message (this node refuses payments: not a reason to disconnect) splits
     // into 40 records and arrives whole; the connection then keeps working.
     let big = vec![0xab; 40 << 20];
-    let mut s = raw_peer(addr, &[Msg::NewPayment { statement: vec![0], proof: big, reference_height: 0, proof_suite: 1 }]);
+    let mut s = raw_peer(addr, &[hello.clone(), Msg::NewPayment { statement: vec![0], proof: big, reference_height: 0, proof_suite: 1 }]);
     s.send(&Msg::GetBlocks { locator: vec![] }).unwrap();
     s.stream().set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     loop {
@@ -223,7 +229,7 @@ fn large_frames_pass_and_oversized_messages_disconnect() {
     }
     // Over this node's 64 MiB cap: dropped.
     let huge = vec![0xab; 65 << 20];
-    let mut s = raw_peer(addr, &[]);
+    let mut s = raw_peer(addr, &[hello]);
     let _ = s.send(&Msg::NewPayment { statement: vec![0], proof: huge, reference_height: 0, proof_suite: 1 }); // the node hangs up mid-message
     assert!(is_disconnected(s));
 }

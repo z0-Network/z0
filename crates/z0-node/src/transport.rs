@@ -46,6 +46,7 @@
 //! What it does not hide: that two IPs speak z0 (fixed hello sizes, timing), message sizes
 //! (rounded up only to records), and the peer's IP address (use `--proxy` / Tor for that).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -378,10 +379,40 @@ fn write_record<W: Write + ?Sized>(w: &mut W, state: &mut CipherState, data: &[u
     w.write_all(&buf)
 }
 
+/// Bytes of inbound messages being read, all connections together, and the most allowed.
+static REASSEMBLING: AtomicUsize = AtomicUsize::new(0);
+static REASSEMBLY_LIMIT: AtomicUsize = AtomicUsize::new(768 << 20);
+
+/// Allow at least `bytes` of inbound messages in memory at once (never lowered).
+pub fn raise_reassembly_limit(bytes: usize) {
+    REASSEMBLY_LIMIT.fetch_max(bytes, Ordering::SeqCst);
+}
+
+struct Held(usize);
+
+impl Held {
+    fn take(&mut self, n: usize) -> std::io::Result<()> {
+        if REASSEMBLING.fetch_add(n, Ordering::SeqCst) + n > REASSEMBLY_LIMIT.load(Ordering::SeqCst) {
+            REASSEMBLING.fetch_sub(n, Ordering::SeqCst);
+            return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "inbound messages fill their memory budget"));
+        }
+        self.0 += n;
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        REASSEMBLING.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
 /// Read and authenticate one message of at most `max` bytes from `r` under `state`. Any
-/// tampered, replayed, reordered or truncated record is an error (drop the connection).
+/// tampered, replayed, reordered or truncated record is an error (drop the connection), and
+/// so is a record that would take the messages being read past their memory budget.
 pub fn read_message<R: Read + ?Sized>(r: &mut R, state: &mut CipherState, max: u32) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut held = Held(0);
     loop {
         let mut len = [0u8; 4];
         r.read_exact(&mut len)?;
@@ -389,6 +420,7 @@ pub fn read_message<R: Read + ?Sized>(r: &mut R, state: &mut CipherState, max: u
         if !(1 + TAG..=MAX_RECORD_DATA + 1 + TAG).contains(&n) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad record length"));
         }
+        held.take(n)?;
         let mut buf = vec![0u8; n];
         r.read_exact(&mut buf)?;
         state

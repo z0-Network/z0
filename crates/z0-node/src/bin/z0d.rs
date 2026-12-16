@@ -483,9 +483,11 @@ fn main() {
             match z0_node::portmap::map(listen.port(), std::time::Duration::from_secs(3600)) {
                 Some(m) => {
                     let mut d = net.discovery();
-                    if d.external_port != Some(m.external_port) {
+                    let ip = m.external_ip.map(std::net::IpAddr::V4);
+                    if d.external_port != Some(m.external_port) || d.external_ip != ip {
                         eprintln!("z0d: router opened port {} ({})", m.external_port, m.how);
                         d.external_port = Some(m.external_port);
+                        d.external_ip = ip;
                         net.set_discovery(d);
                     }
                 }

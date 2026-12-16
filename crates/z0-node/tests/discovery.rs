@@ -149,6 +149,9 @@ fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
         w.net.discover(vec![seed.target()]);
     }
     wait_for("the seed to know both wallets", 30, || seed.net.address_count() >= 2);
+    // It names only peers it reached itself.
+    seed.net.discover(vec![]);
+    wait_for("the seed to dial both wallets", 30, || seed.kinds(PeerKind::Discovered) == 2);
     wait_for("both wallets to sync", 30, || wallets.iter().all(|w| tip(w) == tip(&seed)));
     assert_eq!(seed.kinds(PeerKind::Inbound), 2);
 
@@ -271,11 +274,11 @@ fn a_node_not_upgraded_for_a_fork_is_dropped_at_the_fork_height_not_banned() {
     wait_for("both to sync before the fork", 30, || tip(&new) == tip(&seed) && tip(&old) == tip(&seed));
     wait_for("the new node to dial the old one it learned of", 30, || new.kinds(PeerKind::Discovered) == 1);
     let has = |p: &Peer, other: &Peer| p.net.peers().iter().any(|i| i.identity == other.net.identity().fingerprint());
-    assert!(has(&seed, &old) && has(&new, &old), "before the fork the old node is a peer like any other");
+    assert!(has(&old, &seed) && has(&new, &old), "before the fork the old node is a peer like any other");
 
     // The next block is at the fork height: the old node no longer follows the same rules.
     mine(&seed, t0 + 10, 80);
-    wait_for("the old node dropped by both", 30, || !has(&seed, &old) && !has(&new, &old));
+    wait_for("the old node dropped by both", 30, || !has(&old, &seed) && !has(&new, &old));
     mine(&seed, t0 + 11, 81);
     wait_for("the new node to follow past the fork", 30, || tip(&new) == tip(&seed) && tip(&new).0 == FORK);
     std::thread::sleep(Duration::from_secs(2));
@@ -308,6 +311,61 @@ fn a_node_not_upgraded_for_a_fork_is_dropped_at_the_fork_height_not_banned() {
     while later.recv().is_ok() {}
     assert_eq!(new.net.banned_count(), 0, "an unknown message is not misbehaviour");
     for p in [&seed, &new, &old] {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+#[test]
+fn a_full_seed_redirects_newcomers_at_the_fork_height() {
+    const FORK: u64 = 4;
+    let upgraded = || {
+        let mut p = params();
+        p.aux_lock = Some(AuxLockPins { height: FORK, free_parents: false });
+        p
+    };
+    let seed = peer_with("fork-full-seed", PeerLimits { max_inbound: 2, evict: false, ..PeerLimits::default() }, true, upgraded());
+    let t0 = now();
+    for i in 1..FORK {
+        mine(&seed, t0 + i, 90 + i as u8);
+    }
+    let wallet_limits = PeerLimits { max_inbound: 16, ..PeerLimits::default() };
+    let wallets: Vec<Peer> = ["fork-w1", "fork-w2"].iter().map(|t| peer_with(t, wallet_limits, true, upgraded())).collect();
+    for w in &wallets {
+        w.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to know both wallets", 30, || seed.net.address_count() >= 2);
+    // It names only peers it reached itself.
+    seed.net.discover(vec![]);
+    wait_for("the seed to dial both wallets", 30, || seed.kinds(PeerKind::Discovered) == 2);
+    wait_for("both wallets to sync", 30, || wallets.iter().all(|w| tip(w) == tip(&seed)));
+
+    // The next block is at the fork height: `Full` is no sign of a node left on the old rules.
+    let newcomer = peer_with("fork-newcomer", PeerLimits::default(), false, upgraded());
+    newcomer.net.discover(vec![seed.target()]);
+    wait_for("the newcomer to reach the wallets", 30, || newcomer.kinds(PeerKind::Discovered) == 2);
+    wait_for("the newcomer to sync", 30, || tip(&newcomer) == tip(&seed));
+    mine(&wallets[0], t0 + 20, 99);
+    wait_for("the fork block to reach the newcomer", 30, || tip(&newcomer).0 == FORK && tip(&newcomer) == tip(&wallets[0]));
+    assert_eq!(newcomer.net.banned_count(), 0);
+
+    // Only a node that announced the address messages after its `Hello` is sent `Full`.
+    let (network, genesis) = {
+        let n = seed.node.lock().unwrap();
+        (n.params().network.clone(), n.chain().ledger().genesis_id())
+    };
+    let hello = Msg::Hello { network, genesis, height: FORK - 1 };
+    let mut old = PeerConn::dial(seed.addr, &Identity::generate().unwrap(), None).unwrap();
+    old.send(&hello).unwrap();
+    old.send(&Msg::GetBlocks { locator: vec![genesis] }).unwrap();
+    old.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(old.recv().is_err(), "closed without a message");
+    let mut new = PeerConn::dial(seed.addr, &Identity::generate().unwrap(), None).unwrap();
+    new.send(&hello).unwrap();
+    new.send(&Msg::GetBlock { block: z0_node::p2p::ADDR_SIGNAL }).unwrap();
+    new.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(matches!(new.recv(), Ok(Msg::Full { .. })));
+    for p in wallets.iter().chain([&seed, &newcomer]) {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }

@@ -2,12 +2,14 @@
 //! (`crate::wire`: a tag byte and big-endian fields, decoded strictly).
 //!
 //! Transport (`crate::transport`): every connection starts with a hybrid X25519 + ML-KEM-1024
-//! handshake; both nodes then prove their long-term ML-DSA-87 identity (`<datadir>/p2p-identity`)
-//! over the handshake transcript, and all messages travel in AES-256-GCM records with
-//! per-direction keys, counter nonces and periodic rekeying. Any identity may connect (z0 is
-//! permissionless); identities are logged on first use (TOFU) and an operator MAY pin the identity
-//! of an outbound peer (`host:port#<fingerprint>`, or `peers[].pubkey` in z0d.json), which is then
-//! refused on a mismatch. A peer speaking another transport version is refused cleanly at the
+//! handshake; both nodes then prove an ML-DSA-87 identity over the handshake transcript, and
+//! all messages travel in AES-256-GCM records with per-direction keys, counter nonces and
+//! periodic rekeying. A node answers with its long-term identity (`<datadir>/p2p-identity`); it
+//! dials with a fresh one per connection, so its outbound connections cannot be linked to each
+//! other or to its listener, except to a pinned peer. Any identity may connect (z0 is
+//! permissionless); an operator MAY pin the identity of an outbound peer
+//! (`host:port#<fingerprint>`, or `peers[].pubkey` in z0d.json), which is then refused on a
+//! mismatch. A peer speaking another transport version is refused cleanly at the
 //! first bytes: version 2 is the binary messages, version 1 carried JSON; pre-transport nodes
 //! cannot talk to this one either (the whole network upgrades together).
 //!
@@ -27,17 +29,23 @@
 //! mempool, its stake pool and the last announced blocks, asks the announcing peer for what
 //! is missing (`GetBlockTxs`, answered by `BlockTxs`) and compares the body root of the result
 //! with the header. On a mismatch (a short id collision, a wrong transaction) it asks for the
-//! whole block (`GetBlock`, answered by `NewBlock`). A block that matches its header is
-//! announced to the other peers at once, before its proofs are verified and before it is
-//! connected; payment proofs the mempool has not verified are then verified outside the node
-//! lock, and `Node::submit` finds every verified proof remembered (`node::Remembering`).
+//! whole block (`GetBlock`, answered by `NewBlock`). The seal rules that need no body (anchors,
+//! treasury output, the canonical anchor order; `Chain::check_seal`) are checked with the work,
+//! before anything is fetched: the vacant proofs of a seal are not bound by the block key, so a
+//! copy that fails them is dropped without being remembered and the miner's own copy can still
+//! come. A block that matches its header is announced to the other peers at once, before its
+//! proofs are verified and before it is connected; payment proofs the mempool has not verified
+//! are then verified outside the node lock, and `Node::submit` finds every verified proof
+//! remembered (`node::Remembering`).
 //! If `submit` refuses a block whose work and body root were checked, the miner is at fault:
 //! the relaying peer is not scored and the block is not looked at again.
 //!
 //! Payments are relayed Dandelion++-style (`crate::dandelion`): a payment this node admitted from
-//! its RPC, or received as `NewStemPayment`, goes to ONE stem relay peer (per epoch, outbound) or,
-//! when the stem ends here, is fluffed as `NewPayment` to every peer. A stem payment
-//! not seen fluffed before its embargo timer fires is fluffed by this node. A receiving node runs
+//! its RPC, or received as `NewStemPayment`, goes to ONE stem relay peer (per epoch: an outbound
+//! peer from the address book, else a configured one, never a seed) or, when the stem ends here,
+//! is fluffed as `NewPayment` to every peer. A stem send that fails tries the other relays. A
+//! stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
+//! node's own goes along a second stem through another relay first. A receiving node runs
 //! full admission (including proof verification) and relays only what it admitted. A refused
 //! payment does not disconnect the peer: payments go stale with every new tip.
 //!
@@ -46,7 +54,8 @@
 //! and proof, reference height). Every hop runs full stake admission (`Node::submit_stake`: the
 //! ledger check against the next block, proof included) and relays only what it admitted.
 //! Attestations and bond operations from this node's RPC start on the stem, so a staker's IP is
-//! not trivially linked to its bonds; evidence is fluffed at once.
+//! not trivially linked to its bonds; evidence is fluffed at once. Vote batches have a short
+//! embargo, and a relay ends their stem at even odds.
 //!
 //! A peer whose blocks fork below our finalized height (DEV depth finality) is NOT
 //! disconnected: those blocks are refused, logged once per connection, and not requested again
@@ -87,17 +96,20 @@
 //! * rates per peer: `GetBlocks` answers at [`PeerLimits::serve_rate`] bytes per second (the
 //!   peer waits), proof bytes to verify at [`PeerLimits::proof_rate`] (beyond: the
 //!   transaction is dropped unverified);
-//! * misbehaviour score per address (loopback: per identity), decaying 10 points a minute:
+//! * misbehaviour score per address (loopback, or an address with [`SHARED_ADDR_PEERS`] peers
+//!   at once: per identity, and the address itself after [`SHARED_BANS`] identity bans),
+//!   decaying 10 points a minute:
 //!   an invalid proof scores 100 (25 if its reference height is within [`REORG_SLACK`] blocks
 //!   of the tip, where an honest peer on another branch can fail our context), an invalid block
-//!   or a malformed or oversized message 50. At 100 the peer is disconnected and its address
+//!   or a malformed or oversized message 50, a message stalled after its first MiB 25. At 100 the peer is disconnected and its address
 //!   banned for [`PeerLimits::ban_duration`] (inbound connections refused; configured
 //!   outbound peers are still dialed).
 //!
 //! Peer discovery ([`Discovery`], `crate::addrbook`): nodes exchange addresses (`GetAddr`,
-//! `Addr`) and keep them in `<datadir>/peers.txt`. A node keeps about
-//! [`Discovery::target_outbound`] outbound peers from its address book, at most one per network
-//! group (IPv4 /16, IPv6 /32), weighted towards addresses that recently worked. Configured
+//! `Addr`) and keep them in `<datadir>/peers.txt`, in keyed new and tried tables. A node keeps
+//! about [`Discovery::target_outbound`] outbound peers from its address book, at most one per
+//! network group (IPv4 /16, IPv6 /32) and [`MAX_OUTBOUND_PER_SOURCE`] learned unconfirmed from
+//! one source group, never a banned one. Configured
 //! peers (`peer` arguments, `z0d.json` `peers`) are kept connected as before; seeds
 //! (`--seed`) are the last resort: dialed only while the node has fewer than two other
 //! outbound peers and its book offers nothing (or has offered nothing that connected for
@@ -109,15 +121,18 @@
 //! leave unanswered. Address rules:
 //! * `GetAddr` is answered once per connection and only on inbound connections, with at most
 //!   [`ADDR_ANSWER`] addresses from a sample kept for half an hour;
-//! * `Addr` carries at most `wire::MAX_ADDRS`; each peer may add addresses at
+//! * `Addr` carries at most `wire::MAX_ADDRS`; each source address may add addresses at
 //!   [`ADDR_RATE`] per second after a burst of [`ADDR_BURST`] (beyond, they are dropped), and
-//!   the book caps entries per group and per source group; a short `Addr` of fresh new
-//!   addresses (a node advertising itself) is passed on to two other peers;
-//! * a node advertises its own address only when it is reachable: a peer dialed it back on
-//!   request (`CheckReach`, answered by `Reach` with the address it dialed, one per connection
-//!   and [`REACH_RATE`] per second per node), and never while it uses a proxy;
-//! * a node at its inbound limit that may not evict anyone answers a newcomer with `Full`:
-//!   up to [`REDIRECT_ADDRS`] addresses that recently worked, then closes ([`REDIRECT_RATE`]
+//!   the book caps entries per group, per address and per source group; a short `Addr` in which
+//!   a peer advertises its own address is passed on to two other peers;
+//! * a node advertises its own address only when it is reachable: an outbound peer dialed it
+//!   back on request (`CheckReach`, answered by `Reach` with the address it dialed, one per
+//!   connection and [`REACH_RATE`] per second per node) and this node saw that peer's
+//!   handshake; in auto mode the router's external address or two helpers of different groups
+//!   must agree. Never while it uses a proxy;
+//! * a node at its inbound limit that may not evict anyone answers a newcomer that said
+//!   `Hello` and announced the address messages with `Full`: up to [`REDIRECT_ADDRS`]
+//!   addresses it recently connected to, then closes ([`REDIRECT_RATE`]
 //!   per second, [`REDIRECT_PARALLEL`] handshakes at once). The newcomer dials those.
 //!
 //! With the signal each node also sends `Rules`, the consensus changes it schedules
@@ -142,6 +157,7 @@ use std::time::{Duration, Instant};
 use z0_ledger::stake::MAX_BLOCK_STAKE_TXS;
 use z0_ledger::{BlockId, LedgerError, PaymentTx, StakeKind, StakeReject, StakeTx, MAX_BLOCK_PAYMENTS};
 use z0_mining::header::ChildHeader;
+use z0_mining::anchor::AnchorError;
 use z0_mining::{ChainError, Submitted};
 
 use z0_relation::Digest64;
@@ -173,6 +189,8 @@ pub const REORG_SLACK: u64 = 6;
 /// Announced blocks kept in memory to answer `GetBlockTxs` and `GetBlock` (further bounded
 /// by bytes: twice the block byte limit, always at least one block).
 pub const RECENT_BLOCKS: usize = 4;
+/// Largest message a peer may send before its `Hello`.
+const PRE_HELLO_MESSAGE: u32 = 2 * 1024 * 1024;
 /// Block keys remembered as handled: announced, being connected, or refused.
 const MAX_SEEN_BLOCKS: usize = 1024;
 /// `GetBlockTxs` requests per peer whose answer is still accepted after a newer announcement
@@ -234,6 +252,8 @@ pub struct PeerLimits {
     pub eviction_interval: Duration,
     /// `false`: a full node never evicts; newcomers are redirected (`Full`).
     pub evict: bool,
+    /// Inbound handshakes in progress at once: beyond, a new connection is closed at once.
+    pub max_handshaking: usize,
 }
 
 impl Default for PeerLimits {
@@ -257,6 +277,7 @@ impl Default for PeerLimits {
             eviction_protect: Duration::from_secs(30 * 60),
             eviction_interval: Duration::from_secs(10),
             evict: true,
+            max_handshaking: 16,
         }
     }
 }
@@ -290,6 +311,8 @@ pub const REDIRECT_RATE: f64 = 2.0;
 pub const REDIRECT_PARALLEL: usize = 4;
 /// Dial-backs for `CheckReach` per second (burst 4x).
 pub const REACH_RATE: f64 = 1.0;
+/// Chance that a relay ends the stem of a vote batch it received on the stem.
+const VOTE_STEM_FLUFF: f64 = 0.5;
 /// Outbound dials in progress at once, besides the configured peers.
 const MAX_DIALING: usize = 3;
 /// Other outbound peers below which seeds are dialed.
@@ -320,8 +343,9 @@ pub struct Discovery {
     /// Accept addresses that are not publicly routable (local test networks).
     pub local: bool,
     /// The port peers reach this node on, if it differs from the listening port (a router
-    /// mapping).
+    /// mapping), and the address the router reported.
     pub external_port: Option<u16>,
+    pub external_ip: Option<IpAddr>,
     pub tick: Duration,
     pub seed_wait: Duration,
     pub rotate_every: Duration,
@@ -337,6 +361,7 @@ impl Default for Discovery {
             advertise: Advertise::Off,
             local: false,
             external_port: None,
+            external_ip: None,
             tick: Duration::from_secs(1),
             seed_wait: Duration::from_secs(20),
             rotate_every: Duration::from_secs(600),
@@ -387,6 +412,8 @@ struct Reach {
     public: Option<(SocketAddr, Instant)>,
     last_ask: Option<Instant>,
     failures: u32,
+    /// Addresses helpers reported, with the helper's group.
+    reports: Vec<(IpAddr, Group, Instant)>,
 }
 
 /// Retry times of configured peers and seeds: doubling from `every` to [`MAX_REDIAL`].
@@ -422,18 +449,35 @@ struct Outbound {
     last_save: Option<Instant>,
     saved_once: bool,
     anchors_done: bool,
+    /// Source group of each book peer dialed while unconfirmed.
+    sources: HashMap<SocketAddr, Group>,
 }
 
 /// Misbehaviour points (module docs).
 pub const SCORE_INVALID_PROOF: u32 = 100;
 pub const SCORE_INVALID_PROOF_NEAR_TIP: u32 = 25;
 pub const SCORE_INVALID_BLOCK: u32 = 50;
+/// A message that stalls after this many bytes scores [`SCORE_SLOW_MESSAGE`].
+const SLOW_MESSAGE_BYTES: u64 = 1024 * 1024;
+const SCORE_SLOW_MESSAGE: u32 = 25;
 pub const SCORE_MALFORMED: u32 = 50;
 /// Points forgotten per second (10 a minute).
 const SCORE_DECAY_PER_SEC: f64 = 1.0 / 6.0;
 const MAX_TRACKED: usize = 65_536;
 /// Identities remembered for trust-on-first-use logging.
 const MAX_KNOWN_IDENTITIES: usize = 4096;
+/// Peers at one address at once from which it counts as shared: scores and bans then apply
+/// to each identity there, and the address itself is banned after [`SHARED_BANS`] of them.
+const SHARED_ADDR_PEERS: usize = 3;
+const SHARED_BANS: usize = 3;
+/// Source addresses whose address budget is remembered.
+const MAX_ADDR_BUDGETS: usize = 4096;
+/// Unconfirmed book entries of one source group among the outbound peers at most.
+const MAX_OUTBOUND_PER_SOURCE: usize = 2;
+/// How long after `CheckReach` the dial-back may arrive, and how long a helper's report
+/// counts towards agreeing on this node's address.
+const REACH_WAIT: Duration = Duration::from_secs(20);
+const REACH_AGREE: Duration = Duration::from_secs(4 * 3600);
 
 /// Who a misbehaviour score and a ban apply to: the address (IPv4, IPv6 /64), or the identity
 /// for loopback connections (Tor and local proxies share 127.0.0.1).
@@ -441,6 +485,8 @@ const MAX_KNOWN_IDENTITIES: usize = 4096;
 enum BanKey {
     Addr(ClientKey),
     Identity(Fingerprint),
+    /// One node behind an address several nodes use at once (a carrier NAT).
+    Shared(ClientKey, Fingerprint),
 }
 
 impl std::fmt::Display for BanKey {
@@ -448,6 +494,7 @@ impl std::fmt::Display for BanKey {
         match self {
             BanKey::Addr(k) => write!(f, "{}", k.ip()),
             BanKey::Identity(id) => write!(f, "identity {}", hex::encode(id)),
+            BanKey::Shared(k, id) => write!(f, "{} identity {}", k.ip(), hex::encode(id)),
         }
     }
 }
@@ -516,6 +563,13 @@ impl Conduct {
         if self.banned.len() < MAX_TRACKED {
             self.banned.insert(key, now + limits.ban_duration);
             self.noted.remove(&key);
+        }
+        // Enough nodes of one shared address banned: the address goes too.
+        if let BanKey::Shared(k, _) = key {
+            let n = self.banned.iter().filter(|(b, until)| matches!(b, BanKey::Shared(c, _) if *c == k) && **until > now).count();
+            if n >= SHARED_BANS {
+                self.banned.insert(BanKey::Addr(k), now + limits.ban_duration);
+            }
         }
         true
     }
@@ -749,6 +803,9 @@ struct PeerTx {
     useful: Arc<Mutex<Option<Instant>>>,
     /// This node asked the peer to dial it back (once per connection).
     asked_reach: Arc<AtomicBool>,
+    /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
+    /// statements beyond `MAX_STATEMENT_BYTES`, which earlier releases refuse as malformed.
+    same_rules: Arc<AtomicBool>,
 }
 
 impl PeerTx {
@@ -766,6 +823,11 @@ impl PeerTx {
     }
 
     fn send_with(&self, m: Msg, served: Option<Served>) -> bool {
+        if let Msg::NewStake { statement, .. } | Msg::NewStemStake { statement, .. } = &m {
+            if statement.len() > z0_relation::MAX_STATEMENT_BYTES && !self.same_rules.load(Ordering::SeqCst) {
+                return true;
+            }
+        }
         let size = m.wire_size();
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
         // One message always fits an empty queue (the message cap bounds it).
@@ -792,6 +854,22 @@ pub const SERVE_QUEUE_BYTES: usize = 128 * 1024 * 1024;
 
 /// A `Blocks` answer counted in [`Network`]'s serving total until it is written or dropped.
 struct Served(Arc<AtomicUsize>, usize);
+
+/// An inbound handshake in progress, counted until dropped.
+struct Handshaking(Arc<AtomicUsize>);
+
+impl Handshaking {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Handshaking {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Drop for Served {
     fn drop(&mut self) {
@@ -987,6 +1065,9 @@ type PeerList = Arc<Mutex<Vec<Peer>>>;
 struct DandelionState {
     d: Dandelion<PeerId>,
     timer_running: bool,
+    /// This node's own stem transactions: the relay they went to, and whether they were sent
+    /// along a second stem already.
+    own: HashMap<Digest64, (PeerId, bool)>,
 }
 
 /// Outcome of offering one block to the node.
@@ -1047,6 +1128,9 @@ enum Work {
     Later,
     BelowFinality,
     Invalid(String),
+    /// Valid work under a seal the rules refuse: possibly a peer's altered copy of a valid
+    /// block, so nobody is scored and the key is not remembered.
+    BadSeal(String),
 }
 
 /// Block keys in arrival order, oldest forgotten first.
@@ -1069,6 +1153,12 @@ impl Seen {
             }
         }
         true
+    }
+
+    fn remove(&mut self, key: &BlockKey) {
+        if self.set.remove(key) {
+            self.order.retain(|k| k != key);
+        }
     }
 }
 
@@ -1169,6 +1259,12 @@ pub struct Network {
     turned_away: Arc<Mutex<HashSet<String>>>,
     /// The consensus changes this node schedules, compared with each peer's.
     rules: Arc<crate::rules::Rules>,
+    /// Addresses each source may still add to the book, per source address: a reconnect
+    /// does not refill it.
+    addr_budgets: Arc<Mutex<HashMap<BanKey, Rate>>>,
+    /// Identities of the last inbound handshakes, for dial-back checks.
+    inbound_ids: Arc<Mutex<VecDeque<(Fingerprint, Instant)>>>,
+    handshaking: Arc<AtomicUsize>,
 }
 
 impl Network {
@@ -1183,6 +1279,7 @@ impl Network {
             let n = node.lock().unwrap();
             (message_cap(n.chain().ledger().block_limits().max_block_bytes, n.payments_enabled()), crate::rules::Rules::of(n.params()))
         };
+        transport::raise_reassembly_limit(2 * max_message as usize);
         Self {
             node,
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -1197,7 +1294,7 @@ impl Network {
             identity: Arc::new(identity),
             proxy: Arc::new(Mutex::new(None)),
             rekey: RekeyLimits::default(),
-            dandelion: Arc::new(Mutex::new(DandelionState { d: Dandelion::new(DandelionParams::default()), timer_running: false })),
+            dandelion: Arc::new(Mutex::new(DandelionState { d: Dandelion::new(DandelionParams::default()), timer_running: false, own: HashMap::new() })),
             known: Arc::new(Mutex::new(HashMap::new())),
             recent: Arc::default(),
             recent_bytes: max_message.saturating_sub(MESSAGE_MARGIN) as usize,
@@ -1216,6 +1313,9 @@ impl Network {
             seed_addrs: Arc::default(),
             turned_away: Arc::default(),
             rules: Arc::new(rules),
+            addr_budgets: Arc::default(),
+            inbound_ids: Arc::default(),
+            handshaking: Arc::default(),
         }
     }
 
@@ -1344,6 +1444,34 @@ impl Network {
         self.conduct.lock().unwrap().banned.values().filter(|until| **until > now).count()
     }
 
+    /// Who a score of the peer at `addr` with `identity` applies to: its address, or the
+    /// address and identity while other nodes use that address too.
+    fn conduct_key(&self, addr: Option<SocketAddr>, identity: &Fingerprint) -> BanKey {
+        let key = ban_key(addr, identity);
+        let BanKey::Addr(k) = key else { return key };
+        let others: HashSet<Fingerprint> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.info.identity != *identity && p.info.addr.is_some_and(|a| !a.ip().is_loopback() && ClientKey::of(a.ip()) == k))
+            .map(|p| p.info.identity)
+            .collect();
+        if others.len() + 1 >= SHARED_ADDR_PEERS {
+            BanKey::Shared(k, *identity)
+        } else {
+            key
+        }
+    }
+
+    fn note_inbound(&self, id: Fingerprint) {
+        let mut ids = self.inbound_ids.lock().unwrap();
+        if ids.len() >= 64 {
+            ids.pop_front();
+        }
+        ids.push_back((id, Instant::now()));
+    }
+
     /// Whether inbound connections from `ip` are refused (a ban on its address).
     pub fn is_banned(&self, ip: IpAddr) -> bool {
         !ip.is_loopback() && self.conduct.lock().unwrap().is_banned(&BanKey::Addr(ClientKey::of(ip)), Instant::now())
@@ -1431,6 +1559,9 @@ impl Network {
                     continue;
                 }
                 let limits = net.limits();
+                if net.handshaking.load(Ordering::SeqCst) >= limits.max_handshaking {
+                    continue;
+                }
                 let ip = peer.map(|p| p.ip());
                 let taken = net.inbound.lock().unwrap().take(ip, &limits);
                 let keys = match taken {
@@ -1447,9 +1578,10 @@ impl Network {
                     }
                 };
                 let slot = InboundSlot { count: net.inbound.clone(), keys };
+                let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
                 thread::spawn(move || {
-                    if let Err(e) = net.accept(stream, slot) {
+                    if let Err(e) = net.accept(stream, slot, hs) {
                         if let Some(p) = peer {
                             eprintln!("z0d: inbound {p} refused: {e}");
                         }
@@ -1495,19 +1627,33 @@ impl Network {
             return;
         }
         let net = self.clone();
+        let hs = Handshaking::start(&self.handshaking);
         thread::spawn(move || {
+            let _hs = hs;
             let _ = net.send_full(&stream);
             let _ = stream.shutdown(std::net::Shutdown::Both);
             net.redirecting.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
+    /// `Full` goes only to a node that said `Hello` and announced the address messages right
+    /// after it: earlier releases take an unknown message for a malformed one.
     fn send_full(&self, stream: &TcpStream) -> std::io::Result<()> {
         let mut timed = Timed::new(stream, self.limits().handshake_timeout, 0);
         let mut session = transport::handshake_responder(&mut timed, &self.identity, self.rekey)?;
+        self.note_inbound(session.peer);
         let addr = stream.peer_addr().ok();
-        if self.conduct.lock().unwrap().is_banned(&ban_key(addr, &session.peer), Instant::now()) {
+        if self.conduct.lock().unwrap().is_banned(&self.conduct_key(addr, &session.peer), Instant::now()) {
             return Ok(());
+        }
+        let mut hello = false;
+        loop {
+            let bytes = transport::read_message(&mut timed, &mut session.recv, PRE_HELLO_MESSAGE)?;
+            match crate::wire::decode(&bytes) {
+                Ok(Msg::Hello { .. }) if !hello => hello = true,
+                Ok(Msg::GetBlock { block }) if hello && block == ADDR_SIGNAL => break,
+                _ => return Ok(()),
+            }
         }
         let addrs = {
             let book = self.book.lock().unwrap();
@@ -1520,10 +1666,13 @@ impl Network {
         transport::write_message(&mut timed, &mut session.send, &bytes)
     }
 
-    fn accept(&self, stream: TcpStream, slot: InboundSlot) -> std::io::Result<()> {
-        let session = transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey)?;
+    fn accept(&self, stream: TcpStream, slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
+        let session = transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey);
+        drop(hs);
+        let session = session?;
+        self.note_inbound(session.peer);
         let addr = stream.peer_addr().ok();
-        let key = ban_key(addr, &session.peer);
+        let key = self.conduct_key(addr, &session.peer);
         if self.conduct.lock().unwrap().is_banned(&key, Instant::now()) {
             self.note_refused(key);
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1535,9 +1684,7 @@ impl Network {
         }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
-        if let Some(a) = addr {
-            self.note_identity(&a.ip().to_string(), &session.peer, false);
-        }
+        // Nodes dial out under a new identity each time: an inbound identity says nothing.
         self.start_peer(stream, session.send, session.recv, addr, None, PeerKind::Inbound, session.peer, Some(slot));
         Ok(())
     }
@@ -1662,9 +1809,19 @@ impl Network {
         self.dial(stream, a.to_string(), None, PeerKind::Discovered)
     }
 
+    /// An outbound connection shows this node's own identity only to a pinned peer; any other
+    /// sees a new one, so its connections cannot be linked to each other or to this node.
     fn dial(&self, stream: TcpStream, target: String, pin: Option<Fingerprint>, kind: PeerKind) -> std::io::Result<Fingerprint> {
         let mut timed = Timed::new(&stream, self.limits().handshake_timeout, 0);
-        let session = match transport::handshake_initiator(&mut timed, &self.identity, pin.as_ref(), self.rekey) {
+        let fresh;
+        let me = match pin {
+            Some(_) => &*self.identity,
+            None => {
+                fresh = Identity::generate()?;
+                &fresh
+            }
+        };
+        let session = match transport::handshake_initiator(&mut timed, me, pin.as_ref(), self.rekey) {
             Ok(s) => s,
             Err(e) => {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1672,9 +1829,13 @@ impl Network {
             }
         };
         let peer = session.peer;
-        // Not to itself, and a book peer not twice (a node reachable at two addresses).
+        let addr = stream.peer_addr().ok();
+        // Not to itself, and a book peer not twice (a node reachable at two addresses), nor
+        // one that is banned.
         let refuse = if peer == self.identity.fingerprint() {
             Some("this node itself")
+        } else if kind == PeerKind::Discovered && self.conduct.lock().unwrap().is_banned(&self.conduct_key(addr, &peer), Instant::now()) {
+            Some("banned")
         } else if kind != PeerKind::Manual && self.peers.lock().unwrap().iter().any(|p| p.info.identity == peer) {
             Some("already connected")
         } else if self.is_stopped() {
@@ -1691,7 +1852,6 @@ impl Network {
         if pin.is_none() && kind != PeerKind::Discovered {
             self.note_identity(&target, &peer, true);
         }
-        let addr = stream.peer_addr().ok();
         self.start_peer(stream, session.send, session.recv, addr, Some(target), kind, peer, None);
         Ok(peer)
     }
@@ -1724,7 +1884,13 @@ impl Network {
         let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
         let seed_addrs = self.seed_addrs.lock().unwrap().clone();
         let me = (self.advertised(), *self.listening.lock().unwrap());
-        let skip = |a: &SocketAddr| connected.contains(a) || seed_addrs.contains(a) || dialing.contains(a) || Some(*a) == me.0 || Some(*a) == me.1;
+        let skip = |a: &SocketAddr| connected.contains(a) || seed_addrs.contains(a) || dialing.contains(a) || Some(*a) == me.0 || Some(*a) == me.1 || self.is_banned(a.ip());
+        st.sources.retain(|a, _| connected.contains(a) || dialing.contains(a));
+        let mut per_source: HashMap<Group, usize> = HashMap::new();
+        for g in st.sources.values() {
+            *per_source.entry(*g).or_default() += 1;
+        }
+        let crowded: HashSet<Group> = per_source.into_iter().filter(|(_, n)| *n >= MAX_OUTBOUND_PER_SOURCE).map(|(g, _)| g).collect();
         let (used, has_candidate) = {
             let book = self.book.lock().unwrap();
             let used: HashSet<Group> = peers.iter().filter(|(i, _, _)| i.outbound).filter_map(|(i, _, _)| i.addr).chain(dialing.iter().copied()).map(|a| book.group(&a)).collect();
@@ -1739,7 +1905,11 @@ impl Network {
                 if anchor.is_none() {
                     st.anchors_done = true;
                 }
-                anchor.or_else(|| book.select(unow, &used, &skip))
+                let pick = anchor.or_else(|| book.select_with(unow, &used, &skip, &crowded));
+                if let Some(g) = pick.and_then(|a| book.unconfirmed_source(&a)) {
+                    st.sources.insert(pick.unwrap(), g);
+                }
+                pick
             };
             if let Some(a) = pick {
                 self.book.lock().unwrap().attempt(&a, unow);
@@ -1832,8 +2002,7 @@ impl Network {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|p| p.addr_ok.load(Ordering::SeqCst) && !p.tx.asked_reach.load(Ordering::SeqCst))
-                .max_by_key(|p| p.info.outbound)
+                .find(|p| p.info.outbound && p.addr_ok.load(Ordering::SeqCst) && !p.tx.asked_reach.load(Ordering::SeqCst))
                 .map(|p| p.tx.clone());
             if let Some(tx) = asked {
                 self.ask_reach(&tx);
@@ -1883,13 +2052,46 @@ impl Network {
         tx.send(Msg::CheckReach { port });
     }
 
-    /// A peer answered `CheckReach`.
-    fn reach_result(&self, ok: bool, dialed: SocketAddr) {
+    /// A peer answered `CheckReach`. Its word counts only if the listener saw its handshake
+    /// since the ask; with `Advertise::Auto` the address it saw is taken once it is the one
+    /// the router reported, or a helper of another group reported it too.
+    fn reach_result(&self, conn: &Conn, ok: bool, dialed: SocketAddr) {
+        let net = self.clone();
+        let (helper, from) = (conn.identity, conn.addr);
+        thread::spawn(move || {
+            let asked = net.reach.lock().unwrap().last_ask;
+            let seen = |net: &Network| asked.is_some_and(|at| net.inbound_ids.lock().unwrap().iter().any(|(id, t)| *id == helper && *t >= at));
+            let until = Instant::now() + Duration::from_secs(3);
+            let mut came = seen(&net);
+            while ok && !came && Instant::now() < until {
+                thread::sleep(Duration::from_millis(50));
+                came = seen(&net);
+            }
+            let within = asked.is_some_and(|at| at.elapsed() <= REACH_WAIT);
+            net.reach_checked(ok && came && within, dialed, from);
+        });
+    }
+
+    fn reach_checked(&self, ok: bool, dialed: SocketAddr, helper: Option<SocketAddr>) {
         let d = self.discovery();
-        let book_ok = self.book.lock().unwrap().acceptable(&dialed);
+        let (book_ok, group) = {
+            let book = self.book.lock().unwrap();
+            (book.acceptable(&dialed), helper.map(|h| book.group(&h)))
+        };
+        let agreed = |r: &mut Reach| {
+            let now = Instant::now();
+            r.reports.retain(|(_, _, t)| now.duration_since(*t) < REACH_AGREE);
+            if let Some(g) = group {
+                r.reports.retain(|(_, h, _)| *h != g);
+                r.reports.push((dialed.ip(), g, now));
+            }
+            let groups: HashSet<Group> = r.reports.iter().filter(|(ip, _, _)| *ip == dialed.ip()).map(|(_, g, _)| *g).collect();
+            d.local || d.external_ip == Some(dialed.ip()) || groups.len() >= 2
+        };
         let became = {
             let mut r = self.reach.lock().unwrap();
-            if ok && book_ok && Some(dialed.port()) == self.public_port(&d) {
+            let ok = ok && book_ok && Some(dialed.port()) == self.public_port(&d);
+            if ok && (matches!(d.advertise, Advertise::Fixed(_)) || agreed(&mut *r)) {
                 let addr = match d.advertise {
                     Advertise::Fixed(a) => a,
                     _ => dialed,
@@ -1898,6 +2100,8 @@ impl Network {
                 let new = r.public.is_none_or(|(a, _)| a != addr);
                 r.public = Some((addr, Instant::now()));
                 new.then_some(addr)
+            } else if ok {
+                None
             } else {
                 r.failures += 1;
                 if r.failures >= 3 && r.public.is_some() {
@@ -1918,7 +2122,7 @@ impl Network {
         }
     }
 
-    /// Dial `requester` back on `port` and prove it is the node behind `conn`.
+    /// Dial the peer behind `conn` back on `port`.
     fn dial_back(&self, conn: &Conn, port: u16, tx: &PeerTx) {
         let Some(from) = conn.addr else { return };
         let target = SocketAddr::new(from.ip(), port);
@@ -1926,11 +2130,12 @@ impl Network {
         if !allowed {
             return;
         }
-        let (identity, net, tx) = (conn.identity, self.clone(), tx.clone());
+        let (net, tx) = (self.clone(), tx.clone());
+        // Under this node's own identity, which the requester knows: the requester dialed it.
         thread::spawn(move || {
             let ok = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT).is_ok_and(|s| {
                 let mut timed = Timed::new(&s, net.limits().handshake_timeout, 0);
-                let ok = transport::handshake_initiator(&mut timed, &net.identity, Some(&identity), net.rekey).is_ok();
+                let ok = transport::handshake_initiator(&mut timed, &net.identity, None, net.rekey).is_ok();
                 let _ = s.shutdown(std::net::Shutdown::Both);
                 ok
             });
@@ -1940,11 +2145,26 @@ impl Network {
 
     /// Addresses a peer sent: into the book within its rate, and a node advertising itself
     /// passed on to two other peers.
-    fn learn(&self, conn: &Conn, addrs: Vec<PeerAddr>, rate: &mut Rate, most: usize, pass_on: bool) {
+    fn learn(&self, conn: &Conn, addrs: Vec<PeerAddr>, most: usize, pass_on: bool) {
         let unow = unix_now();
         let short = pass_on && addrs.len() <= ADDR_RELAY_MAX;
         let me = (self.advertised(), *self.listening.lock().unwrap());
         let mut relay = Vec::new();
+        let budget_key = ban_key(conn.addr, &conn.identity);
+        let mut budgets = self.addr_budgets.lock().unwrap();
+        if budgets.len() >= MAX_ADDR_BUDGETS && !budgets.contains_key(&budget_key) {
+            budgets.retain(|_, r| {
+                r.refill();
+                r.tokens < r.burst
+            });
+            if budgets.len() >= MAX_ADDR_BUDGETS {
+                budgets.clear();
+            }
+        }
+        let rate = budgets.entry(budget_key).or_insert_with(|| Rate::new(ADDR_RATE, ADDR_BURST));
+        // Only a node advertising its own address is passed on, so what others file under
+        // this node's group is what its peers said of themselves.
+        let own = |a: &SocketAddr| conn.addr.is_some_and(|c| crate::addrbook::normalize(c).ip() == crate::addrbook::normalize(*a).ip());
         {
             let mut book = self.book.lock().unwrap();
             let source = conn.addr.map_or_else(|| book.group(&SocketAddr::from(([127, 0, 0, 1], 0))), |a| book.group(&a));
@@ -1956,11 +2176,12 @@ impl Network {
                     continue;
                 }
                 let new = book.add(a.addr, a.seen, source, unow);
-                if new && short && a.seen + ADDR_RELAY_FRESH >= unow {
+                if new && short && own(&a.addr) && a.seen + ADDR_RELAY_FRESH >= unow {
                     relay.push(PeerAddr { addr: crate::addrbook::normalize(a.addr), seen: a.seen.min(unow) });
                 }
             }
         }
+        drop(budgets);
         if relay.is_empty() {
             return;
         }
@@ -1978,6 +2199,29 @@ impl Network {
         }
     }
 
+    /// A peer we dialed is full and named other peers.
+    fn turned_away_by(&self, conn: &Conn, addrs: Vec<PeerAddr>) -> String {
+        if !conn.outbound() {
+            return "full sent by an inbound peer".into();
+        }
+        self.learn(conn, addrs, REDIRECT_ADDRS, false);
+        if let Some(t) = &conn.target {
+            match conn.kind {
+                PeerKind::Discovered => {
+                    if let Ok(a) = t.parse::<SocketAddr>() {
+                        self.book.lock().unwrap().failed(&a, unix_now());
+                    }
+                }
+                PeerKind::Manual | PeerKind::Seed => {
+                    self.turned_away.lock().unwrap().insert(t.clone());
+                }
+                PeerKind::Inbound => {}
+            }
+            eprintln!("z0d: peer {t} is full; trying the peers it named");
+        }
+        "peer full".into()
+    }
+
     /// The peer announced the address messages.
     fn addr_announced(&self, conn: &Conn, tx: &PeerTx) {
         tx.send(Msg::Rules { changes: self.rules.0.clone() });
@@ -1988,7 +2232,7 @@ impl Network {
         if let Some(me) = self.advertised() {
             tx.send(Msg::Addr { addrs: vec![PeerAddr { addr: me, seen: unix_now() }] });
         }
-        if self.wants_reach_check(&d) {
+        if conn.outbound() && self.wants_reach_check(&d) {
             self.ask_reach(tx);
         }
     }
@@ -2041,18 +2285,20 @@ impl Network {
     /// Check the header and seal of an announced block and fill it from the pools.
     fn examine(&self, p: &mut Partial) -> Work {
         {
-            let n = self.node.lock().unwrap();
+            let mut n = self.node.lock().unwrap();
             if n.has_header(&p.key) {
                 return Work::Known;
             }
             if p.header.height <= n.finalized_height() {
                 return Work::BelowFinality;
             }
-            match n.chain().check_work(&p.header, &p.seal, (self.now)()) {
+            match n.check_seal(&p.header, &p.seal, (self.now)()) {
                 Ok(()) => {}
                 Err(ChainError::UnknownParent) => return Work::Orphan,
                 Err(ChainError::Ledger(LedgerError::BelowReorgHorizon)) => return Work::BelowFinality,
                 Err(ChainError::Deferred) => return Work::Later,
+                Err(e @ ChainError::Anchor(AnchorError::NotEnabled)) => return Work::Invalid(format!("{e:?}")),
+                Err(e @ (ChainError::Anchor(_) | ChainError::Treasury(_))) => return Work::BadSeal(format!("{e:?}")),
                 Err(e) => return Work::Invalid(format!("{e:?}")),
             }
             for (tx, d) in n.mempool().iter() {
@@ -2074,9 +2320,9 @@ impl Network {
         Work::Ok
     }
 
-    /// Connect a block rebuilt from an announcement of peer `from`: header, proof of work and
-    /// body root are checked. It is announced to the other peers first, then its unknown
-    /// proofs are verified without the node lock, then it is submitted.
+    /// Connect a block rebuilt from an announcement of peer `from`: header, seal and body root
+    /// are checked. It is announced to the other peers first, then its unknown proofs are
+    /// verified without the node lock, then it is submitted.
     fn connect_rebuilt(&self, block: RelayBlock, from: PeerId) -> Offer {
         if !self.seen.lock().unwrap().insert(block.key) {
             return Offer::Known;
@@ -2096,7 +2342,17 @@ impl Network {
             }
             work.submit(&mut n, incoming, (self.now)())
         };
-        outcome(crate::node::synced(&self.node, submitted))
+        let submitted = crate::node::synced(&self.node, submitted);
+        if matches!(submitted, Err(NodeError::Rejected(ChainError::Anchor(_) | ChainError::Treasury(_)))) {
+            self.forget(&block.key);
+        }
+        outcome(submitted)
+    }
+
+    /// Drop a block key from the relay memory, so another copy of the block is looked at.
+    fn forget(&self, key: &BlockKey) {
+        self.seen.lock().unwrap().remove(key);
+        self.recent.lock().unwrap().retain(|b| b.key != *key);
     }
 
     /// A block rebuilt from peer `id`'s announcement: complete it and connect it, or ask the
@@ -2146,26 +2402,46 @@ impl Network {
         self.route_payment(id, statement, proof, reference_height, proof_suite, None);
     }
 
-    fn outbound_ids(&self) -> Vec<PeerId> {
-        self.peers.lock().unwrap().iter().filter(|p| p.info.outbound).map(|p| p.info.id).collect()
+    /// Peers a stem may go to: the outbound peers from the book, else the configured ones;
+    /// never a seed.
+    fn stem_relays(&self) -> Vec<PeerId> {
+        let peers = self.peers.lock().unwrap();
+        let of = |k: PeerKind| peers.iter().filter(|p| p.info.kind == k).map(|p| p.info.id).collect::<Vec<_>>();
+        let found = of(PeerKind::Discovered);
+        if found.is_empty() {
+            of(PeerKind::Manual)
+        } else {
+            found
+        }
+    }
+
+    /// Send a stem message to `first`, or to another stem relay (not `from`) if that fails.
+    /// The peer that took it.
+    fn send_stem(&self, msg: Msg, first: PeerId, from: Option<PeerId>) -> Option<PeerId> {
+        let mut order = vec![first];
+        order.extend(self.stem_relays().into_iter().filter(|p| *p != first && Some(*p) != from));
+        let peers = self.peers.lock().unwrap();
+        order.into_iter().find(|id| peers.iter().find(|p| p.info.id == *id).is_some_and(|p| p.tx.send(msg.clone())))
     }
 
     fn route_payment(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, from: Option<PeerId>) {
-        let outbound = self.outbound_ids();
-        let route = self.dandelion.lock().unwrap().d.route(Instant::now(), &outbound, from);
+        let relays = self.stem_relays();
+        let route = self.dandelion.lock().unwrap().d.route(Instant::now(), &relays, from);
         match route {
             Route::Fluff => self.fluff(id, statement, proof, reference_height, proof_suite, from),
             Route::Stem(relay) => {
                 // Embargo first, so a template made meanwhile does not include it.
                 self.node.lock().unwrap().set_payment_embargo(&id, true);
                 let msg = Msg::NewStemPayment { statement: statement.to_vec(), proof: proof.to_vec(), reference_height, proof_suite };
-                let sent = self.peers.lock().unwrap().iter().find(|p| p.info.id == relay).is_some_and(|p| p.tx.send(msg));
-                if !sent {
+                let Some(relay) = self.send_stem(msg, relay, from) else {
                     return self.fluff(id, statement, proof, reference_height, proof_suite, from);
-                }
+                };
                 let start_timer = {
                     let mut st = self.dandelion.lock().unwrap();
                     st.d.embargo(id, Instant::now());
+                    if from.is_none() {
+                        st.own.insert(id, (relay, false));
+                    }
                     !std::mem::replace(&mut st.timer_running, true)
                 };
                 if start_timer {
@@ -2177,7 +2453,11 @@ impl Network {
 
     /// End the stem here: release the payment for templates and broadcast it.
     fn fluff(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
-        self.dandelion.lock().unwrap().d.clear(&id);
+        {
+            let mut st = self.dandelion.lock().unwrap();
+            st.d.clear(&id);
+            st.own.remove(&id);
+        }
         self.node.lock().unwrap().set_payment_embargo(&id, false);
         self.relay_payment(statement, proof, reference_height, proof_suite, except);
     }
@@ -2203,24 +2483,30 @@ impl Network {
     }
 
     fn route_stake(&self, id: Digest64, tx: &StakeTx, from: Option<PeerId>) {
-        let outbound = self.outbound_ids();
-        let route = self.dandelion.lock().unwrap().d.route(Instant::now(), &outbound, from);
+        let relays = self.stem_relays();
+        let vote = tx.kind == StakeKind::VoteBatch;
+        let route = {
+            let mut st = self.dandelion.lock().unwrap();
+            // A vote's stem is short (each hop verifies it): a relay ends it at even odds, so
+            // it is out well within the origin's embargo.
+            if vote && from.is_some() && st.d.coin(VOTE_STEM_FLUFF) {
+                Route::Fluff
+            } else {
+                st.d.route(Instant::now(), &relays, from)
+            }
+        };
         match route {
             Route::Fluff => self.fluff_stake(id, tx, from),
             Route::Stem(relay) => {
                 self.node.lock().unwrap().set_stake_embargo(&id, true);
-                let msg = Msg::stake(tx, true);
-                let sent = self.peers.lock().unwrap().iter().find(|p| p.info.id == relay).is_some_and(|p| p.tx.send(msg));
-                if !sent {
+                let Some(relay) = self.send_stem(Msg::stake(tx, true), relay, from) else {
                     return self.fluff_stake(id, tx, from);
-                }
+                };
                 let start_timer = {
                     let mut st = self.dandelion.lock().unwrap();
-                    if tx.kind == StakeKind::VoteBatch {
-                        use crate::votes::{FAST_EMBARGO_BASE, FAST_EMBARGO_MAX, FAST_EMBARGO_MEAN_EXTRA};
-                        st.d.embargo_short(id, Instant::now(), FAST_EMBARGO_BASE, FAST_EMBARGO_MEAN_EXTRA, FAST_EMBARGO_MAX);
-                    } else {
-                        st.d.embargo(id, Instant::now());
+                    Self::embargo_stake(&mut st.d, id, vote);
+                    if from.is_none() {
+                        st.own.insert(id, (relay, false));
                     }
                     !std::mem::replace(&mut st.timer_running, true)
                 };
@@ -2231,9 +2517,22 @@ impl Network {
         }
     }
 
+    fn embargo_stake(d: &mut Dandelion<PeerId>, id: Digest64, vote: bool) {
+        if vote {
+            use crate::votes::{FAST_EMBARGO_BASE, FAST_EMBARGO_MAX, FAST_EMBARGO_MEAN_EXTRA};
+            d.embargo_short(id, Instant::now(), FAST_EMBARGO_BASE, FAST_EMBARGO_MEAN_EXTRA, FAST_EMBARGO_MAX);
+        } else {
+            d.embargo(id, Instant::now());
+        }
+    }
+
     /// End the stem here: release the stake transaction for templates and broadcast it.
     fn fluff_stake(&self, id: Digest64, tx: &StakeTx, except: Option<PeerId>) {
-        self.dandelion.lock().unwrap().d.clear(&id);
+        {
+            let mut st = self.dandelion.lock().unwrap();
+            st.d.clear(&id);
+            st.own.remove(&id);
+        }
         self.node.lock().unwrap().set_stake_embargo(&id, false);
         self.relay_stake(tx, except);
     }
@@ -2253,6 +2552,7 @@ impl Network {
                 let e = st.d.expired(Instant::now());
                 if e.is_empty() && st.d.embargoed_count() == 0 {
                     st.timer_running = false;
+                    st.own.clear();
                     return;
                 }
                 e
@@ -2262,6 +2562,27 @@ impl Network {
                     let n = net.node.lock().unwrap();
                     (n.mempool().get(&id).cloned(), n.pooled_stake(&id))
                 };
+                // This node's own: along a second stem once, through another relay, before
+                // this node shows it to everyone.
+                let first = net.dandelion.lock().unwrap().own.get(&id).filter(|(_, again)| !again).map(|(r, _)| *r);
+                if let Some(first) = first {
+                    let msg = payment
+                        .as_ref()
+                        .map(|tx| Msg::NewStemPayment { statement: tx.statement.clone(), proof: tx.proof.clone(), reference_height: tx.reference_height, proof_suite: tx.proof_suite })
+                        .or_else(|| stake.as_ref().map(|tx| Msg::stake(tx, true)));
+                    let other = net.stem_relays().into_iter().find(|p| *p != first);
+                    if let (Some(msg), Some(other)) = (msg, other) {
+                        if let Some(r) = net.send_stem(msg, other, Some(first)) {
+                            let mut st = net.dandelion.lock().unwrap();
+                            match &stake {
+                                Some(tx) => Self::embargo_stake(&mut st.d, id, tx.kind == StakeKind::VoteBatch),
+                                None => st.d.embargo(id, Instant::now()),
+                            }
+                            st.own.insert(id, (r, true));
+                            continue;
+                        }
+                    }
+                }
                 if let Some(tx) = payment {
                     eprintln!("z0d: payment {} not seen fluffed before its embargo ended: fluffing it", &hex::encode(id)[..16]);
                     net.fluff(id, &tx.statement, &tx.proof, tx.reference_height, tx.proof_suite, None);
@@ -2352,7 +2673,7 @@ impl Network {
         let (sender, rx) = sync_channel::<(Msg, usize, Option<Served>)>(limits.send_queue_messages.max(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let max_bytes = limits.send_queue_bytes.unwrap_or(2 * self.max_message as usize);
-        let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default(), asked_reach: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
         let max = self.max_message;
         let stats = self.stats.clone();
         thread::spawn(move || {
@@ -2371,7 +2692,7 @@ impl Network {
         });
         tx.send(self.hello());
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
-        let key = ban_key(addr, &identity);
+        let key = self.conduct_key(addr, &identity);
         let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
         let addr_ok = Arc::new(AtomicBool::new(false));
         self.peers.lock().unwrap().push(Peer { info, tx: tx.clone(), since: Instant::now(), addr_ok: addr_ok.clone() });
@@ -2450,12 +2771,12 @@ impl Network {
         let (id, key, outbound) = (conn.id, conn.key, conn.outbound());
         // Address exchange: what this connection already did, and the peer's address budget.
         let (mut answered_getaddr, mut dialed_back, mut reach_answered) = (false, false, false);
-        let mut addr_budget = Rate::new(ADDR_RATE, ADDR_BURST);
         // Set once the peer is known to be on a fork below our finality.
         let mut below_finality = false;
         // The peer's scheduled rules once known (a peer without the signal has none), the
         // first height they differ from ours at, and the height the peer said it has.
         let (mut first, mut theirs, mut split, mut peer_height) = (true, None::<crate::rules::Rules>, None::<u64>, 0u64);
+        let mut hello_seen = false;
         // The last block this peer gave us (`get_blocks_from`).
         let mut hint = None;
         // Set while the peer works on blocks this node sent it.
@@ -2479,7 +2800,8 @@ impl Network {
             }
             served = false;
             let mut timed = Timed::new(s, limits.message_grace, limits.min_message_rate);
-            let msg = match transport::read_message(&mut timed, recv, self.max_message) {
+            let cap = if hello_seen { self.max_message } else { PRE_HELLO_MESSAGE };
+            let msg = match transport::read_message(&mut timed, recv, cap) {
                 Ok(bytes) => match crate::wire::decode(&bytes) {
                     Ok(m) => m,
                     // A message this release does not know: the peer may run a later protocol,
@@ -2491,15 +2813,25 @@ impl Network {
                     }
                 },
                 Err(e) => {
-                    // A clean close is not misbehaviour; an oversized or forged message is.
+                    // A clean close is not misbehaviour; an oversized or forged message is, and
+                    // so is one that holds a large buffer here and then stalls.
                     if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::Other) {
                         self.misbehaved(id, key, SCORE_MALFORMED, &format!("bad message: {e}"));
+                    } else if e.kind() == std::io::ErrorKind::TimedOut && timed.read >= SLOW_MESSAGE_BYTES {
+                        self.misbehaved(id, key, SCORE_SLOW_MESSAGE, &format!("{} bytes of a message, then: {e}", timed.read));
                     }
                     return format!("read: {e}");
                 }
             };
+            // A peer that is full turns us away before anything else: that says nothing of its
+            // rules.
+            if let Msg::Full { addrs } = msg {
+                return self.turned_away_by(conn, addrs);
+            }
+            // The first message after its `Hello` tells whether the peer speaks the address
+            // messages (and sends its rules next); without them it has the genesis rules.
             let signal = matches!(&msg, Msg::GetBlock { block } if *block == ADDR_SIGNAL);
-            if !matches!(msg, Msg::Hello { .. }) && std::mem::take(&mut first) && !signal {
+            if hello_seen && !matches!(msg, Msg::Hello { .. }) && std::mem::take(&mut first) && !signal {
                 theirs = Some(crate::rules::Rules::default());
                 split = self.rules.diverge(&crate::rules::Rules::default());
             }
@@ -2507,11 +2839,13 @@ impl Network {
                 if theirs.is_none() {
                     let r = crate::rules::Rules(changes.clone());
                     split = self.rules.diverge(&r);
+                    tx.same_rules.store(split.is_none(), Ordering::SeqCst);
                     theirs = Some(r);
                 }
             }
             if let Msg::Hello { height, .. } = &msg {
                 peer_height = peer_height.max(*height);
+                hello_seen = true;
             }
             if let Some(at) = split {
                 let next = self.node.lock().unwrap().height() + 1;
@@ -2669,6 +3003,10 @@ impl Network {
                             self.misbehaved(id, key, SCORE_INVALID_BLOCK, &format!("invalid block: {why}"));
                             return format!("invalid block: {why}");
                         }
+                        Work::BadSeal(why) => {
+                            eprintln!("z0d: block {} with valid work and a refused seal: {why}", &hex::encode(partial.key)[..16]);
+                            continue;
+                        }
                     }
                     let missing = partial.missing();
                     if missing.is_empty() {
@@ -2707,7 +3045,8 @@ impl Network {
                         thread::sleep(wait);
                     }
                     served = !txs.is_empty();
-                    if !tx.send(Msg::BlockTxs { block, txs }) {
+                    let held = self.reserve_serving(txs.iter().map(|t| t.wire_size()).sum());
+                    if !tx.send_with(Msg::BlockTxs { block, txs }, Some(held)) {
                         return "send queue full".into();
                     }
                 }
@@ -2753,25 +3092,8 @@ impl Network {
                     }
                     tx.send(Msg::Addr { addrs });
                 }
-                Msg::Addr { addrs } => self.learn(conn, addrs, &mut addr_budget, usize::MAX, true),
-                Msg::Full { addrs } => {
-                    self.learn(conn, addrs, &mut addr_budget, REDIRECT_ADDRS, false);
-                    if let Some(t) = &conn.target {
-                        match conn.kind {
-                            PeerKind::Discovered => {
-                                if let Ok(a) = t.parse::<SocketAddr>() {
-                                    self.book.lock().unwrap().failed(&a, unix_now());
-                                }
-                            }
-                            PeerKind::Manual | PeerKind::Seed => {
-                                self.turned_away.lock().unwrap().insert(t.clone());
-                            }
-                            PeerKind::Inbound => {}
-                        }
-                        eprintln!("z0d: peer {t} is full; trying the peers it named");
-                    }
-                    return "peer full".into();
-                }
+                Msg::Addr { addrs } => self.learn(conn, addrs, usize::MAX, true),
+                Msg::Full { .. } => unreachable!("handled before the rules"),
                 Msg::CheckReach { port } => {
                     if !std::mem::replace(&mut dialed_back, true) {
                         self.dial_back(conn, port, tx);
@@ -2779,7 +3101,7 @@ impl Network {
                 }
                 Msg::Reach { ok, addr } => {
                     if tx.asked_reach.load(Ordering::SeqCst) && !std::mem::replace(&mut reach_answered, true) {
-                        self.reach_result(ok, addr);
+                        self.reach_result(conn, ok, addr);
                     }
                 }
                 Msg::GetBlock { block } => {
@@ -2790,8 +3112,9 @@ impl Network {
                             thread::sleep(wait);
                         }
                         served = true;
+                        let held = self.reserve_serving(body.len());
                         let full = WireBlock { header: b.header.clone(), seal: b.seal.clone(), body };
-                        if !tx.send(Msg::NewBlock { block: full }) {
+                        if !tx.send_with(Msg::NewBlock { block: full }, Some(held)) {
                             return "send queue full".into();
                         }
                     }
@@ -3059,7 +3382,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
         let msg = |n: usize| Msg::NewPayment { statement: vec![0], proof: vec![0xab; n], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
         assert!(tx.send(msg(2000)));
@@ -3071,7 +3394,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -3219,6 +3542,8 @@ mod tests {
         // One eviction per interval: the next newcomer is turned away with addresses to try.
         let mut refused = PeerConn::dial(addr, &Identity::generate().unwrap(), None).expect("handshake, then the redirect");
         refused.stream().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        refused.send(&net.hello()).unwrap();
+        refused.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
         assert!(matches!(refused.recv().unwrap(), Msg::Full { .. }), "no second eviction within the interval");
         assert!(refused.recv().is_err(), "then closed");
         assert_eq!(net.peer_count(), 2);
@@ -3336,7 +3661,7 @@ mod tests {
     fn a_peer_adds_addresses_only_within_its_budget() {
         let (net, addr, dir) = quiet_node("budget", PeerLimits::default());
         let mut c = raw(addr);
-        // Six full messages of distinct public addresses: the source cap keeps 256 of them.
+        // Six full messages of distinct public addresses: the source cap keeps a share of them.
         for m in 0..6u32 {
             let addrs = (0..crate::wire::MAX_ADDRS as u32)
                 .map(|i| {
@@ -3348,7 +3673,7 @@ mod tests {
         }
         thread::sleep(Duration::from_millis(500));
         assert!(net.address_count() <= crate::addrbook::MAX_PER_SOURCE, "{}", net.address_count());
-        assert!(net.address_count() > 200);
+        assert!(net.address_count() > 64, "{}", net.address_count());
         // A message above the cap is malformed: scored and disconnected.
         let mut bytes = vec![15u8];
         bytes.extend_from_slice(&(crate::wire::MAX_ADDRS as u32 + 1).to_be_bytes());
@@ -3369,7 +3694,7 @@ mod tests {
         net.connect(peer_addr).unwrap();
         let _outbound = accepting.join().unwrap();
         wait_for("three peers", || net.peer_count() == 3);
-        let out = net.outbound_ids();
+        let out = net.stem_relays();
         let outbound: Vec<PeerId> = net.peers().iter().filter(|p| p.kind != PeerKind::Inbound).map(|p| p.id).collect();
         assert_eq!(out, outbound);
         assert_eq!(out.len(), 1);
