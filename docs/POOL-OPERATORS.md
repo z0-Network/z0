@@ -66,7 +66,7 @@ Content-Type: application/json
 | bad or missing token | 401 | `{"error": "unauthorized"}` |
 | body not JSON | 200 | `{"error": "bad request"}` |
 
-Requests are limited to 64 MiB (1.5 GiB on a node with payments enabled). The token file holds 48 hex characters; z0d writes it on first start if it is missing. The methods of this guide are not served on the public light-wallet RPC (`deployment.md` 5a).
+Requests are limited to 64 MiB (1.5 GiB on a node with payments enabled). The token file holds 48 hex characters; z0d writes it on first start if it is missing. The methods of this guide are not served on the public light-wallet RPC (`deployment.md` section 3).
 
 ## 3. RPC reference
 
@@ -765,7 +765,7 @@ Checkpoints come every 5 blocks; a block is final 6 to 10 blocks after it while 
 z0d status [--network main|test|dev] [data_dir] [rpc_addr] [--json]
 ```
 
-It reads `<data_dir>/rpc-token`, calls `getstallreport` and prints the tip, the peers, one line per family (`LATE` when late), one line per active anchor chain (`STALE` when not fresh) and the `why` lines. Exit status 2 while stalled, 0 otherwise. `--json` prints the report as JSON. Line by line meaning and the recovery steps: `deployment.md` 5c.
+It reads `<data_dir>/rpc-token`, calls `getstallreport` and prints the tip, the peers, one line per family (`LATE` when late), one line per active anchor chain (`STALE` when not fresh) and the `why` lines. Exit status 2 while stalled, 0 otherwise. `--json` prints the report as JSON. Line by line meaning and the recovery steps: `deployment.md` section 5.
 
 ### 14.2 What to watch
 
