@@ -169,6 +169,14 @@ Mining payouts go to the wallet's normal address. Coinbase openings are public: 
 
 A pool should call `validate_address` when a miner logs in and refuse an address with `payable: false` there, so that no balance builds up for an address the pool cannot pay. Pay under a `request_id` per payout: after a restart of the wallet server the id answers for the job that was under way (section 4).
 
+## 11. Upgrading to 1.1.0
+
+The wallet server reads its payment suite from the node when it starts. Withdrawals cross the network upgrade in two steps:
+
+1. Before block 18,750: stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` with the 1.1.0 binaries, copy `network/payment-suites` and `network/stake-suites` into place, and start both. Add `--pa2-suite 2` to the wallet server so a restart before the next step keeps the current suite. Withdrawals continue as before.
+2. After block 18,750 and before block 19,230: restart the wallet server with `--pa2-keys <payment-suites>/pa2-main-d2g`, a new `--pa2-cache` directory and without `--pa2-suite`. It then proves with suite 3. From block 19,230 the node refuses suite 2 payments, so a server still on the suite 2 keys cannot withdraw.
+
+`getpaymentsuites` shows the suites and their heights. Balances, addresses, subaddresses and the API do not change.
 
 ## Short deposit addresses
 

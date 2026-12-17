@@ -37,7 +37,7 @@ Public on purpose:
 2. Block rewards: the miner, development, founder and launch-reserve outputs publish amount and recipient.
 3. Staking: bond denomination, session keys, votes and the full opening of every staking reward claim (`privacy.md`, "Staking").
 
-The zero-knowledge property of the proofs rests on a masking construction that is the project's own addition to the proof system (`known-limitations.md` 1.4).
+The zero-knowledge property of the proofs rests on a masking construction that is the project's own addition to the proof system.
 
 ### 2. Post-quantum primitives
 
@@ -95,7 +95,7 @@ Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i
 2. A 1x2 payment on the GPU uses 2.4 GB of video memory. The wallet starts the prover and loads the proving keys while you sign in, so the first payment is not slower than the next.
 3. An 8x2 payment does not fit in 6 GB of video memory, so the CUDA build proves it on the CPU.
 4. Verification is measured on the CPU of a node. Proof sizes are the same on every prover.
-5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds (`known-limitations.md` 1.1).
+5. Security: 128 bits under the list-decoding bound of BCHKS25, which is not yet refereed, and about 117 bits under refereed bounds.
 
 ### 7. Exchange integration
 

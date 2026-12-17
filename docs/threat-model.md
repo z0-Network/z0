@@ -74,7 +74,7 @@ For each party: what the code lets it do, and what it cannot do.
 ### 4.5 Seed nodes
 
 1. A new node or desktop wallet starts from two project-run seeds compiled into the wallet (`SEED_NODES` in `crates/z0-wallet-gui/src/lib.rs`) or from peers its operator lists, then learns other peers from them (`GetAddr`, `Addr`). The compiled seeds are pinned to their identities; a seed that shows another identity is skipped.
-2. Can: refuse service, or, together with control of a victim's network path, present a false view of the network to a new node (eclipse). An eclipsed node can be shown a private branch, and a branch deeper than the node's finality depth is not left again without manual action. Peer discovery raises the cost of an eclipse but does not remove it (`known-limitations.md` 4.5).
+2. Can: refuse service, or, together with control of a victim's network path, present a false view of the network to a new node (eclipse). An eclipsed node can be shown a private branch, and a branch deeper than the node's finality depth is not left again without manual action. Peer discovery raises the cost of an eclipse but does not remove it.
 3. Cannot: forge blocks, proofs or work. A node checks everything it receives.
 
 ### 4.6 Default public nodes (light mode)
@@ -105,7 +105,7 @@ For each party: what the code lets it do, and what it cannot do.
 ### 4.10 Stakers
 
 1. Once a tenth of the supply is eligible stake in at least 16 bonds, stakers holding at least 2/3 of the eligible weight finalize checkpoints.
-2. A coalition with 2/3 of the eligible weight can finalize a branch of its choice. Two conflicting final checkpoints need a double or surround vote by at least 1/3 of the weight; once proven on chain, each signing session key is ejected. A double attestation removes the bond from staking and returns its coins through a normal exit. No coins are taken at launch: the cost to the coalition is losing its votes, not its stake. Bond forfeiture is built behind `bond_forfeit` and stays off until reviewed, because honest mistakes (one voting key on two machines) must not cost a bond. A surround across two key periods needs the same 1/3, is refused by honest wallets and is not provable while registrations are unlinkable (`known-limitations.md` 2.3).
+2. A coalition with 2/3 of the eligible weight can finalize a branch of its choice. Two conflicting final checkpoints need a double or surround vote by at least 1/3 of the weight; once proven on chain, each signing session key is ejected. A double attestation removes the bond from staking and returns its coins through a normal exit. No coins are taken at launch: the cost to the coalition is losing its votes, not its stake. Bond forfeiture is built behind `bond_forfeit` and stays off until reviewed, because honest mistakes (one voting key on two machines) must not cost a bond. A surround across two key periods needs the same 1/3, is refused by honest wallets and is not provable while registrations are unlinkable.
 3. Stakers holding more than 1/3 can stop checkpoints from finalizing by not voting. Being offline is not penalised.
 4. Cannot: mint beyond the staking budget, spend others' notes, or change rules.
 
