@@ -23,7 +23,7 @@
 //! re-opens its opening (`NoteOpening::recover_recipient`). The capability is not part of the
 //! statement and adds nothing to soundness: the opening is bound by its commitment (tree leaf),
 //! its owner binding by the in-circuit key binding and its nullifier binding by the in-circuit
-//! secret binding. DESIGN.md lists it as a deviation.
+//! secret binding.
 
 use std::sync::Arc;
 

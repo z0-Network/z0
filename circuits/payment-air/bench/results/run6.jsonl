@@ -1,2 +1,0 @@
-{"mode":"payment","cells":73533131,"keygen_s":41.887,"prove_s":22.468,"prove_cpu_s":176.89,"verify_s":0.6784,"proof_bytes":5416514,"peak_rss_mb":3349,"load1":15.4,"commit":"329fa77"}
-{"mode":"payment-d2","cells":51932747,"keygen_s":41.79,"prove_s":18.791,"prove_cpu_s":141.45,"verify_s":0.6426,"proof_bytes":4971198,"peak_rss_mb":3120,"load1":21.25,"commit":"329fa77"}

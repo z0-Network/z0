@@ -79,7 +79,7 @@ pub const fn envelope_ct(note_version: u16) -> usize {
 pub enum KeyMode {
     /// owner binding = SHA3-512(pk): relation v1 semantics (differential against check_transport_payment)
     V1,
-    /// owner binding = d2 binding (section 10 of DESIGN.md)
+    /// owner binding = d2 binding
     D2,
     /// d2 binding, circuit revision 2: the same statement with the narrow sponge and
     /// digest-bytes AIRs (suite `pa2-d2n-pqzk`, keys of their own)

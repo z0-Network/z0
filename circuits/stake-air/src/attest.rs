@@ -85,7 +85,7 @@ pub struct EndedFields {
 
 /// Parse the attestation input with a depth-32 path. `None` = not representable
 /// (structural encoding failures, which the kernel refuses as `Encoding`, or a path depth other
-/// than 32: the fixed-depth deviation of DESIGN.md).
+/// than 32, as attestation paths have a fixed depth).
 pub fn parse_attestation_input(bytes: &[u8]) -> Option<AttestFields> {
     let mut r = Rd(bytes);
     r.header(layout::ATTESTATION_INPUT_DOMAIN)?;

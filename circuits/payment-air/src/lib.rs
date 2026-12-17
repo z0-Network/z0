@@ -2,7 +2,7 @@
 //!
 //! Components: Keccak-f[1600] (OpenVM's p3-keccak-air wrapper), the generic Keccak sponge
 //! (SHA3-512, SHA3-256, SHAKE128, SHAKE256 with multi-block squeeze), the byte/assembler bus
-//! layer, and Merkle paths (membership and origin trees). See DESIGN.md.
+//! layer, and Merkle paths (membership and origin trees).
 
 pub mod aes;
 pub mod aes_air;

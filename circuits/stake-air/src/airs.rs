@@ -187,7 +187,7 @@ const T_CARRY: usize = T_Q + Q_LIMBS;
 const T_DK: usize = T_CARRY + LIMBS;
 const T_BRK: usize = T_DK + 32;
 pub const TAG_WIDTH: usize = T_BRK + 32;
-/// carry_i + CARRY_OFFSET is range-checked to CARRY_BITS bits (|carry| bounds in DESIGN.md).
+/// carry_i + CARRY_OFFSET is range-checked to CARRY_BITS bits.
 const CARRY_OFFSET: i64 = 256;
 const CARRY_BITS: usize = 14;
 

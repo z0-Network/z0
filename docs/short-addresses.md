@@ -40,7 +40,7 @@ frames, each a 4-byte big-endian length followed by the bytes:
 | Domain string | 35 | 39 | says "this is a capability" |
 | Capability version | 2 | 6 | 3 on main and test (d2 owner binding) |
 | Chain id | 32 | 36 | network name, zero padded |
-| Owner key binding | 64 | 68 | on main the d2 binding (`payment-air/DESIGN.md` 10.2); the note commits to it and only the owner's signature can spend |
+| Owner key binding | 64 | 68 | on main the d2 binding; the note commits to it and only the owner's signature can spend |
 | Nullifier secret binding | 64 | 68 | `H(chain, nf)`; ties the note to the receiver's nullifier secret |
 | ML-KEM-1024 encapsulation key | 1,568 | 1,572 | `t` (1,536 bytes) and the seed `rho` (32 bytes); the envelope is encrypted to it |
 | **Total** | 1,765 | **1,789** | |
@@ -118,8 +118,8 @@ entry        = length u16 | canonical v3 capability bytes (for this chain)
 ```
 
 The attachment is part of the public statement, so the statement digest that the spender's
-ML-DSA signature covers (`authorization_context`, computed by the verifier from public bytes,
-`payment-air/DESIGN.md` P2) binds it. The proof does not look inside the attachment. A miner or
+ML-DSA signature covers (`authorization_context`, computed by the verifier from public bytes)
+binds it. The proof does not look inside the attachment. A miner or
 relay cannot strip or swap it without invalidating the signature.
 
 **Validity (consensus).** Each entry must decode with `RecipientCapability::from_bytes` for this

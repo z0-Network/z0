@@ -14,4 +14,4 @@ only stake-air and this crate compile: about 2 minutes, no extra GB on C:).
     stake-air-gpu.exe <attest|exit|create> <stake-air>/bench/fixtures/<attest|exit|create1|create2>.bin [repeats]
 
 `BENCH_COLD=1` measures a fresh engine and proving-key upload per proof. Every proof is checked by
-the GPU engine and by stake-air's PA-1 verifier on the CPU. Results: `../bench/results/gpu_run*.jsonl`.
+the GPU engine and by stake-air's PA-1 verifier on the CPU.

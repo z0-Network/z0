@@ -17,9 +17,8 @@ with a pre-included shim and three nvcc flags (no upstream file is changed):
 `VPMM_VA_SIZE` (32 GiB) is needed because the default 8 TB virtual-address reservation of the
 CUDA memory manager fails under WDDM (out of memory at start-up).
 
-GPU: NVIDIA GeForce RTX 4050 Laptop (6 GB, sm_89, 35 W class). Results:
-`../bench/results/gpu_run1.jsonl`. Proofs are verified by the same engine; proof sizes are
-byte-identical to the CPU backend's for the same AIRs and parameters.
+GPU: NVIDIA GeForce RTX 4050 Laptop (6 GB, sm_89, 35 W class). Proofs are verified
+by the same engine; proof sizes are byte-identical to the CPU backend's for the same AIRs and parameters.
 
 ## Wallet prover of the launch format (`pqzk/`)
 

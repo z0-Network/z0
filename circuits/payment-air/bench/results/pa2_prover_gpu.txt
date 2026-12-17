@@ -1,7 +1,0 @@
-{"name":"pa2-prover","version":"0.1.0","backend":"cuda","zeroize_on_free":true,"params_id":"upstream-100bit-ls20"}
-{"phase":"keygen","elapsed_s":0.172} {"phase":"prove","elapsed_s":48.634} {"phase":"verify","elapsed_s":50.997} {"phase":"done","elapsed_s":51.778}  <- gpu 1x2 cold: 52.36 s wall
-{"phase":"prove","elapsed_s":8.800} {"phase":"verify","elapsed_s":10.640} {"phase":"done","elapsed_s":11.249}  <- gpu 1x2 warm: 11.72 s wall
-{"phase":"prove","elapsed_s":8.589} {"phase":"verify","elapsed_s":11.328} {"phase":"done","elapsed_s":12.141}  <- gpu 1x2 warm2: 12.69 s wall
-{"phase":"keygen","elapsed_s":0.209} {"phase":"prove","elapsed_s":46.875} {"phase":"verify","elapsed_s":49.487} {"phase":"done","elapsed_s":50.151}  <- gpu 2x2 cold: 50.66 s wall
-{"phase":"prove","elapsed_s":8.825} {"phase":"verify","elapsed_s":11.296} {"phase":"done","elapsed_s":12.176}  <- gpu 2x2 warm: 12.89 s wall
-{"phase":"prove","elapsed_s":7.740} {"phase":"verify","elapsed_s":10.249} {"phase":"done","elapsed_s":11.027}  <- gpu 2x2 warm2: 11.93 s wall

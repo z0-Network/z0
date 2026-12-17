@@ -10,8 +10,7 @@ For a payment with up to eight inputs and eight outputs: every input note is in 
 under the public anchor and its nullifier is derived correctly; the inputs are authorized by an
 ML-DSA-87 signature verified inside the proof; every output commitment opens to a note whose
 ML-KEM-1024 and AES-256-GCM envelope is formed correctly; and amounts are conserved with the fee.
-Hashing is SHA3 and SHAKE. The relation and the differential tests against the native checker
-are described in `DESIGN.md`.
+Hashing is SHA3 and SHAKE. The differential tests against the native checker are in `tests/`.
 
 ## Layout
 

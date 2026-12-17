@@ -1,8 +1,0 @@
-{"mode":"ntt-dsa","n":0,"log_stacked":20,"heights":[32768, 8192, 32768],"widths":[30, 5, 4],"cells":1155072,"prove_s":7.543,"verify_s":0.0494,"proof_bytes":510625,"peak_rss_mb":373,"load1":17.40}
-{"mode":"ntt-kem","n":0,"log_stacked":20,"heights":[32768, 16384, 32768],"widths":[30, 5, 4],"cells":1196032,"prove_s":7.780,"verify_s":0.0670,"proof_bytes":509649,"peak_rss_mb":328,"load1":17.82}
-{"mode":"d2","n":0,"log_stacked":20,"heights":[128, 4, 4, 1, 64, 1, 64, 4096, 16384, 32768],"widths":[2634, 1434, 72, 648, 9, 128, 1, 523, 5, 4],"cells":2699792,"keygen_s":12.625,"prove_s":7.876,"verify_s":0.2178,"proof_bytes":1158558,"peak_rss_mb":558,"load1":26.39}
-{"mode":"mldsa","n":0,"log_stacked":20,"heights":[512, 4, 16, 4, 16, 1, 4, 8192, 1, 128, 4096, 1024, 1, 1, 512, 256, 32768, 256, 1024, 32768],"widths":[2634, 1434, 2522, 72, 136, 648, 1224, 9, 520, 1, 523, 27, 758, 72, 15, 3, 30, 776, 31, 4],"cells":5000726,"keygen_s":14.404,"prove_s":9.574,"verify_s":0.1958,"proof_bytes":2155835,"peak_rss_mb":1098,"load1":21.29}
-{"mode":"kem","n":0,"log_stacked":20,"cells":23912788,"keygen_s":41.576,"prove_s":19.232,"verify_s":0.6062,"proof_bytes":3535880,"peak_rss_mb":1718,"load1":25.29}
-{"mode":"gcm","n":0,"log_stacked":20,"cells":2266818,"keygen_s":10.315,"prove_s":8.441,"verify_s":0.2263,"proof_bytes":1281646,"peak_rss_mb":651,"load1":22.50}
-{"mode":"payment","n":0,"log_stacked":20,"cells":95110859,"keygen_s":63.820,"prove_s":29.410,"verify_s":1.0619,"proof_bytes":6294687,"peak_rss_mb":4162,"load1":15.41}
-{"mode":"payment-d2","n":0,"log_stacked":20,"cells":51932747,"keygen_s":56.986,"prove_s":28.378,"verify_s":0.8842,"proof_bytes":5686350,"peak_rss_mb":3377,"load1":17.29}

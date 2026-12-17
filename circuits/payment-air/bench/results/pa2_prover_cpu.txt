@@ -1,7 +1,0 @@
- 09:00:33 up  8:08,  2 users,  load average: 11.44, 16.37, 16.12
-{"phase":"keygen","elapsed_s":0.607} {"phase":"done","elapsed_s":132.093} 132.37 s wall, 3785848 KB  <- cpu 1x2 cold
-{"phase":"done","elapsed_s":34.556} 34.79 s wall, 3585244 KB  <- cpu 1x2 warm
-{"phase":"keygen","elapsed_s":0.447} {"phase":"done","elapsed_s":71.098} 71.31 s wall, 4704364 KB  <- cpu 2x2 cold
-{"phase":"done","elapsed_s":36.743} 37.02 s wall, 4596728 KB  <- cpu 2x2 warm
-
-[exited with code 0]

@@ -12,7 +12,7 @@ and the stake suite verifiers that z0d uses.
 4. Unbond request (stake statement v3): the owner of an open-ended bond ends it.
 
 Each verifier rebuilds every public value from the canonical statement and the context the
-ledger derives. Design, measurements and differential results are in `DESIGN.md`.
+ledger derives.
 
 ## Layout
 

@@ -2,7 +2,7 @@
 //! bond creation, built from payment-air's components (Keccak-f, SHA3 sponges, byte layer,
 //! Merkle, ML-DSA-87, ML-KEM-1024, AES-256-GCM, NTT, range table) plus the stake-specific AIRs
 //! in [`airs`]. Each relation has a verifier that rebuilds every public value from the
-//! canonical statement and the ledger-derived context. See DESIGN.md.
+//! canonical statement and the ledger-derived context.
 
 pub mod airs;
 pub mod attest;
