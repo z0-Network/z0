@@ -32,6 +32,15 @@ pub fn key_packages(kind: Kind) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The payment key package of the suite a fork adds, `None` on dev networks.
+pub fn fork_key_package(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Main => Some(PA2_FORK_KEYS),
+        Kind::Test => Some(PA2_TEST_FORK_KEYS),
+        Kind::Dev => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bundle {
     pub z0d: Option<PathBuf>,
@@ -86,11 +95,7 @@ impl Bundle {
 
     /// The prover configuration for the suite a fork adds, when the bundle holds its keys.
     pub fn fork_payment_prover(&self, kind: Kind, cache: &Path) -> Option<Pa2Config> {
-        let rel = match kind {
-            Kind::Main => PA2_FORK_KEYS,
-            Kind::Test => PA2_TEST_FORK_KEYS,
-            Kind::Dev => return None,
-        };
+        let rel = fork_key_package(kind)?;
         let (exe, keys) = (self.pa2.clone()?, self.keys(rel)?);
         let manifest_sha3_512 = manifest_digest(&keys)?;
         let (suite, kind) = FORK_PAYMENT_SUITE;
