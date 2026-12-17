@@ -328,11 +328,9 @@ msgstr "Node offline: z0d ist nicht erreichbar"
     }
 
     #[test]
-    fn help_the_network_text_is_translated_everywhere() {
+    fn accept_incoming_peers_text_is_translated_everywhere() {
         let ids = [
-            "Help the network",
-            "Other nodes may connect to this one when your router allows it.",
-            "Help the network (accept connections)",
+            "Accept incoming peers",
             "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings.",
             "Confirm your queued payments",
             "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them.",

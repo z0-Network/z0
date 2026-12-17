@@ -2639,15 +2639,7 @@ msgid "Waiting for the node"
 msgstr ""
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr ""
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr ""
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
+msgid "Accept incoming peers"
 msgstr ""
 
 #: src/platform/node.rs

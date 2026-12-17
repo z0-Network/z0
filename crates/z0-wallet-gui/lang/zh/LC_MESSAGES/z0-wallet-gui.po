@@ -2638,16 +2638,8 @@ msgid "Waiting for the node"
 msgstr "等待节点"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "帮助网络"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "如果您的路由器允许，其他节点可以连接到此节点。"
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "帮助网络 (接受连接)"
+msgid "Accept incoming peers"
+msgstr "接受传入节点"
 
 #: src/platform/node.rs
 #, c-format

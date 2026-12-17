@@ -2640,16 +2640,8 @@ msgid "Waiting for the node"
 msgstr "Warten auf den Knoten"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "Dem Netzwerk helfen"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "Andere Knoten dürfen sich mit diesem verbinden, wenn Ihr Router es zulässt."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "Dem Netzwerk helfen (Verbindungen annehmen)"
+msgid "Accept incoming peers"
+msgstr "Eingehende Peers annehmen"
 
 #: src/platform/node.rs
 #, c-format

@@ -2640,16 +2640,8 @@ msgid "Waiting for the node"
 msgstr "A aguardar o nó"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "Ajudar a rede"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "Outros nós podem ligar-se a este se o seu router o permitir."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "Ajudar a rede (aceitar ligações)"
+msgid "Accept incoming peers"
+msgstr "Aceitar pares de entrada"
 
 #: src/platform/node.rs
 #, c-format

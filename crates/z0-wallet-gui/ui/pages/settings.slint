@@ -106,12 +106,11 @@ export component SettingsPage inherits Rectangle {
                     }
                     if root.node-mode == 0 : Caption { text: @tr("The wallet runs its own z0 node in the background. Until it has synced, the public nodes serve you."); }
                     if root.node-mode == 0 && WalletState.node-builtin : SettingRow {
-                        title: @tr("Help the network");
-                        text: @tr("Other nodes may connect to this one when your router allows it.");
+                        title: @tr("Accept incoming peers");
                         VerticalLayout {
                             alignment: center;
                             Toggle {
-                                label: @tr("Help the network (accept connections)");
+                                label: @tr("Accept incoming peers");
                                 checked: WalletState.accept-peers;
                                 toggled => { WalletState.set-accept-peers(!WalletState.accept-peers); }
                             }

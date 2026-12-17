@@ -2640,16 +2640,8 @@ msgid "Waiting for the node"
 msgstr "En attente du nœud"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "Aider le réseau"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "D'autres nœuds peuvent se connecter à celui-ci si votre routeur le permet."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "Aider le réseau (accepter les connexions)"
+msgid "Accept incoming peers"
+msgstr "Accepter les pairs entrants"
 
 #: src/platform/node.rs
 #, c-format

@@ -2638,16 +2638,8 @@ msgid "Waiting for the node"
 msgstr "ノードを待機中"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "ネットワークに協力"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "ルーターが許可すれば、他のノードがこのノードに接続できます。"
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "ネットワークに協力 (接続を受け入れる)"
+msgid "Accept incoming peers"
+msgstr "受信ピアを許可"
 
 #: src/platform/node.rs
 #, c-format

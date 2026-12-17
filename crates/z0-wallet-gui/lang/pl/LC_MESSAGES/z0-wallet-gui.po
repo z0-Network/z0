@@ -2642,16 +2642,8 @@ msgid "Waiting for the node"
 msgstr "Oczekiwanie na węzeł"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "Pomagaj sieci"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "Inne węzły mogą łączyć się z tym, jeśli Twój router na to pozwala."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "Pomagaj sieci (przyjmuj połączenia)"
+msgid "Accept incoming peers"
+msgstr "Akceptuj węzły przychodzące"
 
 #: src/platform/node.rs
 #, c-format

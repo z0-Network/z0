@@ -92,7 +92,7 @@ pub enum Command {
     SetAcceptPeers(bool),
     /// Display language code, empty for the system's.
     SetLanguage(String),
-    /// The user closed the "Help the network" note.
+    /// The user closed the incoming peers note.
     DismissPeersNotice,
     AddContact { label: String, capability: String },
     UpdateContact { index: usize, label: String, capability: String },

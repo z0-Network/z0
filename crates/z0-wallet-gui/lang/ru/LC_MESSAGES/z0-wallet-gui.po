@@ -2642,16 +2642,8 @@ msgid "Waiting for the node"
 msgstr "Ожидание узла"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "Помогать сети"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "Другие узлы смогут подключаться к этому, если ваш роутер это позволяет."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "Помогать сети (принимать подключения)"
+msgid "Accept incoming peers"
+msgstr "Принимать входящие узлы"
 
 #: src/platform/node.rs
 #, c-format

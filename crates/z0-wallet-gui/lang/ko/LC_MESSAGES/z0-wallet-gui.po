@@ -2638,16 +2638,8 @@ msgid "Waiting for the node"
 msgstr "노드 대기 중"
 
 #: ui/pages/settings.slint
-msgid "Help the network"
-msgstr "네트워크 돕기"
-
-#: ui/pages/settings.slint
-msgid "Other nodes may connect to this one when your router allows it."
-msgstr "라우터가 허용하면 다른 노드가 이 노드에 연결할 수 있습니다."
-
-#: ui/pages/settings.slint
-msgid "Help the network (accept connections)"
-msgstr "네트워크 돕기 (연결 허용)"
+msgid "Accept incoming peers"
+msgstr "들어오는 피어 허용"
 
 #: src/platform/node.rs
 #, c-format

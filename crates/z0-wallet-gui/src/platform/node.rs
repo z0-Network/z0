@@ -160,7 +160,7 @@ fn seeds(default: &[String]) -> Vec<String> {
     }
 }
 
-/// Inbound peers the built-in node accepts when it helps the network.
+/// Inbound peers the built-in node accepts when incoming peers are on.
 pub const WALLET_INBOUND: u16 = 16;
 
 /// The status text while a node has no peers yet.
@@ -369,7 +369,7 @@ impl BuiltinNode {
     }
 
     fn start(&mut self, accept: bool) {
-        // A changed "help the network" setting takes a restart.
+        // A changed incoming peers setting takes a restart.
         if self.child.is_some() && self.accepting.is_some_and(|a| a != accept) {
             self.stop();
         }

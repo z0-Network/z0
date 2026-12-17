@@ -56,7 +56,7 @@ pub struct NodeConfig {
     /// that node has synced. Takes precedence over `public`.
     #[serde(default)]
     pub builtin: bool,
-    /// Help the network: the built-in node accepts a few connections from other nodes and
+    /// Accept incoming peers: the built-in node accepts a few connections from other nodes and
     /// asks the router to open its port; it advertises its address only once a peer reached it.
     #[serde(default = "accept_peers_default")]
     pub accept_peers: bool,
@@ -194,7 +194,7 @@ impl Settings {
                     if n.public_urls.is_empty() {
                         n.public_urls = crate::public_nodes();
                     }
-                    // Settings from before "Help the network": it is on now, say so once.
+                    // Settings from before the incoming peers setting: it is on now, say so once.
                     if raw["node"].get("accept_peers").is_none() {
                         s.peers_notice = true;
                     }
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
         std::fs::write(&p, br#"{"node":{"url":"http://127.0.0.1:9930","token_file":"t","builtin":false}}"#).unwrap();
         assert_eq!(Settings::load(&p).0.node.mode(), NodeMode::Own);
-        // From before "Help the network": it is on, and the wallet says so once. A new install
+        // From before the incoming peers setting: it is on, and the wallet says so once. A new install
         // has nothing to announce.
         let up = Settings::load(&p).0;
         assert!(up.node.accept_peers && up.peers_notice);
