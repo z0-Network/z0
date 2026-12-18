@@ -44,10 +44,12 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 | Evidence validity (`EVIDENCE_EPOCHS`) | 7 epochs |
 | Vote data per block | at most 1 MiB |
 | `bond_forfeit` | off |
+| Weekly keys from (`weekly_from`) | not set (a later fork height) |
 
 K must divide 1,440 and be a multiple of N. The `finality` object in network.json carries
 `version`, `activation_height`, `checkpoint_interval`, `key_period_blocks`, `vote_delay`,
-`vote_window`, `quorum_numerator`, `quorum_denominator` and an optional `deactivation_height`.
+`vote_window`, `quorum_numerator`, `quorum_denominator`, an optional `deactivation_height` and
+an optional `weekly_from`.
 
 ## 3. Terms
 
@@ -87,6 +89,30 @@ K must divide 1,440 and be a multiple of N. The `finality` object in network.jso
 - **Weight** of a key: its registration's public denomination (100, 1,000, 10,000 or 100,000
   Z0). Weight is public and exact and reveals nothing beyond what an attestation already shows.
 - The daily checkpoint attestation, with its claim, is unchanged and registers nothing.
+
+### Weekly keys
+
+From `weekly_from` (a multiple of 7L, at least two weeks after activation) a bond can also
+register one key for a whole week instead of one per key period.
+
+- **Week** w: heights `[7wL, 7(w+1)L)`, 20,160 blocks on main (56 key periods).
+- **Duty** `week_key_duty_id(w)`. One weekly key per bond and week (its vote nullifier).
+- **Registration.** Proven against the first epoch of the week before, `E_w = 7(w-1)`, and mined
+  in any block of week w-1 from `E_w*L + 60`. The proof's budget is that epoch's
+  (`HeightEntry.supply` at `E_w*L`).
+- **Voters.** In every period of week w a weekly key votes after the period's own keys.
+  `getvotekeys` returns both; each key carries `weekly`.
+- **Two tallies.** A bond may hold a per-period key and a weekly key in the same period, so the
+  two are never added. A link is justified when the per-period keys reach the quorum of
+  `W_elig(E(q))` with the stake floor met, or the weekly keys reach the quorum of
+  `W_elig(E_w)` with the floor met for `E_w`. Weight registered both ways is counted once in each
+  tally and can push neither over its real weight.
+- **Evidence.** A weekly key is one key across its week: a double or surround vote between two
+  periods of the week is an offence like one inside a period.
+- Per-period registrations stay valid. Once weekly keys carry nearly all the weight, a later
+  fork can retire per-period registration. It is kept until then for liveness: while the
+  weight is split between the two kinds, neither tally may reach 2/3 alone, and a staker who
+  missed the weekly window still votes with per-period keys.
 
 ## 5. Votes
 
@@ -209,7 +235,13 @@ registrations (`bond_forfeit` off) such a pair cannot be proven on chain. The wa
 journal compares each new link with every earlier link of the bond, whichever key signed it, so
 an honest voter never signs one.
 
+**Weekly keys.** Each tally is a quorum of the full eligible weight of its own registration
+epoch, so the overlap argument holds for either one alone. A bond in both tallies signs with two
+keys, and the vote journal checks every link of the bond, whichever key signs.
+
 **Limits.**
+- While the weight is split between per-period and weekly keys, a split worse than 2/3 to 1/3
+  stops finality (neither tally reaches its quorum). It never finalizes a wrong branch.
 - More than 2/3 of the stake acting together can finalize a branch with less work.
 - More than 1/3 offline or censoring stops finality, not the chain.
 - Stake concentration cannot be measured privately: the 2/3 rule cannot tell whether one holder
@@ -257,6 +289,23 @@ between the period's first registration height and its deadline. The duty releas
 height along the Dandelion stem, resubmits until the key is on chain, and drops it after the
 deadline. A wallet that is online early in an epoch covers all of that epoch's periods.
 
+**Weekly keys.** From `weekly_from` the daemon registers one key per bond for the next week
+(`getfinality.weekly.registration`) at a random height of the current week, and registers
+per-period keys only for a week whose weekly key is missing. When a bond still votes with
+per-period keys in a week that has weekly keys, the wallet says so. A staker opens the wallet at
+least once a week, or pairs a `z0-voter` and lets the wallet register its keys.
+
+**z0-voter.** A separate voter that holds voting keys only. It makes the weekly session keys from
+a secret of its own and gives the wallet their public halves; the wallet proves the
+registrations. The voter never holds a bond secret or a spending key, cannot move coins and is
+never slashed for being offline. Pairing: `z0-voter init --address host:port` prints a code
+(`z0v1:<host:port>:<fingerprint>`) for `z0-wallet voter-pair`, or `z0-voter pairing-file` writes
+a file. Each week the daemon asks the voter (`POST /keys`) with a fresh ML-KEM-1024 key; the
+answer is sealed to it and signed with the voter's ML-DSA-87 identity named by the fingerprint.
+Without a connection: `z0-wallet voter-request`, `z0-voter answer`, `z0-wallet voter-import`.
+If the voter gives no key by the last epoch of the window, the daemon registers its own. The
+voter runs on 1 vCPU and well under 1 GB beside the staker's own z0d.
+
 **Restore barrier.** A new vote or stake journal skips its current epoch's registrations. The
 first epoch after a restore gets no votes.
 
@@ -301,9 +350,9 @@ Signing a vote takes 0.7 to 2.4 ms; verifying one 0.42 to 0.66 ms.
 
 | Method | Returns |
 |---|---|
-| `getfinality` | mode, `finalized_height`, the final and justified checkpoints, `depth_hint_height`, `reorg` counters, `offences`, `registration` deadlines, `vote_target`, `conflict` |
+| `getfinality` | mode, `finalized_height`, the final and justified checkpoints, `depth_hint_height`, `reorg` counters, `offences`, `registration` deadlines, `weekly` (the next week's registration window and context), `vote_target`, `conflict` |
 | `getcheckpoint {slot \| height}` | the checkpoint id, the link votes on the active chain (block heights, key indices, weight) and its status |
-| `getvotekeys {period}` | the registered session keys: index, denomination, registration height |
+| `getvotekeys {period}` | the registered session keys (index, denomination, registration height, `weekly`), the period's `week` when it has weekly keys, and both denominators |
 | `getvotetarget` | the link an honest voter signs now |
 | `submitvote {vote}` | admission and relay along the stem |
 | `submitvoteevidence {evidence}` | admission and immediate relay |
