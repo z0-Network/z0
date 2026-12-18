@@ -149,7 +149,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -182,7 +182,7 @@ pub const MESSAGE_MARGIN: u32 = 16 * 1024 * 1024;
 pub const BATCH: usize = 500;
 /// Stored bytes per `Blocks` answer at most (at least one block is always sent); further
 /// bounded so the answer fits the message cap ([`batch_bytes`]).
-pub const BATCH_BYTES: usize = 256 * 1024 * 1024;
+pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
 /// Reference heights this close to the tip may differ on an honest peer's branch: an invalid
 /// proof there scores less ([`SCORE_INVALID_PROOF_NEAR_TIP`]).
 pub const REORG_SLACK: u64 = 6;
@@ -262,7 +262,7 @@ impl Default for PeerLimits {
             max_inbound: 64,
             max_inbound_per_ip: 4,
             max_inbound_per_subnet: 8,
-            send_queue_messages: 1024,
+            send_queue_messages: 4096,
             send_queue_bytes: None,
             serve_rate: 32.0 * 1024.0 * 1024.0,
             proof_rate: 4.0 * 1024.0 * 1024.0,
@@ -277,7 +277,7 @@ impl Default for PeerLimits {
             eviction_protect: Duration::from_secs(30 * 60),
             eviction_interval: Duration::from_secs(10),
             evict: true,
-            max_handshaking: 16,
+            max_handshaking: 64,
         }
     }
 }
@@ -806,6 +806,10 @@ struct PeerTx {
     /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
     /// statements beyond `MAX_STATEMENT_BYTES`, which earlier releases refuse as malformed.
     same_rules: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    /// Messages in the channel not written yet, and the channel's size.
+    pending: Arc<AtomicUsize>,
+    capacity: usize,
 }
 
 impl PeerTx {
@@ -833,23 +837,45 @@ impl PeerTx {
 
     fn queue(&self, m: Out, served: Option<Served>) -> bool {
         let size = m.wire_size();
+        // Announcements are skipped for a peer that is not keeping up (one still syncing, or
+        // on a slow link): it asks for what it misses, and is not dropped for them.
+        let gossip = matches!(&m, Out::Msg(Msg::CompactBlock(_) | Msg::NewPayment { .. } | Msg::NewStemPayment { .. } | Msg::NewStake { .. } | Msg::NewStemStake { .. } | Msg::Addr { .. }));
+        if gossip && (self.queued.load(Ordering::SeqCst) + size > self.max_bytes / 4 || self.pending.load(Ordering::SeqCst) >= self.capacity / 2) {
+            return true;
+        }
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
         // One message always fits an empty queue (the message cap bounds it).
         if before > 0 && before + size > self.max_bytes {
             self.queued.fetch_sub(size, Ordering::SeqCst);
-            self.disconnect();
+            self.drop_slow(&format!("{before} bytes queued"));
             return false;
         }
-        if self.tx.try_send((m, size, served)).is_err() {
-            self.queued.fetch_sub(size, Ordering::SeqCst);
-            self.disconnect();
-            return false;
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        match self.tx.try_send((m, size, served)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.pending.fetch_sub(1, Ordering::SeqCst);
+                self.queued.fetch_sub(size, Ordering::SeqCst);
+                match e {
+                    TrySendError::Disconnected(_) => self.disconnect(),
+                    TrySendError::Full(_) if gossip => return true,
+                    TrySendError::Full(_) => self.drop_slow(&format!("message queue full, {before} bytes")),
+                }
+                false
+            }
         }
-        true
     }
 
     fn disconnect(&self) {
         let _ = self.conn.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn drop_slow(&self, why: &str) {
+        if !self.dropped.swap(true, Ordering::SeqCst) {
+            let addr = self.conn.peer_addr().map_or_else(|_| "?".into(), |a| a.to_string());
+            eprintln!("z0d: peer {addr} too slow: {why}");
+        }
+        self.disconnect();
     }
 }
 /// What a peer's writer sends. Answers from a held block keep a handle on it and are encoded
@@ -887,10 +913,10 @@ impl Out {
 
 /// Stored bytes of `Blocks` answers queued for all peers together: a `GetBlocks` waits while
 /// the answers already queued and its own would pass this (one answer is always allowed).
-pub const SERVE_QUEUE_BYTES: usize = 128 * 1024 * 1024;
+pub const SERVE_QUEUE_BYTES: usize = 256 * 1024 * 1024;
 
 /// A `Blocks` answer counted in [`Network`]'s serving total until it is written or dropped.
-struct Served(Arc<AtomicUsize>, usize);
+struct Served(Arc<AtomicUsize>, usize, Option<Arc<AtomicUsize>>);
 
 /// An inbound handshake in progress, counted until dropped.
 struct Handshaking(Arc<AtomicUsize>);
@@ -911,6 +937,9 @@ impl Drop for Handshaking {
 impl Drop for Served {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::SeqCst);
+        if let Some(answers) = &self.2 {
+            answers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1446,7 +1475,7 @@ impl Network {
         loop {
             let now = self.serving.load(Ordering::SeqCst);
             if (now == 0 || now + bytes <= budget) && self.serving.compare_exchange(now, now + bytes, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                return Served(self.serving.clone(), bytes);
+                return Served(self.serving.clone(), bytes, None);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -2710,7 +2739,19 @@ impl Network {
         let (sender, rx) = sync_channel::<(Out, usize, Option<Served>)>(limits.send_queue_messages.max(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let max_bytes = limits.send_queue_bytes.unwrap_or(2 * self.max_message as usize);
-        let tx = PeerTx { tx: sender, queued: queued.clone(), max_bytes, conn: Arc::new(conn), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
+        let pending = Arc::new(AtomicUsize::new(0));
+        let tx = PeerTx {
+            tx: sender,
+            queued: queued.clone(),
+            max_bytes,
+            conn: Arc::new(conn),
+            useful: Arc::default(),
+            asked_reach: Arc::default(),
+            same_rules: Arc::default(),
+            dropped: Arc::default(),
+            pending: pending.clone(),
+            capacity: limits.send_queue_messages.max(1),
+        };
         let max = self.max_message;
         let stats = self.stats.clone();
         thread::spawn(move || {
@@ -2721,6 +2762,7 @@ impl Network {
                 });
                 drop((m, served));
                 queued.fetch_sub(size, Ordering::SeqCst);
+                pending.fetch_sub(1, Ordering::SeqCst);
                 if ok.is_err() {
                     break;
                 }
@@ -2819,6 +2861,11 @@ impl Network {
         // Set while the peer works on blocks this node sent it.
         let mut served = false;
         let mut relay = RelayState::default();
+        // `Blocks` answers to this peer not written yet. A syncing peer asks again for every
+        // block announced while it works through a batch; one answer is queued at a time, or
+        // the queue overflows and the peer is dropped before it syncs. It asks again on the next
+        // announcement or batch.
+        let answers = Arc::new(AtomicUsize::new(0));
         let limits = self.limits();
         let mut serve = Rate::new(limits.serve_rate, 4.0 * self.batch_bytes as f64);
         let mut proofs = Rate::new(limits.proof_rate, limits.proof_burst.unwrap_or(2.0 * self.max_message as f64));
@@ -2911,6 +2958,9 @@ impl Network {
                     }
                 }
                 Msg::GetBlocks { locator } => {
+                    if answers.load(Ordering::SeqCst) > 0 {
+                        continue;
+                    }
                     // Only the positions under the lock; the blocks are read after it.
                     let ((refs, more), reader) = {
                         let n = self.node.lock().unwrap();
@@ -2922,7 +2972,9 @@ impl Network {
                     if !wait.is_zero() {
                         thread::sleep(wait);
                     }
-                    let served_bytes = self.reserve_serving(want as usize);
+                    let mut served_bytes = self.reserve_serving(want as usize);
+                    answers.fetch_add(1, Ordering::SeqCst);
+                    served_bytes.2 = Some(answers.clone());
                     let mut blocks = Vec::with_capacity(refs.len());
                     for r in refs {
                         match reader.read(r) {
@@ -3346,14 +3398,15 @@ mod tests {
         let main = message_cap(Some(crate::profile::rules::MAX_BLOCK_BYTES), true);
         assert_eq!(main, 48 << 20);
         assert_eq!(message_cap(Some(crate::profile::rules::MAX_BLOCK_BYTES), false), main);
-        // A full block's answer fits the cap with room for header and seal.
-        assert_eq!(batch_bytes(main), crate::profile::rules::MAX_BLOCK_BYTES);
+        // Answers stay small; a full block still travels alone (one block is always sent) and
+        // fits the cap with room for header and seal.
+        assert_eq!(batch_bytes(main), BATCH_BYTES);
         assert!(crate::profile::rules::MAX_BLOCK_BYTES + (4 << 20) < main as usize);
         // A full payment proof travels too.
         assert!(crate::profile::rules::PAYMENT_PROOF_BYTES + z0_relation::MAX_STATEMENT_BYTES < main as usize);
         // Dev rules (no block limit) keep the dev caps; their answers fit them.
         assert_eq!((message_cap(None, false), message_cap(None, true)), (MAX_MESSAGE, MAX_MESSAGE_PAYMENTS));
-        assert_eq!(batch_bytes(MAX_MESSAGE), 48 << 20);
+        assert_eq!(batch_bytes(MAX_MESSAGE), BATCH_BYTES);
         assert_eq!(batch_bytes(MAX_MESSAGE_PAYMENTS), BATCH_BYTES);
     }
 
@@ -3416,10 +3469,14 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
-        let msg = |n: usize| Msg::NewPayment { statement: vec![0], proof: vec![0xab; n], reference_height: 0, proof_suite: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
+        let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
         assert!(tx.send(msg(2000)));
+        // An announcement to a peer that is behind is skipped; the peer stays connected.
+        assert!(tx.send(payment));
+        assert!(!tx.dropped.load(Ordering::SeqCst));
         // Nobody drains the queue (the peer does not read): the next one is refused and the
         // connection is shut down.
         assert!(!tx.send(msg(10)));
@@ -3428,9 +3485,26 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default() };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
+    }
+
+    #[test]
+    fn announcements_leave_room_for_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let (sender, _rx) = sync_channel(4);
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
+        for _ in 0..10 {
+            assert!(tx.send(payment()));
+        }
+        assert_eq!(tx.pending.load(Ordering::SeqCst), 2);
+        assert!(tx.send(Msg::GetBlocks { locator: vec![] }));
+        assert!(tx.send(Msg::GetAddr));
+        assert!(!tx.dropped.load(Ordering::SeqCst));
     }
 
     fn quiet_node(tag: &str, limits: PeerLimits) -> (Network, SocketAddr, std::path::PathBuf) {

@@ -29,7 +29,7 @@
 //! [`BlockRef`] (offset and length) per block; bodies are read back from disk on demand through
 //! a [`BlockReader`], which needs no node lock (records are never rewritten once appended).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -153,6 +153,9 @@ impl PendingSync {
 /// safe beside appends.
 pub struct BlockReader {
     file: File,
+    /// Offsets of records whose checksum this reader already verified: records are never
+    /// rewritten in place, so a block served again is not hashed again.
+    checked: Mutex<HashSet<u64>>,
 }
 
 #[cfg(unix)]
@@ -175,6 +178,10 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
 }
 
 impl BlockReader {
+    fn new(file: File) -> Self {
+        Self { file, checked: Mutex::new(HashSet::new()) }
+    }
+
     /// The block whose record payload `r` points at.
     pub fn read(&self, r: BlockRef) -> io::Result<StoredBlock> {
         if r.len > MAX_RECORD {
@@ -187,8 +194,14 @@ impl BlockReader {
         let (len, rest) = record.split_at(8);
         let (payload, check) = rest.split_at(r.len as usize);
         let len: [u8; 8] = len.try_into().expect("8 bytes");
-        if u64::from_be_bytes(len) != r.len || open_record(&len, payload).is_none_or(|(_, c)| c[..] != *check) {
+        if u64::from_be_bytes(len) != r.len {
             return Err(bad("stored block record fails its checksum"));
+        }
+        if !self.checked.lock().unwrap().contains(&r.offset) {
+            if open_record(&len, payload).is_none_or(|(_, c)| c[..] != *check) {
+                return Err(bad("stored block record fails its checksum"));
+            }
+            self.checked.lock().unwrap().insert(r.offset);
         }
         decode(payload).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stored block record does not decode"))
     }
@@ -310,7 +323,7 @@ pub struct StoreBodies {
 impl BodySource for StoreBodies {
     fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
         let (_, at) = self.index.get(id)?;
-        let reader = BlockReader { file: File::open(&self.path).ok()? };
+        let reader = BlockReader::new(File::open(&self.path).ok()?);
         decode_block_body(&reader.read(at).ok()?.body)
     }
 }
@@ -418,7 +431,7 @@ impl BlockStore {
         if size == 0 && from == MAGIC.len() as u64 {
             file.write_all(MAGIC).map_err(io)?;
             file.sync_data().map_err(io)?;
-            let reader = Arc::new(BlockReader { file: File::open(path).map_err(io)? });
+            let reader = Arc::new(BlockReader::new(File::open(path).map_err(io)?));
             return Ok((Self { file: Arc::new(file), end: MAGIC.len() as u64, reader, unsynced: Arc::default() }, false));
         }
         let mut magic = [0u8; 16];
@@ -480,7 +493,7 @@ impl BlockStore {
             }
         }
         file.seek(SeekFrom::End(0)).map_err(io)?;
-        let reader = Arc::new(BlockReader { file: File::open(path).map_err(io)? });
+        let reader = Arc::new(BlockReader::new(File::open(path).map_err(io)?));
         Ok((Self { file: Arc::new(file), end: at, reader, unsynced: Arc::default() }, truncated))
     }
 
