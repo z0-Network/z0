@@ -456,17 +456,17 @@ impl Explorer {
 
     /// The configured pools with their long payout addresses (short ones resolved once).
     fn pool_long_names(&self) -> Vec<(String, String)> {
-        let mut cache = self.pool_long.lock().unwrap();
         self.pool_names
             .iter()
             .map(|(name, a)| {
-                if !cache.contains_key(a) {
-                    let long = self.opt("resolveaddress", json!({"address": a}))["address"].as_str().map(str::to_string);
-                    if let Some(l) = long {
-                        cache.insert(a.clone(), l);
-                    }
-                }
-                (name.clone(), cache.get(a).cloned().unwrap_or_else(|| a.clone()))
+                // The node is asked without the lock held, so a slow answer holds up no other page.
+                let known = self.pool_long.lock().unwrap().get(a).cloned();
+                let long = known.or_else(|| {
+                    let l = self.opt("resolveaddress", json!({"address": a}))["address"].as_str().map(str::to_string)?;
+                    self.pool_long.lock().unwrap().insert(a.clone(), l.clone());
+                    Some(l)
+                });
+                (name.clone(), long.unwrap_or_else(|| a.clone()))
             })
             .collect()
     }

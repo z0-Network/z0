@@ -45,6 +45,9 @@ struct Cli {
     pool_names: Option<PathBuf>,
 }
 
+/// A page waits at most this long for one answer of the node.
+const NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let token = match std::fs::read_to_string(&cli.token_file) {
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
         }
     }
     let url = cli.node.clone();
-    let factory: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &token)) as Box<dyn NodeRpc>);
+    let factory: NodeFactory = Arc::new(move || Box::new(HttpNode::new(&url, &token).with_call_timeout(NODE_TIMEOUT)) as Box<dyn NodeRpc>);
     eprintln!("z0-explorer: http://{} (node {})", cli.listen, cli.node);
     let history = match &cli.history_file {
         Some(path) => match z0_explorer::history::History::open(path) {
