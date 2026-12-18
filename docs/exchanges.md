@@ -232,6 +232,12 @@ Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` 
 
 Addresses, subaddresses, the API and confirmations stay the same.
 
+## 12. Upgrading to 1.2.0
+
+Replace `z0d` with the 1.2.0 binary before block 60,000 and restart it. Nothing else changes for
+exchanges: addresses, subaddresses, the wallet server, its API and confirmations stay the same.
+A node still on 1.1 stops following the chain at 60,000.
+
 ## Short deposit addresses
 
 Short addresses work on networks with note version 3 (docs/short-addresses.md); `getinfo.note_version` says which a network has. The main and test profiles have note version 3. A dev network without a profile block has note version 2, where every deposit address is the long form that `new_address` returns (about 2,880 characters) and `validate_address` and `transfer` refuse a short address (such a network has no registry). The integration test runs the flow below on a dev network with note version 3 (`version_3_exchange_registers_takes_short_tagged_deposits_and_burns`).

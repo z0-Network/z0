@@ -217,6 +217,9 @@ No parameters. The registry in force for the next block and the relayed tip of e
 | `chains[].freshness_n`, `max_tip_age` | Anchor freshness limits (section 6). |
 | `chains[].treasury_script_hex` | The script (Quantus: the 32-byte account id) the parent coinbase must pay. |
 | `chains[].treasury_share_ppm` | Share of the coinbase that goes to the treasury: 1,000,000 (100%). |
+| `chains[].miner_share_ppm` | Share of a parent reward the miner keeps at `next_height` (7.5); 0 before the split height. |
+| `chains[].miner_slot` | Quantus only: whether the next Quantus block is a miner slot (7.5). Null elsewhere. |
+| `parent_split` | null, or `{height, active}`: the first height of the parent split and whether `next_height` is at or above it. |
 | `chains[].bip34` | The coinbase must start with the BIP34 height push. |
 | `chains[].pooled_headers` | Admitted headers that are not yet relayed on the tip. |
 
@@ -535,6 +538,37 @@ What pools change:
 | Scrypt with free children at depth 2 or more, none in Dogecoin's half of z0's branch | none, if empty slots are the zero hash |
 | Scrypt that mines Dogecoin undeclared | declare it as `cochild`, its coinbase paying the Dogecoin treasury |
 | Scrypt with a free child next to or on Dogecoin's slot | add a `vacant` anchor to the seal (no template change); or a tree nonce that keeps the child out of the half of z0's branch holding Dogecoin's slot (next to it), or another depth (on it: slot distances depend only on chain ids and depth) |
+
+### 7.5 Parent split (from height `H_split`)
+
+From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is block
+60,000, the height of the 1.2.0 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share
+steps up every 262,800 z0 blocks (a quarter), counted from genesis, so the first step runs from
+60,000 to 262,800:
+
+| Quarter | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | from 3,153,601 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 50% | 60% | 70% | 80% | 90% | 100% |
+
+`getanchorstate` shows `parent_split {height, active}` and, per chain, `miner_share_ppm` for
+`next_height`.
+
+1. SHA256d and Scrypt. The treasury output (the parent's, and a co-child's) must carry at least
+   `ceil(R * (1,000,000 - miner_share_ppm) / 1,000,000)`, where `R` is the amount of 7.1 item 3.
+   The rest may go to any output, usually the pool's. The height that counts is the z0 block's,
+   not the parent's.
+2. QPoW. Quantus pays a block to one account, so the split is by Quantus block: block `n` is a
+   miner slot when `floor(n * s) > floor((n - 1) * s)` with `s = miner_share_ppm / 1,000,000`.
+   At 15% the slots are 7, 14 and 20 of every 20 blocks. A seal on a miner slot may name any
+   rewards preimage; every other Quantus block must name the treasury's. `miner_slot` of the
+   Quantus chain says whether the next Quantus block is one.
+3. The slots move when the share steps up. Check the slot against the share at the height of
+   the z0 block being sealed, not the one before.
+4. Pools need a quantus-node that takes a rewards preimage per block (the pool kit's) to mine
+   the slots for themselves. A stock node with the treasury preimage keeps working: every block
+   then pays the treasury, as before.
+
+Below `H_split` every rule is the one above.
 
 ## 8. Seals
 
