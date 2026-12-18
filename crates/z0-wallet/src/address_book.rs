@@ -123,8 +123,12 @@ pub fn check_capability(text: &str, chain_id: [u8; 32]) -> Result<String, Wallet
     parse_recipient(text, chain_id).map(hex::encode)
 }
 
-/// [`parse_recipient`], as the canonical z0 address.
+/// [`parse_recipient`], as the canonical z0 address. A short address is kept as it is (checked
+/// for this network): the node's registry resolves it, with its tag, at each payment.
 pub fn check_address(text: &str, chain_id: [u8; 32]) -> Result<String, WalletError> {
+    if address::short::is_short_address(text.trim()) {
+        return Ok(address::short::ShortAddress::decode(text.trim(), &chain_id)?.encode(&chain_id));
+    }
     let cap = parse_recipient(text, chain_id)?;
     Ok(address::encode_unchecked(&cap, address::hrp_for_chain(&chain_id)))
 }

@@ -54,7 +54,7 @@ use z0_wallet::viewkey::{ViewKey, ViewLevel};
 use z0_wallet::consolidate::{consolidate_for_payment, plan_for_payment};
 use z0_wallet::prover_slot::ProverSlot;
 use z0_wallet::{
-    check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, AddressBook,
+    check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, sync_until, AddressBook,
     BackupFile, KdfParams, PreparedSend, ProveProgress, ProverConfig, SendRequest, Wallet, WalletError,
 };
 use zeroize::Zeroizing;
@@ -67,6 +67,11 @@ use crate::platform::node::{Connector, LocalNode, NodeProvider};
 use crate::schedule::SyncScheduler;
 use crate::secret::{AutoLock, Secret};
 use crate::settings::{NodeConfig, NodeMode, Settings, ThemeMode};
+
+/// Longest stretch of one automatic sync; a longer catch-up goes on in the next.
+const SYNC_STEP: Duration = Duration::from_secs(20);
+/// How often the built-in node is checked while it is used.
+const LOCAL_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum Command {
@@ -378,6 +383,10 @@ pub struct Core {
     merge_poll: Duration,
     prove_override: Option<ProveOverride>,
     local: LocalNode,
+    /// When the built-in node is checked next, apart from the syncs.
+    local_due: Instant,
+    /// The last sync stopped short of the tip; the next one follows at once.
+    catching_up: bool,
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
     held: Option<Held>,
@@ -550,6 +559,8 @@ impl Core {
             merge_poll: Duration::from_secs(15),
             prove_override: None,
             local: LocalNode::default(),
+            local_due: Instant::now(),
+            catching_up: false,
             reg_ready: None,
             held: None,
             queue_held: false,
@@ -632,6 +643,24 @@ impl Core {
     }
 
     /// One daemon step when due (also while the wallet is locked).
+    /// Start and watch the built-in node on its own clock, so a long sync never holds it back.
+    /// Once it has caught up, a sync is due at once to move over to it.
+    fn check_local(&mut self, now: Instant, out: &mut Vec<Event>) {
+        if now < self.local_due {
+            return;
+        }
+        let local = self.provider.local(&self.settings.node);
+        if local != self.local {
+            if local.ready && !self.local.ready {
+                self.sched.request_now(now);
+            }
+            self.local = local;
+            out.push(Event::Local(self.local.clone()));
+        }
+        let builtin = self.settings.node.mode() == NodeMode::Builtin;
+        self.local_due = Instant::now() + if builtin { LOCAL_POLL } else { self.sched.interval() };
+    }
+
     fn step_daemon(&mut self, now: Instant, out: &mut Vec<Event>) {
         let (Some(daemon), Some(due)) = (self.daemon.as_mut(), self.daemon_due) else { return };
         if now < due {
@@ -1126,8 +1155,11 @@ impl Core {
     fn send_request(&mut self, recipient: &str, amount: &str, fee: &str) -> Result<(SendRequest, SendOptions), WalletError> {
         self.ready_to_send()?;
         let (amount, fee) = parse_amounts(amount, fee)?;
-        // A short address is resolved by the node's registry (and checked against its handle).
-        if z0_wallet::address::short::is_short_address(recipient.trim()) {
+        // A short address is resolved by the node's registry (and checked against its handle),
+        // also when it is saved as a contact.
+        let short = |a: &str| z0_wallet::address::short::is_short_address(a.trim());
+        let saved_short = self.open.as_ref().is_some_and(|o| o.book.contacts().iter().any(|c| c.label.eq_ignore_ascii_case(recipient.trim()) && short(&c.capability)));
+        if short(recipient) || saved_short {
             let mut rpc = self.provider.connect(&self.settings.node)?;
             let o = self.open.as_ref().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
             let (to, label, tag) = resolve_address(rpc.as_mut(), &o.book, o.wallet.chain_id(), recipient)?;
@@ -2034,15 +2066,11 @@ impl Core {
         self.poll_stake(&mut out);
         self.auto_lock(now, &mut out);
         self.step_daemon(now, &mut out);
+        self.check_local(now, &mut out);
         if !self.sched.is_due(now) {
             return out;
         }
         self.sched.started();
-        let local = self.provider.local(&self.settings.node);
-        if local != self.local {
-            self.local = local;
-            out.push(Event::Local(self.local.clone()));
-        }
         // While the built-in node starts or syncs, a public node that cannot answer is no error.
         let quiet = self.settings.node.mode() == NodeMode::Builtin && !self.local.ready;
         let register = if self.open.as_ref().is_some_and(|o| o.keys.is_some()) { self.register_at_sign_in() } else { None };
@@ -2080,10 +2108,21 @@ impl Core {
                 let keys = o.keys.take();
                 let mut conn = self.provider.connect(&self.settings.node);
                 let r = match conn.as_mut() {
-                    Ok(rpc) => sync(&mut o.wallet, rpc.as_mut()),
+                    Ok(rpc) => sync_until(&mut o.wallet, rpc.as_mut(), Some(Instant::now() + SYNC_STEP)),
                     Err(e) => Err(std::mem::replace(e, WalletError::Format(String::new()))),
                 };
                 match r {
+                    Ok(rep) if rep.partial => {
+                        // Caught up part of the way: keep it and go on at once.
+                        new_chain = rep.new_chain;
+                        o.keys = keys;
+                        if let Err(e) = o.wallet.save(&o.path) {
+                            out.push(Event::Sync(SyncStatus::Failed(format!("could not save the wallet file: {e}"))));
+                        }
+                        out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
+                        self.catching_up = true;
+                        true
+                    }
                     Ok(rep) => {
                         new_chain = rep.new_chain;
                         let mut changed = rep.scanned_blocks > 0 || rep.rewound_blocks > 0 || rep.new_chain;
@@ -2155,6 +2194,10 @@ impl Core {
             }
         }
         self.sched.finished(Instant::now().max(now), ok);
+        if std::mem::take(&mut self.catching_up) {
+            self.sched.request_now(Instant::now());
+            return out;
+        }
         if ok {
             self.run_queued(&mut out);
         }
@@ -2173,6 +2216,7 @@ impl Core {
         if let Some(due) = self.daemon_due {
             wait = wait.min(due.saturating_duration_since(now));
         }
+        wait = wait.min(self.local_due.saturating_duration_since(now));
         // While proving, wake up every second for progress and the result.
         if self.is_proving() { wait.min(Duration::from_secs(1)) } else { wait }
     }
@@ -2737,6 +2781,47 @@ mod tests {
         c.refresh_registration(None, &mut out);
         assert!(out.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A built-in node that catches up at its third check.
+    struct Starting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl NodeProvider for Starting {
+        fn ensure_running(&mut self, _: &NodeConfig) -> Result<(), WalletError> {
+            Ok(())
+        }
+        fn connect(&mut self, _: &NodeConfig) -> Result<Box<dyn NodeRpc>, WalletError> {
+            Ok(Box::new(GenesisRpc))
+        }
+        fn local(&mut self, _: &NodeConfig) -> LocalNode {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n >= 3 { LocalNode { text: String::new(), ready: true } } else { LocalNode { text: "Node starting".into(), ready: false } }
+        }
+        fn describe(&self) -> &'static str {
+            "starting"
+        }
+    }
+
+    #[test]
+    fn the_built_in_node_is_watched_between_syncs() {
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = || checks.load(std::sync::atomic::Ordering::SeqCst);
+        let mut s = Settings::default();
+        s.node.builtin = true;
+        let mut c = Core::new(s, None, Box::new(Starting(checks.clone())), KdfParams::insecure_for_tests(), Duration::from_secs(30)).with_network("z0-dev");
+        let t0 = Instant::now();
+        c.start(t0);
+        c.tick(t0);
+        assert_eq!(count(), 1);
+        // No sync is due for 30 s; the node is checked all the same.
+        let ev = c.tick(Instant::now() + Duration::from_secs(6));
+        assert_eq!(count(), 2);
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(c.wait(Instant::now()) <= LOCAL_POLL);
+        // Caught up: shown at once, and a sync moves over to it in the same step.
+        let ev = c.tick(Instant::now() + Duration::from_secs(12));
+        assert_eq!(count(), 3);
+        assert!(ev.contains(&Event::Local(LocalNode { text: String::new(), ready: true })), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Node(NodeStatus::Online { .. }))), "{ev:?}");
     }
 
     #[test]

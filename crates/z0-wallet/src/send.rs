@@ -269,6 +269,9 @@ pub fn resolve_recipient(book: &crate::AddressBook, chain_id: [u8; 32], text: &s
 /// Anything else is [`resolve_recipient`] (a contact label or a full address), with no tag.
 pub fn resolve_address(rpc: &mut dyn NodeRpc, book: &crate::AddressBook, chain_id: [u8; 32], text: &str) -> Result<(Vec<u8>, String, [u8; 4]), WalletError> {
     let t = text.trim();
+    if let Some(c) = book.contacts().iter().find(|c| c.label.eq_ignore_ascii_case(t) && crate::address::short::is_short_address(&c.capability)) {
+        return resolve_short_address(rpc, chain_id, &c.capability).map(|(cap, tag)| (cap, c.label.clone(), tag));
+    }
     if !crate::address::short::is_short_address(t) {
         return resolve_recipient(book, chain_id, t).map(|(c, l)| (c, l, NO_SUBADDRESS_TAG));
     }
@@ -1489,6 +1492,26 @@ mod tests {
                 m => panic!("{m}"),
             }
         }
+    }
+
+    #[test]
+    fn a_short_address_saved_as_a_contact_is_resolved_with_its_tag() {
+        let me = Wallet::create("z0-dev", b"short contact", crate::KdfParams::insecure_for_tests()).unwrap();
+        let shop = Wallet::create("z0-dev", b"short contact", crate::KdfParams::insecure_for_tests()).unwrap();
+        let chain = me.chain_id();
+        let short = crate::address::short::ShortAddress::of_capability(&chain, shop.capability()).with_tag([1, 2, 3, 4]).encode(&chain);
+        let mut book = crate::AddressBook::new(&me);
+        book.add("Exchange", &short.to_uppercase(), chain).unwrap();
+        assert_eq!(book.contacts()[0].address(), short);
+        let entry = json!({"found": true, "final": true, "capability": shop.capability_hex()});
+        let mut node = Resolving(json!({}), entry);
+        let (cap, label, tag) = resolve_address(&mut node, &book, chain, "exchange").unwrap();
+        assert_eq!((cap.as_slice(), label.as_str(), tag), (shop.capability(), "Exchange", [1, 2, 3, 4]));
+        // Without the registry it is never taken for a full address.
+        assert!(resolve_recipient(&book, chain, "Exchange").is_err());
+        // A registry answer for someone else is refused.
+        let mut liar = Resolving(json!({}), json!({"found": true, "final": true, "capability": me.capability_hex()}));
+        assert!(resolve_address(&mut liar, &book, chain, "Exchange").is_err());
     }
 
     #[test]

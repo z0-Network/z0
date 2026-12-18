@@ -477,7 +477,7 @@ fn scan_genesis(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &HeaderChain,
 
 /// Follow one node: extend the checked chain with its headers, or move to its branch when
 /// that branch has more work. Returns what the node showed.
-fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, now: u64, report: &mut SyncReport) -> Result<View, WalletError> {
+fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, now: u64, report: &mut SyncReport, until: Option<std::time::Instant>) -> Result<View, WalletError> {
     let info = node_info(rpc)?;
     if info.chain_id != wallet.chain_id() || info.protocol_version != wallet.protocol_version() {
         return Err(WalletError::WrongChain {
@@ -519,6 +519,11 @@ fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, n
         }
         let branch = chain.check_branch(&items, now)?;
         apply_checked(wallet, rpc, chain, &branch.blocks, report)?;
+        if until.is_some_and(|t| std::time::Instant::now() >= t) && chain.tip().height < tip {
+            report.partial = true;
+            view.seen = Some((chain.tip().height, chain.tip().id));
+            return Ok(view);
+        }
     }
 }
 
@@ -578,6 +583,12 @@ fn follow_fork(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderCha
 /// too, and what they show differently is reported in [`SyncReport::warnings`]. `now`: Unix
 /// seconds of this computer. The caller saves the wallet.
 pub fn light_sync(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &LightRules, now: u64) -> Result<SyncReport, WalletError> {
+    light_sync_until(wallet, servers, rules, now, None)
+}
+
+/// [`light_sync`], stopping once `until` has passed (the report is then `partial`, and the
+/// nodes after the one followed are left for the next sync).
+pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &LightRules, now: u64, until: Option<std::time::Instant>) -> Result<SyncReport, WalletError> {
     if rules.chain_id != wallet.chain_id() {
         return Err(WalletError::Format("the network rules are for another chain than this wallet".into()));
     }
@@ -610,11 +621,14 @@ pub fn light_sync(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &Light
     let mut views: Vec<(String, View)> = Vec::new();
     let mut failures: Vec<(String, WalletError)> = Vec::new();
     for s in servers.iter_mut() {
-        match follow(wallet, s.rpc, &mut chain, now, &mut report) {
+        match follow(wallet, s.rpc, &mut chain, now, &mut report, until) {
             Ok(v) => views.push((s.name.clone(), v)),
             Err(e) => failures.push((s.name.clone(), e)),
         }
         wallet.scan_mut().headers = chain.saved();
+        if report.partial {
+            break;
+        }
     }
     if views.is_empty() {
         let all: Vec<String> = failures.iter().map(|(n, e)| format!("{n}: {e}")).collect();
@@ -645,7 +659,7 @@ pub fn light_sync(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: &Light
             report.warnings.push(format!("{name} is {} blocks behind the other nodes", tip.height - v.tip_height));
         }
     }
-    if tip.height > 0 && now > tip.time.saturating_add(STALE_TIP_SECS) {
+    if !report.partial && tip.height > 0 && now > tip.time.saturating_add(STALE_TIP_SECS) {
         report.warnings.push(format!("the newest block is {} minutes old: the nodes may be behind or holding blocks back", (now - tip.time) / 60));
     }
     // Final is the nodes' word (no header commits to it): the lowest one among the nodes on

@@ -86,7 +86,7 @@ impl fmt::Display for AddressError {
             Self::InvalidCharacter { position } => write!(f, "address has an invalid character at position {}", position + 1),
             Self::BadChecksum => f.write_str("address checksum is wrong (a typo, or the address is incomplete)"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported address version {v}"),
-            Self::ShortAddress => f.write_str("this is a short address; it has to be looked up in the address registry, which this network does not have yet (ask for the full address)"),
+            Self::ShortAddress => f.write_str("this is a short address; it is looked up in the address registry when a payment is sent to it, here only a full address works"),
             Self::Invalid => f.write_str("not a valid receive identity"),
         }
     }

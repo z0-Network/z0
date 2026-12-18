@@ -981,8 +981,15 @@ fn main() -> Result<(), slint::PlatformError> {
         s.on_resume_queue(move |pass| w.send(Command::ResumeQueue { pass: Secret::new(&pass) }));
     }
     {
+        // Hidden at once, the worker saves it when it is free.
         let w = worker.clone();
-        s.on_dismiss_peers_notice(move || w.send(Command::DismissPeersNotice));
+        let weak = ui.as_weak();
+        s.on_dismiss_peers_notice(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<WalletState>().set_peers_notice(false);
+            }
+            w.send(Command::DismissPeersNotice);
+        });
     }
     {
         // Back to an idle Send page once a payment is done (UI state only).

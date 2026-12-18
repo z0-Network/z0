@@ -160,7 +160,11 @@ impl Settings {
                     let _ = std::fs::remove_dir_all(&x.cache);
                 }
             }
-            if self.prover.check().is_err() || old != new {
+            let moved = match (&self.prover.pa2, &p.pa2) {
+                (Some(a), Some(b)) => in_other_wallet(&a.exe, &b.exe),
+                _ => false,
+            };
+            if self.prover.check().is_err() || old != new || moved {
                 self.prover = p;
             }
         }
@@ -169,7 +173,8 @@ impl Settings {
             if other {
                 let _ = std::fs::remove_dir_all(&sp.cache);
             }
-            if other || self.stake_prover.as_ref().is_none_or(|s| s.check().is_err()) {
+            let moved = self.stake_prover.as_ref().is_some_and(|s| in_other_wallet(&s.exe, &sp.exe));
+            if other || moved || self.stake_prover.as_ref().is_none_or(|s| s.check().is_err()) {
                 self.stake_prover = Some(sp);
             }
         }
@@ -259,6 +264,15 @@ pub fn node_url_warning(url: &str) -> Option<String> {
     }
 }
 
+/// Whether `exe` is a prover shipped in another wallet's folder than `ours` (an earlier release
+/// still unpacked next to this one). A prover the user keeps elsewhere is left alone.
+fn in_other_wallet(exe: &Path, ours: &Path) -> bool {
+    match (exe.parent(), ours.parent()) {
+        (Some(dir), Some(own)) => dir != own && Bundle::at(dir).z0d.is_some(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,7 +310,22 @@ mod tests {
         std::fs::create_dir_all(cache.join("pa2-cache")).unwrap();
         let again = s.clone().with_bundle(&new, &cache);
         assert!(cache.join("pa2-cache").exists(), "same keys: the cache stays");
-        assert_eq!(again.prover.pa2.unwrap().exe, s.prover.pa2.unwrap().exe);
+        assert_eq!(again.prover.pa2.unwrap().exe, s.prover.pa2.as_ref().unwrap().exe);
+
+        // The same keys unpacked again as the next release: the provers follow the new folder.
+        let next = wallet("next", "new keys\n");
+        let moved = s.clone().with_bundle(&next, &cache);
+        assert!(moved.prover.pa2.as_ref().unwrap().exe.starts_with(d.join("next")));
+        assert!(moved.stake_prover.as_ref().unwrap().keys.starts_with(d.join("next")));
+        assert!(cache.join("pa2-cache").exists(), "same keys: the cache stays");
+
+        // A prover kept outside any wallet folder stays.
+        std::fs::create_dir_all(d.join("mine")).unwrap();
+        std::fs::write(d.join("mine").join(exe("pa2-prover")), b"").unwrap();
+        let mut own = moved.clone();
+        own.prover.pa2.as_mut().unwrap().exe = d.join("mine").join(exe("pa2-prover"));
+        let kept = own.with_bundle(&next, &cache);
+        assert!(kept.prover.pa2.unwrap().exe.starts_with(d.join("mine")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -12,7 +12,7 @@ use z0_mining::headers::HeaderState;
 use z0_mining::parents::ProofFamily;
 use z0_mining::treasury::TreasuryParams;
 use z0_node::{public_rpc, rpc, Node};
-use z0_wallet::headers::{light_sync, LightRules, Server, STALE_TIP_SECS};
+use z0_wallet::headers::{light_sync, light_sync_until, LightRules, Server, STALE_TIP_SECS};
 use z0_wallet::node::unwrap_response;
 use z0_wallet::{KdfParams, NodeRpc, SyncReport, Wallet, WalletError};
 
@@ -152,6 +152,34 @@ fn a_light_wallet_follows_the_header_chain_itself() {
 
 /// Header states saved by an older build (version 1 layout) are not read: the wallet checks the
 /// header chain again from the genesis and ends where it was.
+#[test]
+fn a_long_catch_up_goes_in_steps() {
+    let mut w = wallet();
+    let node = chain("steps", &w, 6, &[1, 4]);
+    let rules = rules_of(&node);
+    // A node that answers two headers at a time, and a time limit already reached.
+    let mut short = hostile(&node, |method, v| {
+        if method == "getheaders" {
+            v["headers"].as_array_mut().unwrap().truncate(2);
+        }
+    });
+    let past = Some(std::time::Instant::now());
+    let mut steps = 0;
+    loop {
+        let mut servers = vec![Server { name: "a".into(), rpc: &mut short }];
+        let r = light_sync_until(&mut w, &mut servers, &rules, rpc::now(), past).unwrap();
+        steps += 1;
+        assert_eq!(r.warnings, Vec::<String>::new());
+        if !r.partial {
+            break;
+        }
+        assert!(steps < 10);
+    }
+    assert!(steps >= 3, "{steps}");
+    assert_eq!(w.scan().notes.iter().map(|n| n.height).collect::<Vec<_>>(), vec![1, 4]);
+    assert_eq!(w.scan().cursor().unwrap().height, 6);
+}
+
 #[test]
 fn header_states_of_an_older_layout_are_checked_again() {
     let mut w = wallet();

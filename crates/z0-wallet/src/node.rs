@@ -97,6 +97,12 @@ impl HttpNode {
         n
     }
 
+    /// The same client with `timeout` for every call except submissions.
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
     /// Read the token from z0d's `rpc-token` file.
     pub fn from_token_file(url: &str, token_file: &Path) -> Result<Self, WalletError> {
         let token = Zeroizing::new(std::fs::read_to_string(token_file)?);
@@ -475,6 +481,8 @@ pub struct SyncReport {
     /// What the user should know: nodes that disagree, lag or served bad data, a public
     /// node used without header checks.
     pub warnings: Vec<String>,
+    /// The sync stopped at its time limit below the node's tip; the next one goes on from there.
+    pub partial: bool,
 }
 
 /// The capabilities reward notes of this wallet may pay: the primary address and the
@@ -583,10 +591,16 @@ fn rewind_to_common(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, finalized: u64, 
 
 /// Bring the wallet's scan state up to the node's best tip. The caller saves the wallet.
 pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, WalletError> {
+    sync_until(wallet, rpc, None)
+}
+
+/// [`sync`], stopping once `until` has passed (the report is then `partial`). A long catch-up
+/// so leaves room for other work in between; what was scanned is kept.
+pub fn sync_until(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, until: Option<std::time::Instant>) -> Result<SyncReport, WalletError> {
     if let Some(mut v) = rpc.verified() {
         // Rules of another network check nothing of this wallet's chain.
         if v.rules.chain_id == wallet.chain_id() {
-            return crate::headers::light_sync(wallet, &mut v.servers, v.rules, now_unix());
+            return crate::headers::light_sync_until(wallet, &mut v.servers, v.rules, now_unix(), until);
         }
     }
     let info = node_info(rpc)?;
@@ -643,6 +657,10 @@ pub fn sync(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<SyncReport, Wa
                         continue 'outer;
                     }
                 }
+            }
+            if until.is_some_and(|t| std::time::Instant::now() >= t) && wallet.scan().next_height() <= tip {
+                report.partial = true;
+                break 'outer;
             }
         }
     }
@@ -866,6 +884,26 @@ pub(crate) mod tests {
         assert_eq!(r.rewound_blocks, 0);
         assert_eq!(w.scan().notes, before.notes);
         assert_eq!(w.balance().total, before.notes.iter().map(|n| n.amount).sum::<u64>());
+    }
+
+    #[test]
+    fn a_long_catch_up_goes_in_steps() {
+        let (mut w, chain, _) = wallet_and_chain(1200, &[]);
+        let mut node = FakeNode::new(w.chain_id(), chain.clone());
+        let past = Some(std::time::Instant::now());
+        let r = sync_until(&mut w, &mut node, past).unwrap();
+        assert!(r.partial);
+        assert!(w.scan().next_height() <= BATCH + 1);
+        let mut steps = 1;
+        while sync_until(&mut w, &mut node, past).unwrap().partial {
+            steps += 1;
+        }
+        assert_eq!(steps, 2);
+        assert_eq!(w.scan().next_height(), 1201);
+        let mut whole = wallet_and_chain(1200, &[]).0;
+        let r = sync_until(&mut whole, &mut node, None).unwrap();
+        assert!(!r.partial);
+        assert_eq!(whole.scan().next_height(), w.scan().next_height());
     }
 
     #[test]
