@@ -120,7 +120,7 @@ fn exercise(bytes: &[u8], hash: &[u8; 32]) {
     let _ = coinbase_script_sig(bytes);
     let _ = merged_mining_commitment(bytes);
     let treasury = AnchorTreasury { script: vec![0x51], share_ppm: 1_000_000, reduced: None, subsidy: None };
-    let _ = check_treasury(&treasury, true, bytes, 7);
+    let _ = check_treasury(&treasury, true, bytes, 7, 0);
 
     if let Ok(tx) = Tx::from_bytes(bytes, TxForm::Legacy) {
         assert_eq!(tx.legacy_bytes(), bytes, "legacy transaction: one encoding");

@@ -127,6 +127,9 @@ pub struct WorkParams {
     /// treasury and the parent miner keeps the reward. 0 keeps the rule forever. On main and
     /// test it is the end of the founders' reward (year 3).
     pub treasury_end_height: u64,
+    /// First height of the parent reward split (`treasury::split_miner_ppm`): from it the parent
+    /// miners keep a rising share and the treasury the rest. 0 = no split.
+    pub parent_split_height: u64,
     /// External-revenue treasury rule (SOAP: 100% of the parent miner revenue, see `treasury`).
     pub treasury: TreasuryParams,
 }
@@ -135,6 +138,11 @@ impl WorkParams {
     /// Must a block at `height` pay the parent-chain treasury?
     pub fn treasury_due(&self, height: u64) -> bool {
         self.treasury_end_height == 0 || height < self.treasury_end_height
+    }
+
+    /// Miner share of parent rewards (ppm) for a block at `height`.
+    pub fn parent_miner_ppm(&self, height: u64) -> u64 {
+        crate::treasury::split_miner_ppm(self.parent_split_height, height)
     }
 }
 

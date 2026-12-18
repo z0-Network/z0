@@ -38,28 +38,28 @@ fn ecash_coinbase_pays_the_whole_miner_share_to_the_treasury() {
     let mf = ECASH_MINER_FUND_SCRIPT.to_vec();
     // eCash block of 1_000_000 units: 32% miner fund, 10% staking, the remaining 58% to the treasury.
     let honest = seal_paying(vec![(320_000, mf.clone()), (100_000, staking_winner()), (580_000, t.clone())]);
-    assert_eq!(check_sha256d(&p, &honest), Ok(()));
+    assert_eq!(check_sha256d(&p, &honest, 0), Ok(()));
     // One unit kept by the pool.
     let short = seal_paying(vec![(320_000, mf.clone()), (100_000, staking_winner()), (579_999, t.clone()), (1, pool_script())]);
-    assert_eq!(check_sha256d(&p, &short), Err(TreasuryError::Underpaid { paid: 579_999, required: 580_000 }));
+    assert_eq!(check_sha256d(&p, &short, 0), Err(TreasuryError::Underpaid { paid: 579_999, required: 580_000 }));
     // Miner fund underpaid: the eCash reduction does not apply, so 100% is required.
     let no_fund = seal_paying(vec![(319_999, mf), (100_000, staking_winner()), (580_001, t.clone())]);
-    assert_eq!(check_sha256d(&p, &no_fund), Err(TreasuryError::Underpaid { paid: 580_001, required: 1_000_000 }));
+    assert_eq!(check_sha256d(&p, &no_fund, 0), Err(TreasuryError::Underpaid { paid: 580_001, required: 1_000_000 }));
 }
 
 #[test]
 fn other_sha256d_parents_pay_everything() {
     let p = tp();
     let t = p.sha256d_script.clone();
-    assert_eq!(check_sha256d(&p, &seal_paying(vec![(1_000_000, t.clone())])), Ok(()));
+    assert_eq!(check_sha256d(&p, &seal_paying(vec![(1_000_000, t.clone())]), 0), Ok(()));
     // Treasury split over several outputs still counts.
-    assert_eq!(check_sha256d(&p, &seal_paying(vec![(400_000, t.clone()), (600_000, t.clone())])), Ok(()));
+    assert_eq!(check_sha256d(&p, &seal_paying(vec![(400_000, t.clone()), (600_000, t.clone())]), 0), Ok(()));
     assert_eq!(
-        check_sha256d(&p, &seal_paying(vec![(999_999, t), (1, pool_script())])),
+        check_sha256d(&p, &seal_paying(vec![(999_999, t), (1, pool_script())]), 0),
         Err(TreasuryError::Underpaid { paid: 999_999, required: 1_000_000 })
     );
-    assert_eq!(check_sha256d(&p, &seal_paying(vec![(1_000_000, pool_script())])), Err(TreasuryError::Underpaid { paid: 0, required: 1_000_000 }));
-    assert_eq!(check_sha256d(&p, &seal_paying(vec![(0, pool_script())])), Err(TreasuryError::EmptyCoinbase));
+    assert_eq!(check_sha256d(&p, &seal_paying(vec![(1_000_000, pool_script())]), 0), Err(TreasuryError::Underpaid { paid: 0, required: 1_000_000 }));
+    assert_eq!(check_sha256d(&p, &seal_paying(vec![(0, pool_script())]), 0), Err(TreasuryError::EmptyCoinbase));
 }
 
 #[test]
@@ -67,9 +67,9 @@ fn quantus_block_must_pay_the_treasury_preimage() {
     let p = tp();
     let target = [0xff; 32];
     let ok = z0_qpow::mine(z0_qpow::test_header(1, p.quantus_rewards_preimage), [9; 32], &target, 10).unwrap();
-    assert_eq!(check_quantus(&p, &ok), Ok(()));
+    assert_eq!(check_quantus(&p, &ok, 0), Ok(()));
     let theirs = z0_qpow::mine(z0_qpow::test_header(1, [0x55; 32]), [9; 32], &target, 10).unwrap();
-    assert_eq!(check_quantus(&p, &theirs), Err(TreasuryError::QuantusRewardsNotTreasury));
+    assert_eq!(check_quantus(&p, &theirs, 0), Err(TreasuryError::QuantusRewardsNotTreasury));
     // The preimage is inside the pre-hash: swapping it after mining breaks the work binding.
     let mut swapped = theirs.clone();
     swapped.header.rewards_preimage = p.quantus_rewards_preimage;
@@ -103,6 +103,7 @@ fn work(treasury_end_height: u64) -> WorkParams {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height,
+        parent_split_height: 0,
         treasury: tp(),
     }
 }

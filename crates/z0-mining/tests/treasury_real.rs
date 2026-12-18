@@ -76,7 +76,7 @@ fn dgb_candidate() -> (u64, Vec<(u64, Vec<u8>)>) {
 }
 
 fn dgb_check(tx: &[u8]) -> Result<(), AnchorError> {
-    check_treasury(&dgb_treasury(), true, tx, DGB_HEIGHT)
+    check_treasury(&dgb_treasury(), true, tx, DGB_HEIGHT, 0)
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn a_pool_built_candidate_passes_as_seal_and_as_treasury_payment() {
     let mut outputs = vec![(total, dgb_treasury().script)];
     outputs.extend(odo.outputs.iter().filter(|(v, _)| *v == 0).cloned());
     assert_eq!(outputs.len(), 3);
-    assert_eq!(check_treasury(&dgb_treasury(), true, &pool_coinbase(24_683_610, aux_hash, &outputs), 24_683_610), Ok(()));
+    assert_eq!(check_treasury(&dgb_treasury(), true, &pool_coinbase(24_683_610, aux_hash, &outputs), 24_683_610, 0), Ok(()));
 }
 
 #[test]
@@ -105,11 +105,11 @@ fn real_coinbases_that_pay_their_pools_fail() {
     for height in [24_683_603u64, 24_683_605, 24_683_610, 24_683_611, 24_683_612] {
         let tx = real_coinbase("dgb", height);
         let total: u64 = tx.outputs.iter().map(|(v, _)| v).sum();
-        assert_eq!(check_treasury(&dgb_treasury(), true, &tx.legacy_bytes(), height), Err(AnchorError::Underpaid { paid: 0, required: total }), "{height}");
+        assert_eq!(check_treasury(&dgb_treasury(), true, &tx.legacy_bytes(), height, 0), Err(AnchorError::Underpaid { paid: 0, required: total }), "{height}");
     }
     let tx = real_coinbase("doge", DOGE_HEIGHT);
     assert_eq!(tx.outputs[0].0, 10_000 * KOINU);
-    assert_eq!(check_treasury(&doge_treasury(), true, &tx.legacy_bytes(), DOGE_HEIGHT), Err(AnchorError::Underpaid { paid: 0, required: 10_000 * KOINU }));
+    assert_eq!(check_treasury(&doge_treasury(), true, &tx.legacy_bytes(), DOGE_HEIGHT, 0), Err(AnchorError::Underpaid { paid: 0, required: 10_000 * KOINU }));
     // A real coinbase in the form its block carries (segwit) is not readable as a seal coinbase.
     let wire = bytes("block", "dgb", DGB_HEIGHT);
     let tx = real_coinbase("dgb", DGB_HEIGHT);
@@ -143,7 +143,7 @@ fn paying_elsewhere_or_in_part_fails() {
     // Nothing paid at all.
     assert_eq!(check(&[(0, treasury.clone())]), Err(AnchorError::EmptyCoinbase));
     // The coinbase of another height.
-    assert_eq!(check_treasury(&dgb_treasury(), true, &pool_coinbase(DGB_HEIGHT - 1, root, &good), DGB_HEIGHT), Err(AnchorError::Bip34));
+    assert_eq!(check_treasury(&dgb_treasury(), true, &pool_coinbase(DGB_HEIGHT - 1, root, &good), DGB_HEIGHT, 0), Err(AnchorError::Bip34));
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn a_second_output_cannot_be_hidden() {
 fn dogecoin_subsidy_floor_and_fees() {
     let root = sha256d(b"z0 header");
     let t = doge_treasury();
-    let check = |height: u64, outputs: &[(u64, Vec<u8>)]| check_treasury(&t, true, &pool_coinbase(height, root, outputs), height);
+    let check = |height: u64, outputs: &[(u64, Vec<u8>)]| check_treasury(&t, true, &pool_coinbase(height, root, outputs), height, 0);
     // The real block's 10,000 DOGE, to the treasury.
     assert_eq!(check(DOGE_HEIGHT, &[(10_000 * KOINU, t.script.clone())]), Ok(()));
     // A coinbase that claims less than the subsidy does not satisfy the rule by being small.

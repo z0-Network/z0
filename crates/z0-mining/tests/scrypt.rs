@@ -74,10 +74,10 @@ fn scrypt_auxpow_verifies_only_as_scrypt_and_pays_everything_to_the_treasury() {
     let sha_ok = seal.check_with(&aux, CHAIN_ID, &target, PowHash::Sha256d);
     assert!(sha_ok == Err(AuxPowError::InsufficientWork) || U320::from_le_bytes(&sha256d(&seal.parent_header)) <= target);
     let p = TreasuryParams::dev();
-    assert_eq!(check_sha256d(&p, &seal), Ok(()));
+    assert_eq!(check_sha256d(&p, &seal, 0), Ok(()));
     // Litecoin has no protocol cut: the pool may not keep even one unit.
     let short = ltc_seal(aux, &target, 999_999);
-    assert_eq!(check_sha256d(&p, &short), Err(TreasuryError::Underpaid { paid: 999_999, required: 1_000_000 }));
+    assert_eq!(check_sha256d(&p, &short, 0), Err(TreasuryError::Underpaid { paid: 999_999, required: 1_000_000 }));
 }
 
 struct NoPayments;
@@ -110,6 +110,7 @@ fn three_families_share_one_chain_at_180s_each() {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height: 0,
+        parent_split_height: 0,
         treasury: TreasuryParams::dev(),
     };
     assert_eq!(work.family_spacing(), 180);

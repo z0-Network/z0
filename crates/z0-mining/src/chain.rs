@@ -1265,7 +1265,7 @@ impl Chain {
                 let (batches, anchors) = section.map(|s| (&s.relay[..], &s.anchors[..])).unwrap_or((&[], &[]));
                 let budget = relay_budget(&self.work, parent.time, header.time);
                 let view = before.apply(params, store, header.height, header.time, budget, batches).map_err(|e| ChainError::Anchor(AnchorError::Relay(e)))?;
-                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), lock };
+                let ctx = AnchorCtx { params, store, branch: &view, header, aux_chain_id: self.work.aux_chain_id, treasury_due: self.work.treasury_due(header.height), miner_ppm: self.work.parent_miner_ppm(header.height), lock };
                 parent_anchored = check_anchors(&ctx, seal, anchors).map_err(ChainError::Anchor)?;
                 Some(if batches.is_empty() { before.clone() } else { Arc::new(view) })
             }
@@ -1277,10 +1277,11 @@ impl Chain {
         // not an anchor chain's block and its coinbase is the miner's. Without anchoring:
         // always. Neither from the treasury end height on.
         if !parent_anchored && self.work.treasury_due(header.height) {
+            let miner_ppm = self.work.parent_miner_ppm(header.height);
             match seal {
-                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a),
-                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q),
-                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a),
+                Seal::AuxPow(a) => treasury::check_sha256d(&treasury_params, a, miner_ppm),
+                Seal::Qpow(q) => treasury::check_quantus(&treasury_params, q, miner_ppm),
+                Seal::ScryptAuxPow(a) => treasury::check_sha256d(&treasury_params, a, miner_ppm),
             }
             .map_err(ChainError::Treasury)?;
         }

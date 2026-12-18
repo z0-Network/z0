@@ -385,6 +385,8 @@ pub struct AnchorCtx<'a> {
     pub aux_chain_id: u32,
     /// Below `WorkParams::treasury_end_height`: parent coinbases must pay the treasury (R5).
     pub treasury_due: bool,
+    /// Miner share of parent rewards at this height (`WorkParams::parent_miner_ppm`).
+    pub miner_ppm: u64,
     /// The merged-mining lock in force at this height, if any.
     pub lock: Option<AuxLock>,
 }
@@ -612,7 +614,7 @@ fn check_parent(ctx: &AnchorCtx<'_>, index: usize, chain: &AnchorChain, seal: &S
         if !ctx.treasury_due {
             return Ok(());
         }
-        return check_quantus_treasury(&chain.treasury, q);
+        return check_quantus_treasury(&chain.treasury, q, ctx.miner_ppm);
     }
     let aux = aux_of(seal).ok_or(AnchorError::ParentVersion)?;
     if chain.format == HeaderFormat::QuantusSubstrate {
@@ -687,7 +689,7 @@ fn check_cochild(
 /// R5 while the treasury is due, after it only the coinbase height (BIP34).
 fn parent_coinbase(ctx: &AnchorCtx<'_>, chain: &AnchorChain, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
     if ctx.treasury_due {
-        return check_treasury(&chain.treasury, chain.bip34, coinbase, height);
+        return check_treasury(&chain.treasury, chain.bip34, coinbase, height, ctx.miner_ppm);
     }
     coinbase_outputs(coinbase).map_err(|_| AnchorError::Coinbase)?;
     check_bip34(chain.bip34, coinbase, height)
@@ -706,7 +708,8 @@ fn check_bip34(bip34: bool, coinbase: &[u8], height: u64) -> Result<(), AnchorEr
 }
 
 /// R5 on one coinbase at chain height `height`.
-pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: u64) -> Result<(), AnchorError> {
+/// `miner_ppm` is the parent miners' share at the z0 height; the treasury needs the rest.
+pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: u64, miner_ppm: u64) -> Result<(), AnchorError> {
     let outputs = coinbase_outputs(coinbase).map_err(|_| AnchorError::Coinbase)?;
     check_bip34(bip34, coinbase, height)?;
     let total: u64 = outputs.iter().map(|(v, _)| v).sum();
@@ -720,7 +723,7 @@ pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: 
         Some(r) if paid_to(&r.marker_script) * PPM as u128 >= total as u128 * r.marker_min_ppm as u128 => r.treasury_ppm.min(t.share_ppm),
         _ => t.share_ppm,
     };
-    let required = (base as u128 * ppm as u128).div_ceil(PPM as u128) as u64;
+    let required = crate::treasury::treasury_due_amount(base, ppm, miner_ppm);
     let paid = paid_to(&t.script) as u64;
     if paid < required {
         return Err(AnchorError::Underpaid { paid, required });
@@ -731,7 +734,11 @@ pub fn check_treasury(t: &AnchorTreasury, bip34: bool, coinbase: &[u8], height: 
 /// R5 for a Quantus anchor: the block's rewards preimage pays the entry's treasury account
 /// (`script` = the 32-byte account id, e.g. decoded from the treasury's SS58 address). Used once
 /// Quantus anchors exist; the dev's QPoW rule meanwhile compares the preimage itself.
-pub fn check_quantus_treasury(t: &AnchorTreasury, seal: &z0_qpow::QuantusSeal) -> Result<(), AnchorError> {
+/// On the miners' heights (`treasury::quantus_miner_slot`) any account is accepted.
+pub fn check_quantus_treasury(t: &AnchorTreasury, seal: &z0_qpow::QuantusSeal, miner_ppm: u64) -> Result<(), AnchorError> {
+    if crate::treasury::quantus_miner_slot(seal.header.number as u64, miner_ppm) {
+        return Ok(());
+    }
     match z0_qpow::rewards_account(&seal.header.rewards_preimage) {
         Some(account) if account[..] == t.script[..] => Ok(()),
         _ => Err(AnchorError::Underpaid { paid: 0, required: 1 }),

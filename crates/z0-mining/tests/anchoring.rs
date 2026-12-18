@@ -165,6 +165,7 @@ fn work_params() -> WorkParams {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height: 0,
+        parent_split_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -927,9 +928,9 @@ fn anchor_treasury_rule() {
         subsidy: None,
     };
     let cb = coinbase(7, None, &[(58, xec_treasury()), (32, vec![0x51]), (10, vec![0x52])]);
-    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7), Ok(()));
+    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7, 0), Ok(()));
     let cb = coinbase(7, None, &[(58, xec_treasury()), (42, vec![0x52])]);
-    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7), Err(AnchorError::Underpaid { paid: 58, required: 100 }));
+    assert_eq!(z0_mining::anchor::check_treasury(&t, true, &cb, 7, 0), Err(AnchorError::Underpaid { paid: 58, required: 100 }));
 }
 
 #[test]
@@ -1278,9 +1279,9 @@ fn quantus_treasury_account_rule() {
     let account = z0_qpow::rewards_account(&preimage).unwrap();
     let t = AnchorTreasury { script: account.to_vec(), share_ppm: 1_000_000, reduced: None, subsidy: None };
     let seal = z0_qpow::QuantusSeal { header: z0_qpow::test_header(3, preimage), nonce: [1; 64] };
-    assert_eq!(z0_mining::anchor::check_quantus_treasury(&t, &seal), Ok(()));
+    assert_eq!(z0_mining::anchor::check_quantus_treasury(&t, &seal, 0), Ok(()));
     let other = z0_qpow::QuantusSeal { header: z0_qpow::test_header(3, [0x11; 32]), nonce: [1; 64] };
-    assert!(z0_mining::anchor::check_quantus_treasury(&t, &other).is_err());
+    assert!(z0_mining::anchor::check_quantus_treasury(&t, &other, 0).is_err());
     // A non-canonical preimage (a limb >= the Goldilocks prime) pays nobody.
     assert_eq!(z0_qpow::rewards_account(&[0xff; 32]), None);
 }

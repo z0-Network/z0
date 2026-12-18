@@ -26,12 +26,53 @@
 //! rewards preimage in the block header (pallet mining-rewards). The seal carries the unsealed
 //! header, so z0 requires that preimage to be the treasury's: 100% of the QTC reward.
 //!
+//! Split. From `WorkParams::parent_split_height` the miners keep a share of every parent
+//! reward that rises every `SPLIT_STEP` blocks (`SPLIT_MINER_PPM`); the treasury output only
+//! has to carry the rest. Quantus cannot split one block, so its share is taken across blocks:
+//! `quantus_miner_slot` gives the miners' heights, on which any rewards preimage is accepted.
+//!
 //! Limit: z0 only sees parent blocks that are submitted as z0 blocks. A pool
 //! can mine a parent chain without sealing z0 and keep everything; it then gets no z0 reward.
 
 use crate::auxpow::{coinbase_outputs, AuxPow};
 
 pub const PPM: u64 = 1_000_000;
+
+/// Parent rewards move to the miners in steps of this many z0 blocks (three months at 30 s).
+/// Steps are counted from genesis: step k covers heights k * SPLIT_STEP + 1 ..= (k + 1) * SPLIT_STEP.
+pub const SPLIT_STEP: u64 = 262_800;
+
+/// Miner share of parent rewards (ppm) per step, from the split height on. After the last
+/// step the miners keep everything; on main and test the treasury rule ends there anyway.
+pub const SPLIT_MINER_PPM: [u64; 12] = [
+    150_000, 200_000, 250_000, 300_000, 350_000, 400_000, 450_000, 500_000, 600_000, 700_000, 800_000, 900_000,
+];
+
+/// Miner share of parent rewards (ppm) at z0 height `height`, for a split from `split_height`
+/// (0 = no split).
+pub fn split_miner_ppm(split_height: u64, height: u64) -> u64 {
+    if split_height == 0 || height < split_height {
+        return 0;
+    }
+    let step = (height.max(1) - 1) / SPLIT_STEP;
+    SPLIT_MINER_PPM.get(step as usize).copied().unwrap_or(PPM)
+}
+
+/// Treasury amount a parent reward of `base` units must carry: `share_ppm` of it, less the
+/// miners' `miner_ppm` of that, rounded up.
+pub fn treasury_due_amount(base: u64, share_ppm: u64, miner_ppm: u64) -> u64 {
+    let num = base as u128 * share_ppm as u128 * (PPM - miner_ppm.min(PPM)) as u128;
+    num.div_ceil(PPM as u128 * PPM as u128) as u64
+}
+
+/// Is the Quantus block at height `number` the miners'? A Quantus block pays one account, so
+/// the split is made across blocks: of every run of heights, `miner_ppm` of them go to the
+/// miners, spread evenly and fixed by height, so a pool knows the slot before it mines.
+pub fn quantus_miner_slot(number: u64, miner_ppm: u64) -> bool {
+    let m = miner_ppm.min(PPM) as u128;
+    let n = number as u128;
+    n > 0 && n * m / PPM as u128 > (n - 1) * m / PPM as u128
+}
 
 /// eCash miner fund (ecash:prfhcnyqnl5cgrnmlfmms675w93ld7mvvqd0y8lz07, P2SH).
 pub const ECASH_MINER_FUND_SCRIPT: [u8; 23] = [
@@ -114,7 +155,7 @@ pub fn required_sha256d_ppm(p: &TreasuryParams, outputs: &[(u64, Vec<u8>)], tota
         .unwrap_or(p.sha256d_default_ppm)
 }
 
-pub fn check_sha256d(p: &TreasuryParams, auxpow: &AuxPow) -> Result<(), TreasuryError> {
+pub fn check_sha256d(p: &TreasuryParams, auxpow: &AuxPow, miner_ppm: u64) -> Result<(), TreasuryError> {
     let outputs = coinbase_outputs(&auxpow.coinbase_tx).map_err(|_| TreasuryError::Coinbase)?;
     let total: u64 = outputs.iter().map(|(v, _)| v).sum();
     if total == 0 {
@@ -122,15 +163,17 @@ pub fn check_sha256d(p: &TreasuryParams, auxpow: &AuxPow) -> Result<(), Treasury
     }
     let ppm = required_sha256d_ppm(p, &outputs, total);
     let paid: u64 = outputs.iter().filter(|(_, s)| *s == p.sha256d_script).map(|(v, _)| v).sum();
-    // required = ceil(total * ppm / 1e6)
-    let required = ((total as u128 * ppm as u128).div_ceil(PPM as u128)) as u64;
+    let required = treasury_due_amount(total, ppm, miner_ppm);
     if paid < required {
         return Err(TreasuryError::Underpaid { paid, required });
     }
     Ok(())
 }
 
-pub fn check_quantus(p: &TreasuryParams, seal: &z0_qpow::QuantusSeal) -> Result<(), TreasuryError> {
+pub fn check_quantus(p: &TreasuryParams, seal: &z0_qpow::QuantusSeal, miner_ppm: u64) -> Result<(), TreasuryError> {
+    if quantus_miner_slot(seal.header.number as u64, miner_ppm) {
+        return Ok(());
+    }
     if seal.header.rewards_preimage != p.quantus_rewards_preimage {
         return Err(TreasuryError::QuantusRewardsNotTreasury);
     }

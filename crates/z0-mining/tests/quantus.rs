@@ -118,6 +118,7 @@ fn chain(account: [u8; 32]) -> Chain {
         family_min_spacing: 0,
         rules_v2_height: 0,
         treasury_end_height: 0,
+        parent_split_height: 0,
         treasury: TreasuryParams::dev(),
     };
     let lp = ChainParams { chain_id: [0x37; 32], protocol_version: 1, validation_tag: [0x48; 32], anchor_window: 100, payment_window: 100 };
