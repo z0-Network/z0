@@ -584,9 +584,14 @@ fn a_headers_only_follower_applies_the_chain_rules() {
         let recent: Vec<u64> = times.iter().rev().take(crate::work::MEDIAN_WINDOW).copied().collect();
         let (fam, target) = check_header(&p, &state.ancestry(), &recent, &header, seal.family(), time).unwrap();
         check_seal(&p, &header, &seal, &target).unwrap();
-        state = state.child(&p, id, &header, fam, target).unwrap();
+        state = state.child(&p, id, &header, &seal, fam, target).unwrap();
         assert_eq!(Some(state.score), c.score(&id));
         assert_eq!(HeaderState::from_bytes(&state.to_bytes()), Some(state.clone()));
+        // A state saved before the tie rank (version 3) still loads, unranked.
+        let mut v3 = state.to_bytes();
+        v3[0] = 3;
+        v3.truncate(v3.len() - 4);
+        assert_eq!(HeaderState::from_bytes(&v3), Some(HeaderState { rank: 0, ..state.clone() }));
         times.push(time);
         last = Some((header, seal));
     }

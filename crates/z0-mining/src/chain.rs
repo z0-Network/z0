@@ -23,7 +23,9 @@
 //! to its family's reference work, scaled by the geometric mean of the family references, and
 //! a quarter of that while its family holds more than six of the latest twelve blocks. A side branch
 //! replaces the tip with a higher score, or with an equal score and the smaller block id, so
-//! every node resolves a tie the same way; only through the ledger's full re-validation, and
+//! every node resolves a tie the same way; from the parent split height two QPoW tips of equal
+//! score go first by the higher Quantus height of their seals (`headers::tie_rank`). Only
+//! through the ledger's full re-validation, and
 //! never across finalized history. With one family the score orders like cumulative work.
 //!
 //! Detached blocks (`set_side_depth`, off by default): a block whose parent's body the ledger
@@ -173,6 +175,8 @@ struct HeaderNode {
     last_heights: Vec<u64>,
     /// Sum of `work::block_weight` over the ancestry, this block inclusive.
     score: U320,
+    /// `headers::tie_rank` of this block: orders equal scores.
+    rank: u32,
     /// Parent-relay view after this block (anchoring only).
     relay: Option<Arc<BranchRelay>>,
     /// Registry updates of this branch, this block inclusive.
@@ -205,7 +209,9 @@ pub struct Reorg {
 
 z0_ledger::snap_struct!(Reorg { fork_height, depth });
 
-const CHECKPOINT_MAGIC: [u8; 8] = *b"z0chain2";
+const CHECKPOINT_MAGIC: [u8; 8] = *b"z0chain3";
+/// Checkpoints written before the tie rank; their headers rank 0.
+const CHECKPOINT_MAGIC_V2: [u8; 8] = *b"z0chain2";
 
 /// Most block ids marked wanted at once.
 const MAX_WANTED: usize = 1 << 16;
@@ -270,6 +276,7 @@ impl Chain {
                 recent: Vec::new(),
                 last_heights: vec![0; n],
                 score: U320::ZERO,
+                rank: 0,
                 relay: None,
                 gov: Arc::new(GovernanceState::default()),
             },
@@ -644,9 +651,10 @@ impl Chain {
         self.headers.get(id).map(|n| n.score)
     }
 
-    /// Fork-choice order: the higher score, then the smaller block id.
+    /// Fork-choice order: the higher score, then the tie rank, then the smaller block id.
     fn beats(&self, id: &BlockId, other: &BlockId) -> bool {
-        headers::beats(&self.headers[id].score, id, &self.headers[other].score, other)
+        let (a, b) = (&self.headers[id], &self.headers[other]);
+        headers::beats(&a.score, a.rank, id, &b.score, b.rank, other)
     }
 
     /// Per-family block counts of the tip.
@@ -746,6 +754,7 @@ impl Chain {
             n.recent.put(&mut headers);
             n.last_heights.put(&mut headers);
             n.score.put(&mut headers);
+            n.rank.put(&mut headers);
             n.relay.as_ref().map(|v| relay.view(v)).put(&mut headers);
             let g = *gov_index.entry(Arc::as_ptr(&n.gov)).or_insert_with(|| {
                 govs.push(&n.gov);
@@ -785,9 +794,11 @@ impl Chain {
             return Err("checkpoint: the chain is not fresh".into());
         }
         let r = &mut Reader::new(bytes);
-        if r.bytes(8) != Some(&CHECKPOINT_MAGIC[..]) {
-            return Err("checkpoint: not a chain snapshot".into());
-        }
+        let ranked = match r.bytes(8) {
+            Some(m) if m == CHECKPOINT_MAGIC => true,
+            Some(m) if m == CHECKPOINT_MAGIC_V2 => false,
+            _ => return Err("checkpoint: not a chain snapshot".into()),
+        };
         let bad = |what: &str| format!("checkpoint: {what}");
         let ledger: Vec<u8> = Snap::take(r).ok_or_else(|| bad("truncated"))?;
         let views = read_views(&Vec::<u8>::take(r).ok_or_else(|| bad("relay views"))?).ok_or_else(|| bad("relay views"))?;
@@ -808,6 +819,7 @@ impl Chain {
                     recent: Snap::take(r)?,
                     last_heights: Snap::take(r)?,
                     score: Snap::take(r)?,
+                    rank: if ranked { Snap::take(r)? } else { 0 },
                     relay: match <Option<u64> as Snap>::take(r)? {
                         Some(i) => Some(views.get(usize::try_from(i).ok()?)?.clone()),
                         None => None,
@@ -1363,6 +1375,7 @@ impl Chain {
             recent,
             last_heights,
             score,
+            rank: headers::tie_rank(&self.work, header.height, seal),
             relay,
             gov,
         };

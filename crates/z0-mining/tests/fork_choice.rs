@@ -57,6 +57,12 @@ fn chain() -> Chain {
     chain_with([250; 3])
 }
 
+fn chain_split(parent_split_height: u64) -> Chain {
+    let lp = ChainParams { chain_id: [0x31; 32], protocol_version: 1, validation_tag: [0x42; 32], anchor_window: 1440, payment_window: 480 };
+    let work = WorkParams { parent_split_height, ..params([250; 3]) };
+    Chain::new(lp, work, Box::new(RejectProofs), Box::new(TestRewards)).unwrap()
+}
+
 fn seal_for(family: usize, commitment: [u8; 32], target: &U320) -> Seal {
     let t = TreasuryParams::dev();
     match family {
@@ -345,4 +351,51 @@ fn equal_weight_tips_resolve_to_the_smaller_id_on_every_node() {
     assert_eq!(offer(&mut y, &p).1, if first < second { Submitted::Reorganized } else { Submitted::SideBranch });
     let winner = first.min(second);
     assert_eq!((x.ledger().tip_id(), y.ledger().tip_id()), (winner, winner));
+}
+
+/// A QPoW block on `parent` at `time` whose seal builds on Quantus height `number`.
+fn build_qpow(c: &Chain, parent: Id, time: u64, number: u8) -> Block {
+    let mut reward = [0x71; 64];
+    reward[..8].copy_from_slice(&time.to_be_bytes());
+    reward[8] = number;
+    let mut b = BlockBody { header_commitment: [0; 64], reward_outputs: vec![reward], payments: vec![], reward_openings: vec![], aggregate: None };
+    let header = c.template(&parent, QPOW, &b, time).unwrap();
+    b.header_commitment = header.commitment();
+    let preimage = TreasuryParams::dev().quantus_rewards_preimage;
+    let seal = z0_qpow::mine(z0_qpow::test_header(number, preimage), header.aux_hash(), &header.target_value().to_be_bytes().unwrap(), 1 << 22).expect("qpow");
+    (header, Seal::Qpow(seal), b)
+}
+
+/// From the split height, two QPoW siblings of equal weight resolve to the seal on the higher
+/// Quantus height, whichever arrives first and whatever their ids. Below it, and for any
+/// other family, the smaller id still decides.
+#[test]
+fn equal_qpow_tips_resolve_to_the_newer_quantus_parent_from_the_split_height() {
+    for (split, ranked) in [(7, true), (8, false), (0, false)] {
+        let (mut x, mut y) = (chain_split(split), chain_split(split));
+        let mut ids = vec![x.ledger().genesis_id()];
+        for h in 1..=6u64 {
+            let blk = build(&x, ids[h as usize - 1], rotate(h), G + 30 * h);
+            ids.push(offer(&mut x, &blk).0);
+            offer(&mut y, &blk);
+        }
+        // Pick a pair where the newer Quantus parent has the larger block id, so the rank and
+        // the id disagree.
+        let (old, new) = (1..)
+            .map(|k| (build_qpow(&x, ids[6], G + 30 * 7, 0x40), build_qpow(&x, ids[6], G + 30 * 7 + k, 0x41)))
+            .find(|(a, b)| id_of(a) < id_of(b))
+            .unwrap();
+        let (o, how) = offer(&mut x, &old);
+        assert_eq!(how, Submitted::Extended);
+        let (n, how) = offer(&mut x, &new);
+        assert_eq!(how, if ranked { Submitted::Reorganized } else { Submitted::SideBranch }, "split {split}");
+        assert_eq!(offer(&mut y, &new).1, Submitted::Extended);
+        assert_eq!(offer(&mut y, &old).1, if ranked { Submitted::SideBranch } else { Submitted::Reorganized }, "split {split}");
+        let winner = if ranked { n } else { o.min(n) };
+        assert_eq!((x.ledger().tip_id(), y.ledger().tip_id()), (winner, winner), "split {split}");
+    }
+}
+
+fn id_of(b: &Block) -> Id {
+    z0_ledger::block_id_of_digest(&b.0.parent, b.0.height, &z0_ledger::BodyDigest::of(&b.2, &[]))
 }

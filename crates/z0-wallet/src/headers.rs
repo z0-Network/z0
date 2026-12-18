@@ -320,7 +320,7 @@ impl HeaderChain {
             }
             check_seal(work, h, &item.seal, &target).map_err(|e| refusal(h.height, &e))?;
             let id = block_id_of_digest(&h.parent, h.height, &item.body);
-            let state = parent.child(work, id, h, fam, target).map_err(|e| refusal(h.height, &e))?;
+            let state = parent.child(work, id, h, &item.seal, fam, target).map_err(|e| refusal(h.height, &e))?;
             times.insert(0, h.time);
             times.truncate(MEDIAN_WINDOW);
             blocks.push(Checked { state: state.clone(), body: item.body.clone() });
@@ -333,7 +333,7 @@ impl HeaderChain {
     /// id (the node's own order).
     pub fn prefers(&self, branch: &Branch) -> bool {
         let (tip, new) = (self.tip(), &branch.blocks.last().expect("a branch has blocks").state);
-        beats(&new.score, &new.id, &tip.score, &tip.id)
+        beats(&new.score, new.rank, &new.id, &tip.score, tip.rank, &tip.id)
     }
 
     /// Drop the states above `height`.
