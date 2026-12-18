@@ -84,6 +84,12 @@ pub fn session_key_duty_id(period: u64) -> [u8; 32] {
     crate::short_tag(&hash_fields(DUTY_DOMAIN, &[b"session-key", &period.to_be_bytes()]))
 }
 
+/// The weekly session-key registration duty of week `week`: the key votes in every key period
+/// of the week. One vote nullifier per (bond, epoch, week).
+pub fn week_key_duty_id(week: u64) -> [u8; 32] {
+    crate::short_tag(&hash_fields(DUTY_DOMAIN, &[b"week-key", &week.to_be_bytes()]))
+}
+
 /// Epoch of a block height (the dev epoch, [`EPOCH_BLOCKS`]).
 pub const fn epoch_of_height(height: u64) -> u64 {
     height / EPOCH_BLOCKS

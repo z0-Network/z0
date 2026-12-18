@@ -124,7 +124,7 @@ pub use transport::{
     encode_private_transport_unbond,
 };
 pub use params::{
-    activation_delay_for, checkpoint_duty_id, denominations_for, epoch_of_height, session_key_duty_id, ACTIVATION_DELAY_EPOCHS,
+    activation_delay_for, checkpoint_duty_id, denominations_for, epoch_of_height, session_key_duty_id, week_key_duty_id, ACTIVATION_DELAY_EPOCHS,
     DAY_EPOCH_BLOCKS, DENOMINATIONS, DENOMINATIONS_V3, DENOMINATION_COINS, DENOMINATION_COINS_V3, EPOCH_BLOCKS, OPEN_TERM_EPOCHS, OPEN_UNLOCK_EPOCH,
     StakeParams, TERM_MENU_EPOCHS, UNLOCK_LAG_EPOCHS,
 };

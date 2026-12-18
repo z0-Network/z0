@@ -1209,6 +1209,30 @@ impl crate::Ledger {
         self.note_root_at(epoch.checked_mul(self.stake_epoch_blocks())?)
     }
 
+    /// `B` a registration proving against epoch `epoch` names: the staking budget of the epoch
+    /// before, as it stood once `epoch` began.
+    pub(crate) fn registration_budget(&self, epoch: u64) -> Option<u64> {
+        let start = epoch.checked_mul(self.stake_epoch_blocks())?;
+        Some(self.entry(start)?.supply.epoch_budget(epoch.checked_sub(1)?)?.budget().atomic())
+    }
+
+    /// The context a weekly registration for `week` is proven against (its epoch is the first
+    /// of the week before); `None` until that epoch's first block is on the active chain.
+    pub fn week_registration_context(&self, week: u64) -> Option<TransportAttestationContext> {
+        let p = self.finality_params()?;
+        let epoch = p.week_registration_epoch(week).filter(|_| p.weekly_week(week, self.stake_epoch_blocks()))?;
+        Some(TransportAttestationContext {
+            chain_id: self.params.chain_id,
+            protocol_version: self.params.protocol_version,
+            validation_tag: self.params.validation_tag,
+            snapshot_anchor: self.snapshot_anchor(epoch)?,
+            epoch,
+            checkpoint_id: self.checkpoint_id(epoch)?,
+            reward_budget: amount(self.registration_budget(epoch)?),
+            eligible_weight: amount(self.eligible_weight(epoch)),
+        })
+    }
+
     /// The exact context an attestation is verified against when it is included in the next
     /// block (tip + 1): `None` unless that block is in an epoch E >= 1 at or after `E*L + 60`.
     pub fn attestation_context(&self) -> Option<TransportAttestationContext> {
@@ -1410,7 +1434,9 @@ impl crate::Ledger {
             });
         }
         // A session-key registration (of any branch): its duty must be one of its epoch's.
-        self.carried_registration_period(s).ok_or(StakeReject::WrongDuty)?;
+        if self.carried_registration_period(s).is_none() && self.carried_registration_week(s).is_none() {
+            return Err(StakeReject::WrongDuty);
+        }
         let mut bound = encode_attestation_context(&context);
         bound.extend_from_slice(&s.duty_id);
         self.verify_stake_fact(StakeKind::Attestation, suite, (bytes, proof), None, &bound, || {
@@ -1658,24 +1684,35 @@ impl crate::Ledger {
                     return Err(StakeReject::NotCanonical);
                 }
                 self.check_chain(&s.chain_id, s.protocol_version, &s.validation_tag)?;
-                if epoch == 0 || height - epoch * self.stake_epoch_blocks() < ATTESTATION_START_OFFSET || s.epoch != epoch {
+                // A weekly registration proves against the first epoch of the week before its
+                // week and may be mined anywhere from there to the end of that week.
+                let week = (s.duty_id != z0_stake::checkpoint_duty_id()).then(|| self.weekly_registration_week(&s.duty_id, height)).flatten();
+                let (epoch, budget_epoch) = match week {
+                    Some(w) => {
+                        let e = self.finality_params().and_then(|p| p.week_registration_epoch(w)).ok_or(StakeReject::WrongDuty)?;
+                        (e, Some(e))
+                    }
+                    None => (epoch, None),
+                };
+                if epoch == 0 || height.saturating_sub(epoch * self.stake_epoch_blocks()) < ATTESTATION_START_OFFSET || s.epoch != epoch {
                     return Err(StakeReject::OutsideAttestationWindow);
                 }
-                // The checkpoint duty (with its claim), or a finality session-key registration for
+                // The checkpoint duty (with its claim), a finality session-key registration for
                 // key period q, accepted in the R periods before q in blocks of the period's
-                // registration epoch (`FinalityParams::registration_epoch_for`).
-                let session_period = if s.duty_id == z0_stake::checkpoint_duty_id() {
+                // registration epoch (`FinalityParams::registration_epoch_for`), or a weekly one.
+                let session_period = if s.duty_id == z0_stake::checkpoint_duty_id() || week.is_some() {
                     None
                 } else {
                     Some(self.session_registration_period(&s.duty_id, height).ok_or(StakeReject::WrongDuty)?)
                 };
+                let registers = session_period.is_some() || week.is_some();
                 if Some(s.snapshot_anchor) != self.snapshot_anchor(epoch) {
                     return Err(StakeReject::WrongSnapshot);
                 }
                 // A registration that names its bond (`FinalityParams::bond_forfeit`): the
                 // checkpoint id is the bond's exit tag and the ended root pins it, so the proof
                 // shows the tag; the ledger checks that tag against the ended set itself.
-                let named = session_period.is_some() && self.finality_params().is_some_and(|p| p.bond_forfeit);
+                let named = registers && self.finality_params().is_some_and(|p| p.bond_forfeit);
                 let bond = if named {
                     let tag = s.checkpoint_id;
                     if !open || s.ended_root.is_none() || s.ended_root != z0_stake::pinned_ended_root(&self.params.chain_id, &tag) {
@@ -1700,7 +1737,10 @@ impl crate::Ledger {
                     }
                     None
                 };
-                let budget = stage.supply.epoch_budget(epoch - 1).ok_or(StakeReject::OutsideAttestationWindow)?.budget().atomic();
+                let budget = match budget_epoch {
+                    Some(e) => self.registration_budget(e).ok_or(StakeReject::OutsideAttestationWindow)?,
+                    None => stage.supply.epoch_budget(epoch - 1).ok_or(StakeReject::OutsideAttestationWindow)?.budget().atomic(),
+                };
                 let weight = self.stake.eligible_weight(epoch);
                 if s.reward_budget.atomic() != budget || s.eligible_weight.atomic() != weight {
                     return Err(StakeReject::WrongRewardInputs);
@@ -1717,9 +1757,10 @@ impl crate::Ledger {
                     return Err(StakeReject::BadClaim(format!("claim must be floor(D*B/W_elig) = {claim} atoms")));
                 }
                 let n = s.vote_nullifier;
-                let used = match session_period {
-                    None => self.stake.votes.contains_key(&n) || stage.votes.iter().any(|(v, _)| *v == n),
-                    Some(q) => self.session_nullifier_used(q, &n) || stage.finality.registrations.iter().any(|(p, r)| *p == q && r.vote_nullifier == n),
+                let used = match (session_period, week) {
+                    (Some(q), _) => self.session_nullifier_used(q, &n) || stage.finality.registrations.iter().any(|(p, r)| *p == q && r.vote_nullifier == n),
+                    (None, Some(w)) => self.week_nullifier_used(w, &n) || stage.finality.weekly.iter().any(|(x, r)| *x == w && r.vote_nullifier == n),
+                    (None, None) => self.stake.votes.contains_key(&n) || stage.votes.iter().any(|(v, _)| *v == n),
                 };
                 if used {
                     return Err(StakeReject::VoteNullifierUsed);
@@ -1738,7 +1779,7 @@ impl crate::Ledger {
                 // A paid claim is a reward note: on a chain with note version 3 it must be a
                 // version 3 note, as every reward note (`Ledger::check_reward_note_versions`),
                 // or it could never be spent. A registration's claim is never paid.
-                if session_period.is_none() && self.note_version() == z0_relation::TAGGED_NOTE_VERSION {
+                if !registers && self.note_version() == z0_relation::TAGGED_NOTE_VERSION {
                     let cap = z0_relation::RecipientCapability::from_bytes(&opening.capability, chain).map_err(|e| StakeReject::BadClaim(format!("claim capability: {e:?}")))?;
                     if cap.version() != z0_relation::TAGGED_CAPABILITY_VERSION {
                         return Err(StakeReject::BadClaim("this chain pays claims to version 3 capabilities only".into()));
@@ -1754,26 +1795,29 @@ impl crate::Ledger {
                     reward_budget: amount(budget),
                     eligible_weight: amount(weight),
                 };
-                if let Some(q) = session_period {
+                if registers {
                     let mut bound = encode_attestation_context(&context);
                     bound.extend_from_slice(&s.duty_id);
                     self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &bound, || {
                         verifier.verify_session_registration(&tx.statement, &tx.proof, &context, &s.duty_id)
                     })?;
                     // A registration pays no claim and is not an epoch checkpoint vote: it only
-                    // adds the session key to the voter set of key period q on this branch.
-                    stage.finality.registrations.push((
-                        q,
-                        crate::finality::Registration {
-                            key_id: crate::finality::key_id(&s.session_public_key),
-                            public_key: s.session_public_key.clone(),
-                            denomination: d,
-                            height,
-                            epoch,
-                            vote_nullifier: n,
-                            bond,
-                        },
-                    ));
+                    // adds the session key to the voter set of key period q (or of every period of
+                    // a week) on this branch.
+                    let r = crate::finality::Registration {
+                        key_id: crate::finality::key_id(&s.session_public_key),
+                        public_key: s.session_public_key.clone(),
+                        denomination: d,
+                        height,
+                        epoch,
+                        vote_nullifier: n,
+                        bond,
+                    };
+                    match (session_period, week) {
+                        (Some(q), _) => stage.finality.registrations.push((q, r)),
+                        (None, Some(w)) => stage.finality.weekly.push((w, r)),
+                        (None, None) => unreachable!("registers"),
+                    }
                     return Ok(StakeSummary {
                         kind: tx.kind,
                         nullifiers: vec![],

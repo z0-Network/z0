@@ -389,7 +389,7 @@ fn deduplication_compares_messages_not_signatures() {
     assert_eq!(h.l.link_tally(ROOT, ROOT + 1).count, 1, "the second signature of the same message counts nothing");
     assert_eq!(h.l.check_vote(&VoteBatch::single(l, 0, s2.clone())), Err(VoteReject::AlreadyCounted));
     h.block(vec![VoteBatch::single(l, 0, s2).to_tx()]);
-    assert_eq!(h.l.link_tally(ROOT, ROOT + 1), z0_ledger::finality::LinkTally { weight: D1000, count: 1 });
+    assert_eq!(h.l.link_tally(ROOT, ROOT + 1), z0_ledger::finality::LinkTally { weight: D1000, count: 1, ..Default::default() });
     assert_eq!(h.l.check_vote(&VoteBatch::single(l, 1, signer(1).sign(&NET.chain, &l).unwrap())), Ok(D1000));
 }
 

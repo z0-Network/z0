@@ -137,6 +137,8 @@ pub const MAX_BLOCK_VOTE_BYTES: usize = 1024 * 1024;
 pub const MAX_BLOCK_VOTE_BATCHES: usize = 64;
 /// Vote evidence transactions per block.
 pub const MAX_BLOCK_VOTE_EVIDENCE: usize = 16;
+/// A week of weekly session keys, in staking epochs.
+pub const WEEK_EPOCHS: u64 = 7;
 /// Evidence is accepted for this many epochs after the epoch of the offence's period (U = 7, D5).
 pub const EVIDENCE_EPOCHS: u64 = 7;
 // A registration for period q is accepted only while the bond's tag is not in the ended set of
@@ -185,6 +187,11 @@ pub struct FinalityParams {
     /// surround vote then forfeits that bond. The cost: the registrations of one bond carry the
     /// same tag and are linkable to each other and to its unbond request and exit.
     pub bond_forfeit: bool,
+    /// First height of weekly session keys: from here a registration may also be for a whole
+    /// week ([`WEEK_EPOCHS`] staking epochs). Weekly keys vote in a tally of their own; a link
+    /// is justified when either tally reaches the quorum, never their sum, since a bond may hold
+    /// a key of each kind. The start of a week, at or above the activation and two weeks.
+    pub weekly_from: Option<u64>,
 }
 
 impl FinalityParams {
@@ -206,6 +213,7 @@ impl FinalityParams {
             stake_floor_denominator: 1,
             stake_floor_bonds: 0,
             bond_forfeit: false,
+            weekly_from: None,
         }
     }
 
@@ -247,6 +255,12 @@ impl FinalityParams {
         }
         if self.stake_floor_denominator == 0 || self.stake_floor_numerator > self.stake_floor_denominator {
             return Err("finality.min_stake_share must be a fraction of at most 1".into());
+        }
+        if let Some(w) = self.weekly_from {
+            let week = WEEK_EPOCHS * l;
+            if w % week != 0 || w < self.activation_height || w < 2 * week || self.deactivation_height.is_some_and(|d| d <= w) {
+                return Err(format!("finality.weekly_from must be a multiple of {week} at or above the activation and {}", 2 * week));
+            }
         }
         Ok(())
     }
@@ -315,6 +329,37 @@ impl FinalityParams {
         (self.period_votes(q) && first < end).then(|| (first, end - 1))
     }
 
+    /// The week of a height on a chain whose staking epoch is `epoch_blocks`.
+    pub fn week_of(&self, height: u64, epoch_blocks: u64) -> u64 {
+        height / (WEEK_EPOCHS * epoch_blocks)
+    }
+
+    /// The week key period q belongs to.
+    pub fn week_of_period(&self, q: u64, epoch_blocks: u64) -> u64 {
+        q.saturating_mul(self.key_period_blocks) / (WEEK_EPOCHS * epoch_blocks)
+    }
+
+    /// Whether week `week` has weekly keys.
+    pub fn weekly_week(&self, week: u64, epoch_blocks: u64) -> bool {
+        let start = week.saturating_mul(WEEK_EPOCHS * epoch_blocks);
+        self.weekly_from.is_some_and(|w| start >= w) && self.deactivation_height.is_none_or(|d| start < d)
+    }
+
+    /// The staking epoch whose bond snapshot a weekly registration for `week` proves against:
+    /// the first epoch of the week before.
+    pub fn week_registration_epoch(&self, week: u64) -> Option<u64> {
+        week.checked_sub(1)?.checked_mul(WEEK_EPOCHS).filter(|e| *e > 0)
+    }
+
+    /// The week a weekly registration with duty `duty` in a block at `height` is for, if any:
+    /// the next week, from the 60th block of its registration epoch to the end of this week.
+    pub fn weekly_registration_week(&self, duty: &[u8; 32], height: u64, epoch_blocks: u64) -> Option<u64> {
+        let week = self.week_of(height, epoch_blocks).checked_add(1)?;
+        let epoch = self.week_registration_epoch(week)?;
+        let open = epoch.checked_mul(epoch_blocks)?.checked_add(ATTESTATION_START_OFFSET)?;
+        (self.weekly_week(week, epoch_blocks) && height >= open && z0_stake::week_key_duty_id(week) == *duty).then_some(week)
+    }
+
     /// Whether blocks at `height` may carry votes and evidence.
     pub fn active_at(&self, height: u64) -> bool {
         self.activation_height <= height && self.deactivation_height.is_none_or(|d| height < d)
@@ -352,6 +397,10 @@ impl FinalityParams {
         if self.stake_floor_bonds != 0 {
             out.extend_from_slice(b"floor-bonds");
             out.extend_from_slice(&self.stake_floor_bonds.to_be_bytes());
+        }
+        if let Some(w) = self.weekly_from {
+            out.extend_from_slice(b"weekly");
+            out.extend_from_slice(&w.to_be_bytes());
         }
         out
     }
@@ -676,11 +725,20 @@ pub struct Registration {
     pub bond: Option<Digest64>,
 }
 
-/// Votes counted for one link on the active branch.
+/// Votes counted for one link on the active branch: per-period keys in `weight` and `count`,
+/// weekly keys in `weekly_weight` and `weekly_count`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkTally {
     pub weight: u64,
     pub count: u64,
+    pub weekly_weight: u64,
+    pub weekly_count: u64,
+}
+
+impl LinkTally {
+    fn is_empty(&self) -> bool {
+        self.count == 0 && self.weekly_count == 0
+    }
 }
 
 /// One voter of a period, as `Ledger::vote_keys` lists it.
@@ -692,6 +750,8 @@ pub struct VoteKey {
     pub denomination: u64,
     pub height: u64,
     pub ejected: bool,
+    /// A weekly key: its index follows the period's own keys.
+    pub weekly: bool,
 }
 
 /// Per-branch finality state of the active chain.
@@ -699,6 +759,8 @@ pub struct VoteKey {
 pub(crate) struct FinalityState {
     /// Registrations by the key period they are for, block order.
     registrations: BTreeMap<u64, Vec<Registration>>,
+    /// Weekly registrations by week, block order.
+    weekly: BTreeMap<u64, Vec<Registration>>,
     /// Justified slots (the root is implicit) -> height of the block that justified them.
     justified: BTreeMap<u64, u64>,
     final_slot: Option<u64>,
@@ -713,6 +775,7 @@ pub(crate) struct FinalityState {
 #[derive(Default)]
 pub(crate) struct FinalityUndo {
     registrations: Vec<u64>,
+    weekly: Vec<u64>,
     justified: Vec<u64>,
     final_slot: Option<u64>,
     tallies: Vec<((u64, u64), LinkTally)>,
@@ -724,6 +787,7 @@ pub(crate) struct FinalityUndo {
 #[derive(Clone, Default)]
 pub(crate) struct FinalityStage {
     pub(crate) registrations: Vec<(u64, Registration)>,
+    pub(crate) weekly: Vec<(u64, Registration)>,
     tallies: BTreeMap<(u64, u64), LinkTally>,
     links: Vec<((u64, u32), (u64, u64))>,
     justified: Vec<u64>,
@@ -734,11 +798,18 @@ pub(crate) struct FinalityStage {
     evidence: usize,
 }
 
+fn distinct(list: Option<&Vec<Registration>>) -> impl Iterator<Item = &Registration> {
+    let mut seen = HashSet::new();
+    list.into_iter().flatten().filter(move |r| seen.insert(r.key_id))
+}
+
 impl FinalityState {
-    fn voters(&self, period: u64) -> Vec<&Registration> {
-        let Some(list) = self.registrations.get(&period) else { return vec![] };
-        let mut seen = HashSet::new();
-        list.iter().filter(|r| seen.insert(r.key_id)).collect()
+    /// The voters of period `period`: its own keys, then the keys of `week` (each list without
+    /// repeated keys), flagged weekly.
+    fn voters(&self, period: u64, week: Option<u64>) -> Vec<(&Registration, bool)> {
+        let own = distinct(self.registrations.get(&period)).map(|r| (r, false));
+        let weekly = distinct(week.and_then(|w| self.weekly.get(&w))).map(|r| (r, true));
+        own.chain(weekly).collect()
     }
 
     pub(crate) fn apply(&mut self, stage: FinalityStage) -> FinalityUndo {
@@ -747,10 +818,16 @@ impl FinalityState {
             self.registrations.entry(epoch).or_default().push(r);
             undo.registrations.push(epoch);
         }
+        for (week, r) in stage.weekly {
+            self.weekly.entry(week).or_default().push(r);
+            undo.weekly.push(week);
+        }
         for (link, delta) in stage.tallies {
             let t = self.tallies.entry(link).or_default();
             t.weight += delta.weight;
             t.count += delta.count;
+            t.weekly_weight += delta.weekly_weight;
+            t.weekly_count += delta.weekly_count;
             undo.tallies.push((link, delta));
         }
         for (key, link) in stage.links {
@@ -791,11 +868,21 @@ impl FinalityState {
                 }
             }
         }
+        for week in undo.weekly.into_iter().rev() {
+            if let Some(list) = self.weekly.get_mut(&week) {
+                list.pop();
+                if list.is_empty() {
+                    self.weekly.remove(&week);
+                }
+            }
+        }
         for (link, delta) in undo.tallies {
             if let Some(t) = self.tallies.get_mut(&link) {
                 t.weight -= delta.weight;
                 t.count -= delta.count;
-                if t.count == 0 {
+                t.weekly_weight -= delta.weekly_weight;
+                t.weekly_count -= delta.weekly_count;
+                if t.is_empty() {
                     self.tallies.remove(&link);
                 }
             }
@@ -820,14 +907,16 @@ impl FinalityState {
 
     /// Drop registrations and per-key links of periods below `period` (they can no longer be
     /// voted), and the tallies of links whose target slot is below `slot`.
-    pub(crate) fn prune_below(&mut self, period: u64, slot: u64) {
+    pub(crate) fn prune_below(&mut self, period: u64, week: u64, slot: u64) {
         self.registrations = self.registrations.split_off(&period);
+        self.weekly = self.weekly.split_off(&week);
         self.links.retain(|(p, _), _| *p >= period);
         self.tallies.retain(|(_, t), _| *t >= slot);
     }
 
-    /// Digest of the finality state (state digest v5).
-    fn digest(&self, period: u64, lead: u64) -> Digest64 {
+    /// Digest of the finality state (state digest v5). `weeks` are the weeks whose weekly keys
+    /// it covers (none before weekly keys start, so the digest stays as it was).
+    fn digest(&self, period: u64, lead: u64, weeks: std::ops::RangeInclusive<u64>) -> Digest64 {
         let mut h = Sha3_512::new();
         h.update(b"z0.ledger.finality-state.v1");
         for (s, height) in &self.justified {
@@ -840,6 +929,10 @@ impl FinalityState {
             for v in [*s, *t, tally.weight, tally.count] {
                 h.update(v.to_be_bytes());
             }
+            if tally.weekly_count != 0 {
+                h.update(tally.weekly_weight.to_be_bytes());
+                h.update(tally.weekly_count.to_be_bytes());
+            }
         }
         h.update([0xFF]);
         h.update(self.link_count.to_be_bytes());
@@ -851,6 +944,16 @@ impl FinalityState {
         for q in period.saturating_sub(1)..=period + lead {
             h.update(q.to_be_bytes());
             for r in self.registrations.get(&q).map(Vec::as_slice).unwrap_or(&[]) {
+                h.update(r.key_id);
+                h.update(r.denomination.to_be_bytes());
+                h.update(r.vote_nullifier);
+            }
+            h.update([0xFF]);
+        }
+        for w in weeks {
+            h.update(b"week");
+            h.update(w.to_be_bytes());
+            for r in self.weekly.get(&w).map(Vec::as_slice).unwrap_or(&[]) {
                 h.update(r.key_id);
                 h.update(r.denomination.to_be_bytes());
                 h.update(r.vote_nullifier);
@@ -950,21 +1053,46 @@ impl crate::Ledger {
         p.slot_height(self.fin.final_slot?)
     }
 
-    /// The voters of key period `period` on the active branch, with their indices.
+    /// The week whose weekly keys vote in key period `period`, if it has them.
+    fn voting_week(&self, period: u64) -> Option<u64> {
+        let p = self.finality_params.as_ref()?;
+        let l = self.stake_epoch_blocks();
+        let week = p.week_of_period(period, l);
+        p.weekly_week(week, l).then_some(week)
+    }
+
+    fn period_voters(&self, period: u64) -> Vec<(&Registration, bool)> {
+        self.fin.voters(period, self.voting_week(period))
+    }
+
+    /// The voters of key period `period` on the active branch, with their indices: the period's
+    /// own keys, then the weekly keys of its week.
     pub fn vote_keys(&self, period: u64) -> Vec<VoteKey> {
-        self.fin
-            .voters(period)
+        self.period_voters(period)
             .into_iter()
             .enumerate()
-            .map(|(i, r)| VoteKey {
+            .map(|(i, (r, weekly))| VoteKey {
                 index: i as u32,
                 key_id: r.key_id,
                 public_key: r.public_key.clone(),
                 denomination: r.denomination,
                 height: r.height,
                 ejected: self.fin.ejected.contains_key(&r.key_id),
+                weekly,
             })
             .collect()
+    }
+
+    /// Weekly keys registered for week `week` on the active branch (repeated keys once).
+    pub fn weekly_key_count(&self, week: u64) -> usize {
+        distinct(self.fin.weekly.get(&week)).count()
+    }
+
+    /// Quorum denominator of the weekly keys of key period `period`: `W_elig` of their
+    /// registration epoch. 0 when the period has no weekly keys.
+    pub fn weekly_denominator(&self, period: u64) -> u64 {
+        let Some(p) = self.finality_params.as_ref() else { return 0 };
+        self.voting_week(period).and_then(|w| p.week_registration_epoch(w)).map_or(0, |e| self.eligible_weight(e))
     }
 
     /// Quorum denominator of key period `period`: `W_elig` of its registration epoch, whose
@@ -981,11 +1109,21 @@ impl crate::Ledger {
     /// little. This is what starts checkpoints on main, not a height.
     pub fn stake_floor_met(&self, period: u64) -> bool {
         let Some(p) = self.finality_params.as_ref() else { return false };
+        p.registration_epoch_for(period, self.stake_epoch_blocks()).is_some_and(|e| self.stake_floor_met_at(e))
+    }
+
+    /// [`Self::stake_floor_met`] for the weekly keys of key period `period`.
+    pub fn weekly_stake_floor_met(&self, period: u64) -> bool {
+        let Some(p) = self.finality_params.as_ref() else { return false };
+        self.voting_week(period).and_then(|w| p.week_registration_epoch(w)).is_some_and(|e| self.stake_floor_met_at(e))
+    }
+
+    fn stake_floor_met_at(&self, epoch: u64) -> bool {
+        let Some(p) = self.finality_params.as_ref() else { return false };
         if p.stake_floor_numerator == 0 && p.stake_floor_bonds == 0 {
             return true;
         }
         let blocks = self.stake_epoch_blocks();
-        let Some(epoch) = p.registration_epoch_for(period, blocks) else { return false };
         if self.eligible_bonds(epoch) < p.stake_floor_bonds {
             return false;
         }
@@ -1016,6 +1154,23 @@ impl crate::Ledger {
         self.fin.registrations.get(&period).is_some_and(|l| l.iter().any(|r| r.vote_nullifier == *n))
     }
 
+    /// The week a weekly registration with duty `duty` in a block at `height` is for.
+    pub(crate) fn weekly_registration_week(&self, duty: &[u8; 32], height: u64) -> Option<u64> {
+        self.finality_params.as_ref()?.weekly_registration_week(duty, height, self.stake_epoch_blocks())
+    }
+
+    pub(crate) fn week_nullifier_used(&self, week: u64, n: &Digest64) -> bool {
+        self.fin.weekly.get(&week).is_some_and(|l| l.iter().any(|r| r.vote_nullifier == *n))
+    }
+
+    /// The week of a carried weekly registration: the one its epoch and duty register for.
+    pub(crate) fn carried_registration_week(&self, s: &AttestationStatement) -> Option<u64> {
+        let p = self.finality_params.as_ref()?;
+        let week = s.epoch / WEEK_EPOCHS + 1;
+        (p.week_registration_epoch(week) == Some(s.epoch) && p.weekly_week(week, self.stake_epoch_blocks()) && z0_stake::week_key_duty_id(week) == s.duty_id)
+            .then_some(week)
+    }
+
     /// The registration with vote nullifier `n` on this branch, as a vote record (kind 4
     /// evidence in a block at `height`: two registrations of one bond and period for different
     /// checkpoints). Only periods every node still holds count (`retained_period`).
@@ -1025,7 +1180,9 @@ impl crate::Ledger {
             .registrations
             .range(self.retained_period(height)..)
             .flat_map(|(_, list)| list)
+            .chain(self.fin.weekly.range(self.retained_week(height)..).flat_map(|(_, list)| list))
             .chain(stage.finality.registrations.iter().map(|(_, r)| r))
+            .chain(stage.finality.weekly.iter().map(|(_, r)| r))
             .find(|r| r.vote_nullifier == *n)?;
         Some(VoteRecord { epoch: r.epoch, denomination: r.denomination, checkpoint_id: [0; 64], claim_amount: 0, claim_commitment: [0; 64], height: r.height })
     }
@@ -1037,6 +1194,18 @@ impl crate::Ledger {
     /// Older registrations are proven by the carried registration proof, as from another branch.
     pub(crate) fn retained_period(&self, height: u64) -> u64 {
         self.prune_period(height.saturating_sub(1))
+    }
+
+    /// The lowest week still holding a key of a period at or above [`Self::retained_period`].
+    pub(crate) fn retained_week(&self, height: u64) -> u64 {
+        self.prune_week(self.retained_period(height))
+    }
+
+    fn prune_week(&self, period: u64) -> u64 {
+        match self.finality_params.as_ref() {
+            Some(p) => p.week_of_period(period, self.stake_epoch_blocks()),
+            None => 0,
+        }
     }
 
     fn prune_period(&self, finalized: u64) -> u64 {
@@ -1054,7 +1223,8 @@ impl crate::Ledger {
         if let Some(p) = self.finality_params {
             let below = self.prune_period(height);
             let slot = (height.saturating_sub(p.vote_window) / p.checkpoint_interval).saturating_add(1);
-            self.fin.prune_below(below, slot);
+            let week = self.prune_week(below);
+            self.fin.prune_below(below, week, slot);
         }
     }
 
@@ -1142,7 +1312,12 @@ impl crate::Ledger {
             return None;
         }
         let period = p.period_of(self.tip_height());
-        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode(), &self.fin.digest(period, p.registration_lead())]))
+        let l = self.stake_epoch_blocks();
+        // The weeks of the periods hashed above plus the next one, while weekly keys exist.
+        let (first, last) = (p.week_of_period(period.saturating_sub(1), l), p.week_of_period(period + p.registration_lead(), l) + 1);
+        let from = if p.weekly_week(last, l) { first.max(p.week_of(p.weekly_from.unwrap_or(0), l)) } else { last + 1 };
+        let weeks = from..=last;
+        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode(), &self.fin.digest(period, p.registration_lead(), weeks)]))
     }
 
     fn sig_verified(&self, key: &Registration, link: &VoteLink, signature: &[u8]) -> bool {
@@ -1200,13 +1375,13 @@ impl crate::Ledger {
         }
         let link = batch.link;
         self.check_link(height, &link, &stage.finality).map_err(reject)?;
-        let voters = self.fin.voters(link.period);
-        let total = self.vote_denominator(link.period);
+        let voters = self.period_voters(link.period);
+        let (total, weekly_total) = (self.vote_denominator(link.period), self.weekly_denominator(link.period));
         let key = (link.source_slot, link.target_slot);
         let mut added = LinkTally::default();
         let mut new_links: Vec<((u64, u32), (u64, u64))> = vec![];
         for (index, signature) in &batch.entries {
-            let r = voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
+            let (r, weekly) = *voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
             if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) {
                 if strict {
                     return Err(reject(VoteReject::KeyEjected));
@@ -1236,21 +1411,35 @@ impl crate::Ledger {
                 }
                 continue;
             }
-            added.weight = added.weight.checked_add(r.denomination).ok_or(reject(VoteReject::BlockLimit))?;
-            added.count += 1;
+            if weekly {
+                added.weekly_weight = added.weekly_weight.checked_add(r.denomination).ok_or(reject(VoteReject::BlockLimit))?;
+                added.weekly_count += 1;
+            } else {
+                added.weight = added.weight.checked_add(r.denomination).ok_or(reject(VoteReject::BlockLimit))?;
+                added.count += 1;
+            }
             new_links.push((k, key));
         }
         let fs = &mut stage.finality;
-        if added.count > 0 {
+        if !added.is_empty() {
             let before = self.link_tally(key.0, key.1);
             let staged = fs.tallies.get(&key).copied().unwrap_or_default();
-            let prior = before.weight + staged.weight;
-            let after = prior.checked_add(added.weight).ok_or(reject(VoteReject::BlockLimit))?;
+            let prior = (before.weight + staged.weight, before.weekly_weight + staged.weekly_weight);
+            let after = (
+                prior.0.checked_add(added.weight).ok_or(reject(VoteReject::BlockLimit))?,
+                prior.1.checked_add(added.weekly_weight).ok_or(reject(VoteReject::BlockLimit))?,
+            );
             let entry = fs.tallies.entry(key).or_default();
             entry.weight += added.weight;
             entry.count += added.count;
+            entry.weekly_weight += added.weekly_weight;
+            entry.weekly_count += added.weekly_count;
             fs.links.extend(new_links);
-            if !p.is_quorum(prior, total) && p.is_quorum(after, total) && self.stake_floor_met(link.period) {
+            // Either tally alone; a bond may hold a key in both, so they are never added.
+            let reached = |w: (u64, u64)| {
+                (p.is_quorum(w.0, total) && self.stake_floor_met(link.period)) || (p.is_quorum(w.1, weekly_total) && self.weekly_stake_floor_met(link.period))
+            };
+            if !reached(prior) && reached(after) {
                 let justified = key.1 == p.root_slot() || self.fin.justified.contains_key(&key.1) || fs.justified.contains(&key.1);
                 if !justified {
                     fs.justified.push(key.1);
@@ -1268,7 +1457,7 @@ impl crate::Ledger {
             exit_tag: None,
             bond_commitment: None,
             epoch: Some(link.period),
-            denomination: added.weight,
+            denomination: added.weight + added.weekly_weight,
             claim_amount: 0,
             fee: 0,
         })
@@ -1287,7 +1476,16 @@ impl crate::Ledger {
         }
         let (a, b) = (&ev.first, &ev.second);
         let paired = ev.second_registration.is_some();
-        let is_offence = if paired { cross_period_surround(&a.0, &b.0) } else { offence(&a.0, &b.0).is_some() };
+        // A weekly key signs in every period of its week: its two links may be of two periods.
+        let l = self.stake_epoch_blocks();
+        let weekly = !paired && AttestationStatement::from_bytes(&ev.registration).is_ok_and(|r| r.duty_id == z0_stake::week_key_duty_id(p.week_of_period(a.0.period, l)));
+        let is_offence = if paired {
+            cross_period_surround(&a.0, &b.0)
+        } else if weekly {
+            p.week_of_period(a.0.period, l) == p.week_of_period(b.0.period, l) && slot_offence((a.0.source_slot, a.0.target_slot), (b.0.source_slot, b.0.target_slot)).is_some()
+        } else {
+            offence(&a.0, &b.0).is_some()
+        };
         if !is_offence {
             return Err(reject(VoteReject::NotAnOffence));
         }
@@ -1359,7 +1557,10 @@ impl crate::Ledger {
     ) -> Result<(Digest64, Option<Digest64>, u64), StakeReject> {
         let period = signed[0].0.period;
         let reg = AttestationStatement::from_bytes(bytes).map_err(|_| reject(VoteReject::BadRegistration))?;
-        if reg.canonical_bytes().ok().as_deref() != Some(bytes) || reg.duty_id != z0_stake::session_key_duty_id(period) {
+        let l = self.stake_epoch_blocks();
+        let week = p.week_of_period(period, l);
+        let weekly = p.weekly_week(week, l) && reg.duty_id == z0_stake::week_key_duty_id(week);
+        if reg.canonical_bytes().ok().as_deref() != Some(bytes) || !(weekly || reg.duty_id == z0_stake::session_key_duty_id(period)) {
             return Err(reject(VoteReject::BadRegistration));
         }
         let pk = &reg.session_public_key;
@@ -1382,12 +1583,9 @@ impl crate::Ledger {
         // against the context its public fields describe (another branch, like kind 4). A
         // period below `retained_period` may already be pruned on some nodes, so it always needs
         // the proof.
+        let same = |list: &Vec<Registration>| list.iter().any(|r| r.key_id == id && r.vote_nullifier == reg.vote_nullifier && r.bond == bond);
         let on_branch = period >= self.retained_period(height)
-            && self
-                .fin
-                .registrations
-                .get(&period)
-                .is_some_and(|list| list.iter().any(|r| r.key_id == id && r.vote_nullifier == reg.vote_nullifier && r.bond == bond));
+            && if weekly { self.fin.weekly.get(&week).is_some_and(same) } else { self.fin.registrations.get(&period).is_some_and(same) };
         if !on_branch || !proof.is_empty() {
             if proof.is_empty() {
                 return Err(reject(VoteReject::BadRegistration));
@@ -1407,8 +1605,8 @@ impl crate::Ledger {
         ids
     }
 }
-crate::snap_struct!(FinalityState { registrations, justified, final_slot, tallies, links, link_count, ejected });
-crate::snap_struct!(FinalityUndo { registrations, justified, final_slot, tallies, links, ejected });
+crate::snap_struct!(FinalityState { registrations, weekly, justified, final_slot, tallies, links, link_count, ejected });
+crate::snap_struct!(FinalityUndo { registrations, weekly, justified, final_slot, tallies, links, ejected });
 crate::snap_struct!(Registration { key_id, public_key, denomination, height, epoch, vote_nullifier, bond });
-crate::snap_struct!(LinkTally { weight, count });
+crate::snap_struct!(LinkTally { weight, count, weekly_weight, weekly_count });
 
