@@ -59,6 +59,10 @@ path = "src/bin/z0-wallet.rs"
 name = "z0-wallet-rpc"
 path = "src/bin/z0-wallet-rpc.rs"
 
+[[bin]]
+name = "z0-voter"
+path = "src/bin/z0-voter.rs"
+
 [features]
 # Main with the one-day timing (z0-core `one-day`).
 one-day = ["z0-ledger/one-day", "z0-node/one-day"]

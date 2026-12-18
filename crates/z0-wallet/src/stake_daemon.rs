@@ -233,6 +233,8 @@ pub struct StakingDaemon {
     held: Option<HeldBonds>,
     /// Commitments the registry held in this epoch: `(epoch, set)`.
     registered: (u64, BTreeSet<String>),
+    /// A paired voter that holds the weekly keys (`<wallet>.voter`).
+    pairing: Option<crate::voter::Pairing>,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -365,7 +367,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()) };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None };
         d.save_log()?;
         Ok((d, report))
     }
@@ -633,10 +635,23 @@ impl StakingDaemon {
         if let Some(w) = weekly_window(&fin)?.filter(|w| w.last >= next) {
             let keys = rpc.call("getvotekeys", json!({"period": w.first_period}))?;
             let term = KeyTerm::Week(w.week);
+            self.fetch_voter_keys(w.week, active, rep)?;
+            // Without the voter's key, register the wallet's own once the window is nearly over.
+            let last_day = next + self.epoch_blocks >= w.last;
             for (hb, vb) in active.iter().zip(voters) {
                 let duty = self.votes.as_ref().expect("checked");
-                if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w.week)) || has_key(&keys, &duty.term_public_key(vb, term)) {
+                let theirs = self.pairing.as_ref().and_then(|p| p.key(w.week, hb.index));
+                if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w.week))
+                    || has_key(&keys, &duty.term_public_key(vb, term))
+                    || theirs.as_ref().is_some_and(|pk| has_key(&keys, pk))
+                {
                     continue;
+                }
+                if self.pairing.is_some() && theirs.is_none() {
+                    if !last_day {
+                        continue;
+                    }
+                    rep.messages.push(format!("bond #{} {term}: no key from the paired voter; registering this wallet's own", hb.index));
                 }
                 let window = (w.first.max(next), w.last);
                 if threaded {
@@ -671,7 +686,11 @@ impl StakingDaemon {
                 }
                 // A week with weekly keys needs per-period keys only when its weekly key is missing.
                 if let Some(w) = week {
-                    if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || has_key(&keys, &duty.term_public_key(vb, KeyTerm::Week(w))) {
+                    let theirs = self.pairing.as_ref().and_then(|p| p.key(w, hb.index));
+                    if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w))
+                        || has_key(&keys, &duty.term_public_key(vb, KeyTerm::Week(w)))
+                        || theirs.is_some_and(|pk| has_key(&keys, &pk))
+                    {
                         continue;
                     }
                 }
@@ -802,11 +821,55 @@ impl StakingDaemon {
         let duty = term.duty_id();
         let stake_bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
         let secret = StakeSecret::from_backup(Zeroizing::new(stake_bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
-        let seed = self.votes.as_ref().expect("checked").term_seed(vb, term);
-        let n = match term {
-            KeyTerm::Period(q) | KeyTerm::Week(q) => q,
+        let (n, seed, public_key) = match term {
+            KeyTerm::Period(q) => (q, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
+            KeyTerm::Week(w) => match self.pairing.as_ref().and_then(|p| p.key(w, hb.index)) {
+                // The voter's key: the claim's serial and blinding come from the bond's secret.
+                Some(pk) => (w, derived32(&[SESSION_DOMAIN, b"voter-registration", stake_bytes.as_slice(), &Sha3_256::digest(&pk), &w.to_be_bytes()]), Some(pk)),
+                None => (w, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
+            },
         };
-        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed)))
+        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)))
+    }
+
+    /// Ask the paired voter for the week's public keys of the bonds it has none for yet.
+    fn fetch_voter_keys(&mut self, week: u64, active: &[&HotBond], rep: &mut StepReport) -> Result<(), WalletError> {
+        self.pairing = crate::voter::Pairing::load(&self.wallet_path)?;
+        let Some(p) = self.pairing.as_mut() else { return Ok(()) };
+        let voter = p.voter()?;
+        let missing: Vec<(u32, [u8; 32])> = active
+            .iter()
+            .filter(|hb| p.key(week, hb.index).is_none())
+            .map(|hb| {
+                let k: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+                Ok((hb.index, crate::voter::bond_ref(&k, &voter)))
+            })
+            .collect::<Result<_, WalletError>>()?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for chunk in missing.chunks(crate::voter::MAX_BONDS_PER_REQUEST) {
+            let refs: Vec<[u8; 32]> = chunk.iter().map(|(_, r)| *r).collect();
+            let req = crate::voter::PendingRequest::new(&self.chain, week, &refs)?;
+            match crate::voter::fetch(&p.address, &req.request).and_then(|a| req.open(&self.chain, &voter, &a)) {
+                Ok(keys) => {
+                    for ((index, _), (_, pk)) in chunk.iter().zip(keys) {
+                        p.set_key(week, *index, &pk);
+                    }
+                    changed = true;
+                }
+                Err(e) => {
+                    rep.messages.push(format!("voter at {}: {e}", p.address));
+                    break;
+                }
+            }
+        }
+        if changed {
+            p.prune(week.saturating_sub(1));
+            p.save(&self.wallet_path)?;
+        }
+        Ok(())
     }
 
     /// Build, reserve, sign and prove the registration of `hb` for `term` (first key period `q`)
@@ -943,8 +1006,9 @@ impl StakingDaemon {
         self.build_for(rpc, ctx, hb, secret, duty, None)
     }
 
-    /// As `build`; with `registration = (q, session seed)` a session-key registration: that
-    /// session key and a throwaway claim (capability, serial, blinding derived per period).
+    /// As `build`; with `registration = (q, seed, public key)` a session-key registration: the
+    /// seed's session key (or the given public key) and a throwaway claim (capability, serial,
+    /// blinding derived from the seed per period).
     fn build_for(
         &mut self,
         rpc: &mut dyn NodeRpc,
@@ -952,7 +1016,7 @@ impl StakingDaemon {
         hb: &HotBond,
         secret: &StakeSecret,
         duty: &[u8; 32],
-        registration: Option<(u64, Zeroizing<[u8; 32]>)>,
+        registration: Option<(u64, Zeroizing<[u8; 32]>, Option<Vec<u8>>)>,
     ) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
         let chain = self.chain;
         let epoch = ctx.epoch;
@@ -974,7 +1038,7 @@ impl StakingDaemon {
                 bad("keystore: no claim key for this epoch (an open-ended bond's claim keys run ahead a fixed number of epochs: unlock the wallet to extend them)")
             })?)
             .map_err(|_| bad("keystore claim capability"))?,
-            Some((q, seed)) => throwaway_capability(&chain, seed, *q)?,
+            Some((q, seed, _)) => throwaway_capability(&chain, seed, *q)?,
         };
         // Stake statement v3: the bond's end tag is not in the epoch's ended set.
         let ended = match self.ended_for(rpc, epoch)? {
@@ -1013,7 +1077,7 @@ impl StakingDaemon {
                 *derived32(&[SESSION_DOMAIN, b"claim-serial", k.as_slice(), voting_seed.as_slice(), &e, &ctx.checkpoint_id]),
                 *derived32(&[SESSION_DOMAIN, b"claim-blinding", k.as_slice(), voting_seed.as_slice(), &e, &ctx.checkpoint_id]),
             ),
-            Some((q, seed)) => {
+            Some((q, seed, _)) => {
                 let qb = q.to_be_bytes();
                 (
                     seed.clone(),
@@ -1022,7 +1086,10 @@ impl StakingDaemon {
                 )
             }
         };
-        let session = AuthorizationKey::from_backup_seed(session_seed).map_err(|e| WalletError::Keys(format!("{e:?}")))?;
+        let session_public_key = match registration.as_ref().and_then(|r| r.2.clone()) {
+            Some(pk) => pk,
+            None => AuthorizationKey::from_backup_seed(session_seed).map_err(|e| WalletError::Keys(format!("{e:?}")))?.public_key(),
+        };
         let amount = claim_amount(Amount::from_atomic(hb.denomination), ctx.reward_budget, ctx.eligible_weight).map_err(|e| WalletError::Format(format!("claim: {e}")))?;
         let statement = AttestationStatement {
             ended_root: ended.as_ref().map(|(root, _)| *root),
@@ -1038,7 +1105,7 @@ impl StakingDaemon {
             eligible_weight: ctx.eligible_weight,
             vote_nullifier: secret.vote_nullifier(&chain, epoch, duty),
             equivocation_tag: secret.equivocation_tag(&chain, epoch, duty, &ctx.checkpoint_id),
-            session_public_key: session.public_key(),
+            session_public_key,
             claim: ClaimOpening { capability: claim_capability, amount, serial, blinding },
         };
         let note = || BondNote::from_private_bytes(&opening).map_err(|e| WalletError::Format(format!("keystore bond opening: {e}")));

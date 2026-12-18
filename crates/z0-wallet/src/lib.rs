@@ -49,6 +49,7 @@ pub mod send;
 pub mod stake;
 pub mod stake_daemon;
 pub mod vote_duty;
+pub mod voter;
 pub mod stake_history;
 pub mod stake_ledger;
 pub mod stake_prover;

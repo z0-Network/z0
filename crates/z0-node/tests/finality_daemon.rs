@@ -11,7 +11,7 @@ mod stake_fixtures;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use z0_node::{rpc, NetworkParams, Node};
 use z0_wallet::node::unwrap_response;
 use z0_wallet::stake;
 use z0_wallet::stake_daemon::{DaemonConfig, StakingDaemon};
+use z0_wallet::voter::{self, Pairing, PairingCode, Voter, VoterKey};
 use z0_wallet::{sync, KdfParams, NodeRpc, Wallet, WalletError};
 
 const T0: u64 = 1_900_000_000;
@@ -263,14 +264,11 @@ fn a_slow_registration_proof_does_not_delay_votes() {
     std::fs::remove_dir_all(&d).ok();
 }
 
-/// Weekly keys from week 3 (height 30,240): online once in week 2, the wallet proves one
-/// registration for the whole of week 3 against epoch 14 and votes with that key in every
-/// period of the week, with no per-period keys. A second installation that missed the weekly
-/// window falls back to per-period keys and says so.
-#[test]
-fn a_weekly_key_votes_all_week() {
-    const WEEK3: u64 = 30_240;
-    let d = dir("weekly");
+const WEEK3: u64 = 30_240;
+
+/// A dev node with weekly keys from week 3 and a wallet with one 1k bond, at height 10,153.
+fn weekly_setup(tag: &str) -> (PathBuf, Mutex<Node>, PathBuf, zeroize::Zeroizing<[u8; 32]>, [u8; 32]) {
+    let d = dir(tag);
     let mut p = params();
     p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
     let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
@@ -291,8 +289,17 @@ fn a_weekly_key_votes_all_week() {
     stake::refresh_bonds(&mut w2, &mut rpc, &wpath).unwrap();
     let key = stake::keystore_key(&mut w2).unwrap();
     w2.save(&wpath).unwrap();
-    drop((w, w2, keys));
+    (d, node, wpath, key, chain)
+}
 
+/// Weekly keys from week 3 (height 30,240): online once in week 2, the wallet proves one
+/// registration for the whole of week 3 against epoch 14 and votes with that key in every
+/// period of the week, with no per-period keys. A second installation that missed the weekly
+/// window falls back to per-period keys and says so.
+#[test]
+fn a_weekly_key_votes_all_week() {
+    let (d, node, wpath, key, chain) = weekly_setup("weekly");
+    let mut rpc = Local(&node);
     let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
     mine_to(&node, 20_160 + 70);
     let window = fin(&mut rpc)["weekly"]["registration"].clone();
@@ -347,5 +354,51 @@ fn a_weekly_key_votes_all_week() {
     assert!(notice, "no notice for per-period keys");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 3 * 1440, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A paired z0-voter holds the weekly key: the wallet fetches its public key over the voter's
+/// key server, registers it, and the voter votes all week; the wallet has no key to vote with.
+#[test]
+fn a_paired_voter_votes_with_its_own_weekly_key() {
+    let (d, node, wpath, key, chain) = weekly_setup("voter");
+    let mut rpc = Local(&node);
+    let vdir = d.join("voter");
+    std::fs::create_dir_all(&vdir).unwrap();
+    VoterKey::create(&vdir.join("voter.key")).unwrap();
+    let voter = Arc::new(Mutex::new(Voter::open(&vdir, Some(chain)).unwrap()));
+    let next_week = Arc::new(AtomicU64::new(0));
+    let at = voter::serve("127.0.0.1:0", voter.clone(), next_week.clone()).unwrap();
+    let fp = voter.lock().unwrap().key().fingerprint().unwrap();
+    Pairing::new(&PairingCode { address: at, fingerprint: fp }).save(&wpath).unwrap();
+
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    mine_to(&node, 20_160 + 70);
+    // The voter's node is not registering weekly keys yet: it refuses, the wallet waits.
+    let r = daemon.step(&mut rpc).unwrap();
+    assert!(r.messages.iter().any(|m| m.contains("voter at")), "{r:?}");
+    let week = fin(&mut rpc)["weekly"]["registration"]["week"].as_u64().unwrap();
+    next_week.store(week, Ordering::Relaxed);
+    daemon.step(&mut rpc).unwrap();
+    let theirs = Pairing::load(&wpath).unwrap().unwrap().key(3, 0).expect("the voter's key for week 3");
+
+    let mut voted = 0;
+    while node.lock().unwrap().height() < WEEK3 + 300 {
+        let h = node.lock().unwrap().height();
+        if h + 400 >= WEEK3 || h % 25 == 0 {
+            daemon.step(&mut rpc).unwrap();
+        }
+        if h >= WEEK3 {
+            voted += voter.lock().unwrap().step(&mut rpc).unwrap().iter().filter(|(_, s)| s == "voted").count();
+        }
+        mine(&node, &[]);
+    }
+    let k = rpc.call("getvotekeys", json!({"period": 505, "public_keys": true})).unwrap();
+    let ks = k["keys"].as_array().unwrap();
+    assert_eq!(ks.len(), 1, "{k}");
+    assert_eq!(ks[0]["public_key"].as_str().unwrap(), hex::encode(&theirs));
+    assert!(voted >= 20, "votes by the voter: {voted}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }

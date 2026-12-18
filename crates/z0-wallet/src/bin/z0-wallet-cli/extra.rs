@@ -9,12 +9,28 @@ use zeroize::Zeroizing;
 use z0_wallet::store::{refuse_existing, write_private};
 use z0_wallet::rewards::{self, RewardAccountState};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
+use z0_wallet::voter::{pairing_path, KeyAnswer, Pairing, PairingCode, PairingFile, MAX_BONDS_PER_REQUEST};
+use z0_wallet::NodeRpc;
 use z0_wallet::{format_amount, payproof, receive::receive_watch, sync, transfers, KdfParams, Wallet, WalletError};
 
 use super::{open, passphrase, print_addresses, report_migration, Cli, FormOpts, NodeOpts};
 
 #[derive(Subcommand)]
 pub enum Extra {
+    /// Pair with a z0-voter (its code, or @file for its pairing file). The voter then holds
+    /// the weekly voting keys and the staking daemon registers them each week.
+    VoterPair { code: String },
+    /// Forget the paired voter: the staking daemon registers its own weekly keys again.
+    VoterUnpair,
+    /// Write a key request for the paired voter (when the daemon cannot reach it); answer it
+    /// with `z0-voter answer` and take the answer with `voter-import`.
+    VoterRequest {
+        #[command(flatten)]
+        node: NodeOpts,
+        out: PathBuf,
+    },
+    /// Take the voter's answer to the last `voter-request`.
+    VoterImport { answer: PathBuf },
     /// Show the 24-word recovery phrase again (needs the passphrase; wallets made before
     /// phrases existed, or with --no-phrase, have none).
     ShowPhrase,
@@ -159,6 +175,55 @@ fn read_arg_or_file(s: &str) -> Result<String, WalletError> {
 
 pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
     match cmd {
+        Extra::VoterPair { code } => {
+            let code = match code.strip_prefix('@') {
+                Some(f) => serde_json::from_slice::<PairingFile>(&std::fs::read(f)?).map_err(|e| WalletError::Format(format!("pairing file: {e}")))?.code()?,
+                None => PairingCode::parse(code)?,
+            };
+            Pairing::new(&code).save(&cli.wallet)?;
+            println!("paired with the voter at {}; the staking daemon registers its keys from the next week", code.address);
+        }
+        Extra::VoterUnpair => {
+            match std::fs::remove_file(pairing_path(&cli.wallet)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => println!("no voter paired; weekly keys registered from the next week are this wallet's own"),
+            }
+        }
+        Extra::VoterRequest { node, out } => {
+            let mut p = Pairing::load(&cli.wallet)?.ok_or_else(|| WalletError::Refused("no voter paired (voter-pair)".into()))?;
+            let pass = passphrase(cli)?;
+            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+            drop((pass, keys));
+            let key = z0_wallet::stake::keystore_key(&mut w)?;
+            let chain = w.chain_id();
+            let mut rpc = node.connect()?;
+            let fin = rpc.call("getfinality", serde_json::json!({}))?;
+            let week = fin["weekly"]["registration"]["week"].as_u64().ok_or_else(|| WalletError::Refused("the node has no weekly key registration open".into()))?;
+            let ks = z0_wallet::stake::read_keystore(&cli.wallet, &key, &chain)?;
+            let mut bonds = vec![];
+            for b in ks.bonds.iter().filter(|b| p.key(week, b.index).is_none()) {
+                let k: [u8; 32] = hex::decode(&b.stake_secret).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+                bonds.push((b.index, k));
+            }
+            if bonds.is_empty() {
+                println!("every bond has its key for week {week}");
+                return Ok(());
+            }
+            let more = bonds.len() > MAX_BONDS_PER_REQUEST;
+            bonds.truncate(MAX_BONDS_PER_REQUEST);
+            let req = p.request_file(&chain, week, &bonds)?;
+            std::fs::write(out, serde_json::to_vec_pretty(&req).expect("request serializes"))?;
+            p.save(&cli.wallet)?;
+            println!("request for week {week}, {} bond(s){}", bonds.len(), if more { "; import the answer, then request again for the rest" } else { "" });
+        }
+        Extra::VoterImport { answer } => {
+            let mut p = Pairing::load(&cli.wallet)?.ok_or_else(|| WalletError::Refused("no voter paired (voter-pair)".into()))?;
+            let a: KeyAnswer = serde_json::from_slice(&std::fs::read(answer)?).map_err(|e| WalletError::Format(format!("answer: {e}")))?;
+            let w = Wallet::open(&cli.wallet, passphrase(cli)?.as_bytes())?;
+            let n = p.import(&w.chain_id(), &a)?;
+            p.save(&cli.wallet)?;
+            println!("{n} key(s) taken");
+        }
         Extra::ShowPhrase => {
             let pass = passphrase(cli)?;
             let w = Wallet::open(&cli.wallet, pass.as_bytes())?;
