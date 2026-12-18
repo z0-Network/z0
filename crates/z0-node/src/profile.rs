@@ -488,9 +488,10 @@ pub mod rules {
     pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
     /// The parent reward split of main and test (`z0_mining::treasury::split_miner_ppm`):
-    /// from this height the parent miners keep a share that rises every quarter. Not
-    /// scheduled yet.
-    pub const PARENT_SPLIT_HEIGHT: Option<u64> = None;
+    /// from this height the parent miners keep a share that rises every quarter, and equal
+    /// QPoW tips go to the newer Quantus parent (`z0_mining::headers::tie_rank`).
+    pub const SPLIT_HEIGHT: u64 = 60_000;
+    pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.
