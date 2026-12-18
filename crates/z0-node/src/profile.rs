@@ -197,6 +197,9 @@ pub mod rules {
     /// Session-key period without the compressed PQ+ZK stake suite (docs/finality.md
     /// section 2): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
+    /// First height of weekly session keys on main and test (a multiple of a week, 20,160
+    /// blocks). None until the height is set for a release.
+    pub const WEEKLY_KEYS_FROM: Option<u64> = None;
     /// Default initial targets of `z0d genesis` on dev networks (2^bits).
     pub const DEFAULT_TARGET_BITS: u32 = 236;
     /// Launch hashrate per family in H/s (sha256d, qpow, scrypt): four times the rate measured on
@@ -557,6 +560,7 @@ pub fn finality(profile: Profile, emission: &EmissionParams) -> FinalityPins {
     if profile != Profile::Dev {
         [p.stake_floor_numerator, p.stake_floor_denominator] = rules::MIN_STAKE_SHARE;
         p.stake_floor_bonds = rules::MIN_STAKE_BONDS;
+        p.weekly_from = rules::WEEKLY_KEYS_FROM;
     }
     FinalityPins::from(p)
 }

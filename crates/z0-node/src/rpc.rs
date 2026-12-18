@@ -166,13 +166,18 @@
 //!     source_id, target_slot, target_id, link_hex, message_hex}`) or null; `registration` lists
 //!     the key periods that register in the next block's staking epoch (attestations with that
 //!     `duty_id`, proven with that epoch's context), each with the first and last height of the
-//!     blocks that may carry its registrations (`deadline_height` = `last_height`).
+//!     blocks that may carry its registrations (`deadline_height` = `last_height`). `weekly`
+//!     (null without weekly keys): `{from_height, week_blocks, period_keys, denominator,
+//!     stake_floor_met, registration: {week, duty_id, epoch, first_height, last_height,
+//!     registered, context}}` for the next week. A weekly key votes in every period of its
+//!     week in a tally of its own; either tally alone justifies.
 //!   - `getcheckpoint` {slot? (default: the latest final)} -> `{slot, height, block_id,
 //!     checkpoint_id, justified, justified_by_height, final, links: [{source_slot, target_slot,
 //!     period, weight, count, denominator, quorum}]}`: the certificate is the chain's vote
 //!     batches; these are their tallies.
 //!   - `getvotekeys` {period? (default: the next block's), public_keys?: bool} -> `{period,
-//!     denominator, keys: [{index, key_id, denomination, height, ejected, public_key?}]}`.
+//!     denominator, weekly_denominator, keys: [{index, key_id, denomination, height, ejected,
+//!     weekly, public_key?}]}`. The period's own keys come first, then its week's weekly keys.
 //!   - `getvotetarget` -> the `vote_target` of `getfinality` (or null).
 //!   - `submitvote` {link_hex, key_index, signature_hex} or {statement_hex} (a kind 5 batch) ->
 //!     `{key_index, id, weight}` (or `{votes: [...]}` for several). Admission:
@@ -671,6 +676,21 @@ fn amount_json(a: z0_ledger::z0_core::Amount) -> Value {
     json!(a.atomic())
 }
 
+fn attestation_context_json(l: &z0_ledger::Ledger, c: &z0_stake::TransportAttestationContext) -> Value {
+    json!({
+        "chain_id": hex::encode(c.chain_id),
+        "protocol_version": c.protocol_version,
+        "validation_tag": hex::encode(c.validation_tag),
+        "snapshot_anchor": hex::encode(c.snapshot_anchor),
+        "epoch": c.epoch,
+        "checkpoint_id": hex::encode(c.checkpoint_id),
+        "reward_budget": amount_json(c.reward_budget),
+        "eligible_weight": amount_json(c.eligible_weight),
+        // stake statement v3: the ended-set root the attestation names (null: v2)
+        "ended_root": l.stake_params().open_bonds().then(|| hex::encode(l.ended_root(c.epoch))),
+    })
+}
+
 /// `getstakinginfo`. Epochs follow the chain's emission profile (`Ledger::stake_epoch_blocks`).
 fn staking_info(n: &Node) -> Value {
     let l = n.chain().ledger();
@@ -680,20 +700,7 @@ fn staking_info(n: &Node) -> Value {
     let epoch = l.stake_epoch_of(next);
     let (first, last) = (epoch * blocks + ATTESTATION_START_OFFSET, (epoch + 1) * blocks - 1);
     let supply = l.epoch_supply();
-    let context = l.attestation_context().map(|c| {
-        json!({
-            "chain_id": hex::encode(c.chain_id),
-            "protocol_version": c.protocol_version,
-            "validation_tag": hex::encode(c.validation_tag),
-            "snapshot_anchor": hex::encode(c.snapshot_anchor),
-            "epoch": c.epoch,
-            "checkpoint_id": hex::encode(c.checkpoint_id),
-            "reward_budget": amount_json(c.reward_budget),
-            "eligible_weight": amount_json(c.eligible_weight),
-            // stake statement v3: the ended-set root the attestation names (null: v2)
-            "ended_root": l.stake_params().open_bonds().then(|| hex::encode(l.ended_root(c.epoch))),
-        })
-    });
+    let context = l.attestation_context().map(|c| attestation_context_json(l, &c));
     let open = l.stake_params().open_bonds();
     json!({
         "enabled": n.stake_enabled(),
@@ -1515,7 +1522,35 @@ pub fn finality_json(n: &Node) -> Value {
         // Session keys with a proven double or surround vote, and the height of the evidence.
         "offences": l.ejected_keys().iter().map(|(k, h)| json!({"key_id": hex::encode(k), "height": h})).collect::<Vec<_>>(),
         "registration": registration,
+        "weekly": weekly_json(l, p, period, next),
         "vote_pool": n.vote_pool().len(),
+    })
+}
+
+/// Weekly keys in `getfinality`: the next week's registration window and the context its
+/// proofs are made against. Null when the network has no weekly keys.
+fn weekly_json(l: &z0_ledger::Ledger, p: &z0_ledger::finality::FinalityParams, period: u64, next: u64) -> Value {
+    let Some(from) = p.weekly_from else { return Value::Null };
+    let blocks = l.stake_epoch_blocks();
+    let week = p.week_of(next, blocks) + 1;
+    let window = p.week_registration_epoch(week).filter(|_| p.weekly_week(week, blocks)).map(|epoch| {
+        json!({
+            "week": week,
+            "duty_id": hex::encode(z0_stake::week_key_duty_id(week)),
+            "epoch": epoch,
+            "first_height": epoch * blocks + ATTESTATION_START_OFFSET,
+            "last_height": week * z0_ledger::finality::WEEK_EPOCHS * blocks - 1,
+            "registered": l.weekly_key_count(week),
+            "context": l.week_registration_context(week).map(|c| attestation_context_json(l, &c)),
+        })
+    });
+    json!({
+        "from_height": from,
+        "week_blocks": z0_ledger::finality::WEEK_EPOCHS * blocks,
+        "period_keys": l.vote_keys(period).iter().filter(|k| k.weekly).count(),
+        "denominator": l.weekly_denominator(period),
+        "stake_floor_met": l.weekly_stake_floor_met(period),
+        "registration": window,
     })
 }
 
@@ -1560,7 +1595,7 @@ fn vote_keys_json(n: &Node, p: &Value) -> Result<Value, String> {
         .vote_keys(period)
         .into_iter()
         .map(|k| {
-            let mut v = json!({"index": k.index, "key_id": hex::encode(k.key_id), "denomination": k.denomination, "height": k.height, "ejected": k.ejected});
+            let mut v = json!({"index": k.index, "key_id": hex::encode(k.key_id), "denomination": k.denomination, "height": k.height, "ejected": k.ejected, "weekly": k.weekly});
             // The links this key has counted on the best chain, as [source_slot, target_slot].
             v["links"] = json!(l.key_links(period, k.index).iter().map(|(s, t)| [*s, *t]).collect::<Vec<_>>());
             if with_keys {
@@ -1569,7 +1604,7 @@ fn vote_keys_json(n: &Node, p: &Value) -> Result<Value, String> {
             v
         })
         .collect();
-    Ok(json!({"period": period, "denominator": l.vote_denominator(period), "keys": keys}))
+    Ok(json!({"period": period, "denominator": l.vote_denominator(period), "weekly_denominator": l.weekly_denominator(period), "keys": keys}))
 }
 
 /// `submitvote` {link_hex, key_index, signature_hex} (one vote) or {statement_hex} (a kind 5

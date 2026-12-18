@@ -370,6 +370,10 @@ pub struct FinalityPins {
     /// Absent = false (the session key is ejected, the bond is untouched).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bond_forfeit: bool,
+    /// First height of weekly session keys (the start of a week of 7 staking epochs). Absent =
+    /// per-period keys only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_from: Option<u64>,
 }
 
 fn default_checkpoint_interval() -> u64 {
@@ -415,6 +419,7 @@ impl FinalityPins {
             stake_floor_denominator: self.min_stake_share.map_or(1, |s| s[1]),
             stake_floor_bonds: self.min_stake_bonds.unwrap_or(0),
             bond_forfeit: self.bond_forfeit,
+            weekly_from: self.weekly_from,
         }
     }
 }
@@ -435,6 +440,7 @@ impl From<z0_ledger::finality::FinalityParams> for FinalityPins {
             min_stake_share: (p.stake_floor_numerator != 0).then_some([p.stake_floor_numerator, p.stake_floor_denominator]),
             min_stake_bonds: (p.stake_floor_bonds != 0).then_some(p.stake_floor_bonds),
             bond_forfeit: p.bond_forfeit,
+            weekly_from: p.weekly_from,
         }
     }
 }
