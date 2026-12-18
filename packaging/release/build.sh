@@ -7,10 +7,10 @@
 #
 # One archive per target, plus SHA256SUMS over the archives in the output directory:
 #
-#   z0-<version>-x86_64-linux-gnu.tar.gz     z0d z0-wallet z0-wallet-rpc z0-explorer pa2-prover
+#   z0-<version>-x86_64-linux-gnu.tar.gz     z0d z0-wallet z0-wallet-rpc z0-voter z0-explorer pa2-prover
 #                                            sa2-prover z0-poold z0-pool z0-sha-pool z0-miner
 #                                            z0-stratum-cpu
-#   z0-<version>-x86_64-windows-gnu.zip      z0d z0-wallet z0-wallet-rpc z0-explorer pa2-prover
+#   z0-<version>-x86_64-windows-gnu.zip      z0d z0-wallet z0-wallet-rpc z0-voter z0-explorer pa2-prover
 #                                            sa2-prover z0-miner z0-stratum-cpu (.exe)
 #
 # Both also get z0-verify-release when release-tools sits next to project. pa2-prover and
@@ -159,7 +159,7 @@ label_of() {
         windows) echo x86_64-windows-gnu ;;
     esac
 }
-project_bins() { echo "z0d z0-wallet z0-wallet-rpc z0-explorer"; }
+project_bins() { echo "z0d z0-wallet z0-wallet-rpc z0-voter z0-explorer"; }
 pool_bins() {
     case "$1" in
         linux) echo "z0-poold z0-pool z0-sha-pool z0-miner z0-stratum-cpu" ;;

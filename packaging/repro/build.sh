@@ -58,7 +58,7 @@ WORK="${WORK:-${TMPDIR:-/tmp}/z0-repro.$$}"
 package_of() {
     case "$1" in
         z0d) echo z0-node ;;
-        z0-wallet|z0-wallet-rpc) echo z0-wallet ;;
+        z0-wallet|z0-wallet-rpc|z0-voter) echo z0-wallet ;;
         z0-explorer) echo z0-explorer ;;
         *) echo "build.sh: unknown binary $1" >&2; exit 2 ;;
     esac
