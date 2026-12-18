@@ -845,6 +845,11 @@ impl Chain {
         if !r.is_done() {
             return Err(bad("trailing bytes"));
         }
+        // An older snapshot has no tie ranks: usable only for headers below the parent split.
+        let split = self.work.parent_split_height;
+        if !ranked && split > 0 && headers.values().any(|n| n.height >= split) {
+            return Err(bad("written without tie ranks past the parent split height"));
+        }
         let fits = |l: &Ledger| headers.get(&l.tip_id()).is_some_and(|n| n.height == l.tip_height()) && headers.contains_key(&l.genesis_id());
         self.ledger.restore(&ledger, dir, fits).map_err(|e| e.to_string())?;
         self.headers = headers;

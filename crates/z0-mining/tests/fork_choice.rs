@@ -399,3 +399,23 @@ fn equal_qpow_tips_resolve_to_the_newer_quantus_parent_from_the_split_height() {
 fn id_of(b: &Block) -> Id {
     z0_ledger::block_id_of_digest(&b.0.parent, b.0.height, &z0_ledger::BodyDigest::of(&b.2, &[]))
 }
+
+#[test]
+fn equal_scores_are_one_total_order_across_ranked_and_unranked_tips() {
+    use z0_mining::headers::beats;
+    let score = U320::pow2(100);
+    let id = |b: u8| [b; 64];
+    // A QPoW tip of rank 7, an unranked tip and a QPoW tip of rank 5: no cycle, the highest rank wins.
+    let tips = [(7u32, id(3)), (0, id(2)), (5, id(1))];
+    for (ra, a) in &tips {
+        for (rb, b) in &tips {
+            if a != b {
+                assert_ne!(beats(&score, *ra, a, &score, *rb, b), beats(&score, *rb, b, &score, *ra, a));
+            }
+        }
+    }
+    let best = tips.iter().find(|(r, a)| tips.iter().all(|(s, b)| a == b || beats(&score, *r, a, &score, *s, b))).unwrap();
+    assert_eq!(best.0, 7);
+    assert!(beats(&score, 0, &id(1), &score, 0, &id(2)), "unranked ties keep the smaller id");
+    assert!(beats(&U320::pow2(101), 0, &id(9), &score, 7, &id(1)), "work first");
+}
