@@ -487,6 +487,13 @@ pub mod rules {
     /// parent anchor, and z0 with Dogecoin alone mines Dogecoin as the parent.
     pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
+    /// The parent reward split of main and test (`z0_mining::treasury::split_miner_ppm`):
+    /// from this height the parent miners keep a share that rises every quarter. Not
+    /// scheduled yet.
+    pub const PARENT_SPLIT_HEIGHT: Option<u64> = None;
+
+    /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
+    /// history below it was validated under the old suites and has to replay unchanged.
     /// Every entry of [`PAYMENT_FORKS`], those already live included, activates and retires
     /// its suites above this height, and so do [`AUX_LOCK_HEIGHT`] and the aggregation rule
     /// (`check_fork_table`, from `check` at start). So it stays below the first fork:
@@ -882,12 +889,21 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         if rules::AUX_LOCK_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
             return fail(format!("aux lock: the height must be above {}", rules::FORK_FLOOR));
         }
+        if params.parent_split.is_some() {
+            return fail("parent_split: main and test use the rule compiled into z0d; remove `parent_split`".into());
+        }
+        if rules::PARENT_SPLIT_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
+            return fail(format!("parent split: the height must be above {}", rules::FORK_FLOOR));
+        }
     }
     if params.aux_lock.is_some_and(|l| l.height == 0) {
         return fail("aux_lock: the height must be above 0".into());
     }
     if params.state_commitments == Some(0) {
         return fail("state_commitments: the height must be above 0".into());
+    }
+    if params.parent_split == Some(0) {
+        return fail("parent_split: the height must be above 0".into());
     }
     match params.aggregation_pins() {
         Ok(Some(a)) => {

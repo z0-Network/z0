@@ -96,6 +96,11 @@ pub struct NetworkParams {
     /// (`profile::rules::WEEKLY_KEYS_FROM`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_commitments: Option<u64>,
+    /// First height of the parent reward split (`z0_mining::treasury::split_miner_ppm`).
+    /// Absent = no split. Main and test use the profile's compiled rule
+    /// (`profile::rules::PARENT_SPLIT_HEIGHT`); not part of the validation tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_split: Option<u64>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
@@ -674,6 +679,7 @@ impl NetworkParams {
             aggregation: None,
             aux_lock: None,
             state_commitments: None,
+            parent_split: None,
             dev_stake_native: false,
             staking_proofs: None,
             stake_suites: vec![],
@@ -743,12 +749,21 @@ impl NetworkParams {
         })
     }
 
-    /// The first height a payment suite fork, the merged-mining lock or the state commitments
-    /// change the rules at; a release older than that rule may have stored blocks from there
-    /// on that it refuses.
+    /// The parent reward split in force: the profile's compiled height on main and test,
+    /// else the file's.
+    pub fn parent_split_height(&self) -> Result<Option<u64>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => crate::profile::rules::PARENT_SPLIT_HEIGHT,
+            crate::profile::Profile::Dev => self.parent_split,
+        })
+    }
+
+    /// The first height a payment suite fork, the merged-mining lock, the state
+    /// commitments or the parent split change the rules at; a release older than that
+    /// rule may have stored blocks from there on that it refuses.
     pub fn first_fork_height(&self) -> Result<Option<u64>, String> {
         let forks = self.payment_forks()?.into_iter().map(|f| f.suite.activation_height);
-        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).chain(self.state_commit_height()?).min())
+        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).chain(self.state_commit_height()?).chain(self.parent_split_height()?).min())
     }
 
     /// `payment_suites` with every fork applied: each new suite added, each retired suite's
@@ -905,6 +920,7 @@ impl NetworkParams {
                 Some("main" | "test") => self.emission().founder_reward_blocks + 1,
                 _ => 0,
             },
+            parent_split_height: self.parent_split_height().ok().flatten().unwrap_or(0),
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,
@@ -984,6 +1000,7 @@ impl NetworkParams {
             if let Some(serde_json::Value::Object(f)) = m.get_mut("finality") {
                 f.remove("weekly_from");
             }
+            m.remove("parent_split");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

@@ -94,8 +94,12 @@
 //! * `getanchorstate` -> {enabled, required_from, dev_qpow_unanchored, next_height, chains:
 //!   [{id, name, ticker, families, parent, cochild_aux_chain_id, active, implemented, tip_hash
 //!   (display order), tip_height, tip_time, lag_seconds, lag_blocks, next_bits, freshness_n,
-//!   max_tip_age, treasury_script_hex, treasury_share_ppm, bip34, pooled_headers}], aux_lock:
-//!   null or {height, free_parents, active}}, or {enabled: false} without anchoring.
+//!   max_tip_age, treasury_script_hex, treasury_share_ppm, miner_share_ppm, miner_slot, bip34,
+//!   pooled_headers}], aux_lock: null or {height, free_parents, active}, parent_split: null or
+//!   {height, active}}, or {enabled: false} without anchoring. `miner_share_ppm` is the part of
+//!   a parent reward the miner keeps at `next_height` (the treasury output carries the rest);
+//!   `miner_slot` is set on Quantus chains only: whether the next Quantus block (tip_height + 1)
+//!   may pay any account.
 //! * `getpoolshare` {from_height?, to_height?, from_time?, to_time?, pool?} -> {from_height,
 //!   to_height, tip_height, next_height, rows: [{height, z0_hash, time, family, pool_address,
 //!   parent_chain, parent_chain_id, position, parent_hash, parent_height, treasury_amount,
@@ -1863,11 +1867,14 @@ pub fn anchor_state(n: &Node) -> Value {
     let tip = n.chain().ledger().tip_id();
     let next = n.height() + 1;
     let at = now();
+    let work = n.chain().work_params();
+    let miner_ppm = if work.treasury_due(next) { work.parent_miner_ppm(next) } else { z0_mining::treasury::PPM };
     let chains: Vec<Value> = p
         .chains
         .iter()
         .map(|c| {
             let (hash, node) = n.chain().relay_tip(&tip, c.id).map(|(h, nd)| (h, Some(nd.clone()))).unwrap_or((c.checkpoint.hash, None));
+            let quantus = matches!(c.format, z0_mining::registry::HeaderFormat::QuantusSubstrate);
             let mut display = hash;
             // Quantus hashes are shown in their own (raw) order, Bitcoin-family ones reversed.
             if !matches!(c.format, z0_mining::registry::HeaderFormat::QuantusSubstrate) {
@@ -1894,13 +1901,16 @@ pub fn anchor_state(n: &Node) -> Value {
                 "max_tip_age": c.max_tip_age,
                 "treasury_script_hex": hex::encode(&c.treasury.script),
                 "treasury_share_ppm": c.treasury.share_ppm,
+                "miner_share_ppm": miner_ppm,
+                "miner_slot": quantus.then(|| node.as_ref().is_some_and(|x| z0_mining::treasury::quantus_miner_slot(x.height + 1, miner_ppm))),
                 "bip34": c.bip34,
                 "pooled_headers": n.pooled_relay_headers(c.id),
             })
         })
         .collect();
     let lock = n.chain().aux_lock().map(|l| json!({"height": l.height, "free_parents": l.free_parents, "active": l.active_at(next)}));
-    json!({"enabled": true, "required_from": p.required_from, "dev_qpow_unanchored": p.dev_qpow_unanchored, "next_height": next, "chains": chains, "aux_lock": lock})
+    let split = Some(work.parent_split_height).filter(|h| *h > 0).map(|h| json!({"height": h, "active": next >= h}));
+    json!({"enabled": true, "required_from": p.required_from, "dev_qpow_unanchored": p.dev_qpow_unanchored, "next_height": next, "chains": chains, "aux_lock": lock, "parent_split": split})
 }
 
 /// The reward openings of a stored block as RPC serves them: always the full openings (with the
