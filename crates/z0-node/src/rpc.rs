@@ -169,14 +169,14 @@
 //!     blocks that may carry its registrations (`deadline_height` = `last_height`). `weekly`
 //!     (null without weekly keys): `{from_height, week_blocks, period_keys, denominator,
 //!     stake_floor_met, registration: {week, duty_id, epoch, first_height, last_height,
-//!     registered, context}}` for the next week. A weekly key votes in every period of its
+//!     first_period, registered, context}}` for the next week. A weekly key votes in every period of its
 //!     week in a tally of its own; either tally alone justifies.
 //!   - `getcheckpoint` {slot? (default: the latest final)} -> `{slot, height, block_id,
 //!     checkpoint_id, justified, justified_by_height, final, links: [{source_slot, target_slot,
 //!     period, weight, count, denominator, quorum}]}`: the certificate is the chain's vote
 //!     batches; these are their tallies.
 //!   - `getvotekeys` {period? (default: the next block's), public_keys?: bool} -> `{period,
-//!     denominator, weekly_denominator, keys: [{index, key_id, denomination, height, ejected,
+//!     week, denominator, weekly_denominator, keys: [{index, key_id, denomination, height, ejected,
 //!     weekly, public_key?}]}`. The period's own keys come first, then its week's weekly keys.
 //!   - `getvotetarget` -> the `vote_target` of `getfinality` (or null).
 //!   - `submitvote` {link_hex, key_index, signature_hex} or {statement_hex} (a kind 5 batch) ->
@@ -1536,6 +1536,7 @@ fn weekly_json(l: &z0_ledger::Ledger, p: &z0_ledger::finality::FinalityParams, p
     let window = p.week_registration_epoch(week).filter(|_| p.weekly_week(week, blocks)).map(|epoch| {
         json!({
             "week": week,
+            "first_period": p.period_of(week * z0_ledger::finality::WEEK_EPOCHS * blocks),
             "duty_id": hex::encode(z0_stake::week_key_duty_id(week)),
             "epoch": epoch,
             "first_height": epoch * blocks + ATTESTATION_START_OFFSET,
@@ -1604,7 +1605,9 @@ fn vote_keys_json(n: &Node, p: &Value) -> Result<Value, String> {
             v
         })
         .collect();
-    Ok(json!({"period": period, "denominator": l.vote_denominator(period), "weekly_denominator": l.weekly_denominator(period), "keys": keys}))
+    let blocks = l.stake_epoch_blocks();
+    let week = Some(f.week_of_period(period, blocks)).filter(|w| f.weekly_week(*w, blocks));
+    Ok(json!({"period": period, "week": week, "denominator": l.vote_denominator(period), "weekly_denominator": l.weekly_denominator(period), "keys": keys}))
 }
 
 /// `submitvote` {link_hex, key_index, signature_hex} (one vote) or {statement_hex} (a kind 5

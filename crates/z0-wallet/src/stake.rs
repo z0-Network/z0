@@ -572,20 +572,25 @@ fn u(v: &Value, k: &str) -> Result<u64, WalletError> {
     v.get(k).and_then(Value::as_u64).ok_or_else(|| err(format!("node response: {k}")))
 }
 
+/// An attestation context as the node reports it (`getstakinginfo`, `getfinality.weekly`).
+pub fn attestation_context(c: &Value) -> Result<z0_stake::TransportAttestationContext, WalletError> {
+    Ok(z0_stake::TransportAttestationContext {
+        chain_id: h32(c, "chain_id")?,
+        protocol_version: u32::try_from(u(c, "protocol_version")?).map_err(|_| err("protocol_version"))?,
+        validation_tag: h32(c, "validation_tag")?,
+        snapshot_anchor: h64(c, "snapshot_anchor")?,
+        epoch: u(c, "epoch")?,
+        checkpoint_id: h64(c, "checkpoint_id")?,
+        reward_budget: Amount::from_atomic(u(c, "reward_budget")?),
+        eligible_weight: Amount::from_atomic(u(c, "eligible_weight")?),
+    })
+}
+
 pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
     let v = rpc.call("getstakinginfo", json!({}))?;
     let w = v.get("attestation_window").cloned().unwrap_or(Value::Null);
     let context = match v.get("attestation_context") {
-        Some(c) if c.is_object() => Some(z0_stake::TransportAttestationContext {
-            chain_id: h32(c, "chain_id")?,
-            protocol_version: u32::try_from(u(c, "protocol_version")?).map_err(|_| err("protocol_version"))?,
-            validation_tag: h32(c, "validation_tag")?,
-            snapshot_anchor: h64(c, "snapshot_anchor")?,
-            epoch: u(c, "epoch")?,
-            checkpoint_id: h64(c, "checkpoint_id")?,
-            reward_budget: Amount::from_atomic(u(c, "reward_budget")?),
-            eligible_weight: Amount::from_atomic(u(c, "eligible_weight")?),
-        }),
+        Some(c) if c.is_object() => Some(attestation_context(c)?),
         _ => None,
     };
     let reward_budget = match &context {

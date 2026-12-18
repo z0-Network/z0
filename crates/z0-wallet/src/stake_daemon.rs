@@ -87,7 +87,7 @@ use crate::scan::hex64;
 use crate::stake::{daemon_log_path, journal_path, open_file, read_keystore, rfield, rsiblings, seal_file, staking_info, HeldBonds, HotBond, StakingInfo};
 use crate::stake_history::{HistoryError, HistoryTip, ReservationKey, StakeHistory};
 use crate::stake_signer::{RestrictedStakeSigner, SigningError};
-use crate::vote_duty::{RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
+use crate::vote_duty::{KeyTerm, RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
 use crate::WalletError;
 
 const SESSION_DOMAIN: &[u8] = b"z0.wallet.stake-attestation.v1";
@@ -252,6 +252,7 @@ enum WorkerMsg {
 /// job cancels it: the worker stops proving and releases the slot.
 struct RegistrationJob {
     bond: u32,
+    term: KeyTerm,
     period: u64,
     window: (u64, u64),
     to_worker: Option<Sender<Zeroizing<Vec<u8>>>>,
@@ -595,6 +596,9 @@ impl StakingDaemon {
     fn vote(&mut self, rpc: &mut dyn NodeRpc, voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
         let duty = self.votes.as_mut().expect("checked");
         let r = duty.step(rpc, voters)?;
+        for label in &r.period_keys {
+            rep.messages.push(format!("bond #{label}: still votes with per-period keys; weekly keys take over from its next weekly registration"));
+        }
         for (label, status) in r.bonds {
             if status != "not registered by this installation" {
                 rep.messages.push(format!("bond #{label} vote: {status}"));
@@ -623,12 +627,32 @@ impl StakingDaemon {
                 return Ok(());
             }
         }
-        let Some(ctx) = info.context.clone() else {
-            return Ok(());
-        };
         let fin = rpc.call("getfinality", json!({}))?;
         self.bond_forfeit = names_bond(&fin);
         let next = info.height + 1;
+        if let Some(w) = weekly_window(&fin)?.filter(|w| w.last >= next) {
+            let keys = rpc.call("getvotekeys", json!({"period": w.first_period}))?;
+            let term = KeyTerm::Week(w.week);
+            for (hb, vb) in active.iter().zip(voters) {
+                let duty = self.votes.as_ref().expect("checked");
+                if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w.week)) || has_key(&keys, &duty.term_public_key(vb, term)) {
+                    continue;
+                }
+                let window = (w.first.max(next), w.last);
+                if threaded {
+                    if let Err(e) = self.start_registration(info, hb.index, term, w.first_period, window) {
+                        rep.messages.push(format!("bond #{} {term}: {e}", hb.index));
+                    }
+                    return Ok(());
+                }
+                if let Err(e) = self.register(info, &w.context, hb, vb, (term, w.first_period), window, rpc, cancel) {
+                    rep.messages.push(format!("bond #{} {term}: {e}", hb.index));
+                }
+            }
+        }
+        let Some(ctx) = info.context.clone() else {
+            return Ok(());
+        };
         let periods: Vec<(u64, u64, u64)> = fin
             .get("registration")
             .and_then(Value::as_array)
@@ -639,24 +663,26 @@ impl StakingDaemon {
             .collect();
         for (q, first, deadline) in periods {
             let keys = rpc.call("getvotekeys", json!({"period": q}))?;
+            let week = keys.get("week").and_then(Value::as_u64);
             for (hb, vb) in active.iter().zip(voters) {
                 let duty = self.votes.as_ref().expect("checked");
-                if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) {
+                if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) || has_key(&keys, &duty.session_public_key(vb, q)) {
                     continue;
                 }
-                let kid = hex::encode(z0_ledger::finality::key_id(&duty.session_public_key(vb, q)));
-                let registered = keys.get("keys").and_then(Value::as_array).is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str())));
-                if registered {
-                    continue;
+                // A week with weekly keys needs per-period keys only when its weekly key is missing.
+                if let Some(w) = week {
+                    if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || has_key(&keys, &duty.term_public_key(vb, KeyTerm::Week(w))) {
+                        continue;
+                    }
                 }
                 let window = (first.max(next), deadline);
                 if threaded {
-                    if let Err(e) = self.start_registration(info, hb.index, q, window) {
+                    if let Err(e) = self.start_registration(info, hb.index, KeyTerm::Period(q), q, window) {
                         rep.messages.push(format!("bond #{} key period {q}: {e}", hb.index));
                     }
                     return Ok(());
                 }
-                if let Err(e) = self.register(info, &ctx, hb, vb, q, window, rpc, cancel) {
+                if let Err(e) = self.register(info, &ctx, hb, vb, (KeyTerm::Period(q), q), window, rpc, cancel) {
                     rep.messages.push(format!("bond #{} key period {q}: {e}", hb.index));
                 }
             }
@@ -664,8 +690,8 @@ impl StakingDaemon {
         Ok(())
     }
 
-    /// Start the worker thread for the registration of bond `bond` for key period `q`.
-    fn start_registration(&mut self, info: &StakingInfo, bond: u32, q: u64, window: (u64, u64)) -> Result<(), WalletError> {
+    /// Start the worker thread for the registration of bond `bond` for `term` (first key period `q`).
+    fn start_registration(&mut self, info: &StakingInfo, bond: u32, term: KeyTerm, q: u64, window: (u64, u64)) -> Result<(), WalletError> {
         let prove: RegistrationProve = match &self.registration_prove {
             Some(p) => p.clone(),
             None => {
@@ -677,7 +703,7 @@ impl StakingDaemon {
             }
         };
         let slot = self.prover.as_ref().map(|p| p.slot.clone()).unwrap_or_default();
-        let duty = z0_ledger::finality::session_key_duty_id(q);
+        let duty = term.duty_id();
         let (tx, from_worker) = mpsc::channel();
         let (to_worker, work) = mpsc::channel::<Zeroizing<Vec<u8>>>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -703,7 +729,7 @@ impl StakingDaemon {
                 let _ = tx.send(WorkerMsg::Proved(r));
             })
             .map_err(|e| WalletError::Format(format!("registration prover thread: {e}")))?;
-        self.registration = Some(RegistrationJob { bond, period: q, window, to_worker: Some(to_worker), statement: None, from_worker, cancel });
+        self.registration = Some(RegistrationJob { bond, term, period: q, window, to_worker: Some(to_worker), statement: None, from_worker, cancel });
         Ok(())
     }
 
@@ -712,18 +738,18 @@ impl StakingDaemon {
     fn poll_registration(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
         loop {
             let Some(job) = self.registration.as_mut() else { return Ok(()) };
-            let (bond, q, window) = (job.bond, job.period, job.window);
+            let (bond, term, q, window) = (job.bond, job.term, job.period, job.window);
             let msg = match job.from_worker.try_recv() {
                 Ok(m) => m,
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => {
                     self.registration = None;
-                    rep.messages.push(format!("bond #{bond} key period {q}: the registration prover stopped"));
+                    rep.messages.push(format!("bond #{bond} {term}: the registration prover stopped"));
                     return Ok(());
                 }
             };
             match msg {
-                WorkerMsg::SlotHeld => match self.registration_work(rpc, active, voters, bond, q, window) {
+                WorkerMsg::SlotHeld => match self.registration_work(rpc, active, voters, bond, term, window) {
                     Ok((statement, transport)) => {
                         let job = self.registration.as_mut().expect("in flight");
                         job.statement = Some(statement);
@@ -735,7 +761,7 @@ impl StakingDaemon {
                     Err(e) => {
                         // dropping the job releases the slot
                         self.registration = None;
-                        rep.messages.push(format!("bond #{bond} key period {q}: {e}"));
+                        rep.messages.push(format!("bond #{bond} {term}: {e}"));
                     }
                 },
                 WorkerMsg::Proved(r) => {
@@ -744,10 +770,10 @@ impl StakingDaemon {
                     let queued = r.and_then(|(proof, suite)| {
                         let statement = statement.ok_or_else(|| WalletError::Format("registration proven without a witness".into()))?;
                         let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
-                        queue.push_suite(bond, q, &statement, &proof, suite, window.0, window.1)
+                        queue.push_term(bond, term, q, &statement, &proof, suite, window)
                     });
                     if let Err(e) = queued {
-                        rep.messages.push(format!("bond #{bond} key period {q}: {e}"));
+                        rep.messages.push(format!("bond #{bond} {term}: {e}"));
                     }
                 }
             }
@@ -756,28 +782,35 @@ impl StakingDaemon {
 
     /// The registration witness, built now that the worker holds the slot, from the node's
     /// current attestation context.
-    fn registration_work(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], bond: u32, q: u64, window: (u64, u64)) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), WalletError> {
+    fn registration_work(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], bond: u32, term: KeyTerm, window: (u64, u64)) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), WalletError> {
         let now = staking_info(rpc)?;
         if now.height + 1 > window.1 {
-            return Err(WalletError::Format(format!("key period {q}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
+            return Err(WalletError::Format(format!("{term}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
         }
-        let ctx = now.context.ok_or_else(|| WalletError::Format("the attestation window closed while waiting for the prover slot; retried at the next step".into()))?;
+        let closed = || WalletError::Format("the attestation window closed while waiting for the prover slot; retried at the next step".into());
+        let ctx = match term {
+            KeyTerm::Period(_) => now.context.ok_or_else(closed)?,
+            KeyTerm::Week(w) => weekly_window(&rpc.call("getfinality", json!({}))?)?.filter(|x| x.week == w).map(|x| x.context).ok_or_else(closed)?,
+        };
         let (hb, vb) = active.iter().zip(voters).find(|(hb, _)| hb.index == bond).ok_or_else(|| WalletError::Format("the bond is no longer active".into()))?;
-        let (statement, transport) = self.registration_witness(rpc, &ctx, hb, vb, q)?;
+        let (statement, transport) = self.registration_witness(rpc, &ctx, hb, vb, term)?;
         Ok((statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?, transport))
     }
 
-    /// Build, reserve and sign the registration of `hb` for key period `q` in `ctx`.
-    fn registration_witness(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, vb: &VoterBond, q: u64) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
-        let duty = z0_ledger::finality::session_key_duty_id(q);
+    /// Build, reserve and sign the registration of `hb` for `term` in `ctx`.
+    fn registration_witness(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, vb: &VoterBond, term: KeyTerm) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        let duty = term.duty_id();
         let stake_bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
         let secret = StakeSecret::from_backup(Zeroizing::new(stake_bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
-        let seed = self.votes.as_ref().expect("checked").session_seed(vb, q);
-        self.build_for(rpc, ctx, hb, &secret, &duty, Some((q, seed)))
+        let seed = self.votes.as_ref().expect("checked").term_seed(vb, term);
+        let n = match term {
+            KeyTerm::Period(q) | KeyTerm::Week(q) => q,
+        };
+        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed)))
     }
 
-    /// Build, reserve, sign and prove the registration of `hb` for key period `q` inline, and
-    /// queue it for release at a random height in `window`.
+    /// Build, reserve, sign and prove the registration of `hb` for `term` (first key period `q`)
+    /// inline, and queue it for release at a random height in `window`.
     #[allow(clippy::too_many_arguments)]
     fn register(
         &mut self,
@@ -785,18 +818,18 @@ impl StakingDaemon {
         ctx: &TransportAttestationContext,
         hb: &HotBond,
         vb: &VoterBond,
-        q: u64,
+        (term, q): (KeyTerm, u64),
         window: (u64, u64),
         rpc: &mut dyn NodeRpc,
         cancel: &AtomicBool,
     ) -> Result<(), WalletError> {
-        let duty = z0_ledger::finality::session_key_duty_id(q);
+        let duty = term.duty_id();
         crate::stake_prover::require_prover(info, self.prover.as_ref())?;
         let slot = self.take_slot(rpc, ctx)?;
         if slot.is_held() && block_count(rpc)? + 1 > window.1 {
-            return Err(WalletError::Format(format!("key period {q}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
+            return Err(WalletError::Format(format!("{term}: its registration deadline (height {}) passed while waiting for the prover slot", window.1)));
         }
-        let (statement, transport) = self.registration_witness(rpc, ctx, hb, vb, q)?;
+        let (statement, transport) = self.registration_witness(rpc, ctx, hb, vb, term)?;
         // the registration's duty is not in the transport: an sa2 prover needs it explicitly
         let (proof, suite) =
             crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(&duty), &mut |_| {}, cancel)?;
@@ -804,7 +837,7 @@ impl StakingDaemon {
         drop(transport);
         let bytes = statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?;
         let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
-        queue.push_suite(hb.index, q, &bytes, &proof, suite, window.0, window.1)
+        queue.push_term(hb.index, term, q, &bytes, &proof, suite, window)
     }
 
     /// Attest `hb` for the next block's epoch if due. Returns whether the log changed.
@@ -1096,6 +1129,34 @@ pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
 }
 
 /// Whether `getfinality` says registrations name their bond.
+/// The next week's weekly key registration (`getfinality.weekly.registration`).
+struct WeeklyWindow {
+    week: u64,
+    first_period: u64,
+    first: u64,
+    last: u64,
+    context: TransportAttestationContext,
+}
+
+fn weekly_window(fin: &Value) -> Result<Option<WeeklyWindow>, WalletError> {
+    let Some(r) = fin.get("weekly").and_then(|w| w.get("registration")).filter(|r| r.is_object()) else { return Ok(None) };
+    let Some(c) = r.get("context").filter(|c| c.is_object()) else { return Ok(None) };
+    let num = |k: &str| r.get(k).and_then(Value::as_u64).ok_or_else(|| WalletError::Format(format!("node response: weekly {k}")));
+    Ok(Some(WeeklyWindow {
+        week: num("week")?,
+        first_period: num("first_period")?,
+        first: num("first_height")?,
+        last: num("last_height")?,
+        context: crate::stake::attestation_context(c)?,
+    }))
+}
+
+/// Whether `public_key` is among the keys of a `getvotekeys` answer.
+fn has_key(keys: &Value, public_key: &[u8]) -> bool {
+    let kid = hex::encode(z0_ledger::finality::key_id(public_key));
+    keys.get("keys").and_then(Value::as_array).is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str())))
+}
+
 fn names_bond(fin: &Value) -> bool {
     fin.get("params").and_then(|p| p.get("bond_forfeit")).and_then(Value::as_bool).unwrap_or(false)
 }

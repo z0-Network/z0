@@ -76,6 +76,7 @@ use crate::node::{CallFailure, NodeRpc};
 use crate::WalletError;
 
 const SESSION_DOMAIN: &[u8] = b"z0.wallet.finality-session.v1";
+const WEEK_SESSION_DOMAIN: &[u8] = b"z0.wallet.finality-week-session.v1";
 const JOURNAL_FORMAT: &str = "z0-vote-journal";
 const JOURNAL_VERSION: u32 = 1;
 const HOST_DOMAIN: &[u8] = b"z0.wallet.vote-journal-host.v1";
@@ -112,6 +113,41 @@ pub fn session_seed(bond: &VoterBond, chain: &ChainId, period: u64, installation
         h.update(p);
     }
     Zeroizing::new(h.finalize().into())
+}
+
+/// The weekly session key seed of `bond` for week `week` on this installation.
+pub fn week_session_seed(bond: &VoterBond, chain: &ChainId, week: u64, installation: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha3_256::new();
+    for p in [WEEK_SESSION_DOMAIN, bond.stake_secret.as_slice(), bond.voting_seed.as_slice(), chain.as_slice(), &week.to_be_bytes(), installation.as_slice()] {
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p);
+    }
+    Zeroizing::new(h.finalize().into())
+}
+
+/// What a registration covers: one key period, or a whole week.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyTerm {
+    Period(u64),
+    Week(u64),
+}
+
+impl KeyTerm {
+    pub fn duty_id(&self) -> [u8; 32] {
+        match *self {
+            KeyTerm::Period(q) => z0_ledger::finality::session_key_duty_id(q),
+            KeyTerm::Week(w) => z0_stake::week_key_duty_id(w),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyTerm::Period(q) => write!(f, "key period {q}"),
+            KeyTerm::Week(w) => write!(f, "week {w}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +383,9 @@ pub struct PendingRegistration {
     /// Stake proof suite of `proof_hex` (absent in older queue files = 1).
     #[serde(default = "suite_one", skip_serializing_if = "is_suite_one")]
     pub proof_suite: u16,
+    /// A weekly key for this week; `period` is then the week's first key period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<u64>,
 }
 
 fn suite_one() -> u16 {
@@ -387,7 +426,11 @@ impl RegistrationQueue {
     }
 
     pub fn contains(&self, bond: u32, period: u64) -> bool {
-        self.items.iter().any(|i| i.bond == bond && i.period == period)
+        self.items.iter().any(|i| i.bond == bond && i.period == period && i.week.is_none())
+    }
+
+    pub fn contains_week(&self, bond: u32, week: u64) -> bool {
+        self.items.iter().any(|i| i.bond == bond && i.week == Some(week))
     }
 
     fn save(&self) -> Result<(), WalletError> {
@@ -403,9 +446,19 @@ impl RegistrationQueue {
     /// As [`Self::push`] for a proof of stake suite `proof_suite`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_suite(&mut self, bond: u32, period: u64, statement: &[u8], proof: &[u8], proof_suite: u16, earliest: u64, deadline: u64) -> Result<(), WalletError> {
-        if self.contains(bond, period) {
-            return Ok(());
-        }
+        self.push_term(bond, KeyTerm::Period(period), period, statement, proof, proof_suite, (earliest, deadline))
+    }
+
+    /// Queue the registration of `term`; `period` is its first key period.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_term(&mut self, bond: u32, term: KeyTerm, period: u64, statement: &[u8], proof: &[u8], proof_suite: u16, window: (u64, u64)) -> Result<(), WalletError> {
+        let week = match term {
+            KeyTerm::Period(_) if self.contains(bond, period) => return Ok(()),
+            KeyTerm::Week(w) if self.contains_week(bond, w) => return Ok(()),
+            KeyTerm::Week(w) => Some(w),
+            KeyTerm::Period(_) => None,
+        };
+        let (earliest, deadline) = window;
         let release_height = uniform(earliest, deadline);
         self.items.push(PendingRegistration {
             bond,
@@ -416,6 +469,7 @@ impl RegistrationQueue {
             release_height,
             submitted_height: None,
             proof_suite,
+            week,
         });
         self.save()
     }
@@ -492,6 +546,8 @@ pub fn registered_on_chain(rpc: &mut dyn NodeRpc, it: &PendingRegistration) -> b
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VoteReport {
     pub target: Option<(u64, u64, u64)>,
+    /// Bonds that voted with a per-period key in a week that has weekly keys.
+    pub period_keys: Vec<u32>,
     /// Registrations released from the queue this step, and dropped as expired.
     pub released: usize,
     pub expired: usize,
@@ -541,6 +597,18 @@ impl VoteDuty {
         session_seed(bond, &self.chain, period, &self.journal.installation)
     }
 
+    /// The session key seed of `bond` for a key period or a week.
+    pub fn term_seed(&self, bond: &VoterBond, term: KeyTerm) -> Zeroizing<[u8; 32]> {
+        match term {
+            KeyTerm::Period(q) => self.session_seed(bond, q),
+            KeyTerm::Week(w) => week_session_seed(bond, &self.chain, w, &self.journal.installation),
+        }
+    }
+
+    pub fn term_public_key(&self, bond: &VoterBond, term: KeyTerm) -> Vec<u8> {
+        VoteSigner::from_seed(&self.term_seed(bond, term)).public_key()
+    }
+
     /// Sign the node's current vote target with every bond whose key of the target's period is
     /// this installation's registered key.
     pub fn step(&mut self, rpc: &mut dyn NodeRpc, bonds: &[VoterBond]) -> Result<VoteReport, WalletError> {
@@ -561,46 +629,56 @@ impl VoteDuty {
         }
         let floor = self.journal.floor().unwrap_or(0);
         let keys = rpc.call("getvotekeys", json!({"period": link.period}))?;
+        let week = keys.get("week").and_then(Value::as_u64);
         let keys = keys.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
         for b in bonds {
-            let signer = VoteSigner::from_seed(&session_seed(b, &self.chain, link.period, &self.journal.installation));
-            let kid = key_id(&signer.public_key());
-            let kid_hex = hex::encode(kid);
-            let Some(k) = keys.iter().find(|k| k.get("key_id").and_then(Value::as_str) == Some(kid_hex.as_str())) else {
-                rep.bonds.push((b.label, "not registered by this installation".into()));
-                continue;
-            };
-            if k.get("ejected").and_then(Value::as_bool) == Some(true) {
-                rep.bonds.push((b.label, "ejected".into()));
-                continue;
-            }
-            let index = k.get("index").and_then(Value::as_u64).ok_or_else(bad)?;
-            let counted = k.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
-            let unknown = counted.iter().any(|l| match (l.get(0).and_then(Value::as_u64), l.get(1).and_then(Value::as_u64)) {
-                (Some(s), Some(t)) => t > floor && !self.journal.holds(&kid, link.period, s, t),
-                _ => true,
-            });
-            if unknown {
-                rep.bonds.push((b.label, "journal behind the chain".into()));
-                continue;
-            }
-            match self.journal.reserve_for(&link, &kid, &bond_id(b, &self.chain))? {
-                Ok(()) => {}
-                Err(r) => {
-                    rep.bonds.push((b.label, format!("refused: {r:?} against this journal")));
-                    continue;
+            let mut registered = false;
+            for term in [Some(KeyTerm::Period(link.period)), week.map(KeyTerm::Week)].into_iter().flatten() {
+                let Some(status) = self.vote_with(rpc, &link, floor, &keys, b, term)? else { continue };
+                registered = true;
+                if week.is_some() && matches!(term, KeyTerm::Period(_)) {
+                    rep.period_keys.push(b.label);
                 }
+                rep.bonds.push((b.label, status));
             }
-            let sig = signer.sign(&self.chain, &link).map_err(|e| WalletError::Keys(format!("vote signature: {e:?}")))?;
-            let r = rpc.call("submitvote", json!({"link_hex": hex::encode(link.to_bytes()), "key_index": index, "signature_hex": hex::encode(sig)}));
-            let status = match r {
-                Ok(_) => "voted".to_string(),
-                Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("AlreadyCounted") => "pending".to_string(),
-                Err(e) => format!("not accepted: {e}"),
-            };
-            rep.bonds.push((b.label, status));
+            if !registered {
+                rep.bonds.push((b.label, "not registered by this installation".into()));
+            }
         }
         Ok(rep)
+    }
+
+    /// Sign `link` with the key of `b` for `term` if it is among `keys`; None when it is not.
+    fn vote_with(&mut self, rpc: &mut dyn NodeRpc, link: &VoteLink, floor: u64, keys: &[Value], b: &VoterBond, term: KeyTerm) -> Result<Option<String>, WalletError> {
+        let bad = || WalletError::Format("node response: vote keys".into());
+        let signer = VoteSigner::from_seed(&self.term_seed(b, term));
+        let kid = key_id(&signer.public_key());
+        let kid_hex = hex::encode(kid);
+        let Some(k) = keys.iter().find(|k| k.get("key_id").and_then(Value::as_str) == Some(kid_hex.as_str())) else {
+            return Ok(None);
+        };
+        if k.get("ejected").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some("ejected".into()));
+        }
+        let index = k.get("index").and_then(Value::as_u64).ok_or_else(bad)?;
+        let counted = k.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
+        let unknown = counted.iter().any(|l| match (l.get(0).and_then(Value::as_u64), l.get(1).and_then(Value::as_u64)) {
+            (Some(s), Some(t)) => t > floor && !self.journal.holds(&kid, link.period, s, t),
+            _ => true,
+        });
+        if unknown {
+            return Ok(Some("journal behind the chain".into()));
+        }
+        if let Err(r) = self.journal.reserve_for(link, &kid, &bond_id(b, &self.chain))? {
+            return Ok(Some(format!("refused: {r:?} against this journal")));
+        }
+        let sig = signer.sign(&self.chain, link).map_err(|e| WalletError::Keys(format!("vote signature: {e:?}")))?;
+        let r = rpc.call("submitvote", json!({"link_hex": hex::encode(link.to_bytes()), "key_index": index, "signature_hex": hex::encode(sig)}));
+        Ok(Some(match r {
+            Ok(_) => "voted".to_string(),
+            Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("AlreadyCounted") => "pending".to_string(),
+            Err(e) => format!("not accepted: {e}"),
+        }))
     }
 }
 

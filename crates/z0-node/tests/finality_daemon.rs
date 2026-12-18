@@ -262,3 +262,90 @@ fn a_slow_registration_proof_does_not_delay_votes() {
     assert_eq!(cancelled.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Weekly keys from week 3 (height 30,240): online once in week 2, the wallet proves one
+/// registration for the whole of week 3 against epoch 14 and votes with that key in every
+/// period of the week, with no per-period keys. A second installation that missed the weekly
+/// window falls back to per-period keys and says so.
+#[test]
+fn a_weekly_key_votes_all_week() {
+    const WEEK3: u64 = 30_240;
+    let d = dir("weekly");
+    let mut p = params();
+    p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
+    let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
+    let node = Mutex::new(Node::open_test_fixture(&d.join("node"), p.clone(), p.chain(), rewards).unwrap().0);
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    mine(&node, &[RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x24; 32], blinding: [0x5C; 32] }]);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Local(&node);
+    let (mut w2, keys) = Wallet::open_with_keys(&wpath, PASS).unwrap();
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::create_bond(&mut w2, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    w2.save(&wpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut w2, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w2, &mut rpc, &wpath).unwrap();
+    let key = stake::keystore_key(&mut w2).unwrap();
+    w2.save(&wpath).unwrap();
+    drop((w, w2, keys));
+
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    mine_to(&node, 20_160 + 70);
+    let window = fin(&mut rpc)["weekly"]["registration"].clone();
+    assert_eq!((window["week"].as_u64(), window["epoch"].as_u64(), window["first_period"].as_u64()), (Some(3), Some(14), Some(504)), "{window}");
+    daemon.step(&mut rpc).unwrap();
+    let queue = wpath.with_extension("registrations");
+    let queued: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    let weekly: Vec<&Value> = queued.iter().filter(|q| q["week"].as_u64() == Some(3)).collect();
+    assert_eq!(weekly.len(), 1, "{queued:?}");
+    assert_eq!((weekly[0]["period"].as_u64(), weekly[0]["deadline_height"].as_u64()), (Some(504), Some(WEEK3 - 1)));
+
+    // The weekly key lands somewhere in week 2; nothing registers per period for week 3.
+    while node.lock().unwrap().height() < WEEK3 + 300 {
+        let h = node.lock().unwrap().height();
+        if h + 400 >= WEEK3 || h % 25 == 0 {
+            let r = daemon.step(&mut rpc).unwrap();
+            assert!(!r.messages.iter().any(|m| m.contains("per-period")), "{r:?}");
+        }
+        mine(&node, &[]);
+    }
+    for q in [504, 505] {
+        let k = rpc.call("getvotekeys", json!({"period": q})).unwrap();
+        assert_eq!(k["week"].as_u64(), Some(3));
+        let ks = k["keys"].as_array().unwrap();
+        assert_eq!(ks.len(), 1, "{k}");
+        assert_eq!(ks[0]["weekly"], json!(true));
+    }
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
+    assert!(f["weekly"]["stake_floor_met"].as_bool().unwrap(), "{f}");
+
+    // Another installation of the same bond: its own weekly key is not on chain and the
+    // window for week 3 is gone, so it registers per-period keys and votes with them.
+    let other = d.join("vps");
+    std::fs::create_dir_all(&other).unwrap();
+    let opath = other.join("wallet.json");
+    for ext in ["json", "staking-keystore", "keystore"] {
+        let src = wpath.with_extension(ext);
+        if src.exists() {
+            std::fs::copy(&src, opath.with_extension(ext)).unwrap();
+        }
+    }
+    let _ = std::fs::copy(stake::keystore_path(&wpath), stake::keystore_path(&opath));
+    let (mut vps, _) = StakingDaemon::start_with_rng(&opath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    let mut notice = false;
+    while node.lock().unwrap().height() < WEEK3 + 3 * 1440 + 200 {
+        daemon.step(&mut rpc).unwrap();
+        let r = vps.step(&mut rpc).unwrap();
+        notice |= r.messages.iter().any(|m| m.contains("per-period keys"));
+        mine(&node, &[]);
+    }
+    assert!(notice, "no notice for per-period keys");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 3 * 1440, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
