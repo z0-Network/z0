@@ -390,6 +390,8 @@ pub struct Core {
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
     held: Option<Held>,
+    /// The open wallet was matched against the bond registry this session.
+    bonds_searched: bool,
     /// The queued payments wait for the passphrase again (old when the wallet was signed in).
     queue_held: bool,
     /// The amount on the Stake page whose bond notes are prepared ahead.
@@ -563,6 +565,7 @@ impl Core {
             catching_up: false,
             reg_ready: None,
             held: None,
+            bonds_searched: false,
             queue_held: false,
             prep: None,
             stake_after: None,
@@ -675,10 +678,37 @@ impl Core {
 
     /// Refresh the node's staking info and the bonds' registry state after a sync.
     fn refresh_staking(&mut self, rpc: &mut dyn z0_wallet::NodeRpc, out: &mut Vec<Event>) {
+        let public = self.on_public_nodes();
         let Some(o) = self.open.as_mut() else { return };
         match stake::staking_info(rpc) {
             Ok(info) => self.stake_info = Some(info),
             Err(_) => self.stake_info = None,
+        }
+        // A wallet restored while the registry could not be read holds no bonds: look again,
+        // once a session, when the wallet's own node serves it and the keys are at hand.
+        if !self.bonds_searched && !public && o.wallet.staking().bonds.is_empty() {
+            if let Some(keys) = self.held.as_ref().map(|h| h.keys.clone()) {
+                if let Ok(n) = stake::recover_bonds(&mut o.wallet, &keys, rpc, &o.path) {
+                    self.bonds_searched = true;
+                    if n > 0 {
+                        let _ = stake::rebuild_keystore(&mut o.wallet, &keys, &o.path);
+                        o.wallet.scan_mut().reset();
+                        let _ = o.wallet.save(&o.path);
+                        crate::log::line(&format!("staking: {n} bond(s) found in the registry, rescanning"));
+                        self.sched.request_now(Instant::now());
+                    }
+                }
+            }
+        }
+        // A wallet file copied without its keystore: derive the bonds' keys again.
+        if !self.bonds_searched && !public && !o.wallet.staking().bonds.is_empty() && !stake::keystore_path(&o.path).exists() {
+            if let Some(keys) = self.held.as_ref().map(|h| h.keys.clone()) {
+                if stake::rebuild_keystore(&mut o.wallet, &keys, &o.path).is_ok() {
+                    self.bonds_searched = true;
+                    let _ = o.wallet.save(&o.path);
+                    crate::log::line("staking: keystore rebuilt for this wallet file");
+                }
+            }
         }
         if stake::refresh_bonds(&mut o.wallet, rpc, &o.path).is_ok_and(|n| n > 0) {
             let _ = o.wallet.save(&o.path);
@@ -1592,6 +1622,7 @@ impl Core {
         }
         self.held = None;
         self.prep = None;
+        self.bonds_searched = false;
         let book = AddressBook::load_or_new(&path, &wallet)?;
         let notices: Vec<String> = wallet.migration_notice().into_iter().map(str::to_string).collect();
         out.push(Event::Wallet(Some(WalletView::new(&wallet, &path))));
