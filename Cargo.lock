@@ -7896,6 +7896,7 @@ dependencies = [
  "slint-build",
  "sys-locale",
  "tray-icon",
+ "ureq",
  "vtable",
  "vtable-macro",
  "windows-sys 0.61.2",

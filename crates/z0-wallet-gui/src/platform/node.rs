@@ -214,6 +214,8 @@ pub struct BuiltinNode {
     accepting: Option<bool>,
     /// Why the running z0d is not used yet, as last written to the wallet log.
     waiting: String,
+    /// The chain snapshot a new main chain node starts from.
+    fetch: Option<super::snapshot::Fetch>,
 }
 
 /// Whether process `pid` of this user runs a program with the file name of `exe`. Any copy
@@ -363,7 +365,7 @@ fn set_aside_other_chain(data: &Path, shipped: &Path) -> Result<(), String> {
 impl BuiltinNode {
     pub fn new(setup: BuiltinSetup) -> Self {
         let off = setup.exe.is_none().then(|| "this wallet has no built-in node".to_string());
-        Self { setup, child: None, adopted: None, announced: None, grace: BIND_GRACE, stop_wait: Duration::from_secs(30), off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new() }
+        Self { setup, child: None, adopted: None, announced: None, grace: BIND_GRACE, stop_wait: Duration::from_secs(30), off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new(), fetch: None }
     }
 
     fn url(&self) -> String {
@@ -521,6 +523,13 @@ impl BuiltinNode {
             self.off = Some(e);
             return;
         }
+        // A new main chain node starts from the snapshot; one behind a proxy syncs from peers.
+        if self.setup.network == "main" && !self.setup.data.join("blocks.z0").exists() && !self.proxied() {
+            let data = self.setup.data.clone();
+            if !self.fetch.get_or_insert_with(|| super::snapshot::start(data)).finished() {
+                return;
+            }
+        }
         let s = &self.setup;
         let log = std::fs::File::create(s.data.join("z0d.log"));
         let mut cmd = z0_wallet::prover::command(s.exe.as_ref().expect("checked in new"));
@@ -640,6 +649,9 @@ impl NodeProvider for BuiltinNode {
             return LocalNode::default();
         }
         self.start(cfg.accept_peers);
+        if let Some(f) = self.fetch.as_ref().filter(|f| !f.finished()) {
+            return LocalNode { text: f.status(), ready: false };
+        }
         if !self.is_running() {
             return LocalNode::default();
         }
