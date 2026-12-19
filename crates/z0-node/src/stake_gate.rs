@@ -96,6 +96,19 @@ impl Job {
         Ok(())
     }
 
+    /// Remember this call as verified without running it (a checkpointed block).
+    pub fn assume(&self) {
+        let mut r = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+        if r.set.insert(self.key) {
+            r.order.push_back(self.key);
+            while r.order.len() > MAX_REMEMBERED {
+                if let Some(old) = r.order.pop_front() {
+                    r.set.remove(&old);
+                }
+            }
+        }
+    }
+
     /// Proof bytes this job verifies (rate limits).
     pub fn proof_bytes(&self) -> usize {
         self.proof.len()

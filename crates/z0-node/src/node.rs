@@ -143,6 +143,17 @@ impl Remembering {
         h.finalize().into()
     }
 
+    /// Take the proof with these digests as accepted against `context` without verifying it
+    /// (a block on the checkpointed chain, [`assumed_valid`]).
+    fn assume(&self, digests: &TxDigests, context: &TransportContext) {
+        let key = Self::key(digests, context);
+        let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0.len() >= REMEMBERED_GENERATION {
+            seen.1 = std::mem::take(&mut seen.0);
+        }
+        seen.0.insert(key);
+    }
+
     /// Whether the proof with these digests was accepted against `context`.
     pub fn accepted(&self, digests: &TxDigests, context: &TransportContext) -> bool {
         let key = Self::key(digests, context);
@@ -180,6 +191,23 @@ impl PaymentProofVerifier for Remembering {
 /// Header commitments of the most recently stored blocks (oldest forgotten first): lets the
 /// peer network drop an announcement of a block this node has without rebuilding it.
 const RECENT_HEADERS: usize = 4096;
+
+/// Block ids of the main chain from height 1, the first 32 bytes of each. A block whose id is
+/// listed at its height is the block this release was made against: its proofs are not checked
+/// again during a catch-up. Every other rule still applies, and any other block is checked in
+/// full. A block id commits to its whole chain, so a listed id cannot occur on another chain.
+static CHECKPOINTS_MAIN: &[u8] = include_bytes!("../checkpoints/main.bin");
+
+/// Whether the block `id` at `height` is on the checkpointed main chain.
+pub fn assumed_valid(height: u64, id: &BlockId) -> bool {
+    let Some(i) = height.checked_sub(1).and_then(|i| usize::try_from(i).ok()).and_then(|i| i.checked_mul(32)) else { return false };
+    CHECKPOINTS_MAIN.get(i..i + 32).is_some_and(|p| p == &id[..32])
+}
+
+/// The highest checkpointed height.
+pub fn checkpoint_height() -> u64 {
+    (CHECKPOINTS_MAIN.len() / 32) as u64
+}
 
 /// Most disconnected blocks whose payments a reorganization hands back to the mempool. Past
 /// that the wallets resubmit their own.
@@ -268,6 +296,21 @@ impl ProofWork {
                 });
             }
         });
+    }
+
+    /// Take every proof of `block` as verified without running it: only for a block whose id
+    /// is on the checkpointed chain ([`assumed_valid`]).
+    pub fn assume(&self, block: &Incoming) {
+        for (index, verifier, context) in &self.payments {
+            let d = &block.digest.payments[*index];
+            verifier.assume(&TxDigests { statement: d.statement, proof: d.proof }, context);
+        }
+        for job in &self.stake {
+            job.assume();
+        }
+        if let (Some((verifier, digest)), Some(section)) = (&self.root, &block.body.aggregate) {
+            verifier.assume(digest, section.count, &section.root_proof);
+        }
     }
 
     /// Submit `block` with the stake calls verified by [`ProofWork::run`] taken as verified.
@@ -2231,6 +2274,10 @@ impl Incoming {
         self.id
     }
 
+    pub fn height(&self) -> u64 {
+        self.header.height
+    }
+
     /// Whether the block carries payment or stake transactions.
     pub fn has_transactions(&self) -> bool {
         !self.body.payments.is_empty() || !self.stake.is_empty()
@@ -2337,5 +2384,24 @@ fn unregistered_reason(to: &str) -> String {
     match z0_address::short::is_short_address(to) {
         true => format!("payout {} is not a registered address: give the long address", z0_address::short_form(to)),
         false => format!("payout {} is not a registered address", z0_address::short_form(to)),
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoints_match_their_heights_only() {
+        assert_eq!(CHECKPOINTS_MAIN.len() % 32, 0);
+        assert!(checkpoint_height() >= 21_000);
+        let mut first = [0u8; 64];
+        first[..32].copy_from_slice(&hex::decode("4604fd4c0189375ba5b9bedea6a5ab2f552d6d34ba3d39e1cad7ba0774721f40").unwrap());
+        assert!(assumed_valid(1, &first));
+        assert!(!assumed_valid(0, &first));
+        assert!(!assumed_valid(2, &first));
+        assert!(!assumed_valid(checkpoint_height() + 1, &first));
+        first[5] ^= 1;
+        assert!(!assumed_valid(1, &first));
     }
 }

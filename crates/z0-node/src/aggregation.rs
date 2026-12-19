@@ -59,6 +59,16 @@ impl RememberingRoot {
         h.finalize().into()
     }
 
+    /// Take this root as verified without checking it (a checkpointed block).
+    pub fn assume(&self, digest: &Digest64, count: u32, proof: &[u8]) {
+        let key = Self::key(digest, count, proof);
+        let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0.len() >= REMEMBERED_ROOTS {
+            seen.1 = std::mem::take(&mut seen.0);
+        }
+        seen.0.insert(key);
+    }
+
     /// Whether this root was verified.
     pub fn accepted(&self, digest: &Digest64, count: u32, proof: &[u8]) -> bool {
         let key = Self::key(digest, count, proof);

@@ -2733,7 +2733,11 @@ impl Network {
                 Default::default()
             }
         };
-        work.run(&incoming);
+        if crate::node::assumed_valid(incoming.height(), &id) {
+            work.assume(&incoming);
+        } else {
+            work.run(&incoming);
+        }
         let submitted = {
             let mut n = self.node.lock().unwrap();
             if n.has_block(&id) {
