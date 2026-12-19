@@ -262,6 +262,13 @@ pub struct PeerLimits {
     pub evict: bool,
     /// Inbound handshakes in progress at once: beyond, a new connection is closed at once.
     pub max_handshaking: usize,
+    /// Announcements of blocks this node does not need (held, or old news from a node that
+    /// catches up) per second and burst, per peer. Past the burst the peer's announcements are
+    /// ignored for `announce_mute`; a second burst meanwhile disconnects it. Answers to this
+    /// node's requests do not count.
+    pub announce_rate: f64,
+    pub announce_burst: f64,
+    pub announce_mute: Duration,
 }
 
 impl Default for PeerLimits {
@@ -286,6 +293,9 @@ impl Default for PeerLimits {
             eviction_interval: Duration::from_secs(10),
             evict: true,
             max_handshaking: 64,
+            announce_rate: 0.2,
+            announce_burst: 32.0,
+            announce_mute: Duration::from_secs(600),
         }
     }
 }
@@ -796,6 +806,44 @@ impl Rate {
         } else {
             Duration::from_secs_f64((-self.tokens / self.rate).min(60.0))
         }
+    }
+}
+
+/// What to do with a block announcement of a peer ([`Announced::heed`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Heed {
+    Look,
+    Ignore,
+    Mute,
+    Drop,
+}
+
+/// A peer's budget for announcements of blocks this node does not need.
+struct Announced {
+    budget: Rate,
+    mute: Duration,
+    muted: Option<Instant>,
+}
+
+impl Announced {
+    fn new(limits: &PeerLimits) -> Self {
+        Self { budget: Rate::new(limits.announce_rate, limits.announce_burst.max(1.0)), mute: limits.announce_mute, muted: None }
+    }
+
+    /// `wanted` is asked only while the peer is not muted.
+    fn heed(&mut self, wanted: impl FnOnce() -> bool) -> Heed {
+        if self.muted.is_some_and(|at| at.elapsed() < self.mute) {
+            return if self.budget.try_take(1.0) { Heed::Ignore } else { Heed::Drop };
+        }
+        if wanted() {
+            return Heed::Look;
+        }
+        if self.budget.try_take(1.0) {
+            return Heed::Ignore;
+        }
+        self.muted = Some(Instant::now());
+        self.budget.tokens = self.budget.burst;
+        Heed::Mute
     }
 }
 
@@ -2360,6 +2408,32 @@ impl Network {
         self.recent.lock().unwrap().iter().find(|b| b.key == *key).cloned()
     }
 
+    /// Whether an announced block is worth decoding: not handled or held already, and not old
+    /// news (below the finalized height, the reorg horizon or [`OLD_ANNOUNCEMENT_DEPTH`]).
+    fn wanted(&self, h: &ChildHeader) -> bool {
+        let key = h.commitment();
+        if self.seen.lock().unwrap().set.contains(&key) {
+            return false;
+        }
+        let n = self.node.lock().unwrap();
+        let floor = n.finalized_height().max(n.chain().ledger().reorg_base());
+        !n.has_header(&key) && h.height > floor && h.height + OLD_ANNOUNCEMENT_DEPTH > n.height()
+    }
+
+    /// Apply peer `conn`'s announcement budget to a block with header `h`: `Ok(true)` to look
+    /// at it, `Ok(false)` to skip it, `Err` with the reason to disconnect.
+    fn heed(&self, conn: &Conn, announced: &mut Announced, h: &ChildHeader) -> Result<bool, String> {
+        match announced.heed(|| self.wanted(h)) {
+            Heed::Look => Ok(true),
+            Heed::Ignore => Ok(false),
+            Heed::Mute => {
+                eprintln!("z0d: peer {} keeps announcing blocks this node has or does not need; its announcements are ignored for {} s", conn.id, announced.mute.as_secs());
+                Ok(false)
+            }
+            Heed::Drop => Err("kept announcing blocks this node does not need".into()),
+        }
+    }
+
     /// Check the header and seal of an announced block and fill it from the pools.
     fn examine(&self, p: &mut Partial) -> Work {
         {
@@ -2931,6 +3005,7 @@ impl Network {
         let limits = self.limits();
         let mut serve = Rate::new(limits.serve_rate, 4.0 * self.batch_bytes as f64);
         let mut proofs = Rate::new(limits.proof_rate, limits.proof_burst.unwrap_or(2.0 * self.max_message as f64));
+        let mut announced = Announced::new(&limits);
         // Proof bytes this peer may have verified now: false drops the transaction.
         let mut may_verify = |proof: &[u8]| proofs.try_take(proof.len() as f64);
         loop {
@@ -3122,8 +3197,16 @@ impl Network {
                     }
                 }
                 Msg::NewBlock { block } => {
+                    let header = ChildHeader::from_bytes(&block.header);
                     // The answer to this node's `GetBlock`, if it is that block.
-                    let asked = relay.asked_full.take().filter(|k| ChildHeader::from_bytes(&block.header).is_some_and(|h| h.commitment() == *k));
+                    let asked = relay.asked_full.take().filter(|k| header.as_ref().is_some_and(|h| h.commitment() == *k));
+                    if let (None, Some(h)) = (asked, &header) {
+                        match self.heed(conn, &mut announced, h) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(why) => return why,
+                        }
+                    }
                     let o = self.offer(block);
                     if o.refetch.is_some() && !below_finality {
                         hint = o.refetch;
@@ -3153,6 +3236,14 @@ impl Network {
                     }
                 }
                 Msg::CompactBlock(compact) => {
+                    // The header alone decides whether the rest is decoded.
+                    if let Some(h) = ChildHeader::from_bytes(&compact.header) {
+                        match self.heed(conn, &mut announced, &h) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(why) => return why,
+                        }
+                    }
                     let mut partial = match Partial::decode(compact) {
                         Ok(p) => p,
                         Err(why) => {
@@ -3649,6 +3740,73 @@ mod tests {
         assert!(asked >= 4, "asked {asked} times in 4 s at one per 300 ms of silence");
         assert!(closed_after(&mut silent).is_some(), "silent beyond the idle timeout");
         assert_eq!(net.peer_count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unwanted_announcements_are_ignored_then_muted_then_dropped() {
+        let limits = PeerLimits { announce_rate: 0.0, announce_burst: 3.0, announce_mute: Duration::from_millis(300), ..PeerLimits::default() };
+        let mut a = Announced::new(&limits);
+        for _ in 0..10 {
+            assert_eq!(a.heed(|| true), Heed::Look, "a block this node needs costs nothing");
+        }
+        for _ in 0..3 {
+            assert_eq!(a.heed(|| false), Heed::Ignore);
+        }
+        assert_eq!(a.heed(|| false), Heed::Mute);
+        // Muted: nothing is looked at, and another burst drops the peer.
+        for _ in 0..3 {
+            assert_eq!(a.heed(|| panic!("looked at while muted")), Heed::Ignore);
+        }
+        assert_eq!(a.heed(|| true), Heed::Drop);
+        // The mute ends.
+        let mut a = Announced::new(&PeerLimits { announce_burst: 1.0, ..limits });
+        assert_eq!(a.heed(|| false), Heed::Ignore);
+        assert_eq!(a.heed(|| false), Heed::Mute);
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(a.heed(|| true), Heed::Look);
+    }
+
+    #[test]
+    fn a_peer_that_floods_old_announcements_is_dropped_but_answers_never_count() {
+        let limits = PeerLimits { announce_rate: 0.0, announce_burst: 4.0, ..PeerLimits::default() };
+        let (net, addr, dir) = quiet_node("flood", limits);
+        let mut c = raw(addr);
+        // A header at the genesis height: below anything this node could connect. The rest of
+        // the message is not even decoded.
+        let old = ChildHeader { version: 1, family: 0, parent: [0; 64], height: 0, body_root: [0; 64], time: 0, target: [0xff; 32] }.to_bytes().to_vec();
+        let full = || Msg::NewBlock { block: WireBlock { header: old.clone(), seal: vec![], body: vec![] } };
+        let compact = || Msg::CompactBlock(Compact { header: old.clone(), seal: vec![], rewards: vec![], payments: vec![], stake: vec![], prefilled: vec![], aggregate: None });
+        // Still connected: a request is answered.
+        let answered = |c: &mut PeerConn, n: u8| {
+            c.send(&Msg::GetBlocks { locator: vec![[n; 64]] }).unwrap();
+            c.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            loop {
+                match c.recv() {
+                    Ok(Msg::Blocks { .. }) => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        };
+        for _ in 0..20 {
+            c.send(&Msg::Blocks { blocks: vec![], more: false }).unwrap();
+        }
+        assert!(answered(&mut c, 1), "answers do not count");
+        for m in [full(), compact(), full(), compact()] {
+            c.send(&m).unwrap();
+        }
+        assert!(answered(&mut c, 2), "within the budget");
+        // Past it: muted, then a second burst drops the peer.
+        for _ in 0..5 {
+            c.send(&compact()).unwrap();
+        }
+        assert!(answered(&mut c, 3), "muted, not dropped");
+        for _ in 0..4 {
+            c.send(&full()).unwrap();
+        }
+        assert!(closed_after(&mut c).is_some(), "dropped");
+        wait_for("the peer gone", || net.peer_count() == 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
