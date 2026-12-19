@@ -180,6 +180,9 @@ pub const MAX_MESSAGE_PAYMENTS: u32 = 1536 * 1024 * 1024;
 /// anchors) and framing.
 pub const MESSAGE_MARGIN: u32 = 16 * 1024 * 1024;
 pub const BATCH: usize = 500;
+
+/// Silence of the peer leading a catch-up after which another peer is asked.
+const SYNC_LEAD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Stored bytes per `Blocks` answer at most (at least one block is always sent); further
 /// bounded so the answer fits the message cap ([`batch_bytes`]).
 pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -1307,6 +1310,9 @@ pub struct Network {
     /// Statement and proof bytes `recent` may hold.
     recent_bytes: usize,
     seen: Arc<Mutex<Seen>>,
+    /// The peer this node is catching up from, when it was last asked, and whether that
+    /// request is still unanswered.
+    sync_lead: Arc<Mutex<Option<(PeerId, Instant, bool)>>>,
     stats: Arc<Mutex<RelayStats>>,
     /// Bytes of `Blocks` answers queued for all peers ([`SERVE_QUEUE_BYTES`]).
     serving: Arc<AtomicUsize>,
@@ -1365,6 +1371,7 @@ impl Network {
             recent: Arc::default(),
             recent_bytes: max_message.saturating_sub(MESSAGE_MARGIN) as usize,
             seen: Arc::default(),
+            sync_lead: Arc::default(),
             stats: Arc::default(),
             serving: Arc::default(),
             book: Arc::new(Mutex::new(AddrBook::new(false))),
@@ -2434,7 +2441,7 @@ impl Network {
         match self.connect_rebuilt(block, id) {
             Offer::New => tx.mark_useful(),
             Offer::Orphan => {
-                if !*below_finality {
+                if !*below_finality && self.take_sync_lead(id) {
                     tx.send(self.get_blocks());
                 }
             }
@@ -2669,6 +2676,37 @@ impl Network {
         self.get_blocks_from(None)
     }
 
+    /// Whether `peer` may be asked for blocks now. One peer leads a catch-up at a time and has
+    /// one request open, so the same batch is not sent twice; another peer takes over when the
+    /// lead has not answered for [`SYNC_LEAD_TIMEOUT`].
+    fn take_sync_lead(&self, peer: PeerId) -> bool {
+        let mut lead = self.sync_lead.lock().unwrap();
+        if lead.is_some_and(|(p, at, open)| (p != peer || open) && at.elapsed() < SYNC_LEAD_TIMEOUT) {
+            return false;
+        }
+        *lead = Some((peer, Instant::now(), true));
+        true
+    }
+
+    /// `peer` answered a request for blocks.
+    fn answered_sync_lead(&self, peer: PeerId) {
+        let mut lead = self.sync_lead.lock().unwrap();
+        if let Some((p, at, open)) = lead.as_mut() {
+            if *p == peer {
+                *open = false;
+                *at = Instant::now();
+            }
+        }
+    }
+
+    /// Give up the lead held by `peer` (it disconnected).
+    fn drop_sync_lead(&self, peer: PeerId) {
+        let mut lead = self.sync_lead.lock().unwrap();
+        if lead.is_some_and(|(p, _, _)| p == peer) {
+            *lead = None;
+        }
+    }
+
     /// `hint`: the last block this peer gave us. Our own chain cannot name a place on a deep
     /// side branch, so without it the peer would send the same batch again.
     fn get_blocks_from(&self, hint: Option<z0_ledger::BlockId>) -> Msg {
@@ -2782,6 +2820,7 @@ impl Network {
             let mut reader = stream;
             let reason = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
             net.peers.lock().unwrap().retain(|p| p.info.id != id);
+            net.drop_sync_lead(id);
             let _ = reader.shutdown(std::net::Shutdown::Both);
             let _ = reason;
         });
@@ -2953,7 +2992,7 @@ impl Network {
                     if (network, genesis) != ours {
                         return "different network or genesis".into();
                     }
-                    if height > our_height {
+                    if height > our_height && self.take_sync_lead(id) {
                         tx.send(self.get_blocks());
                     }
                 }
@@ -2995,6 +3034,7 @@ impl Network {
                         self.misbehaved(id, key, SCORE_MALFORMED, "oversized batch");
                         return "oversized batch".into();
                     }
+                    self.answered_sync_lead(id);
                     let (mut refused, mut again) = (false, false);
                     let (count, more) = (blocks.len(), more && !blocks.is_empty());
                     for b in blocks {
@@ -3027,7 +3067,7 @@ impl Network {
                             break;
                         }
                     }
-                    if !refused && (again || count == BATCH || more) {
+                    if !refused && (again || count == BATCH || more) && self.take_sync_lead(id) {
                         tx.send(self.get_blocks_from(hint));
                     }
                 }
@@ -3079,7 +3119,7 @@ impl Network {
                         Work::Ok => {}
                         Work::Known | Work::Later => continue,
                         Work::Orphan => {
-                            if !below_finality {
+                            if !below_finality && self.take_sync_lead(id) {
                                 tx.send(self.get_blocks());
                             }
                             continue;
@@ -3147,7 +3187,7 @@ impl Network {
                         return "transactions nobody asked for".into();
                     };
                     if txs.is_empty() {
-                        if !below_finality {
+                        if !below_finality && self.take_sync_lead(id) {
                             tx.send(self.get_blocks());
                         }
                         continue;
