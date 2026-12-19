@@ -1120,7 +1120,7 @@ pub fn create_bond_timed(
         to: format!("bond #{index}"),
         reference_height: reference,
         // A creation must be mined in its own epoch (ledger rule `epoch(r + 1) = epoch(h)`).
-        valid_until_height: ((creation_epoch + 1) * eb).min(reference + 1 + 240),
+        valid_until_height: ((creation_epoch + 1) * eb).min(reference + 1 + CREATION_WINDOW_BLOCKS),
         created_unix: now_unix(),
         mined_height: None,
         registration: false,
@@ -1901,6 +1901,7 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
     }
     let mut unbonds = std::mem::take(&mut wallet.staking_mut().unbonds);
     let mut changed = 0;
+    let mut unmined = Vec::new();
     for b in &mut wallet.staking_mut().bonds {
         let before = b.clone();
         if let Some(rec) = requests.get(&b.index) {
@@ -1933,10 +1934,11 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
         b.registered_height = registry.bonds.get(&b.commitment).copied();
         if b.registered_height.is_some() {
             b.creation = None;
-        } else if b.creation.as_ref().is_some_and(|c| tip > c.reference_height + 2 * eb) {
-            // Never mined in its epoch: dropped (the input was released by the scanner).
-            b.creation = None;
+        } else if b.exit.is_none() && tip >= creation_deadline(b, eb) + DROP_MARGIN_BLOCKS {
+            // Never mined: the creation can no longer be mined and its input is spendable again.
+            unmined.push(b.index);
             dropped.push((b.index, b.commitment.clone()));
+            continue;
         }
         b.slashed = registry.forfeited.contains(&b.exit_tag);
         b.ejected = !b.slashed && registry.slashed.contains(&b.exit_tag);
@@ -1950,10 +1952,31 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
             changed += 1;
         }
     }
+    if !unmined.is_empty() {
+        for i in &unmined {
+            unbonds.remove(i);
+        }
+        wallet.staking_mut().bonds.retain(|b| !unmined.contains(&b.index));
+        changed += unmined.len();
+    }
     wallet.staking_mut().unbonds = unbonds;
     forgotten += changed;
     let _ = prune_keystore(wallet, path, &dropped);
     Ok(forgotten)
+}
+
+/// Blocks after its reference in which a creation can still be mined.
+const CREATION_WINDOW_BLOCKS: u64 = 240;
+
+/// Blocks past a creation deadline before an unregistered bond is dropped.
+const DROP_MARGIN_BLOCKS: u64 = 6;
+
+/// The last height that can mine the creation of `b`: the end of its creation epoch, or the
+/// payment window of its reference when that ends first. A bond without its submission (one an
+/// older wallet stopped tracking) uses the end of its creation epoch.
+fn creation_deadline(b: &BondEntry, eb: u64) -> u64 {
+    let epoch_end = (b.creation_epoch + 1) * eb;
+    b.creation.as_ref().map_or(epoch_end, |c| epoch_end.min(c.reference_height + 1 + CREATION_WINDOW_BLOCKS))
 }
 
 struct Registry {
@@ -2656,6 +2679,32 @@ mod tests {
         queue_stake(&mut w, &[10, 10]);
         assert_eq!(forget_other_chain(&mut w, &mut Registered(vec![]), Path::new("w.json")).unwrap(), 0);
         assert_eq!(w.staking().stake_queue, vec![10, 10]);
+    }
+
+    #[test]
+    fn creation_deadline_ends_with_epoch_or_window() {
+        let mut b = BondEntry {
+            index: 0,
+            denomination: 1,
+            term_epochs: 30,
+            creation_epoch: 7,
+            activation_epoch: 9,
+            unlock_epoch: 39,
+            commitment: String::new(),
+            exit_tag: String::new(),
+            unlock_lag_epochs: 7,
+            creation: None,
+            registered_height: None,
+            exit: None,
+            exited_height: None,
+            slashed: false,
+            ejected: false,
+        };
+        assert_eq!(creation_deadline(&b, 100), 800);
+        b.creation = Some(StakeSubmission { id: String::new(), reference_height: 710, fee: 0, created_unix: 0, output: None });
+        assert_eq!(creation_deadline(&b, 100), 800);
+        b.creation = Some(StakeSubmission { id: String::new(), reference_height: 120, fee: 0, created_unix: 0, output: None });
+        assert_eq!(creation_deadline(&b, 2880), 361);
     }
 
     #[test]

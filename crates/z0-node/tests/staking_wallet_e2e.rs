@@ -522,11 +522,13 @@ fn stale_keystore_bonds_are_skipped_and_pruned() {
     assert!(foreign(&r).is_empty(), "{r:?}");
     assert!(daemon.log().events.iter().all(|e| e.bond == real.index), "{:?}", daemon.log().events);
 
-    // The lost creation is past its epoch: the refresh drops it, and the keystore keeps bond 0.
+    // The lost creation is past its epoch: the refresh drops it from the wallet, its input is
+    // spendable again, and the keystore keeps bond 0.
     mine_to(&node, 9 * L + 200);
     sync(&mut w, &mut rpc).unwrap();
     stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
-    assert!(w.staking().bonds.iter().any(|b| b.index == lost.index && b.creation.is_none() && b.registered_height.is_none()));
+    assert_eq!(w.staking().bonds.iter().map(|b| b.index).collect::<Vec<_>>(), vec![real.index]);
+    assert_eq!(w.scan().notes.iter().filter(|n| n.amount == D1000 && w.scan().is_spendable(n)).count(), 1);
     assert_eq!(indices(), vec![real.index]);
     w.save(&wpath).unwrap();
 
