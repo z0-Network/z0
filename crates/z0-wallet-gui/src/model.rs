@@ -321,7 +321,8 @@ impl DaemonStatus {
                 let mut voted = 0;
                 let mut issues = Vec::new();
                 for m in &s.messages {
-                    if m.ends_with(" vote: voted") {
+                    // `pending`: the node already holds this epoch's vote of the bond.
+                    if m.ends_with(" vote: voted") || m.ends_with(" vote: pending") {
                         voted += 1;
                     } else {
                         issues.push(m.replacen(" vote: ", " did not vote: ", 1));
@@ -1441,6 +1442,9 @@ mod tests {
         let ok = DaemonStatus::from_step(&Ok(votes(&["bond #18 vote: voted", "bond #19 vote: voted"])), None);
         assert_eq!(ok.text, "Auto attest on. Next attestation around height 12,268. 2 of 2 bonds voted this epoch.");
         assert!(!ok.problem);
+        let held = DaemonStatus::from_step(&Ok(votes(&["bond #18 vote: voted", "bond #19 vote: pending"])), None);
+        assert_eq!(held.text, ok.text);
+        assert!(!held.problem);
         let bad = DaemonStatus::from_step(&Ok(votes(&["bond #18 vote: voted", "bond #19 vote: not accepted: late"])), None);
         assert_eq!(
             bad.text,
