@@ -182,7 +182,7 @@ pub const MESSAGE_MARGIN: u32 = 16 * 1024 * 1024;
 pub const BATCH: usize = 500;
 
 /// Silence of the peer leading a catch-up after which another peer is asked.
-const SYNC_LEAD_TIMEOUT: Duration = Duration::from_secs(15);
+const SYNC_LEAD_TIMEOUT: Duration = Duration::from_secs(8);
 /// Stored bytes per `Blocks` answer at most (at least one block is always sent); further
 /// bounded so the answer fits the message cap ([`batch_bytes`]).
 pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -2985,6 +2985,12 @@ impl Network {
                     self.book.lock().unwrap().shun(a, unix_now());
                 }
                 return "on a branch below the finalized height".into();
+            }
+            // A peer drops a request that arrives while its last answer is still going out, and
+            // a busy peer is never silent long enough for the ping ask: while behind, ask again
+            // whenever no request is open or the open one went unanswered.
+            if hello_seen && !below_finality && peer_height > self.node.lock().unwrap().height() && self.take_sync_lead(id) {
+                tx.send(self.get_blocks());
             }
             match msg {
                 Msg::Rules { .. } => {}
