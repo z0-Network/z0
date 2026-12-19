@@ -1351,12 +1351,27 @@ pub fn serve(node: Arc<Mutex<Node>>, addr: &str, token: String) -> std::io::Resu
 /// As `serve`, relaying RPC-submitted blocks to `net` peers.
 pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option<Network>) -> std::io::Result<()> {
     check_token(&token).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
-    let expected = format!("Bearer {token}");
+    let server = Arc::new(tiny_http::Server::http(addr).map_err(std::io::Error::other)?);
+    let expected = Arc::new(format!("Bearer {token}"));
     let max_request = if node.lock().unwrap().payments_enabled() { MAX_REQUEST_PAYMENTS } else { MAX_REQUEST };
+    for _ in 1..RPC_WORKERS {
+        let (server, node, expected, net) = (server.clone(), node.clone(), expected.clone(), net.clone());
+        std::thread::Builder::new().name("rpc".into()).spawn(move || serve_requests(&server, &node, &expected, max_request, net.as_ref()))?;
+    }
+    serve_requests(&server, &node, &expected, max_request, net.as_ref());
+    Ok(())
+}
+
+/// Requests answered side by side: a slow one (a block, a payment proof, a long `getblocks`)
+/// does not hold up `getblockcount` or a template.
+const RPC_WORKERS: usize = 8;
+/// An answer slower than this is logged with its method.
+const SLOW_RPC: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str, max_request: u64, net: Option<&Network>) {
     for mut req in server.incoming_requests() {
         let mut stop = false;
-        let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), &expected));
+        let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), expected));
         let response = if !authed {
             json!({"error": "unauthorized"})
         } else if req.body_length().unwrap_or(0) as u64 > max_request {
@@ -1367,8 +1382,14 @@ pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option
             let read = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), max_request + 1), &mut body);
             match read.ok().filter(|_| body.len() as u64 <= max_request).and_then(|_| serde_json::from_slice::<Value>(&body).ok()) {
                 Some(request) => {
-                    stop = request.get("method").and_then(Value::as_str) == Some("stop");
-                    handle_with(&node, &request, net.as_ref())
+                    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+                    stop = method == "stop";
+                    let started = std::time::Instant::now();
+                    let answer = handle_with(node, &request, net);
+                    if started.elapsed() > SLOW_RPC {
+                        eprintln!("z0d: RPC {} took {:.1} s", method.chars().take(32).collect::<String>(), started.elapsed().as_secs_f64());
+                    }
+                    answer
                 }
                 None => json!({"error": "bad request"}),
             }
@@ -1376,7 +1397,7 @@ pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option
         let status = if response.get("error") == Some(&json!("unauthorized")) { 401 } else { 200 };
         let _ = req.respond(tiny_http::Response::from_string(response.to_string()).with_status_code(status));
         if stop {
-            if let Some(net) = &net {
+            if let Some(net) = net {
                 net.shutdown();
             }
             // Every block write happens under this lock and is synced, so nothing is half written.
@@ -1385,7 +1406,6 @@ pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option
             std::process::exit(0);
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
