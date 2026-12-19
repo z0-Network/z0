@@ -185,6 +185,9 @@ pub const BATCH: usize = 500;
 const SYNC_LEAD_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a peer's new request for blocks waits for this node's last answer to go out.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// An announced block this many blocks or more below the tip is old news: a node catching up
+/// passed it on. It is not checked or passed on further.
+const OLD_ANNOUNCEMENT_DEPTH: u64 = 32;
 /// Stored bytes per `Blocks` answer at most (at least one block is always sent); further
 /// bounded so the answer fits the message cap ([`batch_bytes`]).
 pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -2369,7 +2372,7 @@ impl Network {
             }
             // A block on a branch that forks below the reorg horizon can never be connected,
             // so it is not checked or passed on.
-            if p.header.height <= n.chain().ledger().reorg_base() {
+            if p.header.height <= n.chain().ledger().reorg_base() || p.header.height + OLD_ANNOUNCEMENT_DEPTH <= n.height() {
                 return Work::Known;
             }
             match n.check_seal(&p.header, &p.seal, (self.now)()) {
@@ -3088,7 +3091,11 @@ impl Network {
                             (Offer::New, Some(stored)) => {
                                 tx.mark_useful();
                                 fresh = true;
-                                self.relay(&stored, Some(id));
+                                // Blocks of a catch-up are old news to the other peers; only
+                                // the last batch, which reaches the tip, is passed on.
+                                if !more {
+                                    self.relay(&stored, Some(id));
+                                }
                             }
                             (Offer::BelowFinality(why), _) => {
                                 self.note_fork(id, &mut below_finality, &why);
