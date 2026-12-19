@@ -49,6 +49,7 @@ pub mod profile;
 pub mod public_rpc;
 pub mod rpc;
 pub mod selfcheck;
+pub mod snapshot;
 pub mod stall;
 pub mod stake_suites;
 pub mod stake_verifier;

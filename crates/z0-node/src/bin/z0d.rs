@@ -15,6 +15,7 @@
 //!        z0d genesis --network dev --premine X [--name z0-dev...] [--dev-option a,b] [...]
 //!        z0d version | capabilities
 //!        z0d verify-proof payment|stake --bundle DIR --input FILE --proof FILE [--duty HEX]
+//!        z0d snapshot export BLOCK_STORE OUT HEIGHT | snapshot verify FILE
 //! `z0d status` asks the running node why its tip is not moving and prints one screen (exit
 //! code 2 when no lane produces blocks). docs/deployment.md "When the tip does not move".
 //! `X` is a z0 address or a hex capability made for that network. Networks with mainnet rules
@@ -26,6 +27,10 @@
 //! holds `payment-suites/pa2-main` and `stake-suites/sa2-main`, `--input` is the prover input the
 //! proof was made from. Exit status 0 only for a valid proof. Release packaging runs it
 //! (`z0_node::selfcheck`).
+//!
+//! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
+//! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
+//! one (`z0_node::snapshot`).
 //!
 //! Networks (`z0_node::profile`):
 //! * `main` (the default, `z0-main`) and `test` (`z0-test`) run from `<data_dir>/genesis.json`.
@@ -79,6 +84,24 @@ use z0_node::{public_rpc, rpc, Node};
 fn fail(msg: String) -> ! {
     eprintln!("z0d: {msg}");
     std::process::exit(1);
+}
+
+/// `z0d snapshot export BLOCK_STORE OUT HEIGHT` and `z0d snapshot verify FILE`.
+fn snapshot(raw: Vec<String>) -> ! {
+    let args: Vec<&str> = raw.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["export", from, out, height] => {
+            let height = height.parse().unwrap_or_else(|_| fail(format!("snapshot: bad height {height}")));
+            z0_node::snapshot::export(from.as_ref(), out.as_ref(), height).unwrap_or_else(|e| fail(format!("snapshot: {e}")));
+            println!("{out}: blocks 1 to {height}");
+        }
+        ["verify", file] => {
+            let height = z0_node::snapshot::verify(file.as_ref()).unwrap_or_else(|e| fail(format!("snapshot: {e}")));
+            println!("{file}: main chain blocks 1 to {height}");
+        }
+        _ => fail("usage: z0d snapshot export BLOCK_STORE OUT HEIGHT | snapshot verify FILE".into()),
+    }
+    std::process::exit(0);
 }
 
 /// `z0d genesis --network main|test|dev ...`: write the parameters of a new chain
@@ -263,6 +286,7 @@ fn main() {
             return;
         }
         Some("verify-proof") => verify_proof(raw.collect()),
+        Some("snapshot") => snapshot(raw.collect()),
         _ => {}
     }
     let mut raw = first.into_iter().chain(raw);

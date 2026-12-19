@@ -354,6 +354,31 @@ fn read_raw(file: &File, at: u64, size: u64) -> Option<([u8; 8], [u8; 64], Vec<u
     Some((len_bytes, check, payload))
 }
 
+/// Read the records of the store file at `path` in order without changing it. `each` gets
+/// each record's offset, its whole length (length field, payload and check) and the block.
+/// Stops at the first record that is cut short or fails its check; returns where it stopped
+/// and the file size.
+pub fn scan(path: &Path, mut each: impl FnMut(u64, u64, Opened) -> Result<(), String>) -> Result<(u64, u64), String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut magic = [0u8; 16];
+    if size < MAGIC.len() as u64 || read_at(&file, &mut magic, 0).is_err() || &magic != MAGIC {
+        return Err("not a z0 block store".into());
+    }
+    let mut at = MAGIC.len() as u64;
+    while let Some((len, check, payload)) = read_raw(&file, at, size) {
+        match open_record(&len, &payload) {
+            Some((block, expected)) if expected == check => {
+                let whole = 8 + payload.len() as u64 + 64;
+                each(at, whole, block)?;
+                at += whole;
+            }
+            _ => break,
+        }
+    }
+    Ok((at, size))
+}
+
 /// `head`: the payload up to the body.
 fn checksum(len: &[u8; 8], head: &[u8], id: &BlockId) -> [u8; 64] {
     let mut h = Sha3_512::new();
