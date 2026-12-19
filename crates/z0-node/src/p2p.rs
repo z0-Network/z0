@@ -2696,6 +2696,12 @@ impl Network {
         true
     }
 
+    /// Make `peer` the lead with a request open, whoever held it: it just sent new blocks.
+    fn keep_sync_lead(&self, peer: PeerId) -> bool {
+        *self.sync_lead.lock().unwrap() = Some((peer, Instant::now(), true));
+        true
+    }
+
     /// `peer` answered a request for blocks.
     fn answered_sync_lead(&self, peer: PeerId) {
         let mut lead = self.sync_lead.lock().unwrap();
@@ -3068,7 +3074,7 @@ impl Network {
                         return "oversized batch".into();
                     }
                     self.answered_sync_lead(id);
-                    let (mut refused, mut again) = (false, false);
+                    let (mut refused, mut again, mut fresh) = (false, false, false);
                     let (count, more) = (blocks.len(), more && !blocks.is_empty());
                     for b in blocks {
                         let o = self.offer(b);
@@ -3081,6 +3087,7 @@ impl Network {
                         match (o.offer, o.stored) {
                             (Offer::New, Some(stored)) => {
                                 tx.mark_useful();
+                                fresh = true;
                                 self.relay(&stored, Some(id));
                             }
                             (Offer::BelowFinality(why), _) => {
@@ -3100,7 +3107,10 @@ impl Network {
                             break;
                         }
                     }
-                    if !refused && (again || count == BATCH || more) && self.take_sync_lead(id) {
+                    // A peer that just sent new blocks is asked for the next ones at once,
+                    // even when another peer took the lead meanwhile.
+                    let lead = |net: &Self| if fresh { net.keep_sync_lead(id) } else { net.take_sync_lead(id) };
+                    if !refused && (again || count == BATCH || more) && lead(self) {
                         tx.send(self.get_blocks_from(hint));
                     }
                 }
