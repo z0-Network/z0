@@ -183,6 +183,8 @@ pub const BATCH: usize = 500;
 
 /// Silence of the peer leading a catch-up after which another peer is asked.
 const SYNC_LEAD_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a peer's new request for blocks waits for this node's last answer to go out.
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// Stored bytes per `Blocks` answer at most (at least one block is always sent); further
 /// bounded so the answer fits the message cap ([`batch_bytes`]).
 pub const BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -2909,6 +2911,8 @@ impl Network {
         // the queue overflows and the peer is dropped before it syncs. It asks again on the next
         // announcement or batch.
         let answers = Arc::new(AtomicUsize::new(0));
+        // The locator of the last request answered, to tell a repeat from the next request.
+        let mut last_asked: Option<Vec<z0_ledger::BlockId>> = None;
         let limits = self.limits();
         let mut serve = Rate::new(limits.serve_rate, 4.0 * self.batch_bytes as f64);
         let mut proofs = Rate::new(limits.proof_rate, limits.proof_burst.unwrap_or(2.0 * self.max_message as f64));
@@ -3007,9 +3011,22 @@ impl Network {
                     }
                 }
                 Msg::GetBlocks { locator } => {
+                    // One answer goes out at a time. A repeat of the request being answered is
+                    // dropped; the next request waits for that answer, since a peer whose
+                    // request is dropped waits for it.
                     if answers.load(Ordering::SeqCst) > 0 {
-                        continue;
+                        if last_asked.as_ref() == Some(&locator) {
+                            continue;
+                        }
+                        let until = Instant::now() + ANSWER_WAIT;
+                        while answers.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        if answers.load(Ordering::SeqCst) > 0 {
+                            continue;
+                        }
                     }
+                    last_asked = Some(locator.clone());
                     // Only the positions under the lock; the blocks are read after it.
                     let ((refs, more), reader) = {
                         let n = self.node.lock().unwrap();
