@@ -2367,6 +2367,11 @@ impl Network {
             if p.header.height <= n.finalized_height() {
                 return Work::BelowFinality;
             }
+            // A block on a branch that forks below the reorg horizon can never be connected,
+            // so it is not checked or passed on.
+            if p.header.height <= n.chain().ledger().reorg_base() {
+                return Work::Known;
+            }
             match n.check_seal(&p.header, &p.seal, (self.now)()) {
                 Ok(()) => {}
                 Err(ChainError::UnknownParent) => return Work::Orphan,
@@ -2447,7 +2452,8 @@ impl Network {
                     tx.send(self.get_blocks());
                 }
             }
-            Offer::BelowFinality(why) => self.note_fork(id, below_finality, &why),
+            // A relayed block is not necessarily the chain of the peer that relayed it.
+            Offer::BelowFinality(_) => {}
             // Real work on a block the rules refuse: the miner's fault, not this peer's.
             Offer::Refused(why) | Offer::Invalid(why) => eprintln!("z0d: block {} with valid work refused: {why}", &hex::encode(key)[..16]),
             Offer::Failed(why) => return Some(format!("block not stored: {why}")),
@@ -3116,7 +3122,7 @@ impl Network {
                                 tx.send(self.get_blocks_from(hint));
                             }
                         }
-                        (Offer::BelowFinality(why), _) => self.note_fork(id, &mut below_finality, &why),
+                        (Offer::BelowFinality(_), _) => {}
                         // Asked for after its work was checked: the miner's fault.
                         (Offer::Refused(why), _) if asked.is_some() => {
                             eprintln!("z0d: block {} with valid work refused: {why}", &hex::encode(asked.unwrap_or([0; 64]))[..16]);
@@ -3151,10 +3157,7 @@ impl Network {
                             }
                             continue;
                         }
-                        Work::BelowFinality => {
-                            self.note_fork(id, &mut below_finality, "announced block at or below the finalized height");
-                            continue;
-                        }
+                        Work::BelowFinality => continue,
                         Work::Invalid(why) => {
                             self.misbehaved(id, key, SCORE_INVALID_BLOCK, &format!("invalid block: {why}"));
                             return format!("invalid block: {why}");
