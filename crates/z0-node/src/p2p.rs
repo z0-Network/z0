@@ -2676,12 +2676,12 @@ impl Network {
         self.get_blocks_from(None)
     }
 
-    /// Whether `peer` may be asked for blocks now. One peer leads a catch-up at a time and has
-    /// one request open, so the same batch is not sent twice; another peer takes over when the
-    /// lead has not answered for [`SYNC_LEAD_TIMEOUT`].
+    /// Whether `peer` may be asked for blocks now. One request is open at a time, so the same
+    /// batch is not sent twice; once it is answered, or after [`SYNC_LEAD_TIMEOUT`] without an
+    /// answer, any peer may be asked next.
     fn take_sync_lead(&self, peer: PeerId) -> bool {
         let mut lead = self.sync_lead.lock().unwrap();
-        if lead.is_some_and(|(p, at, open)| (p != peer || open) && at.elapsed() < SYNC_LEAD_TIMEOUT) {
+        if lead.is_some_and(|(_, at, open)| open && at.elapsed() < SYNC_LEAD_TIMEOUT) {
             return false;
         }
         *lead = Some((peer, Instant::now(), true));
