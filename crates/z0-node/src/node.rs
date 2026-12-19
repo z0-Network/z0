@@ -2394,7 +2394,7 @@ mod checkpoint_tests {
     #[test]
     fn checkpoints_match_their_heights_only() {
         assert_eq!(CHECKPOINTS_MAIN.len() % 32, 0);
-        assert!(checkpoint_height() >= 21_000);
+        assert!(checkpoint_height() >= 21_800);
         let mut first = [0u8; 64];
         first[..32].copy_from_slice(&hex::decode("4604fd4c0189375ba5b9bedea6a5ab2f552d6d34ba3d39e1cad7ba0774721f40").unwrap());
         assert!(assumed_valid(1, &first));
