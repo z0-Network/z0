@@ -5,6 +5,36 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-19
+
+Node, explorer and desktop wallet update. No consensus change; 1.1.0 nodes keep following main.
+
+### Changed
+
+- Node: the ids of main chain blocks 1 to 21,800 ship as checkpoints. A block that matches its
+  checkpoint skips the proof checks on catch-up; every other rule still applies.
+- Node: `z0d snapshot export` writes the checkpointed main chain as one store file, and
+  `z0d snapshot verify` accepts a file only when every block matches its checkpoint.
+- P2P: catch-up from one peer with one request open, another peer after 15 s of silence; a
+  request for the next blocks waits for the answer in flight; an unanswered request is asked
+  again after 8 s while behind.
+- P2P: smaller block batches; a slow peer is skipped instead of dropped.
+- P2P: old blocks are no longer announced. A catch-up passes on only its last batch, and an
+  announced block 32 or more below the tip is dropped unchecked.
+- P2P: a peer that keeps announcing blocks the node already has is ignored for a while, and
+  dropped if it goes on.
+- P2P: an old side block relayed by a peer no longer stops syncing from that peer.
+- RPC: requests are answered by several threads. Answers slower than 2 s are logged with their
+  method.
+- Explorer: node call timeout; pool names are resolved without holding the cache lock.
+- Desktop wallet: a new built-in node starts from the chain snapshot, checked against the
+  checkpoints, and syncs only the blocks after it.
+- Desktop wallet: bonds of a restored or copied wallet are found again; bonds whose creation can
+  no longer be mined are dropped, and stale bond keys leave the keystore.
+- Desktop wallet: a vote the node already holds counts as voted.
+- Desktop wallet: own-node check by port owner, partial sync steps, short-address contacts,
+  seed3.z0.network as a third main seed.
+
 ## [1.1.0] - 2026-12-17
 
 Network upgrade at block 18,750. Nodes, wallets and pools older than 1.1.0 stop following
