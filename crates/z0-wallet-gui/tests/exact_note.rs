@@ -130,9 +130,9 @@ fn many_small_notes_become_one_exact_note() {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(steps.iter().any(|m| m.contains("round 1")), "{steps:#?}");
-    assert!(steps.iter().any(|m| m.contains("merge 1/")), "{steps:#?}");
-    assert!(steps.iter().any(|m| m.contains("final")), "{steps:#?}");
+    assert!(steps.iter().any(|m| m.starts_with("Round 1: combining")), "{steps:#?}");
+    assert!(steps.iter().any(|m| m.contains("small payments, step 1 of")), "{steps:#?}");
+    assert!(steps.iter().any(|m| m.contains("confirmed")), "{steps:#?}");
     assert!(matches!(submitted, SendStatus::Submitted { .. }));
     assert!(!c.is_proving());
 

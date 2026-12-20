@@ -201,6 +201,40 @@ pub fn merge_request(wallet: &Wallet, group: &[Note], fee: u64, floor: u64) -> R
 /// Turns a prepared payment into `(proof, proof suite)` (the external prover).
 pub type MergeProve<'a> = dyn FnMut(&PreparedSend) -> Result<(Vec<u8>, u16), WalletError> + 'a;
 
+/// A step of the merges, for a progress display ([`run_merges_with`],
+/// [`consolidate_for_payment_with`]). `Display` gives the line the command-line tools print.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeEvent {
+    /// A round of `merges` merges starts, `notes` notes in all, so that a payment of `need`
+    /// fits in `max_inputs` inputs; `more`: another round will follow.
+    Round { round: u32, merges: usize, notes: usize, need: u64, max_inputs: usize, merge_inputs: usize, more: bool },
+    /// Merge `step` of `steps`: `notes` notes into one of `amount`.
+    Merge { step: usize, steps: usize, notes: usize, amount: u64 },
+    /// Another proof holds the prover slot.
+    SlotBusy,
+    /// A merge's witness left the payment window while it was proved (why): proving again.
+    Rebuild(String),
+    /// The round is submitted: waiting for its notes to be final.
+    Waiting,
+}
+
+impl std::fmt::Display for MergeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Round { round, merges, need, max_inputs, merge_inputs, more, .. } => write!(
+                f,
+                "the payment of {} needs more than {max_inputs} notes: round {round}, {merges} merge(s) of up to {merge_inputs} notes{}",
+                format_amount(*need),
+                if *more { " (another round will follow)" } else { "" }
+            ),
+            Self::Merge { step, steps, notes, amount } => write!(f, "merge {step}/{steps}: {notes} notes -> one note of {}", format_amount(*amount)),
+            Self::SlotBusy => f.write_str("another proof holds the prover slot: waiting for it"),
+            Self::Rebuild(why) => write!(f, "{why}: building a new witness and proving again"),
+            Self::Waiting => f.write_str("waiting for the merges to be mined and final"),
+        }
+    }
+}
+
 /// Prepare (the prover slot taken first, so waiting for it never ages the witness), prove,
 /// submit and record one merge per group; the caller saves the wallet. Returns the payment ids.
 /// A proof whose reference height left the payment window is rebuilt once.
@@ -215,14 +249,29 @@ pub fn run_merges(
     prove: &mut MergeProve<'_>,
     notice: &mut dyn FnMut(&str),
 ) -> Result<Vec<String>, WalletError> {
+    run_merges_with(wallet, keys, rpc, groups, fee, slot, prove, &mut |e| notice(&e.to_string()))
+}
+
+/// [`run_merges`] reporting each step as a [`MergeEvent`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_merges_with(
+    wallet: &mut Wallet,
+    keys: &WalletKeys,
+    rpc: &mut dyn NodeRpc,
+    groups: &[Vec<Note>],
+    fee: u64,
+    slot: &ProverSlot,
+    prove: &mut MergeProve<'_>,
+    event: &mut dyn FnMut(&MergeEvent),
+) -> Result<Vec<String>, WalletError> {
     let mut ids = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         let floor = crate::send::fee_floor(wallet, &crate::node::node_info(rpc)?, g.len())?;
         let req = merge_request(wallet, g, fee, floor)?;
-        notice(&format!("merge {}/{}: {} notes -> one note of {}", i + 1, groups.len(), g.len(), format_amount(req.amount)));
+        event(&MergeEvent::Merge { step: i + 1, steps: groups.len(), notes: g.len(), amount: req.amount });
         let mut attempt = 0;
         let (prepared, proof, suite) = loop {
-            let guard = slot.acquire(&mut || notice("another proof holds the prover slot: waiting for it"))?;
+            let guard = slot.acquire(&mut || event(&MergeEvent::SlotBusy))?;
             let prepared = prepare_send_notes(wallet, keys, rpc, &req, g.clone())?;
             let (proof, suite) = prove(&prepared)?;
             drop(guard);
@@ -231,7 +280,7 @@ pub fn run_merges(
                 Ok(()) => break (prepared, proof, suite),
                 Err(why) if attempt == 0 => {
                     attempt += 1;
-                    notice(&format!("{why}: building a new witness and proving again"));
+                    event(&MergeEvent::Rebuild(why.to_string()));
                 }
                 Err(why) => return Err(WalletError::Node(format!("merge proof is stale: {why}"))),
             }
@@ -268,6 +317,27 @@ pub fn consolidate_for_payment(
     poll_secs: u64,
     stall_secs: u64,
 ) -> Result<usize, WalletError> {
+    let mut event = |e: &MergeEvent| notice(&e.to_string());
+    consolidate_for_payment_with(wallet, keys, rpc, need, max_inputs, merge_inputs, fee, slot, prove, &mut event, save, poll_secs, stall_secs)
+}
+
+/// [`consolidate_for_payment`] reporting each step as a [`MergeEvent`].
+#[allow(clippy::too_many_arguments)]
+pub fn consolidate_for_payment_with(
+    wallet: &mut Wallet,
+    keys: &WalletKeys,
+    rpc: &mut dyn NodeRpc,
+    need: u64,
+    max_inputs: usize,
+    merge_inputs: usize,
+    fee: u64,
+    slot: &ProverSlot,
+    prove: &mut MergeProve<'_>,
+    event: &mut dyn FnMut(&MergeEvent),
+    save: &mut dyn FnMut(&Wallet) -> Result<(), WalletError>,
+    poll_secs: u64,
+    stall_secs: u64,
+) -> Result<usize, WalletError> {
     let mut made = 0;
     let mut round = 0;
     let mut last = (0u64, std::time::Instant::now());
@@ -294,15 +364,18 @@ pub fn consolidate_for_payment(
         if round > most {
             return Err(WalletError::Format(format!("the payment still needs more than {max_inputs} notes after {most} rounds of merges")));
         }
-        notice(&format!(
-            "the payment of {} needs more than {max_inputs} notes: round {round}, {} merge(s) of up to {merge_inputs} notes{}",
-            format_amount(need),
-            plan.groups.len(),
-            if plan.enough { "" } else { " (another round will follow)" }
-        ));
-        made += run_merges(wallet, keys, rpc, &plan.groups, fee, slot, prove, notice)?.len();
+        event(&MergeEvent::Round {
+            round,
+            merges: plan.groups.len(),
+            notes: plan.groups.iter().map(Vec::len).sum(),
+            need,
+            max_inputs,
+            merge_inputs,
+            more: !plan.enough,
+        });
+        made += run_merges_with(wallet, keys, rpc, &plan.groups, fee, slot, prove, event)?.len();
         save(wallet)?;
-        notice("waiting for the merges to be mined and final");
+        event(&MergeEvent::Waiting);
         last = (0, std::time::Instant::now());
     }
 }
@@ -515,6 +588,17 @@ mod tests {
         // One input per payment: the largest note.
         assert_eq!(payable_now(&s, 1), 8 * COIN);
         assert_eq!(payable_now(&scan(&[]), 8), 0);
+    }
+
+    #[test]
+    fn merge_events_print_the_lines_of_the_command_line_tools() {
+        let round = MergeEvent::Round { round: 2, merges: 3, notes: 24, need: 330 * COIN, max_inputs: 2, merge_inputs: 8, more: true };
+        assert_eq!(round.to_string(), "the payment of 330.00000000 Z0 needs more than 2 notes: round 2, 3 merge(s) of up to 8 notes (another round will follow)");
+        let merge = MergeEvent::Merge { step: 1, steps: 3, notes: 8, amount: 64 * COIN };
+        assert_eq!(merge.to_string(), "merge 1/3: 8 notes -> one note of 64.00000000 Z0");
+        assert_eq!(MergeEvent::SlotBusy.to_string(), "another proof holds the prover slot: waiting for it");
+        assert_eq!(MergeEvent::Waiting.to_string(), "waiting for the merges to be mined and final");
+        assert_eq!(MergeEvent::Rebuild("stale".into()).to_string(), "stale: building a new witness and proving again");
     }
 
     /// Bonus and pool payouts of up to 8 Z0 hold 343 Z0 and a payment of 330 Z0 waits for

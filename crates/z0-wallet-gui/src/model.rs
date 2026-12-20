@@ -621,8 +621,8 @@ pub enum SendStatus {
     Idle,
     /// Building and checking the witness with the node.
     Preparing,
-    /// Merging small notes (rounds of payments to this wallet) before an exact note: the
-    /// current round or step.
+    /// Combining small notes (rounds of payments to this wallet) before a payment or an exact
+    /// note: the current round or step, in plain words ([`merge_step`]).
     Consolidating(String),
     /// The external prover runs; `percent` is a time-based estimate.
     Proving { elapsed_secs: u64, percent: u8 },
@@ -662,7 +662,7 @@ impl SendStatus {
         match self {
             Self::Idle => String::new(),
             Self::Preparing => "Building the payment and checking it with your node".into(),
-            Self::Consolidating(step) => format!("Merging notes for the exact note. {step}"),
+            Self::Consolidating(step) => step.clone(),
             Self::Proving { elapsed_secs, percent } => format!(
                 "Proving the payment: {}m{:02}s elapsed (about {percent}%). You can keep using the wallet.",
                 elapsed_secs / 60,
@@ -874,9 +874,28 @@ pub fn check_send_amount(amount: &str, fee: &str, largest: u64, queue: (u64, u64
     }
     let (Ok(a), f) = (z0_wallet::send::parse_amount(amount), z0_wallet::send::parse_fee(fee).unwrap_or(0)) else { return c };
     match a.checked_add(f) {
-        Some(total) if a > 0 && total <= mergeable => RecipientCheck { ok: true, text: format!("{} {}. Small notes are merged first, which takes a few blocks", format::amount(total), z0_wallet::TICKER) },
+        Some(total) if a > 0 && total <= mergeable => RecipientCheck {
+            ok: true,
+            text: format!("{} {}. No single payment you received covers it, so the wallet combines smaller ones first. This takes a few minutes", format::amount(total), z0_wallet::TICKER),
+        },
         _ if mergeable > largest => RecipientCheck { ok: false, text: format!("Above what this wallet can send now ({} {}).", format::amount(mergeable), z0_wallet::TICKER) },
         _ => c,
+    }
+}
+
+/// A step of the merges before a payment ([`z0_wallet::consolidate::MergeEvent`]) in plain
+/// words. `notes` keeps the notes of the current round from its `Round` event.
+pub fn merge_step(e: &z0_wallet::consolidate::MergeEvent, notes: &mut usize) -> String {
+    use z0_wallet::consolidate::MergeEvent;
+    match e {
+        MergeEvent::Round { round, merges, notes: n, .. } => {
+            *notes = *n;
+            format!("Round {round}: combining {n} small payments into {merges} larger {}.", if *merges == 1 { "one" } else { "ones" })
+        }
+        MergeEvent::Merge { step, steps, notes: k, .. } => format!("Combining {} small payments, step {step} of {steps}.", (*notes).max(*k)),
+        MergeEvent::SlotBusy => "Waiting for another proof on this computer to finish.".into(),
+        MergeEvent::Rebuild(_) => "A step took longer than the payment window allows, proving it again.".into(),
+        MergeEvent::Waiting => "Waiting for the combined payments to confirm. The payment follows on its own.".into(),
     }
 }
 
@@ -1279,11 +1298,26 @@ mod tests {
         assert_eq!(max_amount("0", largest), "1000");
         let coin = z0_wallet::ATOMS_PER_COIN;
         let merge = check_send_amount("150", "0", 63 * coin, (0, 0), 200 * coin, "a day");
-        assert!(merge.ok && merge.text.contains("merged first"), "{merge:?}");
+        assert!(merge.ok && merge.text.contains("combines smaller ones first"), "{merge:?}");
         assert!(check_send_amount("50", "0", 63 * coin, (0, 0), 200 * coin, "a day").text.ends_with("Z0"));
         let over = check_send_amount("250", "0", 63 * coin, (0, 0), 200 * coin, "a day");
         assert!(!over.ok && over.text.contains("can send now"), "{over:?}");
         assert_eq!(max_amount("0", 0), "");
+    }
+
+    #[test]
+    fn merge_steps_read_as_plain_words() {
+        use z0_wallet::consolidate::MergeEvent;
+        let mut notes = 0;
+        let round = MergeEvent::Round { round: 1, merges: 6, notes: 43, need: 1, max_inputs: 2, merge_inputs: 8, more: true };
+        assert_eq!(merge_step(&round, &mut notes), "Round 1: combining 43 small payments into 6 larger ones.");
+        assert_eq!(notes, 43);
+        assert_eq!(merge_step(&MergeEvent::Merge { step: 2, steps: 6, notes: 8, amount: 1 }, &mut notes), "Combining 43 small payments, step 2 of 6.");
+        let one = MergeEvent::Round { round: 2, merges: 1, notes: 6, need: 1, max_inputs: 2, merge_inputs: 8, more: false };
+        assert_eq!(merge_step(&one, &mut notes), "Round 2: combining 6 small payments into 1 larger one.");
+        assert!(merge_step(&MergeEvent::Waiting, &mut notes).contains("confirm"));
+        assert!(merge_step(&MergeEvent::SlotBusy, &mut notes).contains("another proof"));
+        assert_eq!(SendStatus::Consolidating("Combining 3 small payments, step 1 of 1.".into()).label(), "Combining 3 small payments, step 1 of 1.");
     }
 
     #[test]

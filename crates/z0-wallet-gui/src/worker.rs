@@ -52,7 +52,7 @@ use z0_wallet::send::{prepare_send_with, resolve_address, resolve_recipient, sub
 use z0_wallet::store::{refuse_existing, write_private};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
 use z0_wallet::voter::{pairing_path, Pairing, PairingCode, PairingFile, VoterSetup};
-use z0_wallet::consolidate::{consolidate_for_payment, plan_for_payment, several_notes_blocked};
+use z0_wallet::consolidate::{consolidate_for_payment_with, plan_for_payment, several_notes_blocked};
 use z0_wallet::prover_slot::ProverSlot;
 use z0_wallet::{
     check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, sync_until, AddressBook,
@@ -1319,9 +1319,11 @@ impl Core {
     /// payment's fee floor included.
     #[allow(clippy::too_many_arguments)]
     fn start_merges(&mut self, req: SendRequest, need: u64, inputs: usize, opts: SendOptions, connector: Connector, pass: Secret, out: &mut Vec<Event>) -> Result<(), WalletError> {
-        let mut open = self.open.take().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
-        let (lock, prove_one, poll) = (self.lock.clone(), self.prove_fn(), self.merge_poll.as_secs().max(1));
         let merge_inputs = self.merge_inputs();
+        let warning = self.settings.prover.memory_warning(merge_inputs.max(inputs));
+        let mut open = self.open.take().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
+        let exact = open.wallet.capability() == req.recipient.as_slice();
+        let (lock, prove_one, poll) = (self.lock.clone(), self.prove_fn(), self.merge_poll.as_secs().max(1));
         let held = self.held.clone();
         let (tx, notices) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1333,7 +1335,8 @@ impl Core {
                 let (wallet, path) = (&mut open.wallet, open.path.clone());
                 lock.run(pass, |p| {
                     let keys = unlock_with(held.as_ref(), wallet, p)?;
-                    consolidate_for_payment(
+                    let mut round_notes = 0;
+                    consolidate_for_payment_with(
                         wallet,
                         &keys,
                         rpc.as_mut(),
@@ -1349,15 +1352,15 @@ impl Core {
                             let out = prove_one(prepared, &c)?;
                             Ok((out.proof, out.proof_suite))
                         },
-                        &mut |m| {
-                            let _ = tx.send(m.to_string());
+                        &mut |e| {
+                            let _ = tx.send(crate::model::merge_step(e, &mut round_notes));
                         },
                         // called between polls too: the place to stop while waiting for finality
                         &mut |w| if c.load(Ordering::Relaxed) { Err(cancelled()) } else { w.save(&path) },
                         poll,
                         3 * 3600,
                     )?;
-                    let _ = tx.send("The merged notes are final: building the payment.".into());
+                    let _ = tx.send("The combined payments are confirmed: building the payment.".into());
                     sync(wallet, rpc.as_mut())?;
                     receive(wallet, &keys, rpc.as_mut())?;
                     prepare_send_with(wallet, &keys, rpc.as_mut(), &req, inputs, &opts)
@@ -1368,7 +1371,15 @@ impl Core {
         match spawned {
             Ok(thread) => {
                 self.merging = Some(MergeJob { thread, cancel, notices, discard: false });
-                out.push(Event::Send(SendStatus::Consolidating("Merging small notes first: several payment proofs, then the exact note.".into())));
+                let mut text = if exact {
+                    "Combining smaller payments first to make the exact note. Each step is one proof.".to_string()
+                } else {
+                    "No single payment you received covers this amount, so the wallet first combines smaller ones. Each step is one proof; the payment is sent once they confirm.".to_string()
+                };
+                if let Some(w) = warning {
+                    text.push_str(&format!(" This computer is short of memory: {w}."));
+                }
+                out.push(Event::Send(SendStatus::Consolidating(text)));
                 Ok(())
             }
             Err(e) => Err(WalletError::Io(e)),
