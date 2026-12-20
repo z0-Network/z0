@@ -59,7 +59,7 @@ fn wait_height(s: &WalletService, height: u64) -> Value {
     let start = Instant::now();
     loop {
         let v = call(s, "get_height", json!({}));
-        if v["height"] == height {
+        if v["height"] == height && v["sync_error"].is_null() {
             return v;
         }
         assert!(start.elapsed() < Duration::from_secs(30), "the background sync did not reach {height}: {v}");
