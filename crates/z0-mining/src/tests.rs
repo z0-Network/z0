@@ -738,3 +738,116 @@ fn branches_below_the_final_height_or_the_horizon_are_refused() {
     assert!(matches!(give(&mut c, &below, t(6)), Err(ChainError::Ledger(LedgerError::AtOrBelowFinalized))));
     assert_eq!(c.ledger().tip_id(), tip);
 }
+
+// ---------- state commitments ----------
+
+const FROM: u64 = 4;
+
+fn committing_chain(from: u64) -> Chain {
+    let lp = ChainParams { chain_id: [0x31; 32], protocol_version: 1, validation_tag: [0x42; 32], anchor_window: 100, payment_window: 100 };
+    let mut c = Chain::new(lp, params(), Box::new(RejectProofs), Box::new(TestRewards)).unwrap();
+    if from > 0 {
+        c.set_state_commitments(from).unwrap();
+    }
+    c
+}
+
+/// `b` on `parent` with the body root replaced by `root`, sealed.
+fn sealed_with_root(c: &Chain, parent: [u8; 64], tag: u8, time: u64, root: impl FnOnce(&BlockBody) -> [u8; 64]) -> Sealed {
+    let mut b = body(tag);
+    let mut header = c.template(&parent, 0, &b, time).unwrap();
+    header.body_root = root(&b);
+    b.header_commitment = header.commitment();
+    let pow = mine(header.aux_hash(), CHAIN_ID, &header.target_value(), None, 0);
+    (header, Seal::AuxPow(pow), b)
+}
+
+#[test]
+fn blocks_below_the_commitment_height_keep_their_headers_and_ids() {
+    let t = |h: u64| params().genesis_time + 60 * h;
+    let (mut plain, mut committed) = (committing_chain(0), committing_chain(FROM));
+    let (mut a, mut b) = (plain.ledger().genesis_id(), committed.ledger().genesis_id());
+    for h in 1..=FROM + 2 {
+        let (x, y) = (sealed(&plain, a, h as u8, t(h)), sealed(&committed, b, h as u8, t(h)));
+        a = give(&mut plain, &x, t(h)).unwrap().0;
+        b = give(&mut committed, &y, t(h)).unwrap().0;
+        assert_eq!(x.0 == y.0, h < FROM, "header at {h}");
+        assert_eq!(a == b, h < FROM, "block id at {h}");
+        assert_eq!(committed.ledger().commit_at(h).is_some(), h >= FROM);
+    }
+    // From that height the body root binds the parent's state.
+    let parent = committed.ledger().chain_state(FROM + 1).unwrap();
+    let tip = committed.ledger().block_at(FROM + 2).unwrap();
+    assert_eq!(committed.ledger().commit_at(FROM + 2), Some(parent.commitment(&[0x31; 32])));
+    assert_eq!(committed.ledger().state_commitment_after(&tip), committed.ledger().chain_state(FROM + 2).map(|s| s.commitment(&[0x31; 32])));
+}
+
+#[test]
+fn a_block_that_commits_to_another_state_is_refused() {
+    let t = |h: u64| params().genesis_time + 60 * h;
+    let mut c = committing_chain(FROM);
+    let mut tip = c.ledger().genesis_id();
+    for h in 1..FROM {
+        tip = mine_on(&mut c, tip, h as u8, t(h)).unwrap().0;
+    }
+    let h = FROM;
+    // The body root alone, as below that height.
+    let plain = sealed_with_root(&c, tip, 50, t(h), crate::header::body_root);
+    assert_eq!(give(&mut c, &plain, t(h)), Err(ChainError::BodyRootMismatch));
+    // Bound with a state that is not the parent's.
+    let mut wrong = c.ledger().chain_state(h - 1).unwrap();
+    wrong.anchor_height += 1;
+    let forged = sealed_with_root(&c, tip, 51, t(h), |b| crate::header::committed_body_root(&crate::header::body_root(b), &wrong.commitment(&[0x31; 32])));
+    assert_eq!(give(&mut c, &forged, t(h)), Err(ChainError::BodyRootMismatch));
+    assert_eq!(c.ledger().tip_id(), tip);
+    // The template's header commits to the right one.
+    let (id, how) = mine_on(&mut c, tip, 52, t(h)).unwrap();
+    assert_eq!((how, c.ledger().tip_id()), (Submitted::Extended, id));
+}
+
+#[test]
+fn a_side_block_is_held_to_the_state_of_its_own_branch() {
+    let t = |h: u64| params().genesis_time + 60 * h;
+    let (mut a, mut b) = (committing_chain(FROM), committing_chain(FROM));
+    let mut shared = a.ledger().genesis_id();
+    for h in 1..FROM {
+        let blk = sealed(&a, shared, h as u8, t(h));
+        shared = give(&mut a, &blk, t(h)).unwrap().0;
+        assert_eq!(give(&mut b, &blk, t(h)).unwrap().0, shared);
+    }
+    // Three blocks on one node, four on the other, from the shared height on.
+    let (mut ta, mut tb) = (shared, shared);
+    for h in FROM..FROM + 3 {
+        ta = mine_on(&mut a, ta, 60 + h as u8, t(h)).unwrap().0;
+    }
+    let mut theirs = vec![];
+    for h in FROM..FROM + 4 {
+        let blk = sealed(&b, tb, 80 + h as u8, t(h) + 1);
+        tb = give(&mut b, &blk, t(h) + 1).unwrap().0;
+        theirs.push(blk);
+    }
+    // The first forks from an active block; the second's parent never connected here, so
+    // its state is learned on trial, and a forgery of it is refused.
+    assert_eq!(give(&mut a, &theirs[0], t(FROM + 5)).unwrap().1, Submitted::SideBranch);
+    let side = theirs[0].0.clone();
+    let side_id = z0_ledger::block_id(&side.parent, side.height, &theirs[0].2);
+    let forged = {
+        let mut x = theirs[1].clone();
+        x.0.body_root = crate::header::committed_body_root(&crate::header::body_root(&x.2), &[9; 64]);
+        x.2.header_commitment = x.0.commitment();
+        x.1 = Seal::AuxPow(mine(x.0.aux_hash(), CHAIN_ID, &x.0.target_value(), None, 0));
+        x
+    };
+    assert_eq!(forged.0.parent, side_id);
+    assert_eq!(give(&mut a, &forged, t(FROM + 5)), Err(ChainError::BodyRootMismatch));
+    assert_eq!(a.ledger().tip_id(), ta);
+    assert_eq!(give(&mut a, &theirs[1], t(FROM + 5)).unwrap().1, Submitted::SideBranch);
+    for blk in &theirs[2..] {
+        give(&mut a, blk, t(FROM + 5)).unwrap();
+    }
+    assert_eq!(a.ledger().tip_id(), tb);
+    for h in 0..=FROM + 3 {
+        assert_eq!(a.ledger().commit_at(h), b.ledger().commit_at(h), "height {h}");
+    }
+    assert_eq!(a.ledger().history_root(FROM + 4), b.ledger().history_root(FROM + 4));
+}

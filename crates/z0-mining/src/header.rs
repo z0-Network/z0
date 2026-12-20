@@ -11,6 +11,10 @@
 //!   block id binds the header, and the header binds every body byte through `body_root`.
 //!
 //! The AuxPoW witness is not part of either hash (it is the seal over them).
+//!
+//! From the state commitment height (the 1.2.0 fork) the body root also binds the
+//! commitment of the chain state after the parent block (`committed_body_root`,
+//! `z0_ledger::commitment`). The header keeps its size and layout.
 
 // sha2 0.10 and sha3 0.12 implement different `digest` major versions; import both traits.
 use sha2::{Digest as _, Sha256};
@@ -218,6 +222,16 @@ pub fn body_root_of_digest(body: &BodyDigest, anchors: Option<&[u8; 64]>) -> [u8
         h.update(b"z0.mining.anchors.v1");
         h.update(d);
     }
+    h.finalize().into()
+}
+
+/// The body root of a block that commits to the chain state after its parent: `body` is the
+/// root of `body_root_of_digest`, `state` the parent's `z0_ledger::ChainState` commitment.
+pub fn committed_body_root(body: &[u8; 64], state: &[u8; 64]) -> [u8; 64] {
+    let mut h = Sha3_512::new();
+    h.update(b"z0.mining.body.committed.v1");
+    h.update(body);
+    h.update(state);
     h.finalize().into()
 }
 

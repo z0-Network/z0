@@ -42,6 +42,12 @@
 //! the view catches up after a silence. The relay section and anchor declarations are
 //! bound into the body root. Without anchoring, blocks and their bytes carry none of this.
 //!
+//! State commitments (from `Chain::set_state_commitments`): the body root also binds the commitment
+//! of the chain state after the parent (`header::committed_body_root`). It is checked after
+//! the seal, against the parent's state as the ledger knows it, or connects the parent's
+//! branch on trial to learn it. A detached block whose parent's state is unknown is held to
+//! it only when its body is taken.
+//!
 //! Open: header and seal persistence across restarts (the ledger journal stores bodies only),
 //! orphan block handling, peer networking.
 
@@ -58,7 +64,7 @@ use z0_qpow::{QuantusSeal, SealError};
 use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, AuxLock, BlockSeal};
 use crate::auxpow::{AuxPow, AuxPowError};
 use crate::big::U320;
-use crate::header::{body_root_anchored, body_root_of_digest, ChildHeader, HEADER_VERSION};
+use crate::header::{body_root_anchored, body_root_of_digest, committed_body_root, ChildHeader, HEADER_VERSION};
 use crate::headers;
 use crate::governance::{ChainSpecCodec, Registry, RegistryRules};
 use crate::registry::AnchorParams;
@@ -574,6 +580,12 @@ impl Chain {
         self.ledger.set_finality_depth(depth)
     }
 
+    /// From `height` on every header commits to the chain state after its parent; before the
+    /// first block.
+    pub fn set_state_commitments(&mut self, height: u64) -> Result<(), LedgerError> {
+        self.ledger.set_state_commitments(height)
+    }
+
     /// Address registry rules, before the first block (see `Ledger::set_registry`).
     pub fn set_registry(&mut self, params: z0_ledger::RegistryParams) -> Result<(), LedgerError> {
         self.ledger.set_registry(params)
@@ -1084,15 +1096,52 @@ impl Chain {
             return Err(ChainError::BadFamily);
         }
         let target = expected_target(&self.work, family, &node.families, reference_time(&self.work, node.time, time));
+        let body_root = self
+            .fold_state(parent, node.height + 1, &body_root_anchored(body, stake, digest.as_ref()))
+            .ok_or(ChainError::Ledger(LedgerError::UnknownBlock))?;
         Ok(ChildHeader {
             version: HEADER_VERSION,
             family: family as u8,
             parent: *parent,
             height: node.height + 1,
-            body_root: body_root_anchored(body, stake, digest.as_ref()),
+            body_root,
             time,
             target: target.to_le_bytes().unwrap(),
         })
+    }
+
+    fn commits_state(&self, height: u64) -> bool {
+        self.ledger.state_commitments_from().is_some_and(|f| height >= f)
+    }
+
+    fn fold_state(&self, parent: &BlockId, height: u64, base: &[u8; 64]) -> Option<[u8; 64]> {
+        if !self.commits_state(height) {
+            return Some(*base);
+        }
+        self.ledger.state_commitment_after(parent).map(|c| committed_body_root(base, &c))
+    }
+
+    /// The body root `header` must carry for a body whose own root (`body_root_of_digest`) is
+    /// `base`: `base` below the state commitment height, else bound with the commitment of the
+    /// parent's state. `None` when that state is not known without connecting blocks.
+    pub fn expected_body_root(&self, header: &ChildHeader, base: &[u8; 64]) -> Option<[u8; 64]> {
+        self.fold_state(&header.parent, header.height, base)
+    }
+
+    /// As `expected_body_root` for a block being submitted: a parent whose state is unknown is
+    /// connected on trial. `None` for a detached block whose parent's state is not known here.
+    fn committed_root(&mut self, header: &ChildHeader, base: &[u8; 64], detached: bool) -> Result<Option<[u8; 64]>, ChainError> {
+        if let Some(root) = self.expected_body_root(header, base) {
+            return Ok(Some(root));
+        }
+        if detached {
+            return Ok(None);
+        }
+        if !self.ledger.has_block(&header.parent) {
+            return Err(ChainError::Ledger(LedgerError::UnknownParent));
+        }
+        let state = self.ledger.state_commitment_by_trial(&header.parent).map_err(ChainError::Ledger)?;
+        Ok(Some(committed_body_root(base, &state)))
     }
 
     pub fn submit(
@@ -1264,13 +1313,20 @@ impl Chain {
             return Err(ChainError::Ledger(LedgerError::AtOrBelowFinalized));
         }
         let (fam, target) = headers::check_header(&self.work, &parent.ancestry(), &self.predecessor_times(&header.parent), header, seal.family(), local_utc)?;
-        if header.body_root != body_root_of_digest(&digest, section.and_then(|s| s.digest()).as_ref()) {
+        let base = body_root_of_digest(&digest, section.and_then(|s| s.digest()).as_ref());
+        let committing = self.commits_state(header.height);
+        if !committing && header.body_root != base {
             return Err(ChainError::BodyRootMismatch);
         }
         if body.header_commitment != header.commitment() {
             return Err(ChainError::HeaderCommitmentMismatch);
         }
         headers::check_seal(&self.work, header, seal, &target)?;
+        let detached_id = z0_ledger::block_id_of_digest(&header.parent, header.height, &digest);
+        let detached = self.detach(&header.parent, parent.height, &detached_id);
+        if committing && self.committed_root(header, &base, detached)?.is_some_and(|root| root != header.body_root) {
+            return Err(ChainError::BodyRootMismatch);
+        }
         let gov = if stake.iter().any(|t| t.kind == z0_ledger::StakeKind::RegistryUpdate) {
             Arc::new(self.ledger.governance_after(&parent.gov, header.height, &stake).map_err(ChainError::Governance)?)
         } else {
@@ -1299,8 +1355,7 @@ impl Chain {
             relay,
             gov,
         };
-        let detached_id = z0_ledger::block_id_of_digest(&header.parent, header.height, &digest);
-        if self.detach(&header.parent, parent.height, &detached_id) {
+        if detached {
             if self.headers.contains_key(&detached_id) {
                 return Err(ChainError::Ledger(LedgerError::DuplicateBlock));
             }
