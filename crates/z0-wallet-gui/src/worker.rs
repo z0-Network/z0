@@ -52,7 +52,7 @@ use z0_wallet::send::{prepare_send_with, resolve_address, resolve_recipient, sub
 use z0_wallet::store::{refuse_existing, write_private};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
 use z0_wallet::voter::{pairing_path, Pairing, PairingCode, PairingFile, VoterSetup};
-use z0_wallet::consolidate::{consolidate_for_payment, plan_for_payment};
+use z0_wallet::consolidate::{consolidate_for_payment, plan_for_payment, several_notes_blocked};
 use z0_wallet::prover_slot::ProverSlot;
 use z0_wallet::{
     check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, sync_until, AddressBook,
@@ -801,7 +801,7 @@ impl Core {
         let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
         let sp = self.stake_prover();
         let timing = stake::StakeTiming { poll_secs: self.merge_poll.as_secs().clamp(1, 3), ..stake::StakeTiming::immediate() };
-        let bond_inputs = EXACT_MAX_INPUTS.min(self.settings.prover.max_inputs()).max(1);
+        let bond_inputs = self.settings.prover.several_inputs(EXACT_MAX_INPUTS);
         let merge_inputs = self.merge_inputs();
         let (tx, notices) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1026,7 +1026,7 @@ impl Core {
             self.confirm(pass)?;
             return self.queue_send(&req, &opts, amount, fee, out);
         }
-        let inputs = crate::model::SEND_INPUTS.min(self.settings.prover.max_inputs()).max(1);
+        let inputs = self.settings.prover.several_inputs(crate::model::SEND_INPUTS);
         if let Some(need) = self.merge_need(&req, inputs)? {
             let connector = self.provider.connector(&self.settings.node)?;
             return self.start_merges(req, need, inputs, opts, connector, pass, out);
@@ -1038,21 +1038,23 @@ impl Core {
     /// What `inputs` notes must cover for `req` (its fee floor included) when small notes have to
     /// be merged first, or `None` when they already cover it.
     fn merge_need(&mut self, req: &SendRequest, inputs: usize) -> Result<Option<u64>, WalletError> {
-        if inputs < 2 {
-            return Ok(None);
-        }
         let info = node_info(self.provider.connect(&self.settings.node)?.as_mut())?;
         let o = self.open.as_ref().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
         let floor = z0_wallet::fee_floor(&o.wallet, &info, inputs)?;
         let need = req.amount.saturating_add(req.fee).saturating_add(floor);
+        if inputs < 2 {
+            let blocked = self.settings.prover.merge_blocked().and_then(|why| several_notes_blocked(o.wallet.scan(), need, &why));
+            return blocked.map_or(Ok(None), Err);
+        }
         let merge = plan_for_payment(o.wallet.scan(), need, inputs, self.merge_inputs()).is_ok_and(|p| !p.groups.is_empty());
         Ok(merge.then_some(need))
     }
 
-    /// Notes per merge: 8 on main and test when the prover has the memory, else 4 (dev pins 4).
+    /// Notes per merge: 8 on main and test when the prover has the memory, else 4 (dev pins 4);
+    /// at least 2 ([`ProverConfig::several_inputs`]).
     fn merge_inputs(&self) -> usize {
         let cap = if self.network == "z0-dev" { EXACT_MERGE_INPUTS } else { MAIN_MERGE_INPUTS };
-        cap.min(self.settings.prover.max_inputs()).max(2)
+        self.settings.prover.several_inputs(cap).max(2)
     }
 
     /// Check the passphrase of an action the user started: against the keys held since
@@ -1138,7 +1140,7 @@ impl Core {
             return;
         }
         let Ok((req, opts)) = req else { return };
-        let inputs = crate::model::SEND_INPUTS.min(self.settings.prover.max_inputs()).max(1);
+        let inputs = self.settings.prover.several_inputs(crate::model::SEND_INPUTS);
         if let Err(e) = self.prepare_and_prove_with(&req, inputs, &opts, held.keys, out) {
             out.push(Event::Send(SendStatus::Failed(e.to_string())));
         }
@@ -1251,7 +1253,7 @@ impl Core {
             Some(p) => p.clone(),
             None => {
                 let cfg = self.settings.prover.clone();
-                Arc::new(move |p: &PreparedSend, cancel: &AtomicBool| prove(&cfg, &p.prover_input, &mut |_| {}, cancel))
+                Arc::new(move |p: &PreparedSend, cancel: &AtomicBool| prove(&cfg, &p.prover_input, &mut |_| {}, cancel).map_err(|e| cfg.explain_failure(e, p.inputs.len())))
             }
         }
     }
@@ -1271,7 +1273,7 @@ impl Core {
         self.follow_fork();
         let input = std::mem::replace(&mut prepared.prover_input, Zeroizing::new(Vec::new()));
         let (cancel, progress) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
-        let (c, pr, cfg) = (cancel.clone(), progress.clone(), self.settings.prover.clone());
+        let (c, pr, cfg, inputs) = (cancel.clone(), progress.clone(), self.settings.prover.clone(), prepared.inputs.len());
         let thread = match self.prove_override.clone() {
             Some(over) => {
                 // the override sees the statement and context too (a test double binds both)
@@ -1280,7 +1282,7 @@ impl Core {
             }
             None => std::thread::Builder::new()
                 .name("z0-wallet-prover".into())
-                .spawn(move || prove(&cfg, &input, &mut |p| *pr.lock().unwrap() = Some(p.clone()), &c)),
+                .spawn(move || prove(&cfg, &input, &mut |p| *pr.lock().unwrap() = Some(p.clone()), &c).map_err(|e| cfg.explain_failure(e, inputs))),
         }
         .map_err(WalletError::Io)?;
         self.job = Some(ProveJob { thread, cancel, progress, prepared, last_report: 0, automatic: false, prep: false });
@@ -1296,10 +1298,13 @@ impl Core {
         let (req, _) = self.send_request(&own, &crate::format::amount(amount).replace(',', ""), "0")?;
         let info = node_info(self.provider.connect(&self.settings.node)?.as_mut())?;
         let o = self.open.as_ref().expect("checked");
-        let inputs = EXACT_MAX_INPUTS.min(self.settings.prover.max_inputs());
+        let inputs = self.settings.prover.several_inputs(EXACT_MAX_INPUTS);
         // The fee floor of the largest exact payment, so that the merges leave room for it.
         let floor = z0_wallet::fee_floor(&o.wallet, &info, inputs)?;
         let need = req.amount.saturating_add(req.fee).saturating_add(floor);
+        if let Some(e) = self.settings.prover.merge_blocked().filter(|_| inputs < 2).and_then(|why| several_notes_blocked(o.wallet.scan(), need, &why)) {
+            return Err(e);
+        }
         let merge_first = plan_for_payment(o.wallet.scan(), need, inputs, self.merge_inputs()).is_ok_and(|p| !p.groups.is_empty());
         if !merge_first {
             let keys = self.confirm(pass)?;

@@ -832,13 +832,14 @@ fn prove_and_submit(
 }
 
 /// Input and merge counts within what the prover's memory proves in one step
-/// ([`ProverConfig::max_inputs`]); larger payments go through merges of smaller shapes.
+/// ([`ProverConfig::several_inputs`]); larger payments go through merges of smaller shapes.
 fn inputs_for_memory(cfg: Option<&ProverConfig>, max_inputs: usize, merge_inputs: usize) -> (usize, usize) {
-    let cap = cfg.map_or(usize::MAX, ProverConfig::max_inputs);
-    if cap < max_inputs.max(merge_inputs) {
-        eprintln!("the prover's memory proves payments of up to {cap} input(s) at a time: larger ones are made in steps");
+    let Some(cfg) = cfg else { return (max_inputs, merge_inputs) };
+    let (pay, merge) = (cfg.several_inputs(max_inputs), cfg.several_inputs(merge_inputs));
+    if pay < max_inputs || merge < merge_inputs {
+        eprintln!("the prover's memory proves payments of up to {} input(s) at a time: larger ones are made in steps", pay.max(merge));
     }
-    (max_inputs.min(cap), merge_inputs.min(cap))
+    (pay, merge)
 }
 
 fn prover_config(p: &ProverOpts) -> Result<ProverConfig, WalletError> {
@@ -1180,6 +1181,11 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             // With the fee floor of the largest payment allowed, so merges leave room for it.
             let floor = z0_wallet::fee_floor(&w, &z0_wallet::node::node_info(&mut rpc)?, *max_inputs)?;
             let need = req.amount.saturating_add(req.fee).saturating_add(burn).saturating_add(floor);
+            if let Some(why) = cfg.as_ref().and_then(ProverConfig::merge_blocked).filter(|_| *max_inputs < 2) {
+                if let Some(e) = z0_wallet::consolidate::several_notes_blocked(w.scan(), need, &why) {
+                    return Err(e.into());
+                }
+            }
             let merge_first = !*dry_run
                 && !*no_consolidate
                 && *max_inputs > 1
@@ -1187,6 +1193,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             if let (true, Some(cfg)) = (merge_first, cfg.as_ref()) {
                 if cfg.pa2.is_some() {
                     check_suite(cfg, &mut rpc)?;
+                }
+                if let Some(warn) = cfg.memory_warning(*merge_inputs) {
+                    eprintln!("warning: merging small notes first; {warn}");
                 }
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let wallet_path = cli.wallet.clone();
@@ -1200,7 +1209,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     0,
                     &slot,
                     &mut |p| {
-                        let out = prove(cfg, &p.prover_input, &mut |_| {}, &cancel)?;
+                        let out = prove(cfg, &p.prover_input, &mut |_| {}, &cancel).map_err(|e| cfg.explain_failure(e, p.inputs.len()))?;
                         Ok((out.proof, out.proof_suite))
                     },
                     &mut |m| eprintln!("{m}"),
@@ -1246,7 +1255,8 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     last = s;
                     eprintln!("  proving... {}m{:02}s (~{:.0}%)", s / 60, s % 60, p.estimate * 100.0);
                 }
-            }, &cancel)?;
+            }, &cancel)
+            .map_err(|e| cfg.explain_failure(e, prepared.inputs.len()))?;
             drop(guard);
             println!("proof: {} bytes in {:.0} s", out.proof.len(), out.elapsed.as_secs_f64());
             let outcome = z0_wallet::submit_and_record(&mut w, &mut rpc, &prepared, &out.proof, out.proof_suite, now_unix())?;

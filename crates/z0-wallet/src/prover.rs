@@ -144,10 +144,57 @@ impl ProverConfig {
     /// The most input notes one proof of this prover may spend: the largest pinned input count
     /// whose proof fits the memory limit ([`PA2_PEAK_BYTES`]). Always at least 1.
     pub fn max_inputs(&self) -> usize {
-        match (&self.pa2, self.memory_limit.or_else(available_memory)) {
+        match (&self.pa2, self.memory_budget()) {
             (Some(_), Some(limit)) => inputs_within(limit),
             _ => crate::send::MAX_MULTI_INPUTS,
         }
+    }
+
+    /// Bytes the payment-air prover plans with: the configured limit, else what the system can
+    /// give it ([`system_memory`]). `None`: not known (no limit).
+    pub fn memory_budget(&self) -> Option<u64> {
+        self.memory_limit.or_else(system_memory)
+    }
+
+    /// Inputs per proof for a payment that must spend several notes, or for a merge: up to
+    /// `wanted`, within [`Self::max_inputs`]. When the measured memory fits only one input it is
+    /// still [`TIGHT_INPUTS`] (slow, possibly in swap, rather than no way to pay); only a
+    /// configured limit can hold it at 1 ([`Self::merge_blocked`]).
+    pub fn several_inputs(&self, wanted: usize) -> usize {
+        let cap = self.max_inputs();
+        let cap = if cap >= 2 || self.memory_limit.is_some() { cap } else { TIGHT_INPUTS };
+        wanted.min(cap).max(1)
+    }
+
+    /// Why notes cannot be combined: a configured memory limit below the smallest merge.
+    pub fn merge_blocked(&self) -> Option<String> {
+        let limit = self.memory_limit.filter(|_| self.pa2.is_some())?;
+        (inputs_within(limit) < 2).then(|| {
+            format!(
+                "the prover memory limit of {} allows one note per payment, and combining notes needs about {}; raise the limit (Settings, --prover-memory-gib) to pay from several notes",
+                gib(limit),
+                gib(peak_bytes(2))
+            )
+        })
+    }
+
+    /// A warning when proofs of `inputs` notes need more memory than the budget: they still
+    /// run, slower, and the system may swap.
+    pub fn memory_warning(&self, inputs: usize) -> Option<String> {
+        let budget = self.memory_budget().filter(|_| self.pa2.is_some())?;
+        let peak = peak_bytes(inputs);
+        (budget < peak).then(|| format!("each proof of {inputs} notes needs about {} and this computer has about {} free, so it may be slow and use swap", gib(peak), gib(budget)))
+    }
+
+    /// `e`, a failed proof of `inputs` notes, with the likely cause when memory was short.
+    pub fn explain_failure(&self, e: WalletError, inputs: usize) -> WalletError {
+        if self.memory_warning(inputs).is_none() || matches!(&e, WalletError::Format(m) if m == "cancelled") {
+            return e;
+        }
+        WalletError::Format(format!(
+            "{e}. The prover probably ran out of memory: a proof of {inputs} notes needs about {}. Close other programs or add swap, then try again",
+            gib(peak_bytes(inputs))
+        ))
     }
 
     /// The payment suite this configuration proves for.
@@ -208,10 +255,40 @@ pub fn inputs_within(limit: u64) -> usize {
     PA2_PEAK_BYTES.iter().filter(|(_, peak)| *peak <= limit).map(|(n, _)| *n).max().unwrap_or(1)
 }
 
+/// Inputs of a merge or payment when the memory fits only one: 3 needs barely more than 2.
+pub const TIGHT_INPUTS: usize = 3;
+
+/// The peak of a proof of `inputs` notes (the next pinned shape up).
+pub fn peak_bytes(inputs: usize) -> u64 {
+    PA2_PEAK_BYTES.iter().find(|(n, _)| *n >= inputs).unwrap_or(&PA2_PEAK_BYTES[PA2_PEAK_BYTES.len() - 1]).1
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / f64::from(1u32 << 30))
+}
+
 /// Memory the system can give a new process now (Linux `MemAvailable`); `None` elsewhere.
 pub fn available_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    meminfo_field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable")
+}
+
+/// Memory a proof can count on (Linux): what is available now, but at least half the
+/// installed memory, which the system frees by paging out idle programs. Steadier than
+/// `MemAvailable` alone, which drops while a browser or the wallet's own prover server holds
+/// memory for a moment. `None` elsewhere.
+pub fn system_memory() -> Option<u64> {
+    memory_from_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// [`system_memory`] from the text of `/proc/meminfo`.
+pub fn memory_from_meminfo(info: &str) -> Option<u64> {
+    let available = meminfo_field(info, "MemAvailable");
+    let half = meminfo_field(info, "MemTotal").map(|t| t / 2);
+    available.max(half)
+}
+
+fn meminfo_field(info: &str, key: &str) -> Option<u64> {
+    let kb: u64 = info.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kb.checked_mul(1024)
 }
 
@@ -1198,6 +1275,71 @@ mod tests {
         assert_eq!(cfg.max_inputs(), 2);
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<ProverConfig>(&json).unwrap(), cfg);
+    }
+
+    fn pa2_config() -> ProverConfig {
+        ProverConfig::pa2(Pa2Config {
+            exe: "pa2-prover".into(),
+            suite: 2,
+            kind: "pa2-d2-pqzk".into(),
+            keys: "keys".into(),
+            manifest_sha3_512: "ab".repeat(64),
+            cache: "cache".into(),
+        })
+    }
+
+    #[test]
+    fn a_machine_short_of_memory_still_combines_notes() {
+        let peak = |n: usize| PA2_PEAK_BYTES.iter().find(|(k, _)| *k == n).unwrap().1;
+        assert!(peak(TIGHT_INPUTS) - peak(2) < peak(2) / 10, "the tight shape costs about as much as 2 inputs");
+        let mut cfg = pa2_config();
+        // A configured limit of 2.5 GB holds every proof at one input, and says why.
+        cfg.memory_limit = Some(2_500 << 20);
+        assert_eq!(cfg.max_inputs(), 1);
+        assert_eq!(cfg.several_inputs(8), 1);
+        let why = cfg.merge_blocked().unwrap();
+        assert!(why.contains("2.4 GB") && why.contains("2.8 GB") && why.contains("--prover-memory-gib"), "{why}");
+        assert!(cfg.memory_warning(1).is_none());
+        // Enough for two inputs: merges of two, no warning for them, a warning for eight.
+        cfg.memory_limit = Some(peak(2));
+        assert_eq!((cfg.several_inputs(8), cfg.several_inputs(2)), (2, 2));
+        assert!(cfg.merge_blocked().is_none());
+        assert!(cfg.memory_warning(2).is_none());
+        let w = cfg.memory_warning(8).unwrap();
+        assert!(w.contains("5.9 GB") && w.contains("swap"), "{w}");
+        // A memory failure is explained only when memory was short for that shape.
+        let e = cfg.explain_failure(WalletError::Format("pa2-prover exited with signal 9".into()), 8).to_string();
+        assert!(e.contains("ran out of memory") && e.contains("signal 9"), "{e}");
+        assert!(!cfg.explain_failure(WalletError::Format("x".into()), 2).to_string().contains("memory"));
+        assert!(!cfg.explain_failure(WalletError::Format("cancelled".into()), 8).to_string().contains("memory"));
+        // Without a configured limit the measured budget never stops a merge.
+        let mut tight = pa2_config();
+        tight.memory_limit = None;
+        if tight.max_inputs() < 2 {
+            assert_eq!(tight.several_inputs(8), TIGHT_INPUTS);
+        }
+        assert!(tight.several_inputs(8) >= 2 && tight.merge_blocked().is_none());
+        // The OpenVM prover has no shape limits.
+        assert_eq!(ProverConfig::default().several_inputs(8), 8);
+        assert!(ProverConfig::default().memory_warning(8).is_none());
+    }
+
+    #[test]
+    fn the_memory_budget_is_at_least_half_the_installed_memory() {
+        let info = |total: u64, avail: u64| format!("MemTotal:       {total} kB\nMemFree:          1000 kB\nMemAvailable:   {avail} kB\nSwapTotal:      0 kB\n");
+        let gb = 1u64 << 20;
+        // 4 GB installed, a browser holds most of it: half the memory counts, 2 GB.
+        assert_eq!(memory_from_meminfo(&info(4 * gb, gb / 2)), Some(2 * gb * 1024));
+        assert_eq!(inputs_within(memory_from_meminfo(&info(4 * gb, gb / 2)).unwrap()), 1);
+        // 8 GB installed and mostly free: what is available.
+        assert_eq!(memory_from_meminfo(&info(8 * gb, 7 * gb)), Some(7 * gb * 1024));
+        assert_eq!(inputs_within(memory_from_meminfo(&info(8 * gb, gb)).unwrap()), 6);
+        assert_eq!(memory_from_meminfo("MemTotal: 2048 kB\n"), Some(1024 * 1024));
+        assert_eq!(memory_from_meminfo("MemAvailable: 1024 kB\n"), Some(1024 * 1024));
+        assert_eq!(memory_from_meminfo("nothing here"), None);
+        assert_eq!(meminfo_field("MemAvailableX: 5 kB\nMemAvailable: 7 kB", "MemAvailable"), Some(7 * 1024));
+        assert_eq!(peak_bytes(5), PA2_PEAK_BYTES[4].1);
+        assert_eq!(peak_bytes(9), PA2_PEAK_BYTES[5].1);
     }
 
     #[test]

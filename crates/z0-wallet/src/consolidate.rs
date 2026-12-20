@@ -37,6 +37,16 @@ pub const DEFAULT_MANY_NOTES: usize = 32;
 /// from about 250,000 small notes.
 pub const MAX_ROUNDS: u32 = 8;
 
+/// Most rounds of merges of `merge_inputs` notes: [`MAX_ROUNDS`] for 4 or more, more rounds
+/// for the smaller merges of a machine short of memory (as many notes in the end).
+pub fn max_rounds(merge_inputs: usize) -> u32 {
+    match merge_inputs {
+        0..=2 => 2 * MAX_ROUNDS + 2,
+        3 => 3 * MAX_ROUNDS / 2 + 1,
+        _ => MAX_ROUNDS,
+    }
+}
+
 /// The largest pinned input count in `2..=n`.
 pub fn shape_at_most(n: usize) -> Option<usize> {
     INPUT_SHAPES.iter().rev().copied().find(|&s| (2..=n).contains(&s))
@@ -109,6 +119,22 @@ pub fn payable_now(scan: &ScanState, max_inputs: usize) -> u64 {
     let notes = spendable_desc(scan);
     let k = INPUT_SHAPES.iter().rev().copied().find(|&s| s <= max_inputs.max(1) && s <= notes.len()).unwrap_or(0);
     notes[..k].iter().fold(0u64, |s, n| s.saturating_add(n.amount))
+}
+
+/// The error of a payment of `need` atoms that no single spendable note covers while the
+/// spendable notes together do, when the wallet cannot combine them (`why`). `None` otherwise.
+pub fn several_notes_blocked(scan: &ScanState, need: u64, why: &str) -> Option<WalletError> {
+    let notes = spendable_desc(scan);
+    let total = notes.iter().fold(0u64, |s, n| s.saturating_add(n.amount));
+    let largest = notes.first().map_or(0, |n| n.amount);
+    (largest < need && total >= need).then(|| {
+        WalletError::Format(format!(
+            "no single note covers {} (the largest is {}); the wallet holds it in {} smaller notes, and {why}",
+            format_amount(need),
+            format_amount(largest),
+            notes.len()
+        ))
+    })
 }
 
 /// Atoms in this wallet's merges that are not final yet.
@@ -225,7 +251,7 @@ pub fn merges_in_flight(scan: &ScanState) -> bool {
 /// Run rounds of merges until a payment of `need` atoms fits in `max_inputs` inputs: each round
 /// is proven and submitted, then the wallet waits (polling every `poll_secs`, saving through
 /// `save`) until the merged notes are final. Returns the merges made. Gives up after
-/// [`MAX_ROUNDS`] rounds or when the node does not move for `stall_secs`.
+/// [`max_rounds`] rounds or when the node does not move for `stall_secs`.
 #[allow(clippy::too_many_arguments)]
 pub fn consolidate_for_payment(
     wallet: &mut Wallet,
@@ -264,8 +290,9 @@ pub fn consolidate_for_payment(
             return Ok(made);
         }
         round += 1;
-        if round > MAX_ROUNDS {
-            return Err(WalletError::Format(format!("the payment still needs more than {max_inputs} notes after {MAX_ROUNDS} rounds of merges")));
+        let most = max_rounds(merge_inputs);
+        if round > most {
+            return Err(WalletError::Format(format!("the payment still needs more than {max_inputs} notes after {most} rounds of merges")));
         }
         notice(&format!(
             "the payment of {} needs more than {max_inputs} notes: round {round}, {} merge(s) of up to {merge_inputs} notes{}",
@@ -488,6 +515,52 @@ mod tests {
         // One input per payment: the largest note.
         assert_eq!(payable_now(&s, 1), 8 * COIN);
         assert_eq!(payable_now(&scan(&[]), 8), 0);
+    }
+
+    /// Bonus and pool payouts of up to 8 Z0 hold 343 Z0 and a payment of 330 Z0 waits for
+    /// them: with memory for one input only, merges of three notes still get there.
+    #[test]
+    fn a_wallet_of_small_payouts_pays_with_one_input_of_memory() {
+        let mut amounts: Vec<u64> = (0..42).map(|i| 8 * COIN - (i % 7) * COIN / 100).collect();
+        amounts.push(8 * COIN + 2_602_997);
+        let mut s = scan(&amounts);
+        let need = 330 * COIN + 400_000;
+        assert!(select_inputs(&s, need, 1).is_err());
+        let e = several_notes_blocked(&s, need, "the memory limit is too small").unwrap().to_string();
+        assert!(e.contains("43 smaller notes") && e.contains("8.02602997 Z0") && e.contains("memory limit"), "{e}");
+        assert!(several_notes_blocked(&s, 8 * COIN, "x").is_none(), "one note covers it");
+        assert!(several_notes_blocked(&s, 400 * COIN, "x").is_none(), "more than the wallet holds");
+        let mut cfg = crate::ProverConfig::pa2(crate::Pa2Config {
+            exe: "pa2-prover".into(),
+            suite: 2,
+            kind: "pa2-d2-pqzk".into(),
+            keys: "keys".into(),
+            manifest_sha3_512: "ab".repeat(64),
+            cache: "cache".into(),
+        });
+        cfg.memory_limit = None;
+        let (pay, merge) = (cfg.several_inputs(2), cfg.several_inputs(8));
+        assert!(pay >= 2 && merge >= 2);
+        let (mut serial, mut rounds) = (1000, 0);
+        for (pay, merge) in [(pay, merge), (2, crate::prover::TIGHT_INPUTS), (2, 2)] {
+            let mut t = s.clone();
+            loop {
+                let plan = plan_for_payment(&t, need, pay, merge).unwrap();
+                if plan.groups.is_empty() {
+                    break;
+                }
+                rounds += 1;
+                assert!(rounds <= max_rounds(merge), "{rounds} rounds of {merge}");
+                for g in &plan.groups {
+                    settle(&mut t, g, crate::send::FEE_FLOOR.0 + crate::send::FEE_FLOOR.1 * (g.len() as u64 + 2), &mut serial);
+                }
+            }
+            assert!(select_inputs(&t, need, pay).is_ok());
+            rounds = 0;
+        }
+        s.notes.truncate(0);
+        assert!(several_notes_blocked(&s, 1, "x").is_none());
+        assert!(max_rounds(2) > max_rounds(3) && max_rounds(3) > max_rounds(8));
     }
 
     /// A machine whose prover memory fits only the 2 -> 2 shape pays with 2 -> 1 merges to
