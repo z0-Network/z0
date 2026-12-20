@@ -249,7 +249,7 @@ fn a_wallet_with_funds_and_a_bond_crosses_the_fork() {
     // The same wallet, the same bond: funds are spendable, claims arrived, nothing was asked.
     let (mut w, keys) = Wallet::open_with_keys(&wpath, PASS).unwrap();
     sync(&mut w, &mut InProcess(&node)).unwrap();
-    wallet_stake::refresh_bonds(&mut w, &mut InProcess(&node)).unwrap();
+    wallet_stake::refresh_bonds(&mut w, &mut InProcess(&node), &wpath).unwrap();
     let after = w.balance();
     assert!(after.staking > 0, "claims of the attested epochs");
     let funds = |b: &z0_wallet::Balance| b.total - b.staking;
