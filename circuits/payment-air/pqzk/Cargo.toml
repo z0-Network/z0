@@ -69,6 +69,10 @@ name = "air_names"
 path = "../tests/air_names.rs"
 
 [[test]]
+name = "batch_shapes"
+path = "../tests/batch_shapes.rs"
+
+[[test]]
 name = "checks_air"
 path = "../tests/checks_air.rs"
 

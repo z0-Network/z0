@@ -360,6 +360,26 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const PA2_MAIN_D2G: SuitePackage = SuitePackage { name: "PA2-MAIN-D2G", keys: "payment-suites/pa2-main-d2g", manifest_sha3_512: PA2_TEST_D2G.manifest_sha3_512 };
 
+    /// PA2-MAIN-D2G8: suite 3's circuit and parameters (kind `pa2-d2g-pqzk`) with the batch
+    /// shapes 1x4, 1x8 and 2x8 next to suite 3's shapes, so one payment pays up to seven
+    /// recipients. The keys of the shapes suite 3 has are suite 3's keys. Export:
+    /// `export_keys d2g <dir> --maturity 20160 --note 3 <suite 3 shapes> 1x4 1x8 2x8`.
+    #[cfg(not(feature = "one-day"))]
+    pub const PA2_MAIN_D2G8: SuitePackage = SuitePackage {
+        name: "PA2-MAIN-D2G8",
+        keys: "payment-suites/pa2-main-d2g8",
+        manifest_sha3_512: "12c2e6ce44f630bc9367920361593954935af496298529771fe3fd6c1516b85d7003245e942753f6f356f9a79e123510a4384645d9cf8d0259760ff9e8e185db",
+    };
+    /// PA2-TEST-D2G8: the same shapes with test's reward maturity 2,880.
+    pub const PA2_TEST_D2G8: SuitePackage = SuitePackage {
+        name: "PA2-TEST-D2G8",
+        keys: "payment-suites/pa2-test-d2g8",
+        manifest_sha3_512: "21b0d5637e2bb601d770830488c23fb1942c86e6d7676dd3d4350f91a8dc60507533136d1bdcf2e369f07f5fd983da868ba981311bc8dff987ee8acbe974a68a",
+    };
+    /// One-day build: main takes the PA2-TEST-D2G8 package under the main names.
+    #[cfg(feature = "one-day")]
+    pub const PA2_MAIN_D2G8: SuitePackage = SuitePackage { name: "PA2-MAIN-D2G8", keys: "payment-suites/pa2-main-d2g8", manifest_sha3_512: PA2_TEST_D2G8.manifest_sha3_512 };
+
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
     /// appends it to [`PAYMENT_FORKS`] and raises [`FORK_FLOOR`] to the tip at release time.
@@ -380,11 +400,21 @@ pub mod rules {
         pub const fn d2g(activation_height: u64, retirement_height: Option<u64>) -> Self {
             Self { suite: 3, kind: "pa2-d2g-pqzk", main: PA2_MAIN_D2G, test: PA2_TEST_D2G, activation_height, retires: 2, retirement_height }
         }
+
+        /// The fork to suite 4: suite 3's circuit with the batch shapes (PA2-MAIN-D2G8),
+        /// replacing suite 3.
+        pub const fn batch(activation_height: u64, retirement_height: Option<u64>) -> Self {
+            Self { suite: 4, kind: "pa2-d2g-pqzk", main: PA2_MAIN_D2G8, test: PA2_TEST_D2G8, activation_height, retires: 3, retirement_height }
+        }
     }
 
     /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
-    /// payment window later.
-    pub const PAYMENT_FORKS: [PaymentForkRule; 1] = [PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))];
+    /// payment window later; suite 4 from the height of release 1.2.0 ([`WEEKLY_KEYS_FROM`]),
+    /// suite 3 retired one payment window after it.
+    pub const PAYMENT_FORKS: &[PaymentForkRule] = match WEEKLY_KEYS_FROM {
+        Some(h) => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)), PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW))],
+        None => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))],
+    };
 
     /// The height of the hard fork: the payment suite fork (suite 3 accepted from here, suite 2
     /// retired one payment window later) and the merged-mining lock start together.
@@ -468,7 +498,7 @@ pub fn main_suites(profile: Profile) -> Option<(crate::params::PaymentSuitePins,
 
 /// The compiled payment suite forks of main or test as fork pins (none for dev networks).
 pub fn fork_pins(profile: Profile) -> Vec<crate::params::PaymentSuiteFork> {
-    fork_pins_of(profile, &rules::PAYMENT_FORKS)
+    fork_pins_of(profile, rules::PAYMENT_FORKS)
 }
 
 /// The compiled merged-mining lock of main and test.
@@ -784,7 +814,7 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         return fail(e);
     }
     if !dev {
-        if let Err(e) = check_fork_table(profile, &rules::PAYMENT_FORKS, rules::FORK_FLOOR) {
+        if let Err(e) = check_fork_table(profile, rules::PAYMENT_FORKS, rules::FORK_FLOOR) {
             return fail(e);
         }
         if params.aggregation.is_some() {
