@@ -12,7 +12,7 @@ use std::path::Path;
 use z0_core::{Amount, EpochStakingBudget, EpochSupplyState, STAKING_CLAIM_WINDOW_EPOCHS};
 use z0_relation::{Digest64, OriginKindClaim};
 
-use crate::archive::{self, Keyed};
+use crate::archive::{self, Column, Keyed};
 use crate::{BlockId, HeightEntry, Ledger, LedgerError, NewLeaf, Undo};
 
 const OPEN: usize = STAKING_CLAIM_WINDOW_EPOCHS as usize + 1;
@@ -31,6 +31,10 @@ pub(crate) struct Archived {
     heights: Keyed,
     leaves: Keyed,
     nullifiers: Keyed,
+    /// Nodes of the block history below the in-memory part (`history`).
+    pub(crate) history: Column,
+    /// The state commitment each archived height carries (zero below the activation).
+    pub(crate) commits: Column,
     /// Set after a failed write: nothing more is moved to disk.
     pub(crate) failed: Option<String>,
 }
@@ -42,6 +46,8 @@ impl Archived {
             heights: Keyed::open(dir, "heights", b"z0.archive.height.v1", HEIGHT_BYTES)?,
             leaves: Keyed::open(dir, "leaves", b"z0.archive.leaf.v1", LEAF_BYTES)?,
             nullifiers: Keyed::open(dir, "nullifiers", b"z0.archive.nullifier.v1", 64)?,
+            history: Column::open(&dir.join("history.col"), b"z0.archive.history.v1", 64)?,
+            commits: Column::open(&dir.join("commits.col"), b"z0.archive.commit.v1", 64)?,
             failed: None,
         })
     }
@@ -63,7 +69,9 @@ impl Archived {
     pub(crate) fn sync(&self) -> io::Result<()> {
         self.heights.sync()?;
         self.leaves.sync()?;
-        self.nullifiers.sync()
+        self.nullifiers.sync()?;
+        self.history.sync()?;
+        self.commits.sync()
     }
 
     fn push_leaf(&mut self, leaf: &NewLeaf, height: u64) -> io::Result<()> {
@@ -294,10 +302,11 @@ impl Ledger {
         let Some(a) = self.archive.as_mut().filter(|a| a.failed.is_none()) else { return };
         let n = (target - self.base) as usize;
         let mut moved = 0;
-        for e in self.chain.iter().take(n) {
+        for (e, commit) in self.chain.iter().zip(&self.commits).take(n) {
             let written = encode_height(e)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "too many open staking epochs"))
-                .and_then(|r| a.heights.push(&r));
+                .and_then(|r| a.heights.push(&r))
+                .and_then(|_| a.commits.push(commit));
             if let Err(e) = written {
                 eprintln!("z0 ledger: archive write failed, keeping recent data in memory: {e}");
                 a.failed = Some(e.to_string());
@@ -313,7 +322,9 @@ impl Ledger {
                 self.blocks.remove(&e.id);
             }
         }
+        self.commits.drain(..moved);
         self.base += moved as u64;
+        self.archive_history();
         let above = self.side.split_off(&(self.base, [0; 64]));
         for (_, id) in std::mem::replace(&mut self.side, above) {
             if id != self.genesis {
@@ -323,6 +334,79 @@ impl Ledger {
         if self.chain.capacity() > 2 * self.chain.len() + 64 {
             self.chain.shrink_to_fit();
         }
+        self.prune_side_states();
+    }
+
+    /// Move the history nodes of the archived heights to the archive.
+    fn archive_history(&mut self) {
+        let Some(a) = self.archive.as_mut().filter(|a| a.failed.is_none()) else { return };
+        let size = crate::history::mmr_size(self.base);
+        if size <= self.history.offset {
+            return;
+        }
+        let n = (size - self.history.offset) as usize;
+        let written = (|| -> io::Result<()> {
+            if a.history.len() != self.history.offset {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "history column out of step"));
+            }
+            for node in &self.history.nodes[..n] {
+                a.history.push(node)?;
+            }
+            Ok(())
+        })();
+        match written {
+            Ok(()) => drop(self.history.take_below(self.base)),
+            Err(e) => {
+                eprintln!("z0 ledger: archive write failed, keeping recent data in memory: {e}");
+                a.failed = Some(e.to_string());
+            }
+        }
+    }
+
+    /// After a checkpoint is restored: the archived commitments cut back to the archived
+    /// heights, and the block history rebuilt from the archive and the active entries.
+    pub(crate) fn reopen_history(&mut self) -> Result<(), LedgerError> {
+        let bad = |what: &str| LedgerError::Archive(format!("checkpoint: {what}"));
+        let io = |e: io::Error| LedgerError::Archive(e.to_string());
+        let base = self.base;
+        let from = self.commit_from;
+        let a = self.archive.as_mut().ok_or(bad("no archive"))?;
+        if a.commits.len() > base {
+            a.commits.truncate(base).map_err(io)?;
+        }
+        if a.commits.len() < base {
+            if from.is_some_and(|f| f < base) {
+                return Err(bad("state commitments missing from the archive"));
+            }
+            while a.commits.len() < base {
+                a.commits.push(&[0; 64]).map_err(io)?;
+            }
+        }
+        let size = crate::history::mmr_size(base);
+        if a.history.len() >= size {
+            a.history.truncate(size).map_err(io)?;
+        } else {
+            a.history.truncate(0).map_err(io)?;
+            let mut h = crate::history::History::default();
+            for height in 0..base {
+                let id = self.entry(height).ok_or(bad("archived height unreadable"))?.id;
+                h.push(&id);
+                if h.nodes.len() >= 1 << 16 || height + 1 == base {
+                    let a = self.archive.as_mut().expect("opened above");
+                    for node in h.take_below(height + 1) {
+                        a.history.push(&node).map_err(io)?;
+                    }
+                }
+            }
+        }
+        let stored = |p: u64| -> Option<Digest64> { self.archive.as_ref()?.history.get(p).ok()?.try_into().ok() };
+        let peaks = crate::history::peak_nodes(base).into_iter().map(stored).collect::<Option<Vec<_>>>().ok_or(bad("history unreadable"))?;
+        let mut history = crate::history::History::resume(base, peaks);
+        for e in &self.chain {
+            history.push(&e.id);
+        }
+        self.history = history;
+        Ok(())
     }
 
     pub(crate) fn archive_cache_bytes(&self) -> usize {

@@ -1527,3 +1527,4 @@ mod miner_registration;
 mod reward_accounts;
 mod split_coinbase;
 mod archive_tests;
+mod commitments;

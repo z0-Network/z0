@@ -81,6 +81,9 @@ impl Ledger {
         self.gov.put(&mut out);
         self.loose.put(&mut out);
         self.base.put(&mut out);
+        if self.commit_from.is_some() {
+            self.commits.put(&mut out);
+        }
         Some(out)
     }
 
@@ -123,6 +126,10 @@ impl Ledger {
         }
         let counts = ArchiveCounts::take(r).ok_or(bad("truncated"))?;
         let mut state = State::take(r).ok_or(bad("does not decode"))?;
+        let commits = match self.commit_from {
+            Some(_) if !r.is_done() => VecDeque::<Digest64>::take(r).ok_or(bad("does not decode"))?,
+            _ => state.chain.iter().map(|_| [0; 64]).collect(),
+        };
         if !r.is_done() {
             return Err(bad("trailing bytes"));
         }
@@ -138,6 +145,7 @@ impl Ledger {
             state.blocks.insert(self.genesis, g);
         }
         self.swap_state(&mut state);
+        self.commits = commits;
         let checked = self.check_restored(digest, counts, dir).and_then(|_| if accept(self) { Ok(()) } else { Err(bad("refused by the caller")) });
         if checked.is_err() {
             self.swap_state(&mut state);
@@ -145,6 +153,7 @@ impl Ledger {
                 self.blocks.insert(self.genesis, g);
             }
             self.archive = None;
+            self.reset_history();
         }
         checked
     }
@@ -177,6 +186,11 @@ impl Ledger {
         if self.state_digest() != digest {
             return Err(bad("state digest differs"));
         }
+        if self.commits.len() != self.chain.len() || self.commit_from.is_some_and(|f| self.commits.iter().skip(f.saturating_sub(self.base) as usize).any(|c| *c == [0; 64])) {
+            return Err(bad("state commitments differ from the entries"));
+        }
+        self.reopen_history()?;
+        self.tip_record = self.committing(tip + 1).then(|| self.tip_state());
         Ok(())
     }
 }

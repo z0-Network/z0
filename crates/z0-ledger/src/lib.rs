@@ -61,8 +61,10 @@ pub mod aggregate;
 pub mod archive;
 mod archived;
 mod checkpoint;
+pub mod commitment;
 pub mod finality;
 pub mod governance;
+pub mod history;
 mod journal;
 pub mod issuance;
 pub mod paths;
@@ -74,6 +76,8 @@ pub mod stake;
 pub use z0_core;
 
 pub use archived::ArchiveCounts;
+pub use commitment::ChainState;
+pub use history::HistoryProof;
 pub use registry::{BurnKind, BurnRecord, RegistryEntry, RegistryParams, RegistryReject};
 pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, DurableLedger, JournalError, RecoveryReport};
 pub use stake::{
@@ -717,6 +721,18 @@ pub struct Ledger {
     /// Blocks off the active chain that may hold a body (side blocks, branches left by a
     /// reorganization); dropped with the active ones at the same height.
     loose: Vec<BlockId>,
+    /// First height that commits to its parent's state (`commitment`); `None`: never.
+    commit_from: Option<u64>,
+    /// Block history over the active chain (`history`).
+    history: history::History,
+    /// The commitment each active block from `base` on carries (zero below `commit_from`).
+    commits: VecDeque<Digest64>,
+    /// The state after each of the newest active blocks, from `commit_from - 1` on.
+    states: VecDeque<commitment::ChainState>,
+    /// The state of the tip, once computed.
+    tip_record: Option<commitment::ChainState>,
+    /// Commitments of the states after blocks that were connected and are no longer active.
+    side_states: HashMap<BlockId, Digest64>,
 }
 
 impl Ledger {
@@ -791,6 +807,12 @@ impl Ledger {
             gov: governance::GovernanceState::default(),
             bodies: None,
             loose: Vec::new(),
+            commit_from: None,
+            history: history::History::new(&id),
+            commits: VecDeque::from([[0; 64]]),
+            states: VecDeque::new(),
+            tip_record: None,
+            side_states: HashMap::new(),
         }
     }
 
@@ -1516,6 +1538,7 @@ impl Ledger {
         self.notes = notes;
         self.origins = origins;
         self.commitments.extend(fresh);
+        self.reset_history();
         Ok(id)
     }
 
@@ -1990,6 +2013,7 @@ impl Ledger {
                 self.blocks.remove(&id);
             }
         }
+        self.prune_side_states();
     }
 
     /// Approximate heap use of the larger parts, for operators.
@@ -2025,6 +2049,7 @@ impl Ledger {
             Some(f) => (**f).clone(),
             None => self.frontiers_before(last)?,
         };
+        let leaving = self.state_leaving()?;
         let undo = self.undo.pop_back().ok_or(LedgerError::Internal("missing undo record"))?;
         self.notes = notes;
         self.origins = origins;
@@ -2042,6 +2067,7 @@ impl Ledger {
         if let Some(e) = self.chain.pop_back() {
             self.side.insert((self.base + self.chain.len() as u64, e.id));
         }
+        self.state_left(leaving);
         Ok(())
     }
 
@@ -2265,6 +2291,7 @@ impl Ledger {
         self.append_leaves(&mut notes, &mut origins, height, &created)?;
 
         // Publish: one in-memory transition.
+        let parent_state = self.parent_state_for(height);
         let previous = self.tip_entry();
         let mut acc_fields: Vec<Vec<u8>> = vec![previous.nullifier_acc.to_vec(), height.to_be_bytes().to_vec()];
         acc_fields.extend(staged_nullifiers.iter().map(|n| n.to_vec()));
@@ -2318,6 +2345,7 @@ impl Ledger {
         self.commitments.extend(fresh);
         self.undo.push_back(undo);
         self.chain.push_back(entry);
+        self.state_published(&id, parent_state);
         Ok(())
     }
 }
