@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use z0_wallet::store::{refuse_existing, write_private};
 use z0_wallet::rewards::{self, RewardAccountState};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
-use z0_wallet::voter::{pairing_path, KeyAnswer, Pairing, PairingCode, PairingFile, MAX_BONDS_PER_REQUEST};
+use z0_wallet::voter::{pairing_path, KeyAnswer, Pairing, PairingCode, PairingFile, VoterSetup, MAX_BONDS_PER_REQUEST};
 use z0_wallet::NodeRpc;
 use z0_wallet::{format_amount, payproof, receive::receive_watch, sync, transfers, KdfParams, Wallet, WalletError};
 
@@ -20,6 +20,14 @@ pub enum Extra {
     /// Pair with a z0-voter (its code, or @file for its pairing file). The voter then holds
     /// the weekly voting keys and the staking daemon registers them each week.
     VoterPair { code: String },
+    /// Make a new voter key and pair with it: `out` is the setup file for the voter
+    /// (`z0-voter import`, or `z0d --voter-setup`). This wallet keeps only the pairing.
+    VoterSetup {
+        /// host:port at which this wallet reaches the voter.
+        #[arg(long)]
+        address: String,
+        out: PathBuf,
+    },
     /// Forget the paired voter: the staking daemon registers its own weekly keys again.
     VoterUnpair,
     /// Write a key request for the paired voter (when the daemon cannot reach it); answer it
@@ -182,6 +190,15 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
             };
             Pairing::new(&code).save(&cli.wallet)?;
             println!("paired with the voter at {}; the staking daemon registers its keys from the next week", code.address);
+        }
+        Extra::VoterSetup { address, out } => {
+            refuse_existing(out)?;
+            let w = Wallet::open(&cli.wallet, passphrase(cli)?.as_bytes())?;
+            let (setup, pairing) = VoterSetup::create(&w.chain_id(), address)?;
+            setup.write(out)?;
+            drop(setup);
+            pairing.save(&cli.wallet)?;
+            println!("voter setup written to {}; move it to the voter and run `z0-voter import` there (or start z0d with --voter-setup). Paired with the voter at {address}", out.display());
         }
         Extra::VoterUnpair => {
             match std::fs::remove_file(pairing_path(&cli.wallet)) {

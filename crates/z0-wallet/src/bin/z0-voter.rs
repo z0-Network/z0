@@ -1,6 +1,7 @@
 //! z0-voter: finality votes with weekly session keys it makes itself. It holds no bond secret
 //! and no coins; the paired wallet registers the keys' public halves each week. Being offline
-//! only loses votes. Runs on 1 vCPU and well under 1 GB next to the staker's own z0d.
+//! only loses votes. Runs on 1 vCPU and well under 1 GB next to the staker's own z0d, on its
+//! own or started by `z0d --voter`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use z0_wallet::voter::{serve, KeyRequest, PairingCode, PairingFile, Voter, VoterKey};
+use z0_wallet::voter::{serve, KeyRequest, PairingCode, PairingFile, Voter, VoterKey, VoterSetup};
 use z0_wallet::{HttpNode, NodeRpc, WalletError};
 
 #[derive(Parser)]
@@ -43,6 +44,8 @@ enum Cmd {
         address: String,
         out: PathBuf,
     },
+    /// Take the voter key from a setup file the wallet made, then remove the file.
+    Import { setup: PathBuf },
     /// Answer a key request file from the wallet, when it cannot reach the voter.
     Answer { request: PathBuf, out: PathBuf },
     /// Vote, and answer the wallet's key requests on `listen`.
@@ -58,6 +61,9 @@ enum Cmd {
         /// Seconds between votes.
         #[arg(long, default_value_t = 10)]
         poll: u64,
+        /// Stop when this process ends (set by z0d).
+        #[arg(long, hide = true)]
+        parent_pid: Option<u32>,
     },
 }
 
@@ -74,6 +80,11 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             println!("{}", code(&cli.dir, address)?);
         }
         Cmd::Code { address } => println!("{}", code(&cli.dir, address)?),
+        Cmd::Import { setup } => {
+            let code = VoterSetup::read(setup)?.install(&cli.dir)?;
+            std::fs::remove_file(setup)?;
+            println!("{code}");
+        }
         Cmd::PairingFile { address, out } => {
             let k = VoterKey::open(&cli.dir.join("voter.key"))?;
             let f = PairingFile { format: PairingFile::FORMAT.into(), address: address.clone(), signing_public_key: hex::encode(k.signing_public_key()?) };
@@ -85,15 +96,25 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let a = v.answer(&req, None)?;
             std::fs::write(out, serde_json::to_vec_pretty(&a).expect("answer serializes"))?;
         }
-        Cmd::Run { node, token_file, listen, poll } => {
-            let token = std::fs::read_to_string(token_file).unwrap_or_default();
-            let mut rpc = HttpNode::new(node, &token);
-            let info = z0_wallet::node::node_info(&mut rpc)?;
+        Cmd::Run { node, token_file, listen, poll, parent_pid } => {
+            let alive = || parent_pid.is_none_or(parent_alive);
+            let (mut rpc, info) = loop {
+                let token = std::fs::read_to_string(token_file).unwrap_or_default();
+                let mut rpc = HttpNode::new(node, token.trim());
+                match z0_wallet::node::node_info(&mut rpc) {
+                    Ok(info) => break (rpc, info),
+                    Err(e) if alive() => {
+                        eprintln!("waiting for z0d at {node}: {e}");
+                        std::thread::sleep(Duration::from_secs(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             let voter = Arc::new(Mutex::new(Voter::open(&cli.dir, Some(info.chain_id))?));
             let next_week = Arc::new(AtomicU64::new(0));
             let at = serve(listen, voter.clone(), next_week.clone())?;
             println!("answering key requests on {at}");
-            loop {
+            while alive() {
                 if let Ok(f) = rpc.call("getfinality", json!({})) {
                     let w = f.get("weekly").and_then(|w| w.get("registration")).and_then(|r| r.get("week")).and_then(Value::as_u64).unwrap_or(0);
                     next_week.store(w, Ordering::Relaxed);
@@ -111,6 +132,16 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn parent_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_alive(_pid: u32) -> bool {
+    true
 }
 
 fn main() -> ExitCode {

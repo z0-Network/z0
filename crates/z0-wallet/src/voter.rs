@@ -9,6 +9,9 @@
 //! carries a fresh ML-KEM-1024 key of the wallet; the answer is sealed to it and signed with the
 //! voter's ML-DSA-87 identity, whose fingerprint the pairing names. The same request and answer
 //! also travel as files when the wallet cannot reach the voter.
+//!
+//! The wallet can also make the voter's secret itself and hand it over once as a setup file
+//! (`z0-voter import`, `z0d --voter-setup`); it keeps only the pairing.
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -72,17 +75,30 @@ impl VoterKey {
         if path.exists() {
             return Err(WalletError::Exists(path.display().to_string()));
         }
+        let k = Self::generate()?;
+        k.save(path)?;
+        Ok(k)
+    }
+
+    pub fn generate() -> Result<Self, WalletError> {
         let mut s = Zeroizing::new([0u8; 32]);
         getrandom::fill(s.as_mut_slice()).map_err(|_| WalletError::Keys("no randomness".into()))?;
-        crate::store::write_private(path, hex::encode(s.as_slice()).as_bytes())?;
         Ok(Self(s))
+    }
+
+    fn save(&self, path: &Path) -> Result<(), WalletError> {
+        crate::store::write_private(path, hex::encode(self.0.as_slice()).as_bytes())
+    }
+
+    fn from_hex(text: &str) -> Result<Self, WalletError> {
+        let bytes = Zeroizing::new(hex::decode(text.trim()).map_err(|_| bad("voter key"))?);
+        let s: [u8; 32] = bytes.as_slice().try_into().map_err(|_| bad("voter key"))?;
+        Ok(Self(Zeroizing::new(s)))
     }
 
     pub fn open(path: &Path) -> Result<Self, WalletError> {
         let text = Zeroizing::new(std::fs::read_to_string(path)?);
-        let bytes = Zeroizing::new(hex::decode(text.trim()).map_err(|_| bad("voter key file"))?);
-        let s: [u8; 32] = bytes.as_slice().try_into().map_err(|_| bad("voter key file"))?;
-        Ok(Self(Zeroizing::new(s)))
+        Self::from_hex(&text).map_err(|_| bad("voter key file"))
     }
 
     fn identity(&self) -> Result<AuthorizationKey, WalletError> {
@@ -261,6 +277,61 @@ impl PairingFile {
         }
         let spk = hex::decode(&self.signing_public_key).map_err(|_| bad("pairing file: key"))?;
         Ok(PairingCode { address: self.address.clone(), fingerprint: fingerprint(&spk) })
+    }
+}
+
+/// A voter secret the wallet made, for one voter to import (mode 0600; the voter removes it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoterSetup {
+    pub format: String,
+    pub chain_id: String,
+    pub address: String,
+    pub secret: String,
+}
+
+impl VoterSetup {
+    pub const FORMAT: &'static str = "z0-voter-setup-v1";
+
+    /// A new voter secret for `chain`, reached at `address`, and the wallet's pairing with it.
+    pub fn create(chain: &ChainId, address: &str) -> Result<(Self, Pairing), WalletError> {
+        if address.trim().is_empty() || !address.contains(':') {
+            return Err(bad("voter address: host:port"));
+        }
+        let k = VoterKey::generate()?;
+        let code = PairingCode { address: address.trim().to_string(), fingerprint: k.fingerprint()? };
+        let setup = Self { format: Self::FORMAT.into(), chain_id: hex::encode(chain), address: code.address.clone(), secret: hex::encode(k.0.as_slice()) };
+        Ok((setup, Pairing::new(&code)))
+    }
+
+    pub fn read(path: &Path) -> Result<Self, WalletError> {
+        let s: Self = serde_json::from_slice(&Zeroizing::new(std::fs::read(path)?)).map_err(|e| bad(format!("voter setup file: {e}")))?;
+        if s.format != Self::FORMAT {
+            return Err(bad("not a z0 voter setup file"));
+        }
+        Ok(s)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), WalletError> {
+        crate::store::write_private(path, &Zeroizing::new(serde_json::to_vec_pretty(self).expect("setup serializes")))
+    }
+
+    /// Install the secret as the voter in `dir`, pinned to the setup's chain. A voter that
+    /// already holds another secret is refused. Returns the pairing code.
+    pub fn install(&self, dir: &Path) -> Result<PairingCode, WalletError> {
+        let chain: ChainId = hex::decode(&self.chain_id).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| bad("voter setup file: chain_id"))?;
+        let k = VoterKey::from_hex(&self.secret)?;
+        let path = dir.join("voter.key");
+        match VoterKey::open(&path) {
+            Ok(old) if old.0 != k.0 => return Err(WalletError::Exists(format!("{} holds another voter key", path.display()))),
+            Ok(_) => {}
+            Err(_) if path.exists() => return Err(bad("voter key file")),
+            Err(_) => {
+                std::fs::create_dir_all(dir)?;
+                k.save(&path)?;
+            }
+        }
+        Voter::open(dir, Some(chain))?;
+        Ok(PairingCode { address: self.address.clone(), fingerprint: k.fingerprint()? })
     }
 }
 
@@ -548,6 +619,27 @@ mod tests {
         assert!(PairingCode::parse("z0v1:host").is_err());
         assert!(PendingRequest::new(&chain, 9, &[[0u8; 32]; MAX_BONDS_PER_REQUEST + 1]).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_setup_installs_once_and_pairs_the_wallet() {
+        let chain = [7u8; 32];
+        let dir = std::env::temp_dir().join(format!("z0-voter-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (setup, pairing) = VoterSetup::create(&chain, "203.0.113.5:39771").unwrap();
+        let file = dir.join("setup.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        setup.write(&file).unwrap();
+        let code = VoterSetup::read(&file).unwrap().install(&dir.join("v")).unwrap();
+        assert_eq!(hex::encode(code.fingerprint), pairing.fingerprint);
+        assert_eq!(code.address, pairing.address);
+        assert!(setup.install(&dir.join("v")).is_ok());
+        let (other, _) = VoterSetup::create(&chain, "203.0.113.5:39771").unwrap();
+        assert!(matches!(other.install(&dir.join("v")), Err(WalletError::Exists(_))));
+        let (wrong, _) = VoterSetup::create(&[8u8; 32], "203.0.113.5:39771").unwrap();
+        assert!(wrong.install(&dir.join("w")).is_ok());
+        assert!(VoterSetup { chain_id: hex::encode([7u8; 32]), ..wrong }.install(&dir.join("w")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
