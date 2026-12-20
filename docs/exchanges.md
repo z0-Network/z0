@@ -127,7 +127,7 @@ Both servers take `{"method": "...", "params": {...}}` with `Authorization: Bear
 | `new_address` | `label?`, `require_registered?` | `{index, address, long_address, short_address, usable, warning, label}`. On note version 3 `address` is the tagged short address (69 characters) and `long_address` the wallet's long address, which has no tag. `usable` false: the short address is not usable yet and `warning` says why (else null). With `require_registered` true the call fails instead |
 | `getnewaddress` | `label?`, `require_registered?` | `{index, address, long_address, short_address, usable, warning, label}`, the same as `new_address` |
 | `list_addresses` | | `{addresses: [{index, address, label, balance}]}` |
-| `get_transfers` | `in?`, `out?`, `min_height?`, `subaddress?` | `{transfers: [{type, amount, fee, subaddress, address, label, height, confirmations, final, commitment, id, kind, spent}], height, finalized_height}` |
+| `get_transfers` | `in?`, `out?`, `min_height?`, `subaddress?` | `{transfers: [{type, amount, fee, subaddress, address, label, height, confirmations, final, safe, commitment, id, kind, spent}], height, finalized_height, credit_depth}` (`safe`: final, or at least `credit_depth` confirmations) |
 | `transfer` | `address`, `amount`, `fee?`, `max_inputs?`, `consolidate?`, `request_id?` | `{job, status}`. A repeat of a `request_id` answers for the first call and adds payment_id, commitment, error and repeated (true) |
 | `consolidate` | `merge_inputs?`, `many?`, `max_merges?` | `{job, status, merges}` |
 | `get_transfer_status` | `job` | `{job, status, elapsed_seconds, error, payment_id, commitment, amount, fee, merges}` |
