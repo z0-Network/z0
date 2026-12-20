@@ -386,6 +386,8 @@ pub struct Verified<'a> {
 struct View {
     tip_height: u64,
     finalized: u64,
+    /// The newest height a payment may anchor at, as the node reported it.
+    anchor: u64,
     /// Why its chain was not followed, if it was not.
     other_chain: Option<String>,
     /// The checked tip after following it.
@@ -486,7 +488,7 @@ fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, n
         });
     }
     scan_genesis(wallet, rpc, chain, report)?;
-    let mut view = View { tip_height: info.height, finalized: info.finalized_height, other_chain: None, seen: None, moved_from: None };
+    let mut view = View { tip_height: info.height, finalized: info.finalized_height, anchor: info.anchor_height, other_chain: None, seen: None, moved_from: None };
     // Where the node stands against the checked chain.
     let ours = chain.tip().height;
     let probe = ours.min(info.height);
@@ -671,6 +673,10 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
         report.warnings.push(format!("the nodes now report height {} as final, below {} reported before", reported.min(scanned_tip), scan.finalized));
     }
     scan.finalized = reported.min(scanned_tip);
+    // Payments become spendable at the anchor height, which on a chain without finality runs
+    // well ahead of the final height. Take the lowest one among the nodes on this chain.
+    let anchor = views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.anchor).min().unwrap_or(0);
+    scan.anchor = anchor.min(scanned_tip);
     scan.reward_maturity = rules.reward_maturity;
     if rules.genesis_time != 0 {
         scan.genesis_time = rules.genesis_time;

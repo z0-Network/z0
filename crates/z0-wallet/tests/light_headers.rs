@@ -150,6 +150,26 @@ fn a_light_wallet_follows_the_header_chain_itself() {
     assert!(fresh.scan().notes.is_empty());
 }
 
+#[test]
+fn a_light_wallet_takes_the_anchor_height_from_the_nodes() {
+    let mut w = wallet();
+    let node = chain("anchor", &w, 8, &[2]);
+    let rules = rules_of(&node);
+    let at = |h: u64| move |method: &str, v: &mut Value| {
+        if method == "getinfo" {
+            v["anchor_height"] = json!(h);
+        }
+    };
+    sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, at(6)))]).unwrap();
+    assert_eq!(w.scan().anchor, 6);
+    assert_eq!(w.scan().spendable_height(), 6);
+    // With two nodes the lower anchor counts, and never above the scanned tip.
+    sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, at(5))), ("b", &mut hostile(&node, at(3)))]).unwrap();
+    assert_eq!(w.scan().anchor, 3);
+    sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, at(50)))]).unwrap();
+    assert_eq!(w.scan().anchor, 8);
+}
+
 /// Header states saved by an older build (version 1 layout) are not read: the wallet checks the
 /// header chain again from the genesis and ends where it was.
 #[test]
