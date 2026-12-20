@@ -4,9 +4,11 @@
 //! Request `{"method": "...", "params": {...}}`, answer `{"result": ...}` or `{"error": "..."}`.
 //! Amounts are integers in atoms (1 Z0 = 100000000 atoms).
 //!
-//! * `get_height` -> `{height, finalized_height}` (after a refresh).
-//! * `refresh` -> sync with z0d and trial-decrypt new payments; every read method below does it
-//!   first, so answers are current.
+//! * `get_height` -> `{height, finalized_height, synced_unix, sync_error}`.
+//! * `refresh` -> sync with z0d and trial-decrypt new payments now. Without a background sync
+//!   every read method below does it first. With one ([`WalletService::background_sync`], the
+//!   server's default) reads answer from memory at once and `synced_unix` says how current they
+//!   are; a sync runs on a copy of the wallet, so neither reads nor jobs wait for the node.
 //! * `get_balance` -> `{balance, unlocked, immature, pending_out, height, finalized_height,
 //!   per_subaddress: [{index, balance, unlocked}]}`. `unlocked` = spendable now (final, mature,
 //!   not locked by a pending send). `confirming` = received payments and own change not yet
@@ -212,18 +214,125 @@ struct Proving {
     /// Seconds a merged note must be in the chain before the job spends it (0: as soon as the
     /// wallet may spend it).
     own_spend_wait: u64,
+    syncer: Arc<Syncer>,
 }
 
 struct State {
     wallet: Wallet,
     path: PathBuf,
-    keys: Option<WalletKeys>,
+    keys: Option<Arc<WalletKeys>>,
+    /// [`Wallet::content_digest`] of what the file holds, once this server wrote it.
+    saved: Option<[u8; 32]>,
+}
+
+impl State {
+    /// Write the wallet file, unless it holds this state already.
+    fn save(&mut self) -> Result<(), WalletError> {
+        let digest = self.wallet.content_digest();
+        if self.saved == Some(digest) {
+            return Ok(());
+        }
+        self.wallet.save(&self.path)?;
+        self.saved = Some(digest);
+        Ok(())
+    }
+}
+
+/// Sync with the node and trial-decrypt what is new (from the view key without spending keys).
+fn sync_and_receive(wallet: &mut Wallet, keys: Option<&WalletKeys>, rpc: &mut dyn NodeRpc) -> Result<(), WalletError> {
+    sync(wallet, rpc)?;
+    match keys {
+        Some(k) => receive(wallet, k, rpc).map(drop),
+        None => crate::receive::receive_watch(wallet, rpc).map(drop),
+    }
+}
+
+#[derive(Default)]
+struct SyncStatus {
+    /// Unix seconds of the last sync that succeeded.
+    ok_unix: u64,
+    error: Option<String>,
+    /// A sync was asked for before the next tick.
+    asked: bool,
+}
+
+/// How the served wallet follows the chain. One sync at a time; it runs on a copy of the
+/// wallet, so the wallet stays unlocked while the node answers.
+struct Syncer {
+    node: NodeFactory,
+    running: Mutex<()>,
+    status: Mutex<SyncStatus>,
+    tick: Condvar,
+    /// A background thread syncs: reads answer from memory.
+    background: AtomicBool,
+}
+
+impl Syncer {
+    fn new(node: NodeFactory) -> Self {
+        Self { node, running: Mutex::new(()), status: Mutex::new(SyncStatus::default()), tick: Condvar::new(), background: AtomicBool::new(false) }
+    }
+
+    /// Sync now (after the sync under way, if any), decide what the chain has decided, save.
+    fn run(&self, state: &Shared) -> Result<(), WalletError> {
+        let _one = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.sync_copy(state);
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        match &r {
+            Ok(()) => {
+                s.ok_unix = now_unix();
+                s.error = None;
+            }
+            Err(e) => s.error = Some(e.to_string()),
+        }
+        r
+    }
+
+    /// The copy is taken in when the wallet did not change meanwhile. When a job changed it (it
+    /// reserved notes or recorded a payment), the sync is made again on the wallet itself,
+    /// locked; jobs change the wallet a few times per proof, so that is rare.
+    fn sync_copy(&self, state: &Shared) -> Result<(), WalletError> {
+        let (mut copy, before, keys) = {
+            let st = state.lock().unwrap();
+            (st.wallet.clone(), st.wallet.content_digest(), st.keys.clone())
+        };
+        let mut rpc = (self.node)();
+        sync_and_receive(&mut copy, keys.as_deref(), rpc.as_mut())?;
+        let mut g = state.lock().unwrap();
+        let st = &mut *g;
+        if st.wallet.content_digest() == before {
+            st.wallet = copy;
+        } else {
+            sync_and_receive(&mut st.wallet, keys.as_deref(), rpc.as_mut())?;
+        }
+        settle_jobs(st.wallet.scan_mut());
+        st.save()
+    }
+
+    /// Wait up to `every` or until a sync is asked for.
+    fn wait(&self, every: Duration) {
+        let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.asked {
+            s = self.tick.wait_timeout(s, every).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        s.asked = false;
+    }
+
+    fn ask(&self) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+        self.tick.notify_all();
+    }
+
+    fn last(&self) -> (u64, Option<String>) {
+        let s = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        (s.ok_unix, s.error.clone())
+    }
 }
 
 /// One wallet served over RPC.
 pub struct WalletService {
     state: Arc<Mutex<State>>,
     node: NodeFactory,
+    syncer: Arc<Syncer>,
     /// `None`: no prover, so no transfers.
     seats: Option<Arc<Seats>>,
     next_job: Mutex<u64>,
@@ -353,12 +462,12 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
     let taken = pv.seats.take(&pv.cancel)?;
     let prover = &pv.seats.all[taken.index];
     let guard = if prover.local { Some(pv.slot.acquire(&mut || {})?) } else { None };
+    pv.syncer.run(state)?;
     let prepared = {
         let mut g = state.lock().unwrap();
         let st = &mut *g;
-        let keys = st.keys.as_ref().ok_or_else(|| WalletError::Keys("watch-only".into()))?;
-        sync(&mut st.wallet, rpc)?;
-        receive(&mut st.wallet, keys, rpc)?;
+        let keys = st.keys.clone().ok_or_else(|| WalletError::Keys("watch-only".into()))?;
+        let keys = keys.as_ref();
         match &notes {
             Some(n) => unhold(&mut st.wallet, job, &n.iter().map(|x| x.commitment.clone()).collect::<Vec<_>>()),
             None => release_hold(&mut st.wallet, job),
@@ -371,14 +480,14 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
             Ok(p) => p,
             Err(e) => {
                 // The set asked of a public node is kept for the next attempt.
-                st.wallet.save(&st.path)?;
+                st.save()?;
                 return Err(e);
             }
         };
         // Lock the inputs at once so another job does not pick them while proving.
         let placeholder = crate::send::Submitted { id: tag.to_string(), reference_height: prepared.reference_height, valid_until_height: prepared.valid_until_height };
         record_pending(&mut st.wallet, &prepared, &placeholder, 0);
-        st.wallet.save(&st.path)?;
+        st.save()?;
         prepared
     };
     let proof = (prover.prove)(&prepared, &pv.cancel);
@@ -391,7 +500,7 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
         let proof = match proof {
             Ok(p) => p,
             Err(e) => {
-                st.wallet.save(&st.path)?;
+                st.save()?;
                 return Err(e);
             }
         };
@@ -412,7 +521,7 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
             // The merged note is the job's from the block it appears in.
             hold(&mut st.wallet, job, [prepared.recipient_commitment.clone()]);
         }
-        if let Err(e) = st.wallet.save(&st.path) {
+        if let Err(e) = st.save() {
             forget_pending(&mut st.wallet, &expected.id);
             return Err(e);
         }
@@ -448,7 +557,7 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
         end_job(&mut st.wallet, job, &result);
     }
     // What matters is on disk since the save before the submission.
-    let _ = st.wallet.save(&st.path);
+    let _ = st.save();
     result
 }
 
@@ -482,7 +591,7 @@ fn set_job(state: &Shared, id: u64, f: impl FnOnce(&mut JobRecord)) {
         f(j);
         j.updated_unix = now_unix();
     }
-    let _ = st.wallet.save(&st.path);
+    let _ = st.save();
 }
 
 /// Decide the jobs whose payment went out without the node's answer from what the scan has
@@ -541,15 +650,6 @@ fn request_digest(address: &str, amount: u64, fee: u64) -> String {
     h.update(fee.to_be_bytes());
     h.update(address.trim().as_bytes());
     hex::encode(h.finalize())
-}
-
-/// Sync and receive with the wallet locked, decide what the chain has decided, save.
-fn locked_refresh(st: &mut State, rpc: &mut dyn NodeRpc) -> Result<(), WalletError> {
-    let keys = st.keys.as_ref().ok_or_else(|| WalletError::Keys("watch-only".into()))?;
-    sync(&mut st.wallet, rpc)?;
-    receive(&mut st.wallet, keys, rpc)?;
-    settle_jobs(st.wallet.scan_mut());
-    st.wallet.save(&st.path)
 }
 
 /// Merge `groups` (reserved for `job`), one [`job_send`] each on its own thread: each waits
@@ -612,15 +712,15 @@ fn merges_done(state: &Shared, pv: &Proving, id: u64, r: Result<usize, WalletErr
             }
         }
     }
-    let _ = st.wallet.save(&st.path);
+    let _ = st.save();
 }
 
 /// Plan the merges of a consolidation and reserve their notes for `job`, under one lock.
 /// `idle`: plan nothing while any merge of this wallet is on its way (the automatic pass).
-fn plan_consolidation(state: &Shared, rpc: &mut dyn NodeRpc, job: Option<u64>, many: usize, merge_inputs: usize, max_merges: usize, idle: bool) -> Result<Vec<Vec<Note>>, WalletError> {
+fn plan_consolidation(state: &Shared, syncer: &Syncer, job: Option<u64>, many: usize, merge_inputs: usize, max_merges: usize, idle: bool) -> Result<Vec<Vec<Note>>, WalletError> {
+    syncer.run(state)?;
     let mut g = state.lock().unwrap();
     let st = &mut *g;
-    locked_refresh(st, rpc)?;
     if idle && merges_in_flight(st.wallet.scan()) {
         return Ok(vec![]);
     }
@@ -630,7 +730,7 @@ fn plan_consolidation(state: &Shared, rpc: &mut dyn NodeRpc, job: Option<u64>, m
     };
     if let Some(job) = job.filter(|_| !groups.is_empty()) {
         hold(&mut st.wallet, job, groups.iter().flatten().map(|n| n.commitment.clone()));
-        st.wallet.save(&st.path)?;
+        st.save()?;
     }
     Ok(groups)
 }
@@ -657,10 +757,10 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
     let mut rounds = 0;
     while auto_merge {
         let depth = own_spend_depth(pv, rpc)?;
+        pv.syncer.run(state)?;
         let groups = {
             let mut g = state.lock().unwrap();
             let st = &mut *g;
-            locked_refresh(st, rpc)?;
             if merges_pending(st.wallet.scan(), id, depth) {
                 None
             } else {
@@ -673,7 +773,7 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
                     // It fits: keep its notes until a prover is free for it.
                     if let Ok(notes) = select_inputs(&scan, need, max_inputs) {
                         hold(&mut st.wallet, id, notes.into_iter().map(|n| n.commitment));
-                        st.wallet.save(&st.path)?;
+                        st.save()?;
                     }
                     break;
                 }
@@ -688,7 +788,7 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
                     j.merge_ids.clear();
                     j.updated_unix = now_unix();
                 }
-                st.wallet.save(&st.path)?;
+                st.save()?;
                 Some(plan.groups)
             }
         };
@@ -705,8 +805,8 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
     // Merging was declined: say what one payment can spend now instead of how many notes are
     // missing.
     if max_inputs > 1 && !auto_merge {
-        let mut g = state.lock().unwrap();
-        locked_refresh(&mut g, rpc)?;
+        pv.syncer.run(state)?;
+        let g = state.lock().unwrap();
         if let Some(e) = not_payable_yet(g.wallet.scan(), need, max_inputs) {
             return Err(e);
         }
@@ -769,7 +869,8 @@ impl WalletService {
         let scan = wallet.scan();
         let next_job = scan.transfer_requests.values().map(|r| r.job).chain(scan.jobs.keys().copied()).max().unwrap_or(0) + 1;
         Self {
-            state: Arc::new(Mutex::new(State { wallet, path, keys })),
+            state: Arc::new(Mutex::new(State { wallet, path, keys: keys.map(Arc::new), saved: None })),
+            syncer: Arc::new(Syncer::new(node.clone())),
             node,
             seats: prove.map(|prove| Arc::new(Seats::new(vec![Seat { prove, local: true }]))),
             next_job: Mutex::new(next_job),
@@ -808,7 +909,17 @@ impl WalletService {
 
     fn proving(&self) -> Option<Proving> {
         let seats = self.seats.clone()?;
-        Some(Proving { slot: self.slot.clone(), seats, node: self.node.clone(), cancel: self.cancel.clone(), suite: self.suite, check: self.suite_check.clone(), poll: self.poll, own_spend_wait: self.own_spend_wait })
+        Some(Proving {
+            slot: self.slot.clone(),
+            seats,
+            node: self.node.clone(),
+            cancel: self.cancel.clone(),
+            suite: self.suite,
+            check: self.suite_check.clone(),
+            poll: self.poll,
+            own_spend_wait: self.own_spend_wait,
+            syncer: self.syncer.clone(),
+        })
     }
 
     /// Prove with `seats` (from [`provers_from_config`]): as many proofs at a time as there are
@@ -861,7 +972,7 @@ impl WalletService {
             scan.transfer_requests.insert(rid.clone(), TransferRequest { digest, job: id, created_unix: now, status: "started".into(), payment_id: None, commitment: None, error: None });
         }
         scan.jobs.insert(id, rec);
-        if let Err(e) = st.wallet.save(&st.path) {
+        if let Err(e) = st.save() {
             let scan = st.wallet.scan_mut();
             scan.jobs.remove(&id);
             if let Some(rid) = &request_id {
@@ -908,7 +1019,7 @@ impl WalletService {
             pending.retain(|p| !is_hold(p) || keep.contains(&p.id));
             changed |= before != pending.len();
             if changed {
-                st.wallet.save(&st.path)?;
+                st.save()?;
             }
         }
         for (id, consolidate) in &again {
@@ -929,12 +1040,10 @@ impl WalletService {
         let merge_inputs = (u64_param(p, "merge_inputs")?.unwrap_or(MAX_MULTI_INPUTS as u64) as usize).min(self.input_cap);
         let many = u64_param(p, "many")?.unwrap_or(crate::consolidate::DEFAULT_MANY_NOTES as u64) as usize;
         let max_merges = u64_param(p, "max_merges")?.unwrap_or(4) as usize;
+        self.spending_chain()?;
+        self.refresh()?;
         let (id, planned) = {
             let mut g = self.state.lock().unwrap();
-            if g.keys.is_none() {
-                return Err("this is a watch-only wallet: it can never spend".into());
-            }
-            self.refresh(&mut g)?;
             let planned = plan_tidy(g.wallet.scan(), many, merge_inputs, max_merges).len();
             if planned == 0 {
                 return Ok(json!({"job": null, "status": "nothing to merge", "merges": 0}));
@@ -951,12 +1060,11 @@ impl WalletService {
         let Some(pv) = self.proving() else { return };
         let state = self.state.clone();
         std::thread::spawn(move || {
-            let mut rpc = (pv.node)();
             set_job(&state, id, |j| "consolidating".clone_into(&mut j.status));
             let (many, merge_inputs, max_merges) = state.lock().unwrap().wallet.scan().jobs.get(&id).map_or((0, 0, 0), |j| (j.many as usize, j.merge_inputs as usize, (j.max_merges as usize).saturating_sub(j.merges as usize)));
             // Planned now, not when the job was asked for: other jobs may have used the notes.
             // A job taken up after a restart merges what is left of its count.
-            let r = plan_consolidation(&state, rpc.as_mut(), Some(id), many, merge_inputs, max_merges, false).and_then(|groups| job_merges(&state, &pv, id, groups, 0));
+            let r = plan_consolidation(&state, &pv.syncer, Some(id), many, merge_inputs, max_merges, false).and_then(|groups| job_merges(&state, &pv, id, groups, 0));
             merges_done(&state, &pv, id, r);
         });
     }
@@ -992,13 +1100,14 @@ impl WalletService {
     pub fn register_pass(&self) -> Option<u64> {
         self.seats.as_ref()?;
         let mut rpc = (self.node)();
+        self.spending_chain().ok()?;
+        self.refresh().ok()?;
         let job = {
             let mut g = self.state.lock().unwrap();
             let busy = g.wallet.scan().jobs.values().any(|j| j.kind == "register" && !matches!(j.status.as_str(), "submitted" | "failed"));
-            if g.keys.is_none() || busy {
+            if busy {
                 return None;
             }
-            self.refresh(&mut g).ok()?;
             crate::send::auto_register_when_funded(&g.wallet, rpc.as_mut()).ok()??;
             let rec = JobRecord { kind: "register".into(), status: "preparing".into(), recipient: hex::encode(g.wallet.capability()), max_inputs: 1, ..JobRecord::default() };
             self.add_job(&mut g, rec, None).ok()?
@@ -1011,13 +1120,12 @@ impl WalletService {
     fn auto_pass(&self, many: usize, merge_inputs: usize) -> Option<u64> {
         let merge_inputs = merge_inputs.min(self.input_cap);
         let pv = self.proving()?;
-        let mut rpc = (self.node)();
-        if plan_consolidation(&self.state, rpc.as_mut(), None, many, merge_inputs, AUTO_MERGES, true).ok()?.is_empty() {
+        if plan_consolidation(&self.state, &self.syncer, None, many, merge_inputs, AUTO_MERGES, true).ok()?.is_empty() {
             return None;
         }
         let rec = JobRecord { kind: "auto-consolidate".into(), status: "consolidating".into(), ..JobRecord::default() };
         let id = self.add_job(&mut self.state.lock().unwrap(), rec, None).ok()?;
-        let r = plan_consolidation(&self.state, rpc.as_mut(), Some(id), many, merge_inputs, AUTO_MERGES, true).and_then(|groups| job_merges(&self.state, &pv, id, groups, 0));
+        let r = plan_consolidation(&self.state, &self.syncer, Some(id), many, merge_inputs, AUTO_MERGES, true).and_then(|groups| job_merges(&self.state, &pv, id, groups, 0));
         merges_done(&self.state, &pv, id, r);
         Some(id)
     }
@@ -1027,15 +1135,35 @@ impl WalletService {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    fn refresh(&self, st: &mut State) -> Result<(), String> {
-        let mut rpc = (self.node)();
-        sync(&mut st.wallet, rpc.as_mut()).map_err(err)?;
-        match &st.keys {
-            Some(k) => receive(&mut st.wallet, k, rpc.as_mut()).map(drop).map_err(err)?,
-            None => crate::receive::receive_watch(&mut st.wallet, rpc.as_mut()).map(drop).map_err(err)?,
+    /// Sync now. Never called with the wallet locked.
+    fn refresh(&self) -> Result<(), String> {
+        self.syncer.run(&self.state).map_err(err)
+    }
+
+    /// Before a read: sync, unless a background sync keeps the wallet current.
+    fn current(&self) -> Result<(), String> {
+        if self.syncer.background.load(Ordering::SeqCst) {
+            return Ok(());
         }
-        settle_jobs(st.wallet.scan_mut());
-        st.wallet.save(&st.path).map_err(err)
+        self.refresh()
+    }
+
+    /// Sync every `every` from now on, and at once when asked ([`Self::sync_soon`]). Reads then
+    /// answer from memory without waiting for the node.
+    pub fn background_sync(self: &Arc<Self>, every: Duration) {
+        self.syncer.background.store(true, Ordering::SeqCst);
+        let s = self.clone();
+        std::thread::spawn(move || {
+            while !s.cancel.load(Ordering::SeqCst) {
+                let _ = s.syncer.run(&s.state);
+                s.syncer.wait(every);
+            }
+        });
+    }
+
+    /// Have the background sync run now instead of at its next tick.
+    pub fn sync_soon(&self) {
+        self.syncer.ask();
     }
 
     fn balances(st: &State) -> Value {
@@ -1320,17 +1448,18 @@ impl WalletService {
             let mut g = state.lock().unwrap();
             let st = &mut *g;
             end_job(&mut st.wallet, id, &Err(e));
-            let _ = st.wallet.save(&st.path);
+            let _ = st.save();
         });
     }
 
     fn job_status(&self, p: &Value) -> Result<Value, String> {
         let id = u64_param(p, "job")?.ok_or("missing job")?;
-        let mut g = self.state.lock().unwrap();
         // Whether a payment sent without the node's answer was mined is read from the chain.
-        if g.wallet.scan().jobs.get(&id).is_some_and(|j| j.status == "unconfirmed") {
-            let _ = self.refresh(&mut g);
+        let unconfirmed = self.state.lock().unwrap().wallet.scan().jobs.get(&id).is_some_and(|j| j.status == "unconfirmed");
+        if unconfirmed {
+            let _ = self.current();
         }
+        let g = self.state.lock().unwrap();
         g.wallet.scan().jobs.get(&id).map(|j| job_view(id, j)).ok_or_else(|| "unknown job".into())
     }
 
@@ -1352,10 +1481,15 @@ impl WalletService {
                 let v = payproof::verify(rpc.as_mut(), str_param(&p, "proof")?, p.get("address").and_then(Value::as_str)).map_err(err)?;
                 Ok(v.to_json())
             })(),
-            m => {
+            m => (|| {
+                if m == "refresh" {
+                    self.refresh()?;
+                } else if matches!(m, "get_height" | "get_balance" | "get_transfers") {
+                    self.current()?;
+                }
                 let mut guard = self.state.lock().unwrap();
                 self.locked(&mut guard, m, &p)
-            }
+            })(),
         };
         match r {
             Ok(v) => json!({"result": v}),
@@ -1365,18 +1499,12 @@ impl WalletService {
 
     fn locked(&self, st: &mut State, method: &str, p: &Value) -> Result<Value, String> {
         match method {
-            "refresh" => {
-                self.refresh(st)?;
-                Ok(json!({"height": st.wallet.balance().tip}))
-            }
+            "refresh" => Ok(json!({"height": st.wallet.balance().tip})),
             "get_height" => {
-                self.refresh(st)?;
-                Ok(json!({"height": st.wallet.balance().tip, "finalized_height": st.wallet.scan().finalized}))
+                let (synced, error) = self.syncer.last();
+                Ok(json!({"height": st.wallet.balance().tip, "finalized_height": st.wallet.scan().finalized, "synced_unix": synced, "sync_error": error}))
             }
-            "get_balance" => {
-                self.refresh(st)?;
-                Ok(Self::balances(st))
-            }
+            "get_balance" => Ok(Self::balances(st)),
             "get_address" => {
                 let state = self.short_state(&st.wallet);
                 Ok(json!({
@@ -1401,7 +1529,6 @@ impl WalletService {
                 Ok(json!({"addresses": list}))
             }
             "get_transfers" => {
-                self.refresh(st)?;
                 let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let min = u64_param(p, "min_height")?.unwrap_or(0);
                 let sub = u64_param(p, "subaddress")?;
@@ -1435,8 +1562,8 @@ impl WalletService {
             return Err(NOT_USABLE.into());
         }
         let label = p.get("label").and_then(Value::as_str).unwrap_or("");
-        let e = st.wallet.new_address(st.keys.as_ref(), label).map_err(err)?;
-        st.wallet.save(&st.path).map_err(err)?;
+        let e = st.wallet.new_address(st.keys.as_deref(), label).map_err(err)?;
+        st.save().map_err(err)?;
         let address = st.wallet.address_of(e.index);
         let long = if tagged { Some(st.wallet.address()) } else { address.clone() };
         Ok(json!({
@@ -1545,13 +1672,30 @@ fn token_matches(given: &str, expected: &str) -> bool {
     a.as_slice().ct_eq(b.as_slice()).into()
 }
 
+/// Requests served at the same time.
+const SERVE_THREADS: usize = 8;
+
 /// Serve `service` on `addr` (use 127.0.0.1) until the process exits. Requests must carry
-/// `Authorization: Bearer <token>`; bodies above 1 MiB are refused.
+/// `Authorization: Bearer <token>`; bodies above 1 MiB are refused. Requests are answered on
+/// [`SERVE_THREADS`] threads, so a slow one (a sync asked for with `refresh`) holds up no other.
 pub fn serve(service: Arc<WalletService>, addr: &str, token: &str) -> std::io::Result<()> {
-    let server = tiny_http::Server::http(addr).map_err(std::io::Error::other)?;
-    let expected = format!("Bearer {token}");
+    let server = Arc::new(tiny_http::Server::http(addr).map_err(std::io::Error::other)?);
+    let expected = Arc::new(format!("Bearer {token}"));
+    let workers: Vec<_> = (0..SERVE_THREADS)
+        .map(|_| {
+            let (server, service, expected) = (server.clone(), service.clone(), expected.clone());
+            std::thread::spawn(move || answer(&server, &service, &expected))
+        })
+        .collect();
+    for w in workers {
+        let _ = w.join();
+    }
+    Ok(())
+}
+
+fn answer(server: &tiny_http::Server, service: &WalletService, expected: &str) {
     for mut req in server.incoming_requests() {
-        let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), &expected));
+        let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), expected));
         let response = if !authed {
             json!({"error": "unauthorized"})
         } else if req.body_length().unwrap_or(0) > 1 << 20 {
@@ -1567,7 +1711,6 @@ pub fn serve(service: Arc<WalletService>, addr: &str, token: &str) -> std::io::R
         let header = tiny_http::Header::from_bytes("Content-Type", "application/json").expect("static header");
         let _ = req.respond(tiny_http::Response::from_string(response.to_string()).with_status_code(status).with_header(header));
     }
-    Ok(())
 }
 
 #[cfg(test)]

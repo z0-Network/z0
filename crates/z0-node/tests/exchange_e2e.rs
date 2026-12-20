@@ -407,7 +407,8 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     for (i, (balance, unlocked)) in &per {
         assert_eq!((*balance, *unlocked), (by_customer.get(i).copied().unwrap_or(0), 0), "customer {i}");
     }
-    assert_eq!(ex.hot("get_height", json!({})), json!({"height": tip, "finalized_height": 0}));
+    let h = ex.hot("get_height", json!({}));
+    assert_eq!((h["height"].as_u64(), h["finalized_height"].as_u64(), h["sync_error"].is_null()), (Some(tip), Some(0), true), "{h}");
     // The payment as the node publishes it: id, fee and commitments; no amounts, no parties.
     let block = ex.node_rpc("getblockinfo", json!({"height": d2.height}));
     let p = &block["payments"][0];

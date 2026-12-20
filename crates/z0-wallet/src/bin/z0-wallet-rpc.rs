@@ -132,6 +132,10 @@ struct Cli {
     /// not final yet (the chain runs without finality or finality stalled). 0: final only.
     #[arg(long, env = "Z0_CREDIT_DEPTH", default_value_t = z0_wallet::transfers::CREDIT_DEPTH)]
     credit_depth: u64,
+    /// Seconds between background syncs with z0d. Reads answer from memory in between; 0
+    /// syncs before every read instead.
+    #[arg(long, env = "Z0_SYNC_EVERY", default_value_t = 10)]
+    sync_every: u64,
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
@@ -249,6 +253,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
     let resumed = service.resume_jobs(cli.resume_jobs_within)?;
     if !resumed.is_empty() {
         eprintln!("z0-wallet-rpc: took up {} unfinished job(s) from before the restart", resumed.len());
+    }
+    if cli.sync_every > 0 {
+        service.background_sync(std::time::Duration::from_secs(cli.sync_every));
     }
     if let Some(many) = cli.auto_consolidate {
         service.auto_consolidate(many, cli.auto_merge_inputs, std::time::Duration::from_secs(300));

@@ -115,8 +115,8 @@ Both servers take `{"method": "...", "params": {...}}` with `Authorization: Bear
 
 | Method | Params | Result |
 |---|---|---|
-| `get_height` | | `{height, finalized_height}` |
-| `refresh` | | `{height}` after syncing and trial-decrypting now |
+| `get_height` | | `{height, finalized_height, synced_unix, sync_error}` (`synced_unix`: the last sync with z0d that succeeded, `sync_error`: why the last one failed, else null) |
+| `refresh` | | `{height}` after syncing and trial-decrypting now (reads answer from memory between background syncs, `--sync-every`) |
 | `get_balance` | | `{balance, unlocked, immature, pending_out, confirming, confirming_at, payable_now, merging, height, finalized_height, watch_only, by_role: {miner, development, staking, founder, launch_reserve, received}, per_subaddress: [{index, balance, unlocked}]}` |
 | `get_address` | | `{index, address, long_address, short_address, short_state, short_registered, short_usable}` (the primary address, index 0, in both forms. `short_address` is null on a network with note version 2. `short_state` is `not_registered`, `confirming`, `usable` or `unsupported`, null when the node did not answer. Give out the short address only when `short_usable` is true) |
 | `register_addresses` | `addresses`, `fee?` | `{job, status, registering}`: one payment that registers up to 32 other wallets' long addresses (version 3) for their short form, each for the registry burn. `registering` lists the addresses not registered yet. `job` is null and `status` says why when there are none or the network has no registry |

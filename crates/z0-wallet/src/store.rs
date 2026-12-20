@@ -965,9 +965,15 @@ impl Wallet {
         Self::parse_any(bytes, passphrase).map(|(w, _, _)| w)
     }
 
-    /// The encrypted file contents, with a fresh nonce.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, WalletError> {
-        let payload = Payload {
+    /// SHA3-256 of what the file holds besides its nonce: equal digests, nothing to write.
+    pub fn content_digest(&self) -> [u8; 32] {
+        use sha3::{Digest, Sha3_256};
+        let plain = Zeroizing::new(serde_json::to_vec(&self.payload()).expect("wallet payload serializes"));
+        Sha3_256::digest(&*plain).into()
+    }
+
+    fn payload(&self) -> Payload {
+        Payload {
             chain_id: hex::encode(self.chain_id),
             protocol_version: self.protocol_version,
             capability: self.capability_hex.clone(),
@@ -978,8 +984,12 @@ impl Wallet {
             watch: self.watch.clone(),
             staking: self.staking.clone(),
             address_form: self.form.clone(),
-        };
-        let plain = Zeroizing::new(serde_json::to_vec(&payload).expect("wallet payload serializes"));
+        }
+    }
+
+    /// The encrypted file contents, with a fresh nonce.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, WalletError> {
+        let plain = Zeroizing::new(serde_json::to_vec(&self.payload()).expect("wallet payload serializes"));
         let (nonce, ct) = seal(&self.data_key, |n| header_ad(VERSION, &self.network, &self.kdf, &self.salt, n), &plain)?;
         let f = FileV2 {
             format: FORMAT.into(),

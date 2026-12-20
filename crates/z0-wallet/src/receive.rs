@@ -86,69 +86,81 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
     }
     let mut report = ReceiveReport::default();
     let known_addresses = wallet.addresses().len();
-    let heights = wallet.scan().undecrypted.clone();
+    let heights: BTreeSet<u64> = wallet.scan().undecrypted.iter().copied().collect();
     let mut done = Vec::new();
-    for h in heights {
-        let (_, blocks) = get_blocks(rpc, h, 1)?;
-        let Some(b) = blocks.first() else { continue };
-        // Only blocks still on the chain we scanned; otherwise the next sync rewinds them.
-        if wallet.scan().id_at(h) != Some(hex::encode(b.id).as_str()) && wallet.scan().id_at(h).is_some() {
-            continue;
+    let mut fetched = Vec::new();
+    for (from, to) in fetch_windows(&heights) {
+        fetched.clear();
+        let mut at = from;
+        while at <= to {
+            let (_, blocks) = get_blocks(rpc, at, to - at + 1)?;
+            if blocks.is_empty() {
+                break;
+            }
+            at += blocks.len() as u64;
+            fetched.extend(blocks.into_iter().filter(|b| heights.contains(&b.height)));
         }
-        report.blocks += 1;
-        for raw in &b.payment_statements {
-            let Ok(s) = PaymentStatement::from_bytes(raw) else { continue };
-            // The node validated the statement's tag when it connected the block; prefer the
-            // tag it reports for the chain when it does.
-            let tag = info.validation_tag.unwrap_or(s.validation_tag);
-            if s.chain_id != chain {
+        for b in &fetched {
+            let h = b.height;
+            // Only blocks still on the chain we scanned; otherwise the next sync rewinds them.
+            if wallet.scan().id_at(h) != Some(hex::encode(b.id).as_str()) && wallet.scan().id_at(h).is_some() {
                 continue;
             }
-            for (j, out) in s.outputs.iter().enumerate() {
-                let Some((index, bytes, fields, _)) = view.open_output(&s, j, tag) else { continue };
-                let commitment = hex::encode(out.commitment);
-                if wallet.scan().notes.iter().any(|n| n.commitment == commitment) {
+            report.blocks += 1;
+            for raw in &b.payment_statements {
+                let Ok(s) = PaymentStatement::from_bytes(raw) else { continue };
+                // The node validated the statement's tag when it connected the block; prefer the
+                // tag it reports for the chain when it does.
+                let tag = info.validation_tag.unwrap_or(s.validation_tag);
+                if s.chain_id != chain {
                     continue;
                 }
-                if fields.asset_id != [0u8; 32] {
-                    continue;
-                }
-                let amount = fields.amount;
-                // A zero-value output is shape padding (our own change when there was none, or a
-                // sender's): nothing to spend, so it is not tracked.
-                if amount == 0 {
-                    continue;
-                }
-                report.new_notes += 1;
-                report.received = report.received.saturating_add(amount);
-                wallet.scan_mut().notes.push(Note {
-                    height: h,
-                    block_id: hex::encode(b.id),
-                    index: j as u32,
-                    role: NoteRole::Payment,
-                    amount,
-                    commitment: commitment.clone(),
-                    serial: String::new(),
-                    blinding: String::new(),
-                    opening: Some(hex::encode(&*bytes)),
-                    spent_height: None,
-                    key: None,
-                });
-                if index != 0 {
-                    wallet.scan_mut().address_of.insert(commitment, index);
-                    if wallet.is_tagged() {
-                        // A tag in the lookahead window (a restore): remember the subaddress.
-                        wallet.add_found_tagged(index, fields.tag);
-                    } else if wallet.address_capability(index).is_none() {
-                        // Found in the lookahead window (a restore): remember the subaddress.
-                        if let Some(id) = view.idents.values().find(|i| i.index == index) {
-                            wallet.add_found_address(index, id.capability.to_bytes());
+                for (j, out) in s.outputs.iter().enumerate() {
+                    let Some((index, bytes, fields, _)) = view.open_output(&s, j, tag) else { continue };
+                    let commitment = hex::encode(out.commitment);
+                    if wallet.scan().notes.iter().any(|n| n.commitment == commitment) {
+                        continue;
+                    }
+                    if fields.asset_id != [0u8; 32] {
+                        continue;
+                    }
+                    let amount = fields.amount;
+                    // A zero-value output is shape padding (our own change when there was none, or a
+                    // sender's): nothing to spend, so it is not tracked.
+                    if amount == 0 {
+                        continue;
+                    }
+                    report.new_notes += 1;
+                    report.received = report.received.saturating_add(amount);
+                    wallet.scan_mut().notes.push(Note {
+                        height: h,
+                        block_id: hex::encode(b.id),
+                        index: j as u32,
+                        role: NoteRole::Payment,
+                        amount,
+                        commitment: commitment.clone(),
+                        serial: String::new(),
+                        blinding: String::new(),
+                        opening: Some(hex::encode(&*bytes)),
+                        spent_height: None,
+                        key: None,
+                    });
+                    if index != 0 {
+                        wallet.scan_mut().address_of.insert(commitment, index);
+                        if wallet.is_tagged() {
+                            // A tag in the lookahead window (a restore): remember the subaddress.
+                            wallet.add_found_tagged(index, fields.tag);
+                        } else if wallet.address_capability(index).is_none() {
+                            // Found in the lookahead window (a restore): remember the subaddress.
+                            if let Some(id) = view.idents.values().find(|i| i.index == index) {
+                                wallet.add_found_address(index, id.capability.to_bytes());
+                            }
                         }
                     }
                 }
             }
+            done.push(h);
         }
-        done.push(h);
     }
     wallet.scan_mut().undecrypted.retain(|h| !done.contains(h));
     // (Not in a note version 3 wallet: its rewards pay the one capability the sync knows.)
@@ -240,6 +252,25 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         }
     }
     Ok(report)
+}
+
+/// Most blocks of one window of [`fetch_windows`].
+const WINDOW: u64 = 64;
+/// Blocks without payments a window may span between two marked ones.
+const WINDOW_GAP: u64 = 8;
+
+/// The marked heights as windows `(from, to)` of one `getblocks` each: neighbours closer than
+/// [`WINDOW_GAP`] share a window (the blocks between have no payments and are small), at most
+/// [`WINDOW`] blocks long.
+fn fetch_windows(heights: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &h in heights {
+        match out.last_mut() {
+            Some((from, to)) if h - *to <= WINDOW_GAP && h - *from < WINDOW => *to = h,
+            _ => out.push((h, h)),
+        }
+    }
+    out
 }
 
 /// Heights at which the scanned blocks after the unspent `learned` notes spend their nullifiers
@@ -378,6 +409,16 @@ mod tests {
         }
         .canonical_bytes()
         .unwrap()
+    }
+
+    #[test]
+    fn marked_blocks_are_fetched_in_windows() {
+        let set = |h: &[u64]| h.iter().copied().collect::<BTreeSet<u64>>();
+        assert!(fetch_windows(&set(&[])).is_empty());
+        assert_eq!(fetch_windows(&set(&[5])), [(5, 5)]);
+        assert_eq!(fetch_windows(&set(&[5, 6, 9, 13, 30, 31])), [(5, 13), (30, 31)]);
+        let run: Vec<u64> = (100..300).collect();
+        assert_eq!(fetch_windows(&set(&run)), [(100, 163), (164, 227), (228, 291), (292, 299)]);
     }
 
     #[test]
