@@ -170,6 +170,78 @@ fn a_light_wallet_takes_the_anchor_height_from_the_nodes() {
     assert_eq!(w.scan().anchor, 8);
 }
 
+/// A chain whose blocks commit to the chain state from height 3.
+fn committing_chain(tag: &str, w: &Wallet, blocks: u64) -> Mutex<Node> {
+    let mut params = z0_node::NetworkParams::dev(rpc::now() - 3600);
+    params.state_commitments = Some(3);
+    let node = Mutex::new(Node::open_with(&dir(tag).join("node"), params).unwrap().0);
+    for h in 1..=blocks {
+        mine(&node, if h == 2 { w.capability_hex() } else { "someone-else" });
+    }
+    node
+}
+
+fn committed_anchor(node: &Mutex<Node>, height: u64) -> u64 {
+    node.lock().unwrap().chain().ledger().chain_state(height).unwrap().anchor_height
+}
+
+#[test]
+fn a_light_wallet_takes_the_anchor_height_from_the_committed_state() {
+    let mut w = wallet();
+    let node = committing_chain("committed", &w, 8);
+    let rules = rules_of(&node);
+    // What a node says in getinfo no longer counts: the state block 8 commits to does.
+    let boasting = |method: &str, v: &mut Value| {
+        if method == "getinfo" {
+            v["anchor_height"] = json!(8);
+            v["finalized_height"] = json!(8);
+        }
+    };
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, boasting))]).unwrap();
+    assert_eq!(r.warnings, Vec::<String>::new());
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    assert_eq!(w.scan().finalized, 0);
+    assert!(w.scan().anchor < 8);
+    mine(&node, "someone-else");
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 8));
+}
+
+#[test]
+fn a_node_that_lies_about_the_chain_state_is_named() {
+    let mut w = wallet();
+    let node = committing_chain("state-liar", &w, 8);
+    let rules = rules_of(&node);
+    let inflate = |method: &str, v: &mut Value| {
+        if method == "getstateproof" {
+            v["anchor_height"] = json!(v["anchor_height"].as_u64().unwrap() + 5);
+        }
+    };
+    // Alone, it moves nothing and is named.
+    let r = sync_with(&mut w, &rules, &mut [("liar", &mut hostile(&node, inflate))]).unwrap();
+    assert!(r.warnings.iter().any(|m| m.starts_with("liar gives a false chain state")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|m| m.contains("no node proved the chain state")), "{:?}", r.warnings);
+    assert_eq!(w.scan().anchor, 0);
+    // Beside an honest node the honest state counts.
+    let r = sync_with(&mut w, &rules, &mut [("liar", &mut hostile(&node, inflate)), ("b", &mut honest(&node))]).unwrap();
+    assert_eq!(r.warnings.iter().filter(|m| m.contains("false chain state")).count(), 1, "{:?}", r.warnings);
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    // A commitment that does not match the header refuses the header itself.
+    let swapped = |method: &str, v: &mut Value| {
+        if method == "getheaders" {
+            for h in v["headers"].as_array_mut().unwrap() {
+                if let Some(s) = h.get("state").and_then(Value::as_str) {
+                    let flipped = format!("{}{}", if s.starts_with('0') { '1' } else { '0' }, &s[1..]);
+                    h["state"] = json!(flipped);
+                }
+            }
+        }
+    };
+    let mut fresh = wallet();
+    let e = sync_with(&mut fresh, &rules, &mut [("a", &mut hostile(&node, swapped))]).unwrap_err();
+    assert!(e.to_string().contains("height 3") && e.to_string().contains("do not match the header"), "{e}");
+}
+
 /// Header states saved by an older build (version 1 layout) are not read: the wallet checks the
 /// header chain again from the genesis and ends where it was.
 #[test]

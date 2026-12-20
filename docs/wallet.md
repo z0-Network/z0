@@ -279,8 +279,11 @@ are held in zeroizing buffers and are never printed or logged.
 * Light mode: `getheaders {from, count}` returns `{tip_height, tip, more, headers: [{height,
   id, header, seal, anchors, reward_outputs: [hex], reward_openings: [digest], payments:
   [{kind, statement, proof, reference_height, suite}], stake: [...]}]}`: the 181-byte header,
-  the family seal, the digest of the anchor section (or null) and the body in digest form.
-  Same limits as `getblocks`.
+  the family seal, the digest of the anchor section (or null) and the body in digest form;
+  from the state commitment height also `state`, the state commitment the body root binds.
+  Same limits as `getblocks`. `getstateproof {height?}` returns the chain state after a recent
+  block with its commitment; `gethistoryproof {height, leaves?}` the path of a block id to the
+  history root of a later state (`z0_ledger::HistoryProof::root_for` checks it).
 
 Auth is unchanged (bearer token from `<data_dir>/rpc-token`).
 
@@ -388,13 +391,14 @@ Give the wallet the network's rules: `--network-dir <dir>` (or `Z0_NETWORK_DIR`)
 Checked for every block, with the functions the node itself uses (`z0_mining::headers`, `z0_mining::header::body_root_of_digest`, `z0_ledger::block_id_of_digest`), so a change of the difficulty or time rules reaches the wallet with the node:
 
 1. **Linkage.** `getheaders` gives the header, the seal and the block body in digest form. The wallet computes the block id from the parent id, the height and the digests, and each header must name the id computed for the block before it, back to the genesis id of the rules file.
-2. **Body root.** The header's body root is recomputed from the digests, so the header binds every reward output and the SHA3-512 of every opening, statement and proof of the block.
+2. **Body root.** The header's body root is recomputed from the digests, so the header binds every reward output and the SHA3-512 of every opening, statement and proof of the block. From the state commitment height (the 1.2.0 fork, the first height of weekly keys on main and test) the body root also binds the commitment of the chain state after the parent block (`state` in `getheaders`, `z0_mining::header::committed_body_root`).
 3. **Time.** After the median of the 11 blocks before it, not closer to the last block of its family than the family spacing, and not further ahead of this computer's clock than the network's limit (300 s on main and test).
 4. **Difficulty per family.** The header's target must be exactly the one the difficulty rule gives for its family from the checked ancestry. A header that claims an easier target is refused even with real work for that target.
 5. **Proof of work.** The seal (SHA256d AuxPoW, Scrypt AuxPoW or QPoW) must commit to this header and meet that target.
 6. **Blocks.** A block from `getblocks` is scanned only when its id, parent, reward outputs and the SHA3-512 of every payment and stake statement equal what its checked header binds, and every reward opening is the carried one or recomputes to its output. A note, a spend of one of the wallet's notes or a payment therefore counts only inside a block with checked work: a node cannot add a note to a block, leave a spend out of a block it shows, or drop an opening.
 7. **Spent or not.** Whether a note is spent comes from the wallet's own scan of checked blocks (every nullifier of every block passes through it), not from `isspent`. `isspent` is asked once before a send and can only make that send fail.
 8. **Witness paths.** A note path from `getspendwitness` must lead from the wallet's own commitment to the anchor of the context the payment is proven in (`send::check_note_path`); a wrong path is refused before proving.
+9. **Chain state.** From the state commitment height, after each sync every node on the followed chain is asked for the state after the block below the tip (`getstateproof`): note and origin roots and counts, the nullifier digest and count, supply, stake and registry digests, the anchor and checkpoint-final heights and the root of the block history (`z0_ledger::ChainState`). The first state that hashes to the commitment the checked tip binds gives the wallet its anchor and final heights; what nodes say in `getinfo` is not used. A node whose state does not match is named (`... gives a false chain state`); when no node proves it, the heights stay where they were.
 
 The proof that a note or a spend is in a block is a hash list (the block's reward outputs and one digest pair per transaction, about 130 bytes per output and 260 per transaction), not a Merkle path: the header has one flat body root. A wallet downloads every block for trial decryption anyway, so the list costs no extra round trip.
 
@@ -410,7 +414,7 @@ The proof that a note or a spend is in a block is a hash list (the block's rewar
 
 1. **Hold data back.** A node can stop showing new blocks, refuse a witness or drop a submitted payment. With one node the wallet sees an old but true chain and learns of it only from the clock (the 30 minute warning). A second node of another operator shows the rest. A spend or payment in a block the node does not show at all stays unseen until some node shows the block.
 2. **Block validity is not checked.** The wallet does not verify payment or stake proofs, issuance amounts, double spends, the treasury rule, parent anchoring or registry updates. A false block needs real work at the chain's difficulty for itself and for every block after it; the wallet assumes the chain with the most work is valid, as full nodes make it so.
-3. **Stake checkpoints are not checked.** A header does not commit to the checkpoint state, and checking votes needs the stake state of the full ledger. The final height is the lowest one the nodes on the followed chain report, never above the wallet's tip: all nodes lying together can call a block final early. Fork choice in the wallet is by work only; where full nodes prefer a justified checkpoint over more work the wallet follows the work and reports the disagreement.
+3. **Stake checkpoints are not checked.** Below the state commitment height a header does not commit to the checkpoint state, and checking votes needs the stake state of the full ledger. There the final height is the lowest one the nodes on the followed chain report, never above the wallet's tip: all nodes lying together can call a block final early. From that height the final and anchor heights are the committed ones (item 9): a false one needs a block with real work that commits to it. Fork choice in the wallet is by work only; where full nodes prefer a justified checkpoint over more work the wallet follows the work and reports the disagreement.
 4. **Note tree roots.** The anchor and the origin snapshot of a payment are not bound by any header. With several nodes all that know the heights must give the same context, else nothing is sent. One node alone can give a false root with a path that fits it: the payment is then proven for nothing and refused by honest nodes. No funds are lost.
 5. **Registry and payment status.** The capability `resolveaddress` returns is checked against the short address by hash; that the registration is final, and what `gettxstatus` says about a payment proof, is the node's word.
 6. **Deep reorganizations.** The wallet keeps 1,024 header states. A node whose chain left the wallet's more than about 1,000 blocks back is reported, not followed; a rescan follows it.

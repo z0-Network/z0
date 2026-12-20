@@ -7,7 +7,8 @@
 //! * linkage: the block id is recomputed from the parent id, the height and the body digests,
 //!   and the header names that parent, back to the genesis id of the wallet's network;
 //! * the header's body root is recomputed from the body digests, so the header binds every
-//!   reward output, statement and proof digest of the block;
+//!   reward output, statement and proof digest of the block (from the state commitment height
+//!   bound with the state commitment the node gives with it);
 //! * version, family, height, the time rules (median of 11, family spacing, not ahead of this
 //!   computer's clock by more than the network's limit);
 //! * the target is the one the difficulty rule derives from the ancestry, per family;
@@ -26,16 +27,20 @@
 //!
 //! Not checked (docs/wallet.md, "Light mode: what is checked"): the validity of block bodies
 //! (payment and stake proofs, issuance, double spends), the treasury rule, parent anchoring,
-//! registry updates and stake checkpoints. A header does not commit to the checkpoint state,
-//! so the finalized height is the nodes' word: the lowest one reported, never above the
-//! wallet's own tip.
+//! registry updates and stake checkpoints. Below the state commitment height a header does not
+//! commit to the checkpoint state, so the finalized and anchor heights are the nodes' word: the
+//! lowest one reported, never above the wallet's own tip. From that height every header
+//! commits to the chain state after its parent (`z0_ledger::commitment`): the wallet asks each
+//! node for that state below its tip (`getstateproof`), takes the anchor and final heights
+//! from the first one that hashes to the commitment the checked tip binds, and names a node
+//! whose state does not.
 
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_512};
 use z0_ledger::issuance::RewardOpening;
-use z0_ledger::{block_id_of_digest, BlockId, BodyDigest, TxDigest};
+use z0_ledger::{block_id_of_digest, BlockId, BodyDigest, ChainState, TxDigest};
 use z0_mining::chain::{ChainError, Seal};
-use z0_mining::header::{body_root_of_digest, ChildHeader};
+use z0_mining::header::{body_root_of_digest, committed_body_root, ChildHeader};
 use z0_mining::headers::{beats, check_header, check_seal, HeaderState};
 use z0_mining::work::{WorkParams, MEDIAN_WINDOW};
 
@@ -64,6 +69,8 @@ pub struct LightRules {
     /// Blocks a reward note ages before it can be spent (the emission profile's).
     pub reward_maturity: u64,
     pub genesis_time: u64,
+    /// First height whose header commits to the chain state after its parent; 0: none.
+    pub state_commit_height: u64,
 }
 
 impl LightRules {
@@ -78,7 +85,12 @@ impl LightRules {
             chain_id: params.chain().chain_id,
             reward_maturity: params.emission().reward_maturity_blocks,
             genesis_time: params.genesis_time,
+            state_commit_height: chain.ledger().state_commitments_from().unwrap_or(0),
         })
+    }
+
+    pub fn commits_state(&self, height: u64) -> bool {
+        self.state_commit_height > 0 && height >= self.state_commit_height
     }
 
     /// The rules of the network whose `genesis.json` or `network.json` is in `dir`.
@@ -104,6 +116,8 @@ pub struct HeaderItem {
     /// Digest of the block's anchor section, if it has one.
     pub anchors: Option<[u8; 64]>,
     pub body: BodyDigest,
+    /// The state commitment the body root binds (from the state commitment height).
+    pub state: Option<[u8; 64]>,
     /// The id the node claims (used only to find a fork point; the wallet computes its own).
     pub claimed_id: BlockId,
 }
@@ -206,7 +220,11 @@ pub fn parse_headers(v: &Value) -> Result<(u64, Vec<HeaderItem>), WalletError> {
             stake: tx_list(e, "stake")?,
             aggregate: aggregate_digest(e)?,
         };
-        out.push(HeaderItem { header, seal, anchors, body, claimed_id: hex_n(e, "id")? });
+        let state = match e.get("state") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(hex_n(e, "state")?),
+        };
+        out.push(HeaderItem { header, seal, anchors, body, state, claimed_id: hex_n(e, "id")? });
     }
     Ok((tip, out))
 }
@@ -294,7 +312,7 @@ impl HeaderChain {
                 return Err(node_err(format!("the node's header at height {} does not name the block before it", h.height)));
             }
             let (fam, target) = check_header(work, &parent.ancestry(), &times, h, item.seal.family(), now).map_err(|e| refusal(h.height, &e))?;
-            if body_root_of_digest(&item.body, item.anchors.as_ref()) != h.body_root {
+            if body_root_of(&self.rules, item) != Some(h.body_root) {
                 return Err(refusal(h.height, &ChainError::BodyRootMismatch));
             }
             check_seal(work, h, &item.seal, &target).map_err(|e| refusal(h.height, &e))?;
@@ -330,6 +348,36 @@ impl HeaderChain {
             self.states.drain(..extra);
         }
     }
+}
+
+/// The body root `item`'s header must carry: from the state commitment height bound with the state
+/// commitment the node gave with it.
+fn body_root_of(rules: &LightRules, item: &HeaderItem) -> Option<[u8; 64]> {
+    let base = body_root_of_digest(&item.body, item.anchors.as_ref());
+    if rules.commits_state(item.header.height) {
+        return item.state.map(|s| committed_body_root(&base, &s));
+    }
+    Some(base)
+}
+
+/// The state after block `height - 1` of the checked chain as `rpc` serves it, held to the
+/// commitment the checked header at `height` binds. `Ok(Err(why))`: the node served a state
+/// that header does not commit to.
+fn proven_state(rpc: &mut dyn NodeRpc, chain: &HeaderChain, height: u64) -> Result<Result<ChainState, String>, WalletError> {
+    let (_, items) = get_headers(rpc, height, 1)?;
+    let item = items.first().ok_or_else(|| node_err(format!("the node returned no header at height {height}")))?;
+    if Some(block_id_of_digest(&item.header.parent, height, &item.body)) != chain.id_at(height) {
+        return Err(node_err(format!("the node's block at height {height} is not the one this wallet checked")));
+    }
+    let Some(state) = item.state.filter(|_| body_root_of(chain.rules(), item) == Some(item.header.body_root)) else {
+        return Ok(Err(format!("the state it gives with block {height} is not the one the block commits to")));
+    };
+    let v = rpc.call("getstateproof", json!({"height": height - 1}))?;
+    let s = z0_node::state_rpc::parse_chain_state(&v).map_err(|e| WalletError::Format(format!("getstateproof: {e}")))?;
+    if s.height != height - 1 || Some(s.id) != chain.id_at(height - 1) || s.commitment(&chain.rules().chain_id) != state {
+        return Ok(Err(format!("its chain state after height {} is not the one block {height} commits to", height - 1)));
+    }
+    Ok(Ok(s))
 }
 
 /// Hold a block from `getblocks` to its checked header: id, parent, reward outputs and the
@@ -664,9 +712,34 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     if !report.partial && tip.height > 0 && now > tip.time.saturating_add(STALE_TIP_SECS) {
         report.warnings.push(format!("the newest block is {} minutes old: the nodes may be behind or holding blocks back", (now - tip.time) / 60));
     }
-    // Final is the nodes' word (no header commits to it): the lowest one among the nodes on
-    // this chain, never above the scanned tip.
-    let reported = views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.finalized).min().unwrap_or(0);
+    // From the state commitment height the tip's header commits to the state below it: the anchor
+    // and final heights come from there, never from what a node says.
+    let committed = rules.commits_state(tip.height);
+    let mut proven: Option<ChainState> = None;
+    if committed {
+        for s in servers.iter_mut() {
+            if !views.iter().any(|(name, v)| *name == s.name && v.other_chain.is_none()) {
+                continue;
+            }
+            match proven_state(s.rpc, &chain, tip.height) {
+                Ok(Ok(state)) => {
+                    proven.get_or_insert(state);
+                }
+                Ok(Err(why)) => report.warnings.push(format!("{} gives a false chain state: {why}. Do not use this node.", s.name)),
+                Err(e) => report.warnings.push(format!("{} did not prove the chain state: {e}", s.name)),
+            }
+        }
+        if proven.is_none() {
+            report.warnings.push(format!("no node proved the chain state at height {}: the spendable and final heights stay where they were", tip.height));
+        }
+    }
+    // Below that height final is the nodes' word: the lowest one among the nodes on this
+    // chain, never above the scanned tip.
+    let reported = match (committed, &proven) {
+        (false, _) => views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.finalized).min().unwrap_or(0),
+        (true, Some(s)) => s.final_height,
+        (true, None) => wallet.scan().finalized,
+    };
     let scanned_tip = wallet.scan().cursor().map_or(0, |c| c.height);
     let scan = wallet.scan_mut();
     if reported.min(scanned_tip) < scan.finalized && scan.finalized <= scanned_tip {
@@ -675,7 +748,11 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     scan.finalized = reported.min(scanned_tip);
     // Payments become spendable at the anchor height, which on a chain without finality runs
     // well ahead of the final height. Take the lowest one among the nodes on this chain.
-    let anchor = views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.anchor).min().unwrap_or(0);
+    let anchor = match (committed, &proven) {
+        (false, _) => views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.anchor).min().unwrap_or(0),
+        (true, Some(s)) => s.anchor_height,
+        (true, None) => scan.anchor,
+    };
     scan.anchor = anchor.min(scanned_tip);
     scan.reward_maturity = rules.reward_maturity;
     if rules.genesis_time != 0 {
