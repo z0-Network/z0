@@ -239,14 +239,37 @@ const RECENT_HEADERS: usize = 4096;
 /// full. A block id commits to its whole chain, so a listed id cannot occur on another chain.
 static CHECKPOINTS_MAIN: &[u8] = include_bytes!("../checkpoints/main.bin");
 
+#[cfg(feature = "test-hooks")]
+static TEST_CHECKPOINTS: std::sync::RwLock<Vec<BlockId>> = std::sync::RwLock::new(Vec::new());
+
+/// Tests: the ids of blocks 1 to n stand for the checkpointed chain (empty: the compiled one).
+#[cfg(feature = "test-hooks")]
+pub fn set_test_checkpoints(ids: Vec<BlockId>) {
+    *TEST_CHECKPOINTS.write().unwrap() = ids;
+}
+
 /// Whether the block `id` at `height` is on the checkpointed main chain.
 pub fn assumed_valid(height: u64, id: &BlockId) -> bool {
+    #[cfg(feature = "test-hooks")]
+    {
+        let t = TEST_CHECKPOINTS.read().unwrap();
+        if !t.is_empty() {
+            return height.checked_sub(1).and_then(|i| t.get(i as usize)) == Some(id);
+        }
+    }
     let Some(i) = height.checked_sub(1).and_then(|i| usize::try_from(i).ok()).and_then(|i| i.checked_mul(32)) else { return false };
     CHECKPOINTS_MAIN.get(i..i + 32).is_some_and(|p| p == &id[..32])
 }
 
 /// The highest checkpointed height.
 pub fn checkpoint_height() -> u64 {
+    #[cfg(feature = "test-hooks")]
+    {
+        let t = TEST_CHECKPOINTS.read().unwrap();
+        if !t.is_empty() {
+            return t.len() as u64;
+        }
+    }
     (CHECKPOINTS_MAIN.len() / 32) as u64
 }
 
@@ -2335,6 +2358,15 @@ impl Incoming {
         Ok(Self { record: Record::new(header, seal, body, &id), header: h, seal: s, body: b, stake, digest, id })
     }
 
+    /// A block in digest form (`crate::stripped`), stored as it came.
+    pub fn digest_form(header: &[u8], seal: &[u8], body: &[u8]) -> Result<Self, NodeError> {
+        let h = ChildHeader::from_bytes(header).ok_or(NodeError::BadEncoding("header"))?;
+        let s = BlockSeal::from_bytes(seal).ok_or(NodeError::BadEncoding("seal"))?;
+        let (b, stake, digest) = crate::stripped::decode(body).ok_or(NodeError::BadEncoding("body"))?;
+        let id = block_id_of_digest(&h.parent, h.height, &digest);
+        Ok(Self { record: Record::stripped(header, seal, body, &id), header: h, seal: s, body: b, stake, digest, id })
+    }
+
     /// A block rebuilt by compact relay, whose transaction digests were taken from exactly
     /// these transactions' bytes.
     pub fn rebuilt(b: &crate::compact::RelayBlock) -> Result<Self, NodeError> {
@@ -2352,6 +2384,10 @@ impl Incoming {
 
     pub fn height(&self) -> u64 {
         self.header.height
+    }
+
+    pub fn parent(&self) -> &BlockId {
+        &self.header.parent
     }
 
     /// Whether the block carries payment or stake transactions.

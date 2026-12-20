@@ -5,6 +5,10 @@
 //! ([`crate::node::assumed_valid`]) and nothing else, which [`verify`] checks record by record,
 //! so a file from any source can be used. Placed as `blocks.z0` in a new data directory it is
 //! replayed on start like the node's own store, and the blocks after it come from peers.
+//!
+//! A snapshot may hold blocks in digest form (`crate::stripped`): a pruned store's blocks
+//! always, and every block when exported with `digest_form`. Nodes before digest-form
+//! blocks cannot read such a file.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -13,11 +17,12 @@ use std::path::Path;
 use z0_ledger::block_id_of_digest;
 
 use crate::node::{assumed_valid, checkpoint_height};
-use crate::store::{self, MAGIC};
+use crate::store::{self, Record, MAGIC};
 
 /// Write the main chain's blocks 1 to `height` from the block store `from` to `out`. The store
-/// is only read, so the store of a running node can be used.
-pub fn export(from: &Path, out: &Path, height: u64) -> Result<(), String> {
+/// is only read, so the store of a running node can be used. With `digest_form` every block
+/// is written without its payment and stake proofs.
+pub fn export(from: &Path, out: &Path, height: u64, digest_form: bool) -> Result<(), String> {
     if height == 0 || height > checkpoint_height() {
         return Err(format!("the height must be 1 to {}", checkpoint_height()));
     }
@@ -34,11 +39,22 @@ pub fn export(from: &Path, out: &Path, height: u64) -> Result<(), String> {
     }
     let io = |e: std::io::Error| e.to_string();
     let mut src = File::open(from).map_err(io)?;
+    let size = src.metadata().map_err(io)?.len();
     let tmp = out.with_extension("tmp");
     let mut w = BufWriter::new(File::create(&tmp).map_err(io)?);
     w.write_all(MAGIC).map_err(io)?;
     let mut buf = Vec::new();
     for (offset, len) in at.into_iter().flatten() {
+        let (kind, _, _) = store::read_head(&src, offset, size).ok_or("the store changed while it was read")?;
+        if digest_form || kind == store::KIND_STRIPPED {
+            let b = store::opened_at(&src, offset, size).ok_or("the store changed while it was read")?;
+            if b.stripped || crate::stripped::has_droppable_proofs(&b.body, &b.stake) {
+                let id = block_id_of_digest(&b.header.parent, b.header.height, &b.digest);
+                let body = crate::stripped::encode(&b.body, &b.stake, &b.digest);
+                w.write_all(Record::stripped(&b.header.to_bytes(), &b.seal, &body, &id).as_bytes()).map_err(io)?;
+                continue;
+            }
+        }
         buf.resize(len as usize, 0);
         src.seek(SeekFrom::Start(offset)).map_err(io)?;
         src.read_exact(&mut buf).map_err(io)?;
@@ -93,7 +109,7 @@ mod tests {
         assert_eq!(verify(&f), Err("no blocks".into()));
         std::fs::write(&f, b"something else").unwrap();
         assert!(verify(&f).is_err());
-        assert!(export(&f, &dir.join("o.z0"), checkpoint_height() + 1).is_err());
+        assert!(export(&f, &dir.join("o.z0"), checkpoint_height() + 1, false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

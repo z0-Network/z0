@@ -49,6 +49,8 @@ const FULL: u8 = 16;
 const CHECK_REACH: u8 = 17;
 const REACH: u8 = 18;
 const RULES: u8 = 19;
+const GET_DIGEST_BLOCKS: u8 = 20;
+const DIGEST_BLOCKS: u8 = 21;
 
 /// Smallest encodings, for the count check of a list.
 const BLOCK_MIN: usize = 12;
@@ -243,6 +245,21 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.count(blocks.len());
             blocks.iter().for_each(|b| w.block(b));
         }
+        Msg::GetDigestBlocks { locator, below } => {
+            w.u8(GET_DIGEST_BLOCKS);
+            w.u64(*below);
+            w.count(locator.len());
+            locator.iter().for_each(|k| w.raw(k));
+        }
+        Msg::DigestBlocks { blocks, more } => {
+            w.u8(DIGEST_BLOCKS);
+            w.u8(u8::from(*more));
+            w.count(blocks.len());
+            for (b, digest_form) in blocks {
+                w.u8(u8::from(*digest_form));
+                w.block(b);
+            }
+        }
         Msg::NewBlock { block } => return encode_new_block(&block.header, &block.seal, &block.body),
         Msg::CompactBlock(c) => {
             // Announcements of blocks with an aggregate section have their own tag, so every
@@ -344,6 +361,8 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::Hello { network, .. } => 4 + network.len() + 64 + 8,
         Msg::GetBlocks { locator } => 4 + 64 * locator.len(),
         Msg::Blocks { blocks, .. } => 1 + 4 + blocks.iter().map(block).sum::<usize>(),
+        Msg::GetDigestBlocks { locator, .. } => 8 + 4 + 64 * locator.len(),
+        Msg::DigestBlocks { blocks, .. } => 1 + 4 + blocks.iter().map(|(b, _)| 1 + block(b)).sum::<usize>(),
         Msg::NewBlock { block: b } => block(b),
         Msg::CompactBlock(c) => {
             12 + c.header.len() + c.seal.len() + c.rewards.len() + 8 + SHORT_ID_BYTES * (c.payments.len() + c.stake.len()) + 4 + c.prefilled.iter().map(tx).sum::<usize>()
@@ -373,6 +392,18 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
         BLOCKS => {
             let more = r.bool("more")?;
             Msg::Blocks { blocks: r.list(BATCH, BLOCK_MIN, "blocks", Reader::block)?, more }
+        }
+        GET_DIGEST_BLOCKS => {
+            let below = r.u64("below")?;
+            Msg::GetDigestBlocks { locator: r.list(MAX_LOCATOR, 64, "locator", |r| r.key("locator"))?, below }
+        }
+        DIGEST_BLOCKS => {
+            let more = r.bool("more")?;
+            let block = |r: &mut Reader| {
+                let digest_form = r.bool("digest form")?;
+                Ok((r.block()?, digest_form))
+            };
+            Msg::DigestBlocks { blocks: r.list(BATCH, BLOCK_MIN + 1, "blocks", block)?, more }
         }
         NEW_BLOCK => Msg::NewBlock { block: r.block()? },
         tag @ (COMPACT_BLOCK | COMPACT_BLOCK_AGGREGATE) => Msg::CompactBlock(Compact {
@@ -435,6 +466,8 @@ mod tests {
             Msg::GetBlocks { locator: vec![] },
             Msg::Blocks { blocks: vec![block.clone(), block.clone()], more: true },
             Msg::Blocks { blocks: vec![], more: false },
+            Msg::GetDigestBlocks { locator: vec![[7; 64]], below: 21_000 },
+            Msg::DigestBlocks { blocks: vec![(block.clone(), true), (block.clone(), false)], more: true },
             Msg::NewBlock { block: block.clone() },
             Msg::CompactBlock(Compact {
                 header: block.header.clone(),
@@ -537,7 +570,8 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[20]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[22]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[[DIGEST_BLOCKS, 0, 0, 0, 0, 1, 2].as_slice(), &[0; 12]].concat()), Err(Malformed("digest form")));
         let many = Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:1".parse().unwrap(), seen: 0 }; MAX_ADDRS + 1] };
         assert_eq!(decode(&encode(&many)), Err(Malformed("addresses")));
         assert_eq!(decode(&[REACH, 2]), Err(Malformed("reach")));

@@ -125,7 +125,13 @@
 //!
 //! The address messages are only sent to a peer that announced them: right after `Hello`
 //! every node sends `GetBlock` for the reserved key [`ADDR_SIGNAL`], which earlier releases
-//! leave unanswered. Address rules:
+//! leave unanswered. Right after it comes [`DIGEST_SIGNAL`], with the lowest height from
+//! which the node holds every proof: a peer that sent it is asked with `GetDigestBlocks`
+//! while this node is below the checkpoint and answers it, with blocks it pruned
+//! (`crate::prune`) and blocks below the asked height in digest form (`crate::stripped`).
+//! A digest-form block is taken only on the checkpointed chain, never on an archive node, and
+//! never relayed. An earlier node is only ever sent `Blocks`, which stop at a pruned block.
+//! Address rules:
 //! * `GetAddr` is answered once per connection and only on inbound connections, with at most
 //!   [`ADDR_ANSWER`] addresses from a sample kept for half an hour;
 //! * `Addr` carries at most `wire::MAX_ADDRS`; each source address may add addresses at
@@ -319,6 +325,31 @@ pub const ADDR_SIGNAL: BlockKey = {
     }
     k
 };
+/// The reserved block key a node asks for after [`ADDR_SIGNAL`] to say it speaks
+/// `GetDigestBlocks`; its last eight bytes are the lowest height from which the node holds
+/// every proof (0 on an archive node), see [`digest_signal`].
+pub const DIGEST_SIGNAL: BlockKey = {
+    let tag = b"z0 digest-form blocks, version 1";
+    let mut k = [0u8; 64];
+    let mut i = 0;
+    while i < tag.len() {
+        k[i] = tag[i];
+        i += 1;
+    }
+    k
+};
+
+/// [`DIGEST_SIGNAL`] carrying `full_from`.
+pub fn digest_signal(full_from: u64) -> BlockKey {
+    let mut k = DIGEST_SIGNAL;
+    k[56..].copy_from_slice(&full_from.to_be_bytes());
+    k
+}
+
+fn read_digest_signal(k: &BlockKey) -> Option<u64> {
+    (k[..56] == DIGEST_SIGNAL[..56]).then(|| u64::from_be_bytes(k[56..].try_into().expect("eight bytes")))
+}
+
 /// Addresses in a `GetAddr` answer.
 pub const ADDR_ANSWER: usize = 256;
 /// Addresses each peer may add to the book: per second, and the burst.
@@ -975,6 +1006,9 @@ struct PeerTx {
     /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
     /// statements beyond `MAX_STATEMENT_BYTES`, which earlier releases refuse as malformed.
     same_rules: Arc<AtomicBool>,
+    /// One more than the height from which the peer holds every proof ([`DIGEST_SIGNAL`]);
+    /// 0 when it did not say.
+    digest: Arc<AtomicU64>,
     dropped: Arc<AtomicBool>,
     /// Messages in the channel not written yet, and the channel's size.
     pending: Arc<AtomicUsize>,
@@ -1212,6 +1246,12 @@ pub enum Msg {
     Reach { ok: bool, addr: SocketAddr },
     /// The consensus changes the sender schedules after genesis ([`crate::rules`]).
     Rules { changes: Vec<(u64, [u8; 32])> },
+    /// As `GetBlocks`, from a node that takes the blocks up to `below` in digest form. Only
+    /// sent to a peer that sent [`DIGEST_SIGNAL`].
+    GetDigestBlocks { locator: Vec<BlockId>, below: u64 },
+    /// The answer to `GetDigestBlocks`: as `Blocks`, each block marked when its body is in
+    /// digest form (`crate::stripped`).
+    DigestBlocks { blocks: Vec<(WireBlock, bool)>, more: bool },
 }
 
 impl Msg {
@@ -1435,7 +1475,7 @@ impl RelayStats {
             Out::Msg(Msg::NewBlock { .. }) | Out::Block(_) => &mut self.full_blocks,
             Out::Msg(Msg::GetBlockTxs { .. }) => &mut self.tx_requests,
             Out::Msg(Msg::BlockTxs { .. }) | Out::Txs(..) => &mut self.tx_answers,
-            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL => &mut self.block_requests,
+            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL && read_digest_signal(block).is_none() => &mut self.block_requests,
             _ => return,
         };
         *n += 1;
@@ -2744,7 +2784,7 @@ impl Network {
             Offer::New => tx.mark_block(height),
             Offer::Orphan => {
                 if !*below_finality && self.take_sync_lead(id) {
-                    tx.send(self.get_blocks());
+                    tx.send(self.get_blocks(tx));
                 }
             }
             // A relayed block is not necessarily the chain of the peer that relayed it.
@@ -2757,7 +2797,7 @@ impl Network {
         // A heavier branch whose bodies this node lacks: ask this peer for them.
         let refetch = self.node.lock().unwrap().take_refetch();
         if refetch.is_some() && !*below_finality {
-            tx.send(self.get_blocks_from(refetch));
+            tx.send(self.get_blocks_from(tx, refetch));
         }
         None
     }
@@ -2975,8 +3015,8 @@ impl Network {
         Msg::Hello { network: n.params().network.clone(), genesis: n.chain().ledger().genesis_id(), height: n.height() }
     }
 
-    fn get_blocks(&self) -> Msg {
-        self.get_blocks_from(None)
+    fn get_blocks(&self, tx: &PeerTx) -> Msg {
+        self.get_blocks_from(tx, None)
     }
 
     /// Whether `peer` may be asked for blocks now. One request is open at a time, so the same
@@ -3018,9 +3058,19 @@ impl Network {
 
     /// `hint`: the last block this peer gave us. Our own chain cannot name a place on a deep
     /// side branch, so without it the peer would send the same batch again.
-    fn get_blocks_from(&self, hint: Option<z0_ledger::BlockId>) -> Msg {
-        let locator = self.node.lock().unwrap().locator();
-        Msg::GetBlocks { locator: hint.into_iter().chain(locator).collect() }
+    /// Below the checkpoint, a pruning node asks a peer that speaks them for digest-form blocks.
+    fn get_blocks_from(&self, tx: &PeerTx, hint: Option<z0_ledger::BlockId>) -> Msg {
+        let locator = hint.into_iter().chain(self.node.lock().unwrap().locator()).collect();
+        if tx.digest.load(Ordering::SeqCst) > 0 && self.wants_digest_form() {
+            Msg::GetDigestBlocks { locator, below: crate::node::checkpoint_height() }
+        } else {
+            Msg::GetBlocks { locator }
+        }
+    }
+
+    fn wants_digest_form(&self) -> bool {
+        let n = self.node.lock().unwrap();
+        n.prune_depth().is_some() && n.height() < crate::node::checkpoint_height()
     }
 
     fn offer(&self, b: WireBlock) -> Offered {
@@ -3067,6 +3117,42 @@ impl Network {
         Offered { offer, stored, id: known.then_some(id), refetch }
     }
 
+    /// A block in digest form: taken only on the checkpointed chain, on the tip, and not by an
+    /// archive node. Its proofs are assumed; it is stored as it came and never relayed.
+    fn offer_digest(&self, b: WireBlock) -> Offered {
+        let Ok(incoming) = Incoming::digest_form(&b.header, &b.seal, &b.body) else { return Offered::only(Offer::Invalid("block does not decode".into())) };
+        let id = incoming.id();
+        if !crate::node::assumed_valid(incoming.height(), &id) {
+            return Offered::only(Offer::Invalid("a block in digest form off the checkpointed chain".into()));
+        }
+        let known = Offered { offer: Offer::Known, stored: None, id: Some(id), refetch: None };
+        let work = {
+            let n = self.node.lock().unwrap();
+            if n.has_block(&id) {
+                return known;
+            }
+            if n.prune_depth().is_none() {
+                return Offered::only(Offer::Invalid("a block in digest form for an archive node".into()));
+            }
+            if *incoming.parent() != n.chain().ledger().tip_id() {
+                return Offered::only(Offer::Orphan);
+            }
+            n.block_proofs(&incoming)
+        };
+        work.assume(&incoming);
+        let submitted = {
+            let mut n = self.node.lock().unwrap();
+            if n.has_block(&id) {
+                return known;
+            }
+            work.submit(&mut n, incoming, (self.now)())
+        };
+        let offer = outcome(crate::node::synced(&self.node, submitted));
+        let refetch = self.node.lock().unwrap().take_refetch();
+        let known = matches!(offer, Offer::New | Offer::Header | Offer::Known);
+        Offered { offer, stored: None, id: known.then_some(id), refetch }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_peer(
         &self,
@@ -3101,6 +3187,7 @@ impl Network {
             height: Arc::default(),
             asked_reach: Arc::default(),
             same_rules: Arc::default(),
+            digest: Arc::default(),
             dropped: Arc::default(),
             pending: pending.clone(),
             capacity: limits.send_queue_messages.max(1),
@@ -3124,6 +3211,11 @@ impl Network {
         });
         tx.send(self.hello());
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
+        let full_from = {
+            let n = self.node.lock().unwrap();
+            crate::prune::limits(&n).map_or(0, |(main, _)| main + 1)
+        };
+        tx.send(Msg::GetBlock { block: digest_signal(full_from) });
         let key = self.conduct_key(addr, &identity);
         let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
         let addr_ok = Arc::new(AtomicBool::new(false));
@@ -3192,7 +3284,7 @@ impl Network {
             }
             if start.elapsed() >= next_ping {
                 if ask {
-                    tx.send(self.get_blocks());
+                    tx.send(self.get_blocks(tx));
                 }
                 next_ping += ping;
             }
@@ -3300,11 +3392,26 @@ impl Network {
                 }
                 return "on a branch below the finalized height".into();
             }
+            if let Msg::GetBlock { block } = &msg {
+                if let Some(full_from) = read_digest_signal(block) {
+                    tx.digest.store(full_from.saturating_add(1), Ordering::SeqCst);
+                }
+            }
+            let (msg, below, digest_form) = match msg {
+                Msg::GetDigestBlocks { locator, below } => (Msg::GetBlocks { locator }, Some(below), vec![]),
+                Msg::DigestBlocks { blocks, more } => {
+                    let (blocks, digest_form) = blocks.into_iter().unzip();
+                    (Msg::Blocks { blocks, more }, None, digest_form)
+                }
+                m => (m, None, vec![]),
+            };
             // A peer drops a request that arrives while its last answer is still going out, and
             // a busy peer is never silent long enough for the ping ask: while behind, ask again
             // whenever no request is open or the open one went unanswered.
-            if hello_seen && !below_finality && peer_height > self.node.lock().unwrap().height() && self.take_sync_lead(id) {
-                tx.send(self.get_blocks());
+            // A node that takes digest-form blocks first waits for the signal that follows them.
+            let early = matches!(msg, Msg::Hello { .. }) || signal;
+            if hello_seen && !below_finality && peer_height > self.node.lock().unwrap().height() && !(early && self.wants_digest_form()) && self.take_sync_lead(id) {
+                tx.send(self.get_blocks(tx));
             }
             match msg {
                 Msg::Rules { .. } => {}
@@ -3317,8 +3424,8 @@ impl Network {
                         return "different network or genesis".into();
                     }
                     tx.note_height(height);
-                    if height > our_height && self.take_sync_lead(id) {
-                        tx.send(self.get_blocks());
+                    if height > our_height && !self.wants_digest_form() && self.take_sync_lead(id) {
+                        tx.send(self.get_blocks(tx));
                     }
                 }
                 Msg::GetBlocks { locator } => {
@@ -3344,34 +3451,47 @@ impl Network {
                         if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
                             tx.note_height(h);
                         }
-                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, self.batch_bytes), n.block_reader())
+                        // A pruned record keeps its place in the store: the bound is on what goes out.
+                        let stored = if below.is_some() { self.batch_bytes.saturating_mul(16) } else { self.batch_bytes };
+                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader())
                     };
-                    // Rate per peer: a peer asking faster than `serve_rate` waits.
-                    let want: u64 = refs.iter().map(|r| r.len).sum();
-                    let wait = serve.take_debt(want as f64);
-                    if !wait.is_zero() {
-                        thread::sleep(wait);
-                    }
-                    let mut served_bytes = self.reserve_serving(want as usize);
-                    answers.fetch_add(1, Ordering::SeqCst);
-                    served_bytes.2 = Some(answers.clone());
-                    let mut blocks = Vec::with_capacity(refs.len());
+                    let (mut blocks, mut want) = (Vec::with_capacity(refs.len()), 0usize);
                     for r in refs {
-                        match reader.read(r) {
-                            Ok(b) => blocks.push(WireBlock::from(b)),
-                            // Kept without its proofs: this answer ends before it.
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                more = false;
-                                break;
-                            }
+                        let loaded = match reader.read_loaded(r) {
+                            Ok(l) => l,
                             Err(e) => {
                                 eprintln!("z0d: block store read failed: {e}");
                                 break;
                             }
+                        };
+                        // A pruned block goes only to a peer that takes it, and below the
+                        // height it asked for: the answer ends before any other.
+                        let height = ChildHeader::from_bytes(&loaded.block.header).map_or(u64::MAX, |h| h.height);
+                        let wanted = below.is_some_and(|b| height <= b);
+                        if loaded.stripped && !wanted {
+                            more = false;
+                            break;
                         }
+                        let block = WireBlock::from(loaded.block);
+                        let (block, digest_form) = if loaded.stripped || !wanted { (block, loaded.stripped) } else { crate::stripped::wire(block) };
+                        want += block.header.len() + block.seal.len() + block.body.len();
+                        if !blocks.is_empty() && want > self.batch_bytes {
+                            more = true;
+                            break;
+                        }
+                        blocks.push((block, digest_form));
                     }
+                    // Rate per peer: a peer asking faster than `serve_rate` waits.
+                    let wait = serve.take_debt(want as f64);
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    let mut served_bytes = self.reserve_serving(want);
+                    answers.fetch_add(1, Ordering::SeqCst);
+                    served_bytes.2 = Some(answers.clone());
                     served = !blocks.is_empty();
-                    if !tx.send_with(Msg::Blocks { blocks, more }, Some(served_bytes)) {
+                    let answer = if below.is_some() { Msg::DigestBlocks { blocks, more } } else { Msg::Blocks { blocks: blocks.into_iter().map(|(b, _)| b).collect(), more } };
+                    if !tx.send_with(answer, Some(served_bytes)) {
                         return "send queue full".into();
                     }
                 }
@@ -3383,8 +3503,8 @@ impl Network {
                     self.answered_sync_lead(id);
                     let (mut refused, mut again, mut fresh) = (false, false, false);
                     let (count, more) = (blocks.len(), more && !blocks.is_empty());
-                    for b in blocks {
-                        let o = self.offer(b);
+                    for (i, b) in blocks.into_iter().enumerate() {
+                        let o = if digest_form.get(i) == Some(&true) { self.offer_digest(b) } else { self.offer(b) };
                         if o.id.is_some() {
                             hint = o.id;
                         }
@@ -3392,6 +3512,7 @@ impl Network {
                             (hint, again) = (o.refetch, true);
                         }
                         match (o.offer, o.stored) {
+                            (Offer::New, None) => fresh = true,
                             (Offer::New, Some(stored)) => {
                                 tx.mark_block(ChildHeader::from_bytes(&stored.header).map(|h| h.height));
                                 fresh = true;
@@ -3422,7 +3543,7 @@ impl Network {
                     // even when another peer took the lead meanwhile.
                     let lead = |net: &Self| if fresh { net.keep_sync_lead(id) } else { net.take_sync_lead(id) };
                     if !refused && (again || count == BATCH || more) && lead(self) {
-                        tx.send(self.get_blocks_from(hint));
+                        tx.send(self.get_blocks_from(tx, hint));
                     }
                 }
                 Msg::NewBlock { block } => {
@@ -3439,7 +3560,7 @@ impl Network {
                     let o = self.offer(block);
                     if o.refetch.is_some() && !below_finality {
                         hint = o.refetch;
-                        tx.send(self.get_blocks_from(hint));
+                        tx.send(self.get_blocks_from(tx, hint));
                     }
                     match (o.offer, o.stored) {
                         (Offer::New, Some(stored)) => {
@@ -3448,7 +3569,7 @@ impl Network {
                         }
                         (Offer::Orphan, _) => {
                             if !below_finality {
-                                tx.send(self.get_blocks_from(hint));
+                                tx.send(self.get_blocks_from(tx, hint));
                             }
                         }
                         (Offer::BelowFinality(_), _) => {}
@@ -3490,7 +3611,7 @@ impl Network {
                         Work::Known | Work::Later => continue,
                         Work::Orphan => {
                             if !below_finality && self.take_sync_lead(id) {
-                                tx.send(self.get_blocks());
+                                tx.send(self.get_blocks(tx));
                             }
                             continue;
                         }
@@ -3555,7 +3676,7 @@ impl Network {
                     };
                     if txs.is_empty() {
                         if !below_finality && self.take_sync_lead(id) {
-                            tx.send(self.get_blocks());
+                            tx.send(self.get_blocks(tx));
                         }
                         continue;
                     }
@@ -3588,6 +3709,7 @@ impl Network {
                 }
                 Msg::Addr { addrs } => self.learn(conn, addrs, usize::MAX, true),
                 Msg::Full { .. } => unreachable!("handled before the rules"),
+                Msg::GetDigestBlocks { .. } | Msg::DigestBlocks { .. } => unreachable!("read as GetBlocks and Blocks"),
                 Msg::CheckReach { port } => {
                     if !std::mem::replace(&mut dialed_back, true) {
                         self.dial_back(conn, port, tx);
@@ -3876,7 +3998,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -3892,7 +4014,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -3903,7 +4025,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));

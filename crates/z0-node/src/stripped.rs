@@ -14,6 +14,7 @@
 //! the block.
 
 use z0_ledger::stake::StakeKind;
+use crate::p2p::WireBlock;
 use z0_ledger::{decode_block_body, encode_block_body, BlockBody, BodyDigest, PaymentTx, StakeTx};
 use z0_relation::Digest64;
 
@@ -40,6 +41,17 @@ pub fn encode(body: &BlockBody, stake: &[StakeTx], digest: &BodyDigest) -> Vec<u
     let (lean, lean_stake) = lean(body, stake);
     out.extend_from_slice(&encode_block_body(&lean, &lean_stake));
     out
+}
+
+/// `b` in digest form when it has proofs to drop, and whether it is.
+pub fn wire(b: WireBlock) -> (WireBlock, bool) {
+    match decode_block_body(&b.body) {
+        Some((body, stake)) if has_droppable_proofs(&body, &stake) => {
+            let body = encode(&body, &stake, &BodyDigest::of(&body, &stake));
+            (WireBlock { body, ..b }, true)
+        }
+        _ => (b, false),
+    }
 }
 
 /// `body` and `stake` without the proofs the digest form drops, built without copying them.

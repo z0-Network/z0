@@ -54,7 +54,7 @@ use z0_mining::header::{ChildHeader, HEADER_BYTES};
 
 pub const MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 const KIND_BLOCK: u8 = 1;
-const KIND_STRIPPED: u8 = 2;
+pub(crate) const KIND_STRIPPED: u8 = 2;
 /// Kind, header and seal length: the start of every payload.
 const HEAD: usize = 1 + HEADER_BYTES + 4;
 /// Pending in-place rewrites of the block store, next to it (`crate::prune`).
@@ -153,6 +153,10 @@ impl Record {
         let (body, stake) = decode_block_body(&b.body)?;
         let id = block_id_of_digest(&header.parent, header.height, &BodyDigest::of(&body, &stake));
         Some(Self::new(&b.header, &b.seal, &b.body, &id))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     fn payload_len(&self) -> u64 {
@@ -602,6 +606,12 @@ pub fn scan(path: &Path, mut each: impl FnMut(u64, u64, Opened) -> Result<(), St
         }
     }
     Ok((at, size))
+}
+
+/// The block of the record at `at` if it passes its check, as [`scan`] reads it.
+pub(crate) fn opened_at(file: &File, at: u64, size: u64) -> Option<Opened> {
+    let (len, check, payload) = read_raw(file, at, size)?;
+    open_record(&len, &payload).filter(|(_, expected)| *expected == check).map(|(b, _)| b)
 }
 
 /// `head`: the payload up to the body.

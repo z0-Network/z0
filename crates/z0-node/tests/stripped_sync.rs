@@ -1,0 +1,281 @@
+//! Blocks in digest form between nodes and in snapshots: below the checkpoint a new node takes
+//! old blocks without their proofs, from a pruned node or from an archive node, and the rest
+//! whole; an archive node and an earlier node are never sent them; a snapshot can carry them.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sha3::{Digest, Sha3_512};
+use z0_ledger::{BlockId, PaymentProofVerifier};
+use z0_mining::miner::mine_with;
+use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
+use z0_mining::treasury::TreasuryParams;
+use z0_mining::{Seal, U320};
+use z0_node::node::set_test_checkpoints;
+use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL};
+use z0_node::transport::Identity;
+use z0_node::{prune, rpc, snapshot, store, NetworkParams, Node};
+use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
+
+const T0: u64 = 1_900_000_000;
+const PROOF: usize = 100_000;
+
+struct Padded;
+fn proof_for(statement: &[u8], c: &TransportContext) -> Vec<u8> {
+    let mut h = Sha3_512::new();
+    h.update(b"z0.node.test-proof");
+    h.update(statement);
+    h.update(z0_ledger::encode_context(c));
+    let mut p = h.finalize().to_vec();
+    p.resize(PROOF, 0x5A);
+    p
+}
+impl PaymentProofVerifier for Padded {
+    fn verify(&self, s: &[u8], p: &[u8], c: &TransportContext) -> Result<(), String> {
+        (p == proof_for(s, c).as_slice()).then_some(()).ok_or_else(|| "proof not bound to this context".into())
+    }
+}
+
+fn now() -> u64 {
+    T0 + 100_000
+}
+
+/// The checkpoints are one table for the process: one test at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("z0node-digest-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn params() -> NetworkParams {
+    let mut p = NetworkParams::dev(T0);
+    p.sha256d_target_bits = 250;
+    p
+}
+
+fn open(d: &Path) -> Arc<Mutex<Node>> {
+    Arc::new(Mutex::new(Node::open_with_verifier(d, params(), Arc::new(Padded)).unwrap().0))
+}
+
+fn pay(node: &Mutex<Node>, n: u8) {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    let key = KEY.get_or_init(|| WalletKeys::generate().unwrap().recipient_key().public_key().to_vec());
+    let (c, anchor) = {
+        let n = node.lock().unwrap();
+        (n.chain().ledger().params().clone(), n.chain().ledger().note_root_at(0).unwrap())
+    };
+    let commitment = [0xC0 ^ n; 64];
+    let ctx = output_encryption_context(c.chain_id, c.protocol_version, c.validation_tag, 0, &commitment).unwrap();
+    let statement = PaymentStatement {
+        chain_id: c.chain_id,
+        protocol_version: c.protocol_version,
+        validation_tag: c.validation_tag,
+        anchor,
+        input_nullifiers: vec![[n; 64]],
+        outputs: vec![PaymentOutput { commitment, envelope: z0_crypto::seal(key, &ctx, &[7u8; 410]).unwrap() }],
+        native_fee: z0_core::Amount::from_atomic(1),
+        attachment: None,
+    }
+    .canonical_bytes()
+    .unwrap();
+    let proof = proof_for(&statement, &node.lock().unwrap().chain().ledger().expected_context(anchor));
+    let r = rpc::handle(node, &json!({"method": "submitpayment", "params": {"statement_hex": hex::encode(&statement), "proof_hex": hex::encode(&proof)}}));
+    assert!(r.get("error").is_none(), "{r}");
+}
+
+/// Blocks `heights` of one payment each.
+fn chain(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>) {
+    for h in heights {
+        pay(node, h as u8);
+        let time = T0 + 30 * h;
+        let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
+        let target = U320::from_le_bytes(&t.header.target);
+        let script = TreasuryParams::dev().sha256d_script;
+        let seal = Seal::AuxPow(mine_with(t.commitment, 0x7A30, &target, None, 1, move |root, size, nonce| {
+            build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
+        }));
+        node.lock().unwrap().submit(&t.header.to_bytes(), &seal.to_bytes(), &Node::encode_body(&t.body), time).unwrap();
+    }
+}
+
+fn ids(node: &Mutex<Node>, to: u64) -> Vec<BlockId> {
+    let n = node.lock().unwrap();
+    (1..=to).map(|h| n.best_block_at(h).unwrap().0).collect()
+}
+
+fn tip(node: &Mutex<Node>) -> (BlockId, [u8; 64]) {
+    let n = node.lock().unwrap();
+    (n.chain().ledger().tip_id(), n.chain().ledger().state_digest())
+}
+
+/// The heights of the stored blocks kept in digest form.
+fn digest_heights(d: &Path) -> Vec<u64> {
+    let mut out = vec![];
+    store::scan(&d.join("blocks.z0"), |_, _, o| {
+        if o.stripped {
+            out.push(o.header.height);
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_new_node_takes_old_blocks_in_digest_form_and_the_rest_whole() {
+    let _serial = serial();
+    let (da, db, dc, dd) = (dir("a"), dir("b"), dir("c"), dir("d"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=30);
+    set_test_checkpoints(ids(&a, 20));
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+
+    // From an archive node: blocks 1 to 20 come in digest form, the rest whole.
+    let b = open(&db);
+    let net_b = Network::new(b.clone(), now);
+    let addr_b = net_b.listen("127.0.0.1:0").unwrap();
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to sync from a", || tip(&b) == tip(&a));
+    assert_eq!(digest_heights(&db), (1..=20).collect::<Vec<_>>());
+    assert!(digest_heights(&da).is_empty());
+
+    // From that pruned node: the same.
+    let c = open(&dc);
+    let net_c = Network::new(c.clone(), now);
+    net_c.connect(addr_b).unwrap();
+    wait_for("c to sync from b", || tip(&c) == tip(&a));
+    assert_eq!(digest_heights(&dc), (1..=20).collect::<Vec<_>>());
+
+    // An archive node gets nothing from a pruned node, and everything whole from an archive.
+    let d = open(&dd);
+    d.lock().unwrap().set_prune_depth(None);
+    let net_d = Network::new(d.clone(), now);
+    net_d.connect(addr_b).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(d.lock().unwrap().height(), 0);
+    net_d.connect(addr_a).unwrap();
+    wait_for("d to sync from a", || tip(&d) == tip(&a));
+    assert!(digest_heights(&dd).is_empty());
+
+    // A new block reaches them as usual.
+    chain(&a, 31..=31);
+    net_a.relay(&a.lock().unwrap().best_block_at(31).unwrap().1, None);
+    wait_for("the new block to reach b and c", || tip(&b) == tip(&a) && tip(&c) == tip(&a));
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn an_earlier_node_is_never_sent_a_block_in_digest_form() {
+    let _serial = serial();
+    let d = dir("old");
+    let a = open(&d);
+    chain(&a, 1..=8);
+    set_test_checkpoints(ids(&a, 8));
+    a.lock().unwrap().set_prune_depth(Some(2));
+    assert_eq!(prune::with_floor(6, || prune::run(&a)).unwrap().records, 6);
+    let genesis = a.lock().unwrap().chain().ledger().genesis_id();
+    let net = Network::new(a.clone(), now);
+    let addr = net.listen("127.0.0.1:0").unwrap();
+    let mut old = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    old.send(&Msg::Hello { network: "z0-dev".into(), genesis, height: 0 }).unwrap();
+    old.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+    old.send(&Msg::GetBlocks { locator: vec![genesis] }).unwrap();
+    old.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    loop {
+        match old.recv().unwrap() {
+            Msg::Blocks { blocks, more } => {
+                assert!(blocks.is_empty() && !more, "block 1 is pruned: the answer ends before it");
+                break;
+            }
+            m => assert!(!matches!(m, Msg::DigestBlocks { .. })),
+        }
+    }
+    // Asked as a new node, the same node sends the pruned blocks in digest form.
+    old.send(&Msg::GetDigestBlocks { locator: vec![[0; 64], genesis], below: 8 }).unwrap();
+    loop {
+        if let Msg::DigestBlocks { blocks, .. } = old.recv().unwrap() {
+            let marks: Vec<bool> = blocks.iter().map(|(_, digest)| *digest).collect();
+            assert_eq!(marks, [true, true, true, true, true, true, true, true]);
+            break;
+        }
+    }
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_block_in_digest_form_off_the_checkpointed_chain_is_refused() {
+    let _serial = serial();
+    let (da, db) = (dir("src"), dir("dst"));
+    let a = open(&da);
+    chain(&a, 1..=3);
+    let block = a.lock().unwrap().best_block_at(1).unwrap().1;
+    let (wire, digest) = z0_node::stripped::wire(WireBlock::from(block));
+    assert!(digest);
+    set_test_checkpoints(vec![[9; 64]; 3]);
+    let b = open(&db);
+    let genesis = b.lock().unwrap().chain().ledger().genesis_id();
+    let net = Network::new(b.clone(), now);
+    let addr = net.listen("127.0.0.1:0").unwrap();
+    let mut peer = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    peer.send(&Msg::Hello { network: "z0-dev".into(), genesis, height: 3 }).unwrap();
+    peer.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+    peer.send(&Msg::DigestBlocks { blocks: vec![(wire, true)], more: false }).unwrap();
+    peer.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let closed = loop {
+        match peer.recv() {
+            Ok(_) => continue,
+            Err(e) => break !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        }
+    };
+    assert!(closed, "a block in digest form off the checkpointed chain is misbehaviour");
+    assert_eq!(b.lock().unwrap().height(), 0);
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_snapshot_in_digest_form_is_small_and_replays_to_the_same_chain() {
+    let _serial = serial();
+    let (da, dn, dp) = (dir("snap"), dir("snap-new"), dir("snap-pruned"));
+    let a = open(&da);
+    chain(&a, 1..=12);
+    set_test_checkpoints(ids(&a, 12));
+    let store_path = da.join("blocks.z0");
+    let whole = da.join("whole.z0");
+    let lean = da.join("lean.z0");
+    snapshot::export(&store_path, &whole, 12, false).unwrap();
+    snapshot::export(&store_path, &lean, 12, true).unwrap();
+    let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert!(size(&whole) > 12 * PROOF as u64);
+    assert!(size(&lean) < PROOF as u64, "{} bytes", size(&lean));
+    assert_eq!(snapshot::verify(&lean), Ok(12));
+    std::fs::create_dir_all(&dn).unwrap();
+    assert_eq!(snapshot::install(&lean, &dn), Ok(12));
+    let n = open(&dn);
+    assert_eq!(tip(&n), tip(&a));
+    assert_eq!(digest_heights(&dn).len(), 12);
+    // A pruned store gives a small snapshot either way.
+    a.lock().unwrap().set_prune_depth(Some(2));
+    assert_eq!(prune::with_floor(10, || prune::run(&a)).unwrap().records, 10);
+    let from_pruned = dp.join("s.z0");
+    std::fs::create_dir_all(&dp).unwrap();
+    snapshot::export(&store_path, &from_pruned, 12, false).unwrap();
+    assert_eq!(snapshot::verify(&from_pruned), Ok(12));
+    assert!(size(&from_pruned) < size(&whole) / 4);
+    set_test_checkpoints(vec![]);
+}
