@@ -513,6 +513,8 @@ fn dev_genesis_with_mainnet_rules() {
     let p = profile::genesis_params(Profile::Dev, &options(&DEV_OPTIONS)).unwrap();
     assert_eq!(Profile::of(&p), Ok(Profile::Dev));
     assert!(profile::mainnet_rules(&p));
+    assert_eq!(profile::relay_proof_limits(&p), Some((4 << 20, 6 << 20)));
+    assert_eq!(profile::relay_proof_limits(&NetworkParams::dev(T0)), None);
     assert_eq!((p.network.as_str(), p.aux_chain_id), ("z0-dev", 0x7A32));
     assert_eq!(p.emission().name, "main");
     assert_eq!(profile::check(&p).unwrap().len(), 2, "one notice per dev option");

@@ -6,7 +6,7 @@
 //!
 //! * Epochs ([`DandelionParams::epoch`], default 10 min): at the start of each epoch a node
 //!   picks ONE random outbound peer as its stem relay and decides, with probability
-//!   [`DandelionParams::fluff_probability`] (default 0.1), to be a *fluff node* for the epoch.
+//!   [`DandelionParams::fluff_probability`] (default 0.25), to be a *fluff node* for the epoch.
 //!   Outbound only: inbound connections are cheap for an attacker to open, outbound peers are
 //!   the operator's choice. A relay that disconnects is replaced at once.
 //! * Own payments (RPC `submitpayment`) always go to the stem relay (Dandelion++: the origin
@@ -47,7 +47,7 @@ impl Default for DandelionParams {
         Self {
             enabled: true,
             epoch: Duration::from_secs(600),
-            fluff_probability: 0.1,
+            fluff_probability: 0.25,
             embargo_base: Duration::from_secs(15),
             embargo_mean_extra: Duration::from_secs(3),
         }

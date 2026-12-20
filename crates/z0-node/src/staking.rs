@@ -51,11 +51,14 @@ pub const fn attestation_window(epoch: u64) -> (u64, u64) {
 pub struct StakePoolLimits {
     pub max_entries: usize,
     pub max_bytes: usize,
+    /// Largest proof of a bond, exit, attestation, session or unbond (evidence carries other
+    /// signed statements and is bounded by the consensus limit only).
+    pub max_proof_bytes: usize,
 }
 
 impl Default for StakePoolLimits {
     fn default() -> Self {
-        Self { max_entries: 1024, max_bytes: 512 * 1024 * 1024 }
+        Self { max_entries: 1024, max_bytes: 512 * 1024 * 1024, max_proof_bytes: MAX_STAKE_PROOF_BYTES }
     }
 }
 
@@ -213,7 +216,8 @@ impl StakePool {
             return Err(StakeRefusal::Disabled);
         }
         let size = tx.statement.len() + tx.proof.len();
-        if tx.proof.len() > MAX_STAKE_PROOF_BYTES || size > self.limits.max_bytes {
+        let max_proof = if crate::stripped::drops_stake_proof(tx.kind) { self.limits.max_proof_bytes.min(MAX_STAKE_PROOF_BYTES) } else { MAX_STAKE_PROOF_BYTES };
+        if tx.proof.len() > max_proof || size > self.limits.max_bytes {
             return Err(StakeRefusal::TooLarge);
         }
         let id = stake_id(&tx);

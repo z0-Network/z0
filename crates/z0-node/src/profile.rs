@@ -158,6 +158,12 @@ pub fn block_limits(params: &NetworkParams) -> z0_ledger::BlockLimits {
     }
 }
 
+/// The largest payment and stake proofs pooled and relayed with mainnet rules
+/// (`rules::RELAY_PAYMENT_PROOF_BYTES`, `rules::RELAY_STAKE_PROOF_BYTES`); `None` on dev rules.
+pub fn relay_proof_limits(params: &NetworkParams) -> Option<(usize, usize)> {
+    mainnet_rules(params).then_some((rules::RELAY_PAYMENT_PROOF_BYTES, rules::RELAY_STAKE_PROOF_BYTES))
+}
+
 /// Whether the network runs mainnet rules (emission v2, 30 s, anchoring, PA2 / SA2 only):
 /// main, test, and a dev network with a `profile` block.
 pub fn mainnet_rules(params: &NetworkParams) -> bool {
@@ -229,6 +235,10 @@ pub mod rules {
     /// PQZK sizes, below the block limit. Lower these once compression (M5) is the shipped form.
     pub const PAYMENT_PROOF_BYTES: usize = 28 << 20;
     pub const STAKE_PROOF_BYTES: usize = 28 << 20;
+    /// Largest payment and stake proof a node pools and relays (policy, not validity): a
+    /// margin above the proofs wallets make, payments up to 2.8 MB and stake about 4 MB.
+    pub const RELAY_PAYMENT_PROOF_BYTES: usize = 4 << 20;
+    pub const RELAY_STAKE_PROOF_BYTES: usize = 6 << 20;
     /// First height of the second difficulty rules on main and test
     /// (`z0_mining::work::WorkParams::rules_v2_height`): from the genesis on the public
     /// mainnet; on the one-day pre-mainnet chain, which started under the first rules, at the

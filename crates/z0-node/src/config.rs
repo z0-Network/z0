@@ -8,7 +8,7 @@
 //!     { "addr": "203.0.113.7:9931", "pubkey": "<64-hex identity fingerprint>" },
 //!     { "addr": "abcdef...xyz.onion:9931" }
 //!   ],
-//!   "dandelion": { "enabled": true, "epoch_secs": 600, "fluff_probability": 0.1,
+//!   "dandelion": { "enabled": true, "epoch_secs": 600, "fluff_probability": 0.25,
 //!                  "embargo_base_secs": 15, "embargo_mean_extra_secs": 3 }
 //! }
 //! ```

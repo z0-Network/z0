@@ -1111,8 +1111,11 @@ impl Node {
         }
         chain.set_side_depth(params.finality_depth);
         prune_reorg_data(&mut chain, params.finality_depth);
-        let mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
-        let stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
+        let mut mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
+        let mut stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
+        if let Some((payment, stake)) = crate::profile::relay_proof_limits(&params) {
+            (mempool_limits.max_proof_bytes, stake_limits.max_proof_bytes) = (payment, stake);
+        }
         let reader = store.reader();
         let statements = Arc::new(crate::statements::StatementsIndex::open(dir).map_err(|e| NodeError::Store(e.into()))?);
         let prune_depth = Some(crate::prune::default_depth(params.emission().block_target_seconds));
