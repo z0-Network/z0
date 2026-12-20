@@ -73,10 +73,12 @@
 //! * inbound connections ([`PeerLimits`]): at most 64, 4 per address (IPv4, or IPv6 /64) and
 //!   8 per subnet (IPv4 /24, IPv6 /48), counted from the TCP accept, before the handshake.
 //!   Loopback is exempt from the address and subnet caps (a Tor hidden service forwards from
-//!   127.0.0.1), not from the total. When all are taken a new connection evicts one inbound
-//!   peer ([`eviction_victim`]): from the most crowded subnet, the one that gave this node
-//!   nothing or gave longest ago; never one that gave a new block or transaction within
-//!   [`PeerLimits::eviction_protect`]. A newcomer whose subnet then holds fewer peers than
+//!   127.0.0.1), not from the total. From [`spare_inbound`] slots below the limit a new
+//!   connection evicts one inbound peer ([`eviction_victim`]): from the most crowded subnet,
+//!   the one that gave this node nothing or gave longest ago, then one far behind, then the
+//!   newest; never one that gave a new block within [`PeerLimits::eviction_protect`], nor
+//!   the [`PROTECT_TX_PEERS`] that gave a transaction latest. A newcomer whose subnet then
+//!   holds fewer peers than
 //!   the victim's did always gets the slot; any other at most one per
 //!   [`PeerLimits::eviction_interval`] ([`eviction_for`]);
 //! * time: the handshake within [`PeerLimits::handshake_timeout`] as a whole; a peer silent
@@ -114,7 +116,10 @@
 //! (`--seed`) are the last resort: dialed only while the node has fewer than two other
 //! outbound peers and its book offers nothing (or has offered nothing that connected for
 //! [`Discovery::seed_wait`]), and released once half the target is reached. Outbound peers
-//! that gave nothing new for [`Discovery::stall`] while others did are rotated out.
+//! that gave nothing new for [`Discovery::stall`] while others did are rotated out. A node
+//! whose tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher one (or
+//! the tip is that old) drops the outbound peers that gave it no block and dials a seed
+//! whatever its peer count ([`unstick_victims`]).
 //!
 //! The address messages are only sent to a peer that announced them: right after `Hello`
 //! every node sends `GetBlock` for the reserved key [`ADDR_SIGNAL`], which earlier releases
@@ -148,7 +153,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -335,6 +340,16 @@ const VOTE_STEM_FLUFF: f64 = 0.5;
 const MAX_DIALING: usize = 3;
 /// Other outbound peers below which seeds are dialed.
 const SEED_FLOOR: usize = 2;
+/// A stuck node keeps outbound peers connected for less than this, and drops at most
+/// [`UNSTICK_CALM`] at a time while no peer claims a higher tip.
+const UNSTICK_GRACE: Duration = Duration::from_secs(120);
+const UNSTICK_CALM: usize = 2;
+/// Inbound peers that gave only transactions and are kept from eviction, the latest first.
+pub const PROTECT_TX_PEERS: usize = 8;
+/// An inbound peer this many blocks below the tip counts as behind for the eviction.
+const BEHIND_BLOCKS: u64 = 30;
+/// A newcomer must begin its handshake within this.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
 /// Longest wait between two dials of a configured peer or seed.
 const MAX_REDIAL: Duration = Duration::from_secs(300);
 /// The address book is saved this often (and when the node stops).
@@ -368,6 +383,9 @@ pub struct Discovery {
     pub seed_wait: Duration,
     pub rotate_every: Duration,
     pub stall: Duration,
+    /// A tip that has not moved for this long, while a peer claims a higher one or the tip is
+    /// that old, makes the node look for other peers.
+    pub stale_tip: Duration,
     pub reach_every: Duration,
 }
 
@@ -384,6 +402,7 @@ impl Default for Discovery {
             seed_wait: Duration::from_secs(20),
             rotate_every: Duration::from_secs(600),
             stall: Duration::from_secs(1200),
+            stale_tip: Duration::from_secs(600),
             reach_every: Duration::from_secs(1800),
         }
     }
@@ -469,6 +488,9 @@ struct Outbound {
     anchors_done: bool,
     /// Source group of each book peer dialed while unconfirmed.
     sources: HashMap<SocketAddr, Group>,
+    /// The tip height and since when it is unchanged, and the last time stuck peers went.
+    tip: Option<(u64, Instant)>,
+    last_unstick: Option<Instant>,
 }
 
 /// Misbehaviour points (module docs).
@@ -624,6 +646,7 @@ struct InboundCount {
 
 impl InboundCount {
     /// Take a slot for a connection from `ip` (`None`: unknown address), if the limits allow.
+    #[cfg(test)]
     fn take(&mut self, ip: Option<IpAddr>, limits: &PeerLimits) -> Option<InboundKeys> {
         if self.total >= limits.max_inbound {
             return None;
@@ -686,24 +709,88 @@ impl Drop for InboundSlot {
     }
 }
 
+/// Inbound slots kept free for newcomers: from this many below the limit an inbound peer
+/// makes way for a new connection when one may.
+pub fn spare_inbound(max_inbound: usize) -> usize {
+    (max_inbound / 16).min(8)
+}
+
 /// An inbound peer as the eviction sees it.
 struct Candidate {
     id: PeerId,
     subnet: Option<[u8; 16]>,
-    /// When it last gave this node a new block or transaction.
+    /// When it last gave this node a new block or transaction, and a new block.
     useful: Option<Instant>,
+    block: Option<Instant>,
+    /// Its known height is [`BEHIND_BLOCKS`] or more below ours.
+    behind: bool,
 }
 
-/// The inbound peer to disconnect for a new connection: among those that gave nothing new
-/// within `protect`, one of the most crowded subnet; there the one that never gave anything,
-/// else the one that gave longest ago; then the most recently connected.
+/// The inbound peer to disconnect for a new connection. Kept: those that gave a new block
+/// within `protect`, and the [`PROTECT_TX_PEERS`] that gave a transaction within it latest.
+/// Of the others one of the most crowded subnet; there the one that never gave anything, else
+/// the one that gave longest ago; then one that is behind; then the most recently connected.
 fn eviction_victim(peers: &[Candidate], now: Instant, protect: Duration) -> Option<PeerId> {
+    let recent = |t: Option<Instant>| t.is_some_and(|at| now.duration_since(at) < protect);
+    let mut givers: Vec<&Candidate> = peers.iter().filter(|c| recent(c.useful) && !recent(c.block)).collect();
+    givers.sort_by_key(|c| Reverse(c.useful));
+    let kept: HashSet<PeerId> = givers.iter().take(PROTECT_TX_PEERS).map(|c| c.id).collect();
     let crowd = |c: &Candidate| peers.iter().filter(|p| p.subnet == c.subnet).count();
     peers
         .iter()
-        .filter(|c| !c.useful.is_some_and(|at| now.duration_since(at) < protect))
-        .max_by_key(|c| (crowd(c), Reverse(c.useful), c.id))
+        .filter(|c| !recent(c.block) && !kept.contains(&c.id))
+        .max_by_key(|c| (crowd(c), Reverse(c.useful), c.behind, c.id))
         .map(|c| c.id)
+}
+
+/// An outbound peer as the stuck check sees it.
+struct Quiet {
+    id: PeerId,
+    kind: PeerKind,
+    since: Instant,
+    /// When it last gave this node a new block.
+    block: Option<Instant>,
+}
+
+/// The outbound peers a node whose tip is stuck lets go: book peers connected for
+/// [`UNSTICK_GRACE`] that gave no block within `stale`, the longest connected first; with no
+/// peer claiming a higher tip (`ahead`) at most [`UNSTICK_CALM`] of them.
+fn unstick_victims(peers: &[Quiet], now: Instant, stale: Duration, ahead: bool) -> Vec<PeerId> {
+    let mut quiet: Vec<&Quiet> = peers
+        .iter()
+        .filter(|p| p.kind == PeerKind::Discovered && now.duration_since(p.since) >= UNSTICK_GRACE && !p.block.is_some_and(|b| now.duration_since(b) < stale))
+        .collect();
+    quiet.sort_by_key(|p| (p.since, p.id));
+    if !ahead {
+        quiet.truncate(UNSTICK_CALM);
+    }
+    quiet.into_iter().map(|p| p.id).collect()
+}
+
+/// Wait up to `wait` for the first bytes of a newcomer's handshake.
+fn first_bytes(stream: &TcpStream, wait: Duration) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(wait))?;
+    match stream.peek(&mut [0u8; 1]) {
+        Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed before the handshake")),
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no handshake within {} s", wait.as_secs())))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn handshake_error_of(e: transport::HandshakeError) -> std::io::Error {
+    handshake_error(e.into())
+}
+
+/// A read or write deadline that passed shows as `WouldBlock` on Unix.
+fn handshake_error(e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "handshake timed out")
+    } else {
+        e
+    }
 }
 
 /// The inbound peer a new connection from subnet `joining` may evict now, and whether the
@@ -855,8 +942,11 @@ struct PeerTx {
     queued: Arc<AtomicUsize>,
     max_bytes: usize,
     conn: Arc<TcpStream>,
-    /// When the peer last gave this node a new block or transaction.
+    /// When the peer last gave this node a new block or transaction, and a new block.
     useful: Arc<Mutex<Option<Instant>>>,
+    block: Arc<Mutex<Option<Instant>>>,
+    /// The highest block the peer is known to have: its `Hello`, its requests, its blocks.
+    height: Arc<AtomicU64>,
     /// This node asked the peer to dial it back (once per connection).
     asked_reach: Arc<AtomicBool>,
     /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
@@ -875,6 +965,26 @@ impl PeerTx {
 
     fn last_useful(&self) -> Option<Instant> {
         *self.useful.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_block(&self, height: Option<u64>) {
+        self.mark_useful();
+        *self.block.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if let Some(h) = height {
+            self.note_height(h);
+        }
+    }
+
+    fn last_block(&self) -> Option<Instant> {
+        *self.block.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_height(&self, height: u64) {
+        self.height.fetch_max(height, Ordering::SeqCst);
+    }
+
+    fn height(&self) -> u64 {
+        self.height.load(Ordering::SeqCst)
     }
 
     /// Queue `m`; false (and the peer is disconnected) if its queue is full or it is gone.
@@ -1689,20 +1799,20 @@ impl Network {
                     continue;
                 }
                 let ip = peer.map(|p| p.ip());
-                let taken = net.inbound.lock().unwrap().take(ip, &limits);
-                let keys = match taken {
-                    Some(keys) => keys,
-                    // Full, or this address is at its own cap. Only when full is a peer evicted.
-                    None => {
-                        let Some(keys) = net.inbound.lock().unwrap().keys_for(ip, &limits) else { continue };
-                        if !(limits.evict && net.evict(&limits, ip.map(subnet))) {
-                            net.redirect(stream);
-                            continue;
-                        }
-                        net.inbound.lock().unwrap().add(keys);
-                        keys
-                    }
+                // An address at its own cap is closed; near the limit a peer makes way when one
+                // may, so that newcomers find a slot; at the limit with none to go, a redirect.
+                let (total, keys) = {
+                    let count = net.inbound.lock().unwrap();
+                    (count.total, count.keys_for(ip, &limits))
                 };
+                let Some(keys) = keys else { continue };
+                let near = total >= limits.max_inbound.saturating_sub(spare_inbound(limits.max_inbound));
+                let evicted = near && limits.evict && net.evict(&limits, ip.map(subnet));
+                if !evicted && total >= limits.max_inbound {
+                    net.redirect(stream);
+                    continue;
+                }
+                net.inbound.lock().unwrap().add(keys);
                 let slot = InboundSlot { count: net.inbound.clone(), keys };
                 let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
@@ -1721,13 +1831,20 @@ impl Network {
     /// Disconnect one inbound peer to make room for a new connection from `joining`
     /// ([`eviction_for`]); false when none may go.
     fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
+        let height = self.node.lock().unwrap().height();
         let now = Instant::now();
         let mut last = self.last_eviction.lock().unwrap();
         let mut peers = self.peers.lock().unwrap();
         let inbound: Vec<Candidate> = peers
             .iter()
             .filter(|p| !p.info.outbound)
-            .map(|p| Candidate { id: p.info.id, subnet: p.info.addr.map(|a| subnet(a.ip())), useful: p.tx.last_useful() })
+            .map(|p| Candidate {
+                id: p.info.id,
+                subnet: p.info.addr.map(|a| subnet(a.ip())),
+                useful: p.tx.last_useful(),
+                block: p.tx.last_block(),
+                behind: p.tx.height() + BEHIND_BLOCKS <= height,
+            })
             .collect();
         let since_last = last.map(|at| now.duration_since(at));
         let Some((id, spreads)) = eviction_for(&inbound, joining, now, limits, since_last) else { return false };
@@ -1738,7 +1855,7 @@ impl Network {
         if !spreads {
             *last = Some(now);
         }
-        eprintln!("z0d: inbound slots full: peer {} disconnected for a new connection", victim.info.id);
+        eprintln!("z0d: inbound slots nearly full: peer {} disconnected for a new connection", victim.info.id);
         true
     }
 
@@ -1765,6 +1882,7 @@ impl Network {
     /// `Full` goes only to a node that said `Hello` and announced the address messages right
     /// after it: earlier releases take an unknown message for a malformed one.
     fn send_full(&self, stream: &TcpStream) -> std::io::Result<()> {
+        first_bytes(stream, HELLO_WAIT)?;
         let mut timed = Timed::new(stream, self.limits().handshake_timeout, 0);
         let mut session = transport::handshake_responder(&mut timed, &self.identity, self.rekey)?;
         self.note_inbound(session.peer);
@@ -1793,7 +1911,8 @@ impl Network {
     }
 
     fn accept(&self, stream: TcpStream, slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
-        let session = transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey);
+        let session = first_bytes(&stream, HELLO_WAIT)
+            .and_then(|()| transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey).map_err(handshake_error_of));
         drop(hs);
         let session = session?;
         self.note_inbound(session.peer);
@@ -1999,6 +2118,48 @@ impl Network {
         });
     }
 
+    /// Whether the tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher
+    /// one or the tip is that old. Then, once per `stale_tip`, the outbound peers that gave no
+    /// block go ([`unstick_victims`]); the caller dials a seed.
+    fn check_stuck(&self, d: &Discovery, st: &mut Outbound, now: Instant) -> bool {
+        let (height, tip_time) = {
+            let n = self.node.lock().unwrap();
+            (n.height(), n.chain().tip_time())
+        };
+        if st.tip.is_none_or(|(h, _)| h != height) {
+            st.tip = Some((height, now));
+            return false;
+        }
+        if st.tip.is_some_and(|(_, at)| now.duration_since(at) < d.stale_tip) {
+            return false;
+        }
+        let (quiet, claimed): (Vec<Quiet>, u64) = {
+            let peers = self.peers.lock().unwrap();
+            let quiet = peers.iter().filter(|p| p.info.outbound).map(|p| Quiet { id: p.info.id, kind: p.info.kind, since: p.since, block: p.tx.last_block() }).collect();
+            (quiet, peers.iter().map(|p| p.tx.height()).max().unwrap_or(0))
+        };
+        let ahead = claimed > height;
+        if !ahead && unix_now().saturating_sub(tip_time) < d.stale_tip.as_secs() {
+            return false;
+        }
+        if st.last_unstick.is_some_and(|t| now.duration_since(t) < d.stale_tip) {
+            return true;
+        }
+        st.last_unstick = Some(now);
+        let victims = unstick_victims(&quiet, now, d.stale_tip, ahead);
+        let mut gone = 0;
+        for p in self.peers.lock().unwrap().iter().filter(|p| victims.contains(&p.info.id)) {
+            if let Some(a) = p.info.addr {
+                self.book.lock().unwrap().failed(&a, unix_now());
+            }
+            p.tx.disconnect();
+            gone += 1;
+        }
+        let claim = if ahead { format!(", peers claim {claimed}") } else { String::new() };
+        eprintln!("z0d: tip stuck at {height} for {} min{claim}: {gone} outbound peers that gave no block dropped, dialing a seed", d.stale_tip.as_secs() / 60);
+        true
+    }
+
     fn outbound_step(&self, d: &Discovery, seeds: &[PeerTarget], st: &mut Outbound) {
         let now = Instant::now();
         let unow = unix_now();
@@ -2006,6 +2167,7 @@ impl Network {
         let count = |k: PeerKind| peers.iter().filter(|(i, _, _)| i.kind == k).count();
         let (discovered, manual) = (count(PeerKind::Discovered), count(PeerKind::Manual));
         let seeds_up: Vec<PeerId> = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Seed).map(|(i, _, _)| i.id).collect();
+        let stuck = self.check_stuck(d, st, now);
         let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap().iter().copied().collect();
         let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
         let seed_addrs = self.seed_addrs.lock().unwrap().clone();
@@ -2070,7 +2232,8 @@ impl Network {
             }
         }
         let waited = st.low_since.is_some_and(|t| now.duration_since(t) >= d.seed_wait);
-        if others < SEED_FLOOR && seeds_up.is_empty() && !st.seed_dialing.load(Ordering::SeqCst) && (!has_candidate || waited) && !seeds.is_empty() {
+        let want_seed = stuck || (others < SEED_FLOOR && (!has_candidate || waited));
+        if want_seed && seeds_up.is_empty() && !st.seed_dialing.load(Ordering::SeqCst) && !seeds.is_empty() {
             let n = seeds.len();
             if let Some(t) = (0..n).map(|i| &seeds[(st.next_seed + i) % n]).find(|t| st.redial.due(&t.addr, now)).cloned() {
                 st.next_seed = (seeds.iter().position(|s| s.addr == t.addr).unwrap_or(0) + 1) % n;
@@ -2095,7 +2258,7 @@ impl Network {
                 });
             }
         }
-        if !seeds_up.is_empty() && discovered >= (d.target_outbound / 2).max(1) {
+        if !stuck && !seeds_up.is_empty() && discovered >= (d.target_outbound / 2).max(1) {
             for p in self.peers.lock().unwrap().iter().filter(|p| seeds_up.contains(&p.info.id)) {
                 eprintln!("z0d: {discovered} other peers connected: seed {} released", p.info.target.as_deref().unwrap_or("?"));
                 p.tx.disconnect();
@@ -2522,8 +2685,9 @@ impl Network {
             tx.send(Msg::GetBlock { block: key });
             return None;
         };
+        let height = ChildHeader::from_bytes(&block.header).map(|h| h.height);
         match self.connect_rebuilt(block, id) {
-            Offer::New => tx.mark_useful(),
+            Offer::New => tx.mark_block(height),
             Offer::Orphan => {
                 if !*below_finality && self.take_sync_lead(id) {
                     tx.send(self.get_blocks());
@@ -2879,6 +3043,8 @@ impl Network {
             max_bytes,
             conn: Arc::new(conn),
             useful: Arc::default(),
+            block: Arc::default(),
+            height: Arc::default(),
             asked_reach: Arc::default(),
             same_rules: Arc::default(),
             dropped: Arc::default(),
@@ -3096,6 +3262,7 @@ impl Network {
                     if (network, genesis) != ours {
                         return "different network or genesis".into();
                     }
+                    tx.note_height(height);
                     if height > our_height && self.take_sync_lead(id) {
                         tx.send(self.get_blocks());
                     }
@@ -3120,6 +3287,9 @@ impl Network {
                     // Only the positions under the lock; the blocks are read after it.
                     let ((refs, more), reader) = {
                         let n = self.node.lock().unwrap();
+                        if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
+                            tx.note_height(h);
+                        }
                         (n.refs_after(&locator[..locator.len().min(64)], BATCH, self.batch_bytes), n.block_reader())
                     };
                     // Rate per peer: a peer asking faster than `serve_rate` waits.
@@ -3164,7 +3334,7 @@ impl Network {
                         }
                         match (o.offer, o.stored) {
                             (Offer::New, Some(stored)) => {
-                                tx.mark_useful();
+                                tx.mark_block(ChildHeader::from_bytes(&stored.header).map(|h| h.height));
                                 fresh = true;
                                 // Blocks of a catch-up are old news to the other peers; only
                                 // the last batch, which reaches the tip, is passed on.
@@ -3214,7 +3384,7 @@ impl Network {
                     }
                     match (o.offer, o.stored) {
                         (Offer::New, Some(stored)) => {
-                            tx.mark_useful();
+                            tx.mark_block(ChildHeader::from_bytes(&stored.header).map(|h| h.height));
                             self.relay(&stored, Some(id));
                         }
                         (Offer::Orphan, _) => {
@@ -3647,7 +3817,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -3663,7 +3833,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -3674,7 +3844,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));
@@ -3909,7 +4079,7 @@ mod tests {
         let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs));
         let net = |n: u8| Some(subnet(IpAddr::from([192, 0, n, 1])));
         let protect = Duration::from_secs(1800);
-        let c = |id, subnet, useful| Candidate { id, subnet, useful };
+        let c = |id, subnet, useful| Candidate { id, subnet, useful, block: None, behind: false };
         // Three peers of one /24 against single ones: the crowd loses a peer that gave nothing,
         // the newest of them.
         let peers = [c(1, net(1), None), c(2, net(2), None), c(3, net(2), None), c(4, net(2), ago(7200)), c(5, net(2), None), c(6, net(3), ago(10))];
@@ -3926,12 +4096,75 @@ mod tests {
     }
 
     #[test]
+    fn eviction_keeps_block_givers_and_a_few_transaction_givers() {
+        let now = Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs));
+        let protect = Duration::from_secs(1800);
+        let net = |n: u64| Some(subnet(IpAddr::from([192, 0, n as u8, 1])));
+        // Every peer relayed a transaction lately: only the latest few are kept.
+        let mut peers: Vec<Candidate> = (0..20u64).map(|i| Candidate { id: i, subnet: net(i), useful: ago(100 + i), block: None, behind: false }).collect();
+        assert_eq!(eviction_victim(&peers, now, protect), Some(19));
+        // A peer that gave a block stays however long ago it gave anything else.
+        peers[19].block = ago(1000);
+        assert_eq!(eviction_victim(&peers, now, protect), Some(18));
+        // Among peers that gave nothing, one far behind goes before the newest.
+        let peers = [
+            Candidate { id: 1, subnet: net(1), useful: None, block: None, behind: true },
+            Candidate { id: 2, subnet: net(2), useful: None, block: None, behind: false },
+            Candidate { id: 3, subnet: net(3), useful: ago(10), block: ago(10), behind: false },
+        ];
+        assert_eq!(eviction_victim(&peers, now, protect), Some(1));
+        assert_eq!(spare_inbound(32), 2);
+        assert_eq!(spare_inbound(512), 8);
+        assert_eq!(spare_inbound(8), 0);
+    }
+
+    #[test]
+    fn a_stuck_node_drops_outbound_peers_that_gave_no_block() {
+        let now = Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
+        let stale = Duration::from_secs(600);
+        let q = |id, kind, since, block| Quiet { id, kind, since, block };
+        let peers = [
+            q(1, PeerKind::Discovered, ago(3000), None),
+            q(2, PeerKind::Discovered, ago(3000), Some(ago(60))),
+            q(3, PeerKind::Discovered, ago(30), None),
+            q(4, PeerKind::Manual, ago(3000), None),
+            q(5, PeerKind::Seed, ago(3000), None),
+            q(6, PeerKind::Discovered, ago(2000), Some(ago(900))),
+            q(7, PeerKind::Discovered, ago(1000), None),
+        ];
+        // A peer claims a higher tip: every book peer that gave no block lately goes.
+        assert_eq!(unstick_victims(&peers, now, stale, true), vec![1, 6, 7]);
+        // No one claims more (the network may just be slow): a couple at a time.
+        assert_eq!(unstick_victims(&peers, now, stale, false), vec![1, 6]);
+        assert!(unstick_victims(&peers[1..5], now, stale, true).is_empty());
+    }
+
+    #[test]
+    fn a_silent_newcomer_is_timed_out_before_its_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _silent = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let e = first_bytes(&server, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        let mut talking = TcpStream::connect(addr).unwrap();
+        talking.write_all(b"z0").unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert!(first_bytes(&server, Duration::from_secs(5)).is_ok());
+        drop(talking);
+        let e = handshake_error(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn a_few_crowded_subnets_cannot_keep_other_subnets_out() {
         let now = Instant::now();
         let limits = PeerLimits::default();
         let net = |n: u8| Some(subnet(IpAddr::from([192, 0, n, 1])));
         // 16 addresses in 8 subnets hold all 64 slots and gave nothing.
-        let mut peers: Vec<Candidate> = (0..64u64).map(|i| Candidate { id: i, subnet: net((i / 8) as u8), useful: None }).collect();
+        let mut peers: Vec<Candidate> = (0..64u64).map(|i| Candidate { id: i, subnet: net((i / 8) as u8), useful: None, block: None, behind: false }).collect();
         let just_now = Some(Duration::from_millis(1));
         // The holder reconnects from a ninth subnet the moment a slot was exchanged, to use up
         // the eviction turn: it only replaces one of its own crowded peers.

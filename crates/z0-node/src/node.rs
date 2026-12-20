@@ -2097,6 +2097,11 @@ impl Node {
         self.refs.get(h).map(|r| (h, r))
     }
 
+    /// Height of a stored block, on any branch.
+    pub fn height_of(&self, id: &BlockId) -> Option<u64> {
+        self.block_ref(id).map(|(h, _)| h)
+    }
+
     /// Where the best-chain block at `height` is stored.
     fn best_ref(&self, height: u64) -> Option<(BlockId, BlockRef)> {
         let id = self.chain.ledger().block_at(height)?;
