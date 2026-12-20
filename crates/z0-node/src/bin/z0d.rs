@@ -4,6 +4,7 @@
 //!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
 //!            [--seed host:port ...] [--no-discovery] [--outbound N]
 //!            [--advertise auto|off|host:port] [--upnp]
+//!            [--voter host:port [--voter-listen addr:port] [--voter-setup FILE]]
 //!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
 //!        z0d status [--network main|test|dev] [--json] [data_dir] [rpc_addr]
 //!        z0d genesis --network main|test --premine X --founder1 X --founder2 X --development X
@@ -27,6 +28,10 @@
 //! holds `payment-suites/pa2-main` and `stake-suites/sa2-main`, `--input` is the prover input the
 //! proof was made from. Exit status 0 only for a valid proof. Release packaging runs it
 //! (`z0_node::selfcheck`).
+//!
+//! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
+//! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
+//! pairing code is printed at start. `--voter-setup` first takes a voter key the wallet made.
 //!
 //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
 //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
@@ -72,7 +77,7 @@
 //! dev tooling and is refused on main and test.
 //! Privacy: docs/privacy.md.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use z0_node::config::NodeConfig;
@@ -269,6 +274,7 @@ fn main() {
     let mut max_inbound: Option<usize> = None;
     let mut min_relay_fee: Option<u64> = None;
     let mut net_args = NetArgs::default();
+    let mut voter = VoterArgs::default();
     let mut args: Vec<String> = Vec::new();
     let mut raw = std::env::args().skip(1);
     let first = raw.next();
@@ -319,6 +325,12 @@ fn main() {
             net_args.outbound = Some(v.parse().ok().filter(|n| (1..=32).contains(n)).unwrap_or_else(|| fail("--outbound needs 1..=32".into())));
         } else if a == "--advertise" || a.starts_with("--advertise=") {
             net_args.advertise = Some(a.strip_prefix("--advertise=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default()));
+        } else if a == "--voter" || a.starts_with("--voter=") {
+            voter.address = Some(a.strip_prefix("--voter=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_else(|| fail("--voter needs host:port".into()))));
+        } else if a == "--voter-listen" || a.starts_with("--voter-listen=") {
+            voter.listen = Some(a.strip_prefix("--voter-listen=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_else(|| fail("--voter-listen needs addr:port".into()))));
+        } else if a == "--voter-setup" || a.starts_with("--voter-setup=") {
+            voter.setup = Some(PathBuf::from(a.strip_prefix("--voter-setup=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_else(|| fail("--voter-setup needs a file".into())))));
         } else if a == "--public-rpc-trust-proxy" {
             public.trust_proxy = true;
         } else if a == "--public-rpc-max-request-mib" || a.starts_with("--public-rpc-max-request-mib=") {
@@ -549,6 +561,7 @@ fn main() {
             Err(e) => fail(format!("public RPC listen {addr} failed: {e}")),
         }
     }
+    start_voter(&dir, &rpc_addr, &token_path, voter);
     eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
     if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
         fail(format!("RPC server failed: {e}"));
@@ -563,6 +576,70 @@ struct NetArgs {
     upnp: bool,
     outbound: Option<usize>,
     advertise: Option<String>,
+}
+
+/// `--voter` options.
+#[derive(Default)]
+struct VoterArgs {
+    address: Option<String>,
+    listen: Option<String>,
+    setup: Option<PathBuf>,
+}
+
+/// Run z0-voter from this binary's directory against this node, and start it again when it
+/// stops. It exits with z0d.
+fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
+    let Some(address) = args.address else {
+        if args.setup.is_some() || args.listen.is_some() {
+            fail("--voter-setup and --voter-listen need --voter host:port".into());
+        }
+        return;
+    };
+    let port = address.rsplit_once(':').map(|(_, p)| p).filter(|p| p.parse::<u16>().is_ok()).unwrap_or_else(|| fail("--voter needs host:port".into()));
+    let listen = args.listen.unwrap_or_else(|| format!("0.0.0.0:{port}"));
+    let exe = std::env::current_exe().unwrap_or_else(|e| fail(format!("--voter: {e}")));
+    let bin = exe.with_file_name(format!("z0-voter{}", std::env::consts::EXE_SUFFIX));
+    if !bin.exists() {
+        fail(format!("--voter: {} not found", bin.display()));
+    }
+    let vdir = dir.join("voter");
+    let voter = |cmd: &[&str]| -> String {
+        let out = std::process::Command::new(&bin).arg("--dir").arg(&vdir).args(cmd).output().unwrap_or_else(|e| fail(format!("--voter: {e}")));
+        if !out.status.success() {
+            fail(format!("--voter: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    if let Some(f) = &args.setup {
+        voter(&["import", &f.display().to_string()]);
+    } else if !vdir.join("voter.key").exists() {
+        voter(&["init", "--address", &address]);
+    }
+    let code = voter(&["code", "--address", &address]);
+    let node = match rpc_addr.rsplit_once(':') {
+        Some((h, p)) if h == "0.0.0.0" || h == "[::]" => format!("http://127.0.0.1:{p}"),
+        _ => format!("http://{rpc_addr}"),
+    };
+    eprintln!("z0d: voter in {} answering on {listen}; pairing code {code}", vdir.display());
+    let (token, pid) = (token_path.to_path_buf(), std::process::id().to_string());
+    std::thread::Builder::new()
+        .name("voter".into())
+        .spawn(move || loop {
+            let started = std::time::Instant::now();
+            let run = std::process::Command::new(&bin)
+                .arg("--dir")
+                .arg(&vdir)
+                .args(["run", "--node", &node, "--listen", &listen, "--parent-pid", &pid, "--token-file"])
+                .arg(&token)
+                .status();
+            match run {
+                Ok(s) => eprintln!("z0d: voter stopped ({s})"),
+                Err(e) => eprintln!("z0d: voter: {e}"),
+            }
+            let pause = if started.elapsed() < std::time::Duration::from_secs(60) { 30 } else { 2 };
+            std::thread::sleep(std::time::Duration::from_secs(pause));
+        })
+        .unwrap_or_else(|e| fail(format!("--voter: {e}")));
 }
 
 /// `--public-rpc` options (`z0_node::public_rpc`).
