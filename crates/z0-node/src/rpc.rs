@@ -96,7 +96,7 @@
 //!   (display order), tip_height, tip_time, lag_seconds, lag_blocks, next_bits, freshness_n,
 //!   max_tip_age, treasury_script_hex, treasury_share_ppm, miner_share_ppm, miner_slot, bip34,
 //!   pooled_headers}], aux_lock: null or {height, free_parents, active}, parent_split: null or
-//!   {height, active}}, or {enabled: false} without anchoring. `miner_share_ppm` is the part of
+//!   {height, active}}, or {enabled: false, next_height, parent_split} without anchoring. `miner_share_ppm` is the part of
 //!   a parent reward the miner keeps at `next_height` (the treasury output carries the rest);
 //!   `miner_slot` is set on Quantus chains only: whether the next Quantus block (tip_height + 1)
 //!   may pay any account.
@@ -1863,11 +1863,12 @@ fn address_param(params: &Value) -> Result<&str, String> {
 /// `getanchorstate`: the registry and each chain's relayed best tip on the current z0 tip.
 pub fn anchor_state(n: &Node) -> Value {
     let registry = n.chain().tip_registry();
-    let Some(p) = registry.anchoring.as_deref() else { return json!({"enabled": false}) };
-    let tip = n.chain().ledger().tip_id();
     let next = n.height() + 1;
-    let at = now();
     let work = n.chain().work_params();
+    let split = Some(work.parent_split_height).filter(|h| *h > 0).map(|h| json!({"height": h, "active": next >= h}));
+    let Some(p) = registry.anchoring.as_deref() else { return json!({"enabled": false, "next_height": next, "parent_split": split}) };
+    let tip = n.chain().ledger().tip_id();
+    let at = now();
     let miner_ppm = if work.treasury_due(next) { work.parent_miner_ppm(next) } else { z0_mining::treasury::PPM };
     let chains: Vec<Value> = p
         .chains
@@ -1909,7 +1910,6 @@ pub fn anchor_state(n: &Node) -> Value {
         })
         .collect();
     let lock = n.chain().aux_lock().map(|l| json!({"height": l.height, "free_parents": l.free_parents, "active": l.active_at(next)}));
-    let split = Some(work.parent_split_height).filter(|h| *h > 0).map(|h| json!({"height": h, "active": next >= h}));
     json!({"enabled": true, "required_from": p.required_from, "dev_qpow_unanchored": p.dev_qpow_unanchored, "next_height": next, "chains": chains, "aux_lock": lock, "parent_split": split})
 }
 
@@ -1957,6 +1957,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_split_height_is_shown_without_anchoring() {
+        let d = dir("split");
+        let mut p = crate::NetworkParams::dev(1_700_000_000);
+        p.parent_split = Some(8);
+        let node = Node::open_with(&d, p).unwrap().0;
+        let st = anchor_state(&node);
+        assert_eq!(st["enabled"], json!(false));
+        assert_eq!(st["next_height"], json!(1));
+        assert_eq!(st["parent_split"], json!({"height": 8, "active": false}));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
