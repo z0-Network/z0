@@ -2774,7 +2774,7 @@ impl Network {
     /// reason to disconnect, if any.
     fn finish(&self, partial: Partial, id: PeerId, tx: &PeerTx, relay: &mut RelayState, below_finality: &mut bool) -> Option<String> {
         let key = partial.key;
-        let Some(block) = partial.complete() else {
+        let Some(block) = partial.complete_with(|h, base| self.node.lock().unwrap().chain().expected_body_root(h, base)) else {
             relay.asked_full = Some(key);
             tx.send(Msg::GetBlock { block: key });
             return None;

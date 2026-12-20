@@ -67,6 +67,9 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "getstatements",
     // Headers, seals and body digests: a wallet follows the header chain by itself.
     "getheaders",
+    // The chain state a header commits to, and block history paths.
+    "getstateproof",
+    "gethistoryproof",
     // Witness paths of a spend (read-only).
     "getanchors",
     "getnotepath",

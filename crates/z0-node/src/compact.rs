@@ -376,6 +376,12 @@ impl Partial {
     /// The whole block, if every position is filled and the body root of the result is the
     /// header's. `None` on a mismatch: a short id collision or a wrong transaction.
     pub fn complete(self) -> Option<RelayBlock> {
+        self.complete_with(|_, root| Some(*root))
+    }
+
+    /// As `complete`, with the body root the header must carry for a body of root `base`
+    /// given by `expected` (`Chain::expected_body_root`); `None` from it refuses the result.
+    pub fn complete_with(self, expected: impl FnOnce(&ChildHeader, &[u8; 64]) -> Option<[u8; 64]>) -> Option<RelayBlock> {
         let mut body = self.rewards;
         body.aggregate = self.aggregate;
         let mut payment_digests = Vec::with_capacity(self.payments.len());
@@ -393,7 +399,7 @@ impl Partial {
         }
         let anchors = self.seal.anchors.as_ref().and_then(|s| s.digest());
         let root = body_root_from_digests(&body, &stake, &payment_digests, &stake_digests, anchors.as_ref())?;
-        if root != self.header.body_root {
+        if expected(&self.header, &root) != Some(self.header.body_root) {
             return None;
         }
         Some(RelayBlock { key: self.key, parent: self.header.parent, header: self.header_bytes, seal: self.seal_bytes, body, stake, payment_digests, stake_digests, encoded: OnceLock::new() })

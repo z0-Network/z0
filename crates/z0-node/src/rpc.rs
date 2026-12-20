@@ -49,6 +49,8 @@
 //!     valid_until_height, anchor_height, context, inputs: [{commitment, note_path, origin}]}`.
 //!     Defaults: r = tip, anchor = the newest eligible one.
 //!   - `isspent` {nullifiers: [hex] (1..=64)} -> `{tip_height, spent: [bool], pending: [bool]}`.
+//! * `getstateproof`, `gethistoryproof`: the chain state a header commits to and block history
+//!   paths (`state_rpc`).
 //! * `getblocktemplate` {family: "sha256d"|"scrypt"|"qpow", payout} -> height, header_hex,
 //!   body_hex, stake, commitment_hex (the seal commitment), target_hex (big-endian), skipped,
 //!   cochild_ready and cochild_reason (null, or whether a Dogecoin co-child can pass the
@@ -513,7 +515,8 @@ pub fn get_statements_limited(node: &Mutex<Node>, params: &Value, max_bytes: usi
 /// (from height 1, clipped at the tip) what a client needs to follow the header chain by
 /// itself and to hold block contents to it: the header, the family seal, the digest of the
 /// anchor section and the body in digest form (`z0_ledger::BodyDigest`: reward outputs,
-/// SHA3-512 of each opening, statement and proof, reference heights and suites). The client
+/// SHA3-512 of each opening, statement and proof, reference heights and suites). From the
+/// state commitment height `state` is the commitment the body root binds. The client
 /// recomputes the body root and the block id from these and checks the seal.
 ///
 /// Locking and budgets as `get_blocks_limited`: every block is read from the store and its
@@ -533,7 +536,7 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
         let n = node.lock().unwrap();
         let tip_height = n.height();
         let end = from.saturating_add(count - 1).min(tip_height);
-        let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef)> = Vec::new();
+        let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef, Option<[u8; 64]>)> = Vec::new();
         let (mut stored, mut cut) = (0usize, false);
         for h in from..=end {
             let Some((id, r)) = n.best_ref_at(h) else { break };
@@ -542,7 +545,7 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
                 break;
             }
             stored += r.len as usize;
-            entries.push((h, id, r));
+            entries.push((h, id, r, n.chain().ledger().commit_at(h)));
         }
         (tip_height, n.chain().ledger().tip_id(), entries, cut, n.block_reader())
     };
@@ -550,7 +553,7 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
     let (mut answer_bytes, mut stored_read) = (0usize, 0usize);
     let mut headers: Vec<Value> = Vec::new();
     let tx = |t: &z0_ledger::TxDigest| json!({"kind": t.kind, "statement": hex::encode(t.statement), "proof": hex::encode(t.proof), "reference_height": t.reference_height, "suite": t.suite});
-    for (height, id, r) in entries {
+    for (height, id, r, state) in entries {
         let Ok(stored) = reader.read_opened(r) else { break };
         stored_read += r.len as usize;
         let Some(seal) = z0_mining::BlockSeal::from_bytes(&stored.seal) else { break };
@@ -573,6 +576,9 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
             "payments": digest.payments.iter().map(tx).collect::<Vec<_>>(),
             "stake": digest.stake.iter().map(tx).collect::<Vec<_>>(),
         }));
+        if let (Some(s), Some(h)) = (state, headers.last_mut()) {
+            h["state"] = json!(hex::encode(s));
+        }
         if let (Some(a), Some(h)) = (&digest.aggregate, headers.last_mut()) {
             h["aggregate"] = json!({"version": a.version, "root_suite": a.root_suite, "count": a.count, "proof": hex::encode(a.proof)});
         }
@@ -1153,6 +1159,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("getblocks") => get_blocks_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
         Some("getheaders") => get_headers_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
         Some("getstatements") => get_statements_limited(node, &params, MAX_GETSTATEMENTS_BYTES).map(|(v, _)| v),
+        Some("getstateproof") => crate::state_rpc::get_state_proof(node, &params),
+        Some("gethistoryproof") => crate::state_rpc::get_history_proof(node, &params),
         Some(m @ ("getanchors" | "getnotepath" | "getoriginpath" | "getpaymentcontext" | "getspendwitness" | "isspent")) => {
             let n = node.lock().unwrap();
             witness_method(&n, m, &params).unwrap_or_else(|| Err("unknown method".into()))

@@ -629,6 +629,9 @@ pub fn genesis_chain(
     // Anchor eligibility uses the depth rule on each block's own branch (consensus), the same
     // depth the node finalizes by.
     chain.set_finality_depth(params.finality_depth).map_err(|e| NodeError::Params(format!("finality depth: {e:?}")))?;
+    if let Some(h) = params.state_commit_height().map_err(NodeError::Params)? {
+        chain.set_state_commitments(h).map_err(|e| NodeError::Params(format!("state commitments: {e:?}")))?;
+    }
     if let Issuance::V2(r) = issuance(params)? {
         let seed = Chain::genesis_commitment(chain.work_params());
         let (outputs, openings) = r.genesis_rewards(&seed).map_err(NodeError::Params)?;

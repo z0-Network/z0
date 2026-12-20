@@ -56,10 +56,15 @@ struct Peer {
 }
 
 fn peer_with(tag: &str, lax: bool) -> Peer {
+    peer_on(tag, lax, None)
+}
+
+fn peer_on(tag: &str, lax: bool, state_commitments: Option<u64>) -> Peer {
     let dir: PathBuf = std::env::temp_dir().join(format!("z0compact-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut p = NetworkParams::dev(T0);
     p.sha256d_target_bits = 250;
+    p.state_commitments = state_commitments;
     let verified = Arc::new(AtomicUsize::new(0));
     let node = Arc::new(Mutex::new(Node::open_with_verifier(&dir, p, Arc::new(Bound { calls: verified.clone(), lax })).unwrap().0));
     let net = Network::new(node.clone(), now);
@@ -209,6 +214,26 @@ fn a_block_of_known_transactions_needs_only_the_compact_message() {
     let full = message_bytes(&Msg::NewBlock { block: WireBlock::from_stored(&block) });
     assert!(sa.bytes < 8_192 && full > 200_000, "compact {} bytes, full block {full} bytes", sa.bytes);
     eprintln!("known transactions: compact announcement {} bytes, full block message {full} bytes", sa.bytes);
+}
+
+#[test]
+fn blocks_that_commit_to_the_chain_state_are_rebuilt_from_compact_messages() {
+    let (a, b) = (peer_on("commit-a", false, Some(1)), peer_on("commit-b", false, Some(1)));
+    connect(&b, &a);
+    let pay = payment(&a.node, 1, 20_000);
+    admit(&a, &pay, true);
+    wait_for("the payment on B", || b.node.lock().unwrap().mempool().len() == 1);
+    for h in 1..=4u64 {
+        let block = mine(&a, T0 + 60 * h);
+        submit_and_announce(&a, &block, T0 + 60 * h);
+        wait_for("the block on B", || height(&b) == h);
+    }
+    let (sa, sb) = (a.net.relay_stats(), b.net.relay_stats());
+    assert_eq!((sa.compact_blocks, sa.full_blocks, sb.tx_requests, sb.block_requests), (4, 0, 0, 0));
+    let commits = |p: &Peer| (1..=4).map(|h| p.node.lock().unwrap().chain().ledger().commit_at(h)).collect::<Vec<_>>();
+    assert_eq!(commits(&b), commits(&a));
+    assert!(commits(&b).iter().all(Option::is_some));
+    assert!(b.node.lock().unwrap().chain().ledger().is_spent(&[1; 64]));
 }
 
 #[test]

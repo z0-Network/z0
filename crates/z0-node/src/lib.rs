@@ -57,6 +57,7 @@ pub mod stall;
 pub mod stake_suites;
 pub mod stake_verifier;
 pub mod staking;
+pub mod state_rpc;
 pub mod socks;
 pub mod stake_gate;
 pub mod store;

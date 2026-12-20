@@ -91,6 +91,12 @@ pub struct NetworkParams {
     /// rule (`profile::rules::AUX_LOCK_HEIGHT`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_lock: Option<AuxLockPins>,
+    /// First height whose header commits to the chain state after its parent
+    /// (`z0_ledger::ChainState`). Absent = never. Main and test use the 1.2.0 fork height,
+    /// the first height of weekly keys (`profile::rules::WEEKLY_KEYS_FROM`); not part of the
+    /// validation tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_commitments: Option<u64>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
     /// relation on revealed witnesses (z0d must be built with `dev-stake-native`; refused on
     /// main and test). Absent/false = stake transactions are refused.
@@ -667,6 +673,7 @@ impl NetworkParams {
             payment_forks: vec![],
             aggregation: None,
             aux_lock: None,
+            state_commitments: None,
             dev_stake_native: false,
             staking_proofs: None,
             stake_suites: vec![],
@@ -716,11 +723,21 @@ impl NetworkParams {
         })
     }
 
-    /// The first height a payment suite fork or the merged-mining lock changes the rules at;
-    /// a release older than that rule may have stored blocks from there on that it refuses.
+    /// The first height whose header commits to the chain state: the 1.2.0 fork height on
+    /// main and test, else the file's.
+    pub fn state_commit_height(&self) -> Result<Option<u64>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => crate::profile::rules::WEEKLY_KEYS_FROM,
+            crate::profile::Profile::Dev => self.state_commitments,
+        })
+    }
+
+    /// The first height a payment suite fork, the merged-mining lock or the state commitments
+    /// change the rules at; a release older than that rule may have stored blocks from there
+    /// on that it refuses.
     pub fn first_fork_height(&self) -> Result<Option<u64>, String> {
         let forks = self.payment_forks()?.into_iter().map(|f| f.suite.activation_height);
-        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).min())
+        Ok(forks.chain(self.aux_lock_pins()?.map(|l| l.height)).chain(self.state_commit_height()?).min())
     }
 
     /// `payment_suites` with every fork applied: each new suite added, each retired suite's
@@ -952,6 +969,7 @@ impl NetworkParams {
             m.remove("payment_forks");
             m.remove("aggregation");
             m.remove("aux_lock");
+            m.remove("state_commitments");
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

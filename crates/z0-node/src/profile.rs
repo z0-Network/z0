@@ -823,12 +823,18 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
         if params.aux_lock.is_some() {
             return fail("aux_lock: main and test use the rule compiled into z0d; remove `aux_lock`".into());
         }
+        if params.state_commitments.is_some() {
+            return fail("state_commitments: main and test use the rule compiled into z0d; remove `state_commitments`".into());
+        }
         if rules::AUX_LOCK_HEIGHT.is_some_and(|h| h <= rules::FORK_FLOOR) {
             return fail(format!("aux lock: the height must be above {}", rules::FORK_FLOOR));
         }
     }
     if params.aux_lock.is_some_and(|l| l.height == 0) {
         return fail("aux_lock: the height must be above 0".into());
+    }
+    if params.state_commitments == Some(0) {
+        return fail("state_commitments: the height must be above 0".into());
     }
     match params.aggregation_pins() {
         Ok(Some(a)) => {
