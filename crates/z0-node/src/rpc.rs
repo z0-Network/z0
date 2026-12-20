@@ -13,6 +13,11 @@
 //!   (`peer`, `seed`, `discovered`) are shown, never an inbound peer's; `addresses` counts the
 //!   address book, `advertised` says whether this node advertises itself
 //! * `getblockcount` -> best-chain height (number)
+//! * `getstatements` {from: height >= 1, to: height} -> `{tip_height, tip, blocks: [{height,
+//!   id, payment_statements: [hex], stake_statements: [{kind, statement}]}], more, next}` for
+//!   best-chain blocks `from..=to` (clipped at the tip and at 2,000 blocks; at most 16 MiB of
+//!   statements, 4 MiB on the public RPC, at least one block). With `more`, ask again from
+//!   `next`. Read from the statements index (`crate::statements`), as is `getblocks`.
 //! * `getblocks` {from: height, count: 1..=500 (default 100)} -> read-only, for wallets:
 //!   `{tip_height, tip, blocks: [{height, id, parent, family, time, reward_outputs: [hex],
 //!   reward_openings: [hex], payments}]}` for best-chain blocks `from..` (clipped at the tip;
@@ -218,7 +223,8 @@ use z0_mining::parents::ProofFamily;
 use z0_mining::Submitted;
 
 use crate::node::{submit_payment, Node, NodeError};
-use crate::store::BlockRef;
+use crate::statements::StatementsIndex;
+use crate::store::{BlockReader, BlockRef};
 use crate::staking::StakeRefusal;
 use crate::p2p::Network;
 use crate::store::StoredBlock;
@@ -337,7 +343,7 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
     let clipped = count > limits.max_count;
     let count = count.min(limits.max_count.max(1));
     // 1. Under the lock: the tip, genesis (small) and where each block is stored.
-    let (tip_height, tip, genesis, families, entries, cut, reader) = {
+    let (tip_height, tip, genesis, families, entries, cut, reader, index) = {
         let n = node.lock().unwrap();
         let ledger = n.chain().ledger();
         let tip_height = n.height();
@@ -357,18 +363,20 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
             })
         });
         let families: Vec<&'static str> = n.chain().work_params().families.iter().map(|f| family_name(f.family)).collect();
+        let index = n.statements_index();
         let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef)> = Vec::new();
         let (mut stored, mut cut) = (0usize, false);
         for h in from.max(1)..=end {
             let Some((id, r)) = n.best_ref_at(h) else { break };
-            if !entries.is_empty() && stored + r.len as usize > limits.max_stored_bytes {
+            let size = index.len_of(r.offset).unwrap_or(r.len as usize);
+            if !entries.is_empty() && stored + size > limits.max_stored_bytes {
                 cut = true;
                 break;
             }
-            stored += r.len as usize;
+            stored += size;
             entries.push((h, id, r));
         }
-        (tip_height, ledger.tip_id(), genesis, families, entries, cut, n.block_reader())
+        (tip_height, ledger.tip_id(), genesis, families, entries, cut, n.block_reader(), index)
     };
     // 2. Without the lock: read and decode, stopping when the answer budget is spent.
     let mut more = cut || (clipped && from.saturating_add(count) <= tip_height);
@@ -376,10 +384,9 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
     let (mut answer_bytes, mut statement_bytes, mut stored_read) = (genesis_bytes, 0usize, 0usize);
     let mut decoded: Vec<Decoded> = Vec::new();
     for (height, id, r) in entries {
-        let Ok(stored) = reader.read_statements(r) else { break };
-        stored_read += r.len as usize;
-        let (Some(header), Some((body, stake))) = (ChildHeader::from_bytes(&stored.header), decode_block_body(&stored.body)) else { break };
-        drop(stored);
+        let Some((header, body)) = statements_of(&index, &reader, &id, r) else { break };
+        stored_read += header.len() + body.len();
+        let (Some(header), Some((body, stake))) = (ChildHeader::from_bytes(&header), decode_block_body(&body)) else { break };
         let mut size = block_answer_bytes(body.reward_outputs.len(), body.reward_openings.len());
         let statements = if statements {
             let s: usize = body.payments.iter().map(|p| p.statement.len()).sum();
@@ -447,6 +454,59 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
         blocks.push(b);
     }
     Ok((json!({ "tip_height": tip_height, "tip": hex::encode(tip), "blocks": blocks, "more": more }), stored_read))
+}
+
+/// The header and statements body of block `id`, stored at `r`: from the statements index, or
+/// read from the store and added to it.
+fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(entry) = index.get(r.offset, id) {
+        return Some(entry);
+    }
+    let b = reader.read_statements(r).ok()?;
+    let (body, stake) = decode_block_body(&b.body)?;
+    let body = crate::stripped::statements_body(&body, &stake);
+    if let Err(e) = index.put(r.offset, id, &b.header, &body) {
+        eprintln!("z0d: statements index write failed: {e}");
+    }
+    Some((b.header, body))
+}
+
+/// Most blocks one `getstatements` answer covers.
+pub const MAX_GETSTATEMENTS: u64 = 2000;
+/// Most statement bytes of one `getstatements` answer on the local RPC.
+pub const MAX_GETSTATEMENTS_BYTES: usize = 16 << 20;
+
+/// `getstatements` {from, to}: the statements of the best-chain blocks `from..=to`, at most
+/// `max_bytes` of them (always at least one block). Returns the answer and the bytes read.
+pub fn get_statements_limited(node: &Mutex<Node>, params: &Value, max_bytes: usize) -> Result<(Value, usize), String> {
+    let from = params.get("from").and_then(Value::as_u64).filter(|h| *h >= 1).ok_or("from must be a height from 1")?;
+    let to = params.get("to").and_then(Value::as_u64).filter(|h| *h >= from).ok_or("to must be a height from `from` on")?;
+    let (tip_height, tip, entries, index, reader) = {
+        let n = node.lock().unwrap();
+        let end = to.min(n.height()).min(from.saturating_add(MAX_GETSTATEMENTS - 1));
+        let entries: Vec<_> = (from..=end).map_while(|h| n.best_ref_at(h).map(|(id, r)| (h, id, r))).collect();
+        (n.height(), n.chain().ledger().tip_id(), entries, n.statements_index(), n.block_reader())
+    };
+    let (mut blocks, mut bytes, mut read, mut next) = (Vec::new(), 0usize, 0usize, from);
+    for (height, id, r) in entries {
+        let Some((header, body)) = statements_of(&index, &reader, &id, r) else { break };
+        read += header.len() + body.len();
+        let Some((body, stake)) = decode_block_body(&body) else { break };
+        let size = body.payments.iter().map(|p| p.statement.len()).sum::<usize>() + stake.iter().map(|t| t.statement.len()).sum::<usize>();
+        if !blocks.is_empty() && bytes + size > max_bytes {
+            break;
+        }
+        bytes += size;
+        blocks.push(json!({
+            "height": height,
+            "id": hex::encode(id),
+            "payment_statements": body.payments.iter().map(|p| hex::encode(&p.statement)).collect::<Vec<_>>(),
+            "stake_statements": stake.iter().map(|t| json!({"kind": t.kind.name(), "statement": hex::encode(&t.statement)})).collect::<Vec<_>>(),
+        }));
+        next = height + 1;
+    }
+    let more = next <= to.min(tip_height);
+    Ok((json!({ "tip_height": tip_height, "tip": hex::encode(tip), "blocks": blocks, "more": more, "next": next }), read))
 }
 
 /// `getheaders` {from, count} within `limits`: for the best-chain blocks `from..from+count`
@@ -1092,6 +1152,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         }
         Some("getblocks") => get_blocks_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
         Some("getheaders") => get_headers_limited(node, &params, LOCAL_GETBLOCKS).map(|(v, _)| v),
+        Some("getstatements") => get_statements_limited(node, &params, MAX_GETSTATEMENTS_BYTES).map(|(v, _)| v),
         Some(m @ ("getanchors" | "getnotepath" | "getoriginpath" | "getpaymentcontext" | "getspendwitness" | "isspent")) => {
             let n = node.lock().unwrap();
             witness_method(&n, m, &params).unwrap_or_else(|| Err("unknown method".into()))

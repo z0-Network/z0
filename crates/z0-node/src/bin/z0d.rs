@@ -457,6 +457,14 @@ fn main() {
         pool.min_fee_per_mib
     );
     let node = Arc::new(Mutex::new(node));
+    {
+        let node = node.clone();
+        std::thread::spawn(move || match z0_node::statements::fill(&node) {
+            Ok(n) if n > 0 => eprintln!("z0d: statements index: {n} blocks added"),
+            Ok(_) => {}
+            Err(e) => eprintln!("z0d: statements index: {e}"),
+        });
+    }
     if node.lock().unwrap().prune_depth().is_some() {
         let node = node.clone();
         std::thread::spawn(move || {

@@ -782,6 +782,7 @@ pub struct Node {
     stale_relays: std::collections::BTreeSet<u8>,
     /// Blocks below the tip before proofs may be dropped (`crate::prune`); `None`: keep all.
     prune_depth: Option<u64>,
+    statements: Arc<crate::statements::StatementsIndex>,
 }
 
 pub struct OpenReport {
@@ -1113,6 +1114,7 @@ impl Node {
         let mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
         let stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
         let reader = store.reader();
+        let statements = Arc::new(crate::statements::StatementsIndex::open(dir).map_err(|e| NodeError::Store(e.into()))?);
         let prune_depth = Some(crate::prune::default_depth(params.emission().block_target_seconds));
         let mut node = Self {
             params,
@@ -1150,6 +1152,7 @@ impl Node {
             folded_back: vec![],
             stale_relays: Default::default(),
             prune_depth,
+            statements,
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -1693,6 +1696,7 @@ impl Node {
         let Incoming { header: h, seal: s, body: b, stake, digest, record, .. } = block;
         let votes: Vec<StakeTx> = stake.iter().filter(|t| t.kind == z0_ledger::StakeKind::VoteBatch).cloned().collect();
         let old_tip = self.chain.ledger().tip_id();
+        let statements = crate::stripped::statements_body(&b, &stake);
         let submitted = self.chain.submit_block_digested(&h, &s, b, stake, digest, now);
         if !votes.is_empty() && self.chain.ledger().finality_params().is_some() {
             self.watch.watch_votes(self.chain.ledger(), &votes);
@@ -1725,6 +1729,9 @@ impl Node {
             self.last_time = self.last_time.max(h.time);
             self.blocks.insert(id, h.height, at);
             self.recent_headers.insert(h.commitment());
+            if let Err(e) = self.statements.put(at.offset, &id, &h.to_bytes(), &statements) {
+                eprintln!("z0d: statements index write failed: {e}");
+            }
             sync
         };
         drop(record);
@@ -2236,6 +2243,10 @@ impl Node {
 
     pub fn set_prune_depth(&mut self, depth: Option<u64>) {
         self.prune_depth = depth;
+    }
+
+    pub fn statements_index(&self) -> Arc<crate::statements::StatementsIndex> {
+        self.statements.clone()
     }
 
     pub fn store_path(&self) -> std::path::PathBuf {

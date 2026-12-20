@@ -1,0 +1,174 @@
+//! The statements index: for each stored block its header and its body without the payment and
+//! stake proofs (`crate::stripped::statements_body`), in a file next to the block store, so
+//! `getblocks` and `getstatements` read a few kilobytes a block instead of the whole block.
+//!
+//! Entries are appended as blocks are stored; [`fill`] adds those of best-chain blocks stored
+//! before, and a read that finds none adds it. The file is a cache: an entry that fails its
+//! check, or names another block than the one stored at its offset, is not used, and a torn
+//! tail is cut when the file is opened.
+//!
+//! Entry: `offset u64 | id [64] | len u32 | header and body [len] | SHA3-256 of the rest`.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Mutex, RwLock};
+
+use sha3::{Digest, Sha3_256};
+use z0_ledger::BlockId;
+use z0_mining::header::HEADER_BYTES;
+
+use crate::node::Node;
+
+pub const INDEX_FILE: &str = "blocks.z0.statements";
+const FIXED: usize = 8 + 64 + 4;
+const CHECK: usize = 32;
+const MAX_ENTRY: u32 = 64 << 20;
+
+pub struct StatementsIndex {
+    file: Mutex<(File, u64)>,
+    read: File,
+    /// Record offset -> where its entry starts and its length.
+    at: RwLock<HashMap<u64, (u64, u32)>>,
+}
+
+fn check(fixed: &[u8], data: &[u8]) -> [u8; CHECK] {
+    let mut h = Sha3_256::new();
+    h.update(b"z0.node.statements.v1");
+    h.update(fixed);
+    h.update(data);
+    h.finalize().into()
+}
+
+impl StatementsIndex {
+    /// Open the index of the data directory `dir`, creating it if absent.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(INDEX_FILE);
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        let size = file.metadata()?.len();
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.read_to_end(&mut bytes)?;
+        let (mut at, mut pos) = (HashMap::new(), 0usize);
+        while let Some(fixed) = bytes.get(pos..pos + FIXED) {
+            let len = u32::from_be_bytes(fixed[72..76].try_into().expect("four bytes"));
+            let end = pos + FIXED + len as usize;
+            let (Some(data), Some(c)) = (bytes.get(pos + FIXED..end), bytes.get(end..end + CHECK)) else { break };
+            if len > MAX_ENTRY || c != check(fixed, data) {
+                break;
+            }
+            at.insert(u64::from_be_bytes(fixed[..8].try_into().expect("eight bytes")), (pos as u64, len));
+            pos = end + CHECK;
+        }
+        if pos as u64 != size {
+            file.set_len(pos as u64)?;
+        }
+        file.seek(SeekFrom::Start(pos as u64))?;
+        let read = File::open(&path)?;
+        Ok(Self { file: Mutex::new((file, pos as u64)), read, at: RwLock::new(at) })
+    }
+
+    /// Bytes of the entry for the record at `offset`, if there is one.
+    pub fn len_of(&self, offset: u64) -> Option<usize> {
+        self.at.read().unwrap().get(&offset).map(|(_, len)| *len as usize)
+    }
+
+    /// The header and statements body of block `id`, stored at `offset`.
+    pub fn get(&self, offset: u64, id: &BlockId) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (pos, len) = *self.at.read().unwrap().get(&offset)?;
+        let mut buf = vec![0u8; FIXED + len as usize + CHECK];
+        crate::store::read_at(&self.read, &mut buf, pos).ok()?;
+        let (fixed, rest) = buf.split_at(FIXED);
+        let (data, c) = rest.split_at(len as usize);
+        if fixed[8..72] != id[..] || c != check(fixed, data) || data.len() < HEADER_BYTES {
+            return None;
+        }
+        Some((data[..HEADER_BYTES].to_vec(), data[HEADER_BYTES..].to_vec()))
+    }
+
+    pub fn put(&self, offset: u64, id: &BlockId, header: &[u8], body: &[u8]) -> io::Result<()> {
+        let len = header.len() + body.len();
+        if header.len() != HEADER_BYTES || len > MAX_ENTRY as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a block header and body"));
+        }
+        let mut entry = Vec::with_capacity(FIXED + len + CHECK);
+        entry.extend_from_slice(&offset.to_be_bytes());
+        entry.extend_from_slice(id);
+        entry.extend_from_slice(&(len as u32).to_be_bytes());
+        entry.extend_from_slice(header);
+        entry.extend_from_slice(body);
+        let c = check(&entry[..FIXED], &entry[FIXED..]);
+        entry.extend_from_slice(&c);
+        let mut f = self.file.lock().unwrap();
+        let pos = f.1;
+        if let Err(e) = f.0.write_all(&entry) {
+            // Whatever part was written is cut when the file is next opened.
+            let _ = f.0.set_len(pos).and_then(|_| f.0.seek(SeekFrom::Start(pos)).map(drop));
+            return Err(e);
+        }
+        f.1 += entry.len() as u64;
+        self.at.write().unwrap().insert(offset, (pos, len as u32));
+        Ok(())
+    }
+}
+
+/// Add the missing entries of the best chain's blocks, reading the blocks without the node lock.
+/// Returns how many were added.
+pub fn fill(node: &Mutex<Node>) -> io::Result<usize> {
+    let (index, reader) = {
+        let n = node.lock().unwrap();
+        (n.statements_index(), n.block_reader())
+    };
+    let (mut from, mut added) = (1u64, 0usize);
+    loop {
+        let refs: Vec<_> = {
+            let n = node.lock().unwrap();
+            (from..=n.height()).take(256).filter_map(|h| n.best_ref_at(h)).collect()
+        };
+        if refs.is_empty() {
+            return Ok(added);
+        }
+        from += refs.len() as u64;
+        for (id, r) in refs {
+            if index.get(r.offset, &id).is_some() {
+                continue;
+            }
+            let b = reader.read_statements(r)?;
+            index.put(r.offset, &id, &b.header, &b.body)?;
+            added += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_are_found_by_offset_and_id_and_a_torn_tail_is_cut() {
+        let dir = std::env::temp_dir().join(format!("z0-statements-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = [3u8; HEADER_BYTES];
+        {
+            let index = StatementsIndex::open(&dir).unwrap();
+            index.put(16, &[1; 64], &header, b"first").unwrap();
+            index.put(900, &[2; 64], &header, b"second").unwrap();
+            assert_eq!(index.get(16, &[1; 64]), Some((header.to_vec(), b"first".to_vec())));
+            assert_eq!(index.get(16, &[2; 64]), None, "another block at that offset");
+            assert_eq!(index.len_of(900), Some(HEADER_BYTES + 6));
+        }
+        let path = dir.join(INDEX_FILE);
+        let full = std::fs::metadata(&path).unwrap().len();
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(full - 5).unwrap();
+        let index = StatementsIndex::open(&dir).unwrap();
+        assert!(index.get(16, &[1; 64]).is_some());
+        assert_eq!(index.get(900, &[2; 64]), None);
+        index.put(900, &[2; 64], &header, b"again").unwrap();
+        drop(index);
+        let index = StatementsIndex::open(&dir).unwrap();
+        assert_eq!(index.get(900, &[2; 64]).map(|(_, b)| b), Some(b"again".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

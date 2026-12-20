@@ -64,6 +64,7 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "getstakinginfo",
     // Blocks for local scanning (trial decryption happens in the wallet).
     "getblocks",
+    "getstatements",
     // Headers, seals and body digests: a wallet follows the header chain by itself.
     "getheaders",
     // Witness paths of a spend (read-only).
@@ -82,6 +83,9 @@ pub const PUBLIC_METHODS: &[&str] = &[
     // Submission.
     "submitpayment",
 ];
+
+/// Most statement bytes of one `getstatements` answer on the public listener.
+pub const PUBLIC_GETSTATEMENTS_BYTES: usize = 4 << 20;
 
 /// The refusal for a method that is not in [`PUBLIC_METHODS`].
 pub const NOT_PUBLIC: &str = "method not available on the public RPC";
@@ -107,7 +111,7 @@ pub fn method_cost(method: &str, params: &Value) -> f64 {
         "getspendwitness" => 4.0 + 4.0 * params.get("commitments").and_then(Value::as_array).map_or(1, Vec::len).min(64) as f64,
         "getnotepath" | "getoriginpath" => 4.0,
         "getblocks" if params.get("statements").and_then(Value::as_bool) == Some(true) => 3.0,
-        "getblocks" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
+        "getblocks" | "getstatements" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
         _ => 1.0,
     }
 }
@@ -132,6 +136,13 @@ pub fn handle_public_bounded(node: &Mutex<Node>, request: &Value, net: Option<&N
         let answer = if method == "getblocks" { rpc::get_blocks_limited(node, &params, limits) } else { rpc::get_headers_limited(node, &params, limits) };
         return match answer {
             Ok((v, stored)) => (json!({ "result": v }), stored),
+            Err(e) => (json!({ "error": e }), 0),
+        };
+    }
+    if method == "getstatements" {
+        let params = request.get("params").cloned().unwrap_or(json!({}));
+        return match rpc::get_statements_limited(node, &params, PUBLIC_GETSTATEMENTS_BYTES.min(max_answer / 3)) {
+            Ok((v, read)) => (json!({ "result": v }), read),
             Err(e) => (json!({ "error": e }), 0),
         };
     }
