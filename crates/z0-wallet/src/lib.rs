@@ -32,6 +32,7 @@
 pub mod address;
 pub mod address_book;
 pub mod headers;
+pub mod journal;
 pub mod light;
 pub mod mnemonic;
 pub mod node;

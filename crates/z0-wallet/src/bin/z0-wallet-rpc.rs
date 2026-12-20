@@ -145,6 +145,10 @@ struct Cli {
     /// smaller one.
     #[arg(long, env = "Z0_KEEP_NOTES_MIN", default_value_t = 100_000_000)]
     keep_notes_min: u64,
+    /// Days request ids and finished jobs stay in the wallet file: a repeated request id is
+    /// answered for that long.
+    #[arg(long, env = "Z0_KEEP_JOBS_DAYS", default_value_t = 30)]
+    keep_jobs_days: u64,
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
@@ -256,6 +260,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             .with_slot(slot)
             .with_own_spend_wait(cli.own_spend_wait)
             .with_credit_depth(cli.credit_depth)
+            .with_job_keep(cli.keep_jobs_days.saturating_mul(86_400))
             .with_input_cap(cap),
     );
     // Before the first request: locks of stopped proofs are lifted and unfinished jobs go on.

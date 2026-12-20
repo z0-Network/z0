@@ -306,6 +306,9 @@ pub struct JobRecord {
     /// Other capabilities (hex) a `register-others` job registers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registrations: Vec<String>,
+    /// The height of the block that holds the job's payment, as the last sync saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mined_height: Option<u64>,
 }
 
 impl JobRecord {

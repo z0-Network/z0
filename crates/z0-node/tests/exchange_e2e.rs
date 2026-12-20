@@ -1077,6 +1077,7 @@ fn documented_rpc_is_what_the_servers_serve() {
         ("transfer", vec![]),
         ("consolidate", vec![json!({"merge_inputs": 8, "many": 32, "max_merges": 4})]),
         ("get_transfer_status", vec![]),
+        ("list_jobs", vec![json!({"kind": "transfer", "since": 0, "limit": 10}), json!({"state": "failed"})]),
         ("prove_payment", vec![json!({"id": sent["payment_id"]}), json!({"commitment": deposit.commitments[0]})]),
         ("verify_payment", vec![json!({"proof": proof, "address": customer.address()})]),
         ("validate_address", vec![json!({"address": customer.address()}), json!({"address": other_version}), json!({"address": "z0dev1nope"})]),

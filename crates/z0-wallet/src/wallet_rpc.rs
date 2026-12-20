@@ -45,7 +45,8 @@
 //!   caller, one per payout) the call is safe to repeat: a second call with the same id starts
 //!   nothing and answers `{job, status, payment_id?, commitment?, error?, repeated: true}` for
 //!   the first one, also after a restart of the server (ids are stored in the wallet file for
-//!   [`REQUEST_ID_KEEP_SECS`]). The same id with another address, amount or fee is refused.
+//!   [`REQUEST_ID_KEEP_SECS`], [`WalletService::with_job_keep`]). The same id with another
+//!   address, amount or fee is refused. `idempotency_key` is another name for `request_id`.
 //!   Jobs are records in the wallet file: a restarted server answers for them and takes up
 //!   the unfinished ones ([`WalletService::resume_jobs`]). `address` is a full address or a short one (resolved with the node's registry and
 //!   checked against its handle; a tag in it credits the recipient's subaddress). A transfer to
@@ -57,7 +58,12 @@
 //!   the merges of a round proven side by side when the server has several provers, each round
 //!   waited for until final), then pays. `get_transfer_status {job}` -> `{job, status:
 //!   "preparing" | "consolidating" | "proving" | "submitted" | "unconfirmed" | "failed",
-//!   elapsed_seconds, error?, payment_id?, commitment?, fee, amount, merges}`. `unconfirmed`: the
+//!   elapsed_seconds, error?, payment_id?, commitment?, fee, amount, merges, state, kind,
+//!   request_id, created_unix, confirmations}`. `state` is the job in the words of
+//!   [`crate::journal`]: `queued`, `proving`, `sent`, `confirmed`, `failed` or `unknown`.
+//!   `list_jobs {state?, kind?, since?, limit?}` -> `{jobs: [...], height}`: the jobs the wallet
+//!   file holds, oldest first, each as `get_transfer_status` shows it (`since`: changed at or
+//!   after these unix seconds). A submitted payment that leaves its window unmined fails. `unconfirmed`: the
 //!   payment was sent and the node's answer was lost (`error` says how). It may be mined; its
 //!   inputs stay locked until it is, or until its window passes. Do not send it again before
 //!   `get_transfers` shows it or the lock is gone.
@@ -104,10 +110,13 @@ use crate::send::{
     expected_submitted, prepare_send_notes_with, prepare_send_with, record_pending, resolve_short_address, select_inputs, short_address_state, submit_outcome, PreparedSend, SendOptions,
     SendRequest, ShortState, SubmitOutcome, MAX_MULTI_INPUTS, MAX_REGISTRATIONS,
 };
+use crate::journal::{self, Outcome};
 use crate::{payproof, receive, sync, transfers, Wallet, WalletError};
 
-/// How long a `transfer` request id is remembered: 7 days.
-pub const REQUEST_ID_KEEP_SECS: u64 = 7 * 86_400;
+/// How long a `transfer` request id and a finished job are remembered by default: 30 days.
+pub const REQUEST_ID_KEEP_SECS: u64 = 30 * 86_400;
+/// Most jobs one `list_jobs` answer lists unless the caller says otherwise.
+const LIST_JOBS: usize = 1000;
 /// Notes a transfer spends unless the caller says otherwise; one that needs more merges first.
 pub const TRANSFER_INPUTS: usize = 4;
 
@@ -351,6 +360,8 @@ pub struct WalletService {
     input_cap: usize,
     /// Confirmations after which a transfer is `safe` without finality (0: final only).
     credit_depth: u64,
+    /// Seconds request ids and finished jobs are kept.
+    job_keep: u64,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -465,6 +476,9 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
     }
     let taken = pv.seats.take(&pv.cancel)?;
     let prover = &pv.seats.all[taken.index];
+    if !merge {
+        set_job(state, job, |j| "proving".clone_into(&mut j.status));
+    }
     let guard = if prover.local { Some(pv.slot.acquire(&mut || {})?) } else { None };
     pv.syncer.run(state)?;
     let prepared = {
@@ -598,34 +612,36 @@ fn set_job(state: &Shared, id: u64, f: impl FnOnce(&mut JobRecord)) {
     let _ = st.save();
 }
 
-/// Decide the jobs whose payment went out without the node's answer from what the scan has
-/// seen since: mined, or its window passed with the inputs unspent.
+/// Decide jobs from what the scan has seen since ([`journal::outcome`]): a payment that went
+/// out without the node's answer is `submitted` once mined, and a payment of either kind whose
+/// window passed with its inputs unspent has `failed`. A submitted job keeps the height its
+/// payment was mined at, for its confirmations.
 fn settle_jobs(scan: &mut ScanState) {
-    let mut decided = Vec::new();
-    for (id, j) in scan.jobs.iter().filter(|(_, j)| j.status == "unconfirmed") {
-        let Some(pid) = &j.payment_id else { continue };
-        match scan.pending.iter().find(|p| &p.id == pid) {
-            Some(p) if p.mined_height.is_some() => decided.push((*id, true)),
-            Some(_) => {}
-            None => {
-                let Some(s) = scan.sent.iter().find(|s| &s.id == pid) else { continue };
-                let inputs: Vec<&Note> = s.inputs.iter().filter_map(|c| scan.notes.iter().find(|n| &n.commitment == c)).collect();
-                // All inputs known (no rescan under way): spent means mined.
-                if inputs.len() == s.inputs.len() && !inputs.is_empty() {
-                    decided.push((*id, inputs.iter().any(|n| n.spent_height.is_some())));
-                }
-            }
-        }
-    }
-    for (id, mined) in decided {
+    let decided: Vec<(u64, Outcome)> = scan
+        .jobs
+        .iter()
+        .filter(|(_, j)| matches!(j.status.as_str(), "unconfirmed" | "submitted"))
+        .filter_map(|(id, j)| Some((*id, journal::outcome(scan, j.payment_id.as_deref()?))))
+        .collect();
+    for (id, outcome) in decided {
         let Some(j) = scan.jobs.get_mut(&id) else { continue };
-        j.updated_unix = now_unix();
-        if mined {
-            j.status = "submitted".into();
-            j.error = None;
-        } else {
-            j.status = "failed".into();
-            j.error = Some("the payment was not mined within its window; its inputs are free again".into());
+        let before = (j.status.clone(), j.mined_height);
+        match outcome {
+            Outcome::Mined(h) => {
+                "submitted".clone_into(&mut j.status);
+                j.error = None;
+                j.mined_height = Some(h);
+            }
+            Outcome::Waiting => j.mined_height = None,
+            Outcome::Expired => {
+                "failed".clone_into(&mut j.status);
+                j.error = Some("the payment was not mined within its window; its inputs are free again".into());
+                j.mined_height = None;
+            }
+            Outcome::Unknown => {}
+        }
+        if (j.status.clone(), j.mined_height) != before {
+            j.updated_unix = now_unix();
         }
     }
 }
@@ -826,18 +842,22 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
             return Err(e);
         }
     }
-    set_job(state, id, |j| "proving".clone_into(&mut j.status));
     let req = SendRequest { recipient, label: String::new(), amount, fee };
     job_send(state, rpc, pv, id, &format!("{JOB_TAG}{id}"), req, None, max_inputs, opts).map(drop)
 }
 
 /// What the API shows of a job: `sending` is still `proving` to the caller, and the payment
-/// id is given once the node has the payment.
-fn job_view(id: u64, j: &JobRecord) -> Value {
+/// id is given once the node has the payment. `depth`: confirmations that count as safe.
+fn job_view(id: u64, j: &JobRecord, scan: &ScanState, depth: u64) -> Value {
     let done = j.is_done();
     json!({
         "job": id,
         "status": if j.status == "sending" { "proving" } else { j.status.as_str() },
+        "state": journal::state(j, scan, depth),
+        "kind": j.kind,
+        "request_id": j.request_id,
+        "created_unix": j.created_unix,
+        "confirmations": journal::confirmations(j, scan),
         "elapsed_seconds": if done { j.updated_unix.saturating_sub(j.created_unix) } else { now_unix().saturating_sub(j.created_unix) },
         "error": j.error,
         "payment_id": j.payment_id.as_ref().filter(|_| done),
@@ -897,7 +917,15 @@ impl WalletService {
             suite_check: None,
             input_cap: MAX_MULTI_INPUTS,
             credit_depth: transfers::CREDIT_DEPTH,
+            job_keep: REQUEST_ID_KEEP_SECS,
         }
+    }
+
+    /// Keep request ids and finished jobs for `secs` seconds (default
+    /// [`REQUEST_ID_KEEP_SECS`]): a repeated request id is answered for that long.
+    pub fn with_job_keep(mut self, secs: u64) -> Self {
+        self.job_keep = secs;
+        self
     }
 
     /// Call a transfer `safe` once it has `depth` confirmations, final or not (0: only when
@@ -967,8 +995,8 @@ impl WalletService {
     }
 
     /// List job `rec` (with the digest of its request when it has a request id) and save. A
-    /// job the wallet file does not hold is not started. Records older than
-    /// [`REQUEST_ID_KEEP_SECS`] are dropped here.
+    /// job the wallet file does not hold is not started. Ids and finished jobs older than the
+    /// keeping time are dropped here.
     fn add_job(&self, st: &mut State, mut rec: JobRecord, digest: Option<String>) -> Result<u64, String> {
         let now = now_unix();
         let id = {
@@ -981,8 +1009,8 @@ impl WalletService {
         rec.updated_unix = now;
         let request_id = rec.request_id.clone();
         let scan = st.wallet.scan_mut();
-        scan.transfer_requests.retain(|_, r| r.created_unix.saturating_add(REQUEST_ID_KEEP_SECS) > now);
-        scan.jobs.retain(|_, j| !matches!(j.status.as_str(), "submitted" | "failed") || j.updated_unix.saturating_add(REQUEST_ID_KEEP_SECS) > now);
+        scan.transfer_requests.retain(|_, r| r.created_unix.saturating_add(self.job_keep) > now);
+        scan.jobs.retain(|_, j| !matches!(j.status.as_str(), "submitted" | "failed") || j.updated_unix.saturating_add(self.job_keep) > now);
         if let (Some(rid), Some(digest)) = (&request_id, digest) {
             scan.transfer_requests.insert(rid.clone(), TransferRequest { digest, job: id, created_unix: now, status: "started".into(), payment_id: None, commitment: None, error: None });
         }
@@ -1037,6 +1065,7 @@ impl WalletService {
                 st.save()?;
             }
         }
+        self.reconcile();
         for (id, consolidate) in &again {
             if *consolidate {
                 self.run_consolidate(*id);
@@ -1045,6 +1074,37 @@ impl WalletService {
             }
         }
         Ok(again.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Ask the node about the payments that went out without its answer: one it holds in a
+    /// block or in its mempool is `submitted` (in a block: with its height). A public node is
+    /// not asked, it would learn the payment ids.
+    fn reconcile(&self) {
+        let ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.wallet.scan().jobs.values().filter(|j| j.status == "unconfirmed").filter_map(|j| j.payment_id.clone()).collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let mut rpc = (self.node)();
+        if rpc.third_party() {
+            return;
+        }
+        let known = journal::known_to_node(rpc.as_mut(), &ids);
+        if known.is_empty() {
+            return;
+        }
+        let mut g = self.state.lock().unwrap();
+        let st = &mut *g;
+        for j in st.wallet.scan_mut().jobs.values_mut().filter(|j| j.status == "unconfirmed") {
+            let Some((_, height)) = known.iter().find(|(id, _)| j.payment_id.as_ref() == Some(id)) else { continue };
+            "submitted".clone_into(&mut j.status);
+            j.error = None;
+            j.mined_height = *height;
+            j.updated_unix = now_unix();
+        }
+        let _ = st.save();
     }
 
     /// `consolidate`: merge the smallest notes in the background when there are many.
@@ -1213,7 +1273,9 @@ impl WalletService {
         let s = self.clone();
         std::thread::spawn(move || {
             while !s.cancel.load(Ordering::SeqCst) {
-                let _ = s.syncer.run(&s.state);
+                if s.syncer.run(&s.state).is_ok() {
+                    s.reconcile();
+                }
                 s.syncer.wait(every);
             }
         });
@@ -1279,7 +1341,7 @@ impl WalletService {
         let max_inputs = max_inputs.min(self.input_cap);
         let auto_merge = p.get("consolidate").and_then(Value::as_bool).unwrap_or(true) && max_inputs > 1;
         let to = str_param(p, "address")?.to_string();
-        let request_id = match p.get("request_id") {
+        let request_id = match p.get("request_id").filter(|v| !v.is_null()).or_else(|| p.get("idempotency_key")) {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())).ok_or("request_id must be 1..=64 printable ASCII characters")?),
         };
@@ -1338,8 +1400,8 @@ impl WalletService {
         }
         let mut v = match wallet.scan().jobs.get(&r.job) {
             Some(j) => {
-                let v = job_view(r.job, j);
-                json!({"job": r.job, "status": v["status"], "payment_id": v["payment_id"], "commitment": v["commitment"], "error": v["error"]})
+                let v = job_view(r.job, j, wallet.scan(), self.credit_depth);
+                json!({"job": r.job, "status": v["status"], "state": v["state"], "payment_id": v["payment_id"], "commitment": v["commitment"], "error": v["error"]})
             }
             // A wallet file from before jobs were kept across restarts.
             None if r.status == "started" => {
@@ -1516,9 +1578,33 @@ impl WalletService {
         let unconfirmed = self.state.lock().unwrap().wallet.scan().jobs.get(&id).is_some_and(|j| j.status == "unconfirmed");
         if unconfirmed {
             let _ = self.current();
+            self.reconcile();
         }
         let g = self.state.lock().unwrap();
-        g.wallet.scan().jobs.get(&id).map(|j| job_view(id, j)).ok_or_else(|| "unknown job".into())
+        let scan = g.wallet.scan();
+        scan.jobs.get(&id).map(|j| job_view(id, j, scan, self.credit_depth)).ok_or_else(|| "unknown job".into())
+    }
+
+    /// `list_jobs`: the jobs the wallet file holds, oldest first, filtered by state, kind and
+    /// the time of their last change.
+    fn list_jobs(&self, p: &Value) -> Result<Value, String> {
+        let state = p.get("state").and_then(Value::as_str);
+        if let Some(s) = state.filter(|s| !journal::STATES.contains(s)) {
+            return Err(format!("state must be one of {}, not {s}", journal::STATES.join(", ")));
+        }
+        let kind = p.get("kind").and_then(Value::as_str);
+        let since = u64_param(p, "since")?.unwrap_or(0);
+        let limit = u64_param(p, "limit")?.map_or(LIST_JOBS, |n| n as usize);
+        let g = self.state.lock().unwrap();
+        let scan = g.wallet.scan();
+        let jobs: Vec<Value> = scan
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.updated_unix >= since && kind.is_none_or(|k| j.kind == k) && state.is_none_or(|s| journal::state(j, scan, self.credit_depth) == s))
+            .take(limit)
+            .map(|(id, j)| job_view(*id, j, scan, self.credit_depth))
+            .collect();
+        Ok(json!({"jobs": jobs, "height": scan.cursor().map_or(0, |c| c.height)}))
     }
 
     /// Handle one request.
@@ -1533,6 +1619,7 @@ impl WalletService {
             "claim_rewards" => self.claim_rewards(),
             "consolidate" => self.start_consolidate(&p),
             "get_transfer_status" => self.job_status(&p),
+            "list_jobs" => self.list_jobs(&p),
             "validate_address" => self.validate_address(&p),
             "verify_payment" => (|| {
                 let mut rpc = (self.node)();
@@ -2358,6 +2445,60 @@ mod tests {
         assert!(merges_pending(wallet.scan(), 1, 4));
         at(&mut wallet, 103);
         assert!(!merges_pending(wallet.scan(), 1, 4));
+    }
+
+    /// Jobs are listed by state and kind; an idempotency key is a request id; a payment the
+    /// node took that never got mined fails once its window passed, one that was mined is
+    /// confirmed at the credit depth.
+    #[test]
+    fn the_journal_lists_jobs_by_state() {
+        let d = std::env::temp_dir().join(format!("z0wallet-rpc-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.json");
+        let mut wallet = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+        let address = wallet.address();
+        let now = now_unix();
+        {
+            let scan = wallet.scan_mut();
+            scan.recent = vec![crate::scan::BlockRef { height: 100, id: String::new() }];
+            // 3: mined at 81 (20 deep). 4: mined at 95. 5: its window passed, input unspent.
+            for (id, pid, input, spent) in [(3, "p3", "n3", Some(81)), (4, "p4", "n4", Some(95)), (5, "p5", "n5", None)] {
+                scan.jobs.insert(id, JobRecord { payment_id: Some(pid.into()), ..job("submitted", now, &format!("r-{id}")) });
+                scan.sent.push(SentPayment { inputs: vec![input.into()], ..sent(pid) });
+                scan.notes.push(note(input, spent));
+            }
+            scan.jobs.insert(6, JobRecord { kind: "consolidate".into(), request_id: None, ..job("consolidating", now, "") });
+            settle_jobs(scan);
+        }
+        wallet.save(&path).unwrap();
+        let proofs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = service(wallet, &path, proofs);
+        let list = |p: Value| -> Vec<(u64, String)> {
+            let v = s.handle(&json!({"method": "list_jobs", "params": p}));
+            v["result"]["jobs"].as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|j| (j["job"].as_u64().unwrap(), j["state"].as_str().unwrap().to_string())).collect()
+        };
+        let pairs = |l: &[(u64, &str)]| l.iter().map(|(a, b)| (*a, b.to_string())).collect::<Vec<_>>();
+        assert_eq!(list(json!({})), pairs(&[(3, "confirmed"), (4, "sent"), (5, "failed"), (6, "queued")]));
+        assert_eq!(list(json!({"state": "sent"})), pairs(&[(4, "sent")]));
+        assert_eq!(list(json!({"kind": "consolidate"})), pairs(&[(6, "queued")]));
+        assert_eq!(list(json!({"limit": 1})), pairs(&[(3, "confirmed")]));
+        assert!(list(json!({"since": now + 10})).is_empty());
+        assert!(s.handle(&json!({"method": "list_jobs", "params": {"state": "done"}}))["error"].as_str().unwrap().contains("state must be one of"));
+        let v = s.handle(&json!({"method": "get_transfer_status", "params": {"job": 3}}))["result"].clone();
+        assert_eq!((v["state"].as_str(), v["confirmations"].as_u64(), v["request_id"].as_str(), v["kind"].as_str()), (Some("confirmed"), Some(20), Some("r-3"), Some("transfer")), "{v}");
+        let v = s.handle(&json!({"method": "get_transfer_status", "params": {"job": 5}}))["result"].clone();
+        assert!(v["error"].as_str().unwrap().contains("not mined within its window"), "{v}");
+
+        // An idempotency key starts one job however often it is sent.
+        let pay = |key: &str| s.handle(&json!({"method": "transfer", "params": {"address": address, "amount": 500, "idempotency_key": key}}));
+        let first = pay("w-1");
+        let again = pay("w-1");
+        assert_eq!(first["result"]["job"], again["result"]["job"]);
+        assert_eq!(again["result"]["repeated"], true);
+        wait_done(&s, first["result"]["job"].as_u64().unwrap());
+        assert_eq!(list(json!({"kind": "transfer", "state": "failed"})).len(), 2);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
