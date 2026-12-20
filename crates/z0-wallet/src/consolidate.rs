@@ -83,6 +83,14 @@ fn fits(desc: &[u64], need: u64, max_inputs: usize) -> bool {
 /// The merges after which a payment of `need` atoms fits in `max_inputs` inputs (see the module
 /// docs). Empty when it already fits; an error when the wallet cannot cover `need` at all.
 pub fn plan_for_payment(scan: &ScanState, need: u64, max_inputs: usize, merge_inputs: usize) -> Result<MergePlan, WalletError> {
+    plan_for_payment_with_floor(scan, need, max_inputs, merge_inputs, (0, 0))
+}
+
+/// [`plan_for_payment`] counting each merged note at its total less the merge's fee floor
+/// (`floor`: atoms per payment, atoms per input and output), so that a payment close to all the
+/// wallet holds needs no extra round for the fees.
+pub fn plan_for_payment_with_floor(scan: &ScanState, need: u64, max_inputs: usize, merge_inputs: usize, floor: (u64, u64)) -> Result<MergePlan, WalletError> {
+    let cost = |inputs: usize| floor.0.saturating_add(floor.1.saturating_mul((inputs + crate::send::OUTPUTS) as u64));
     if select_inputs(scan, need, max_inputs).is_ok() {
         return Ok(MergePlan { groups: vec![], enough: true });
     }
@@ -92,25 +100,63 @@ pub fn plan_for_payment(scan: &ScanState, need: u64, max_inputs: usize, merge_in
         return Err(WalletError::Format(format!("insufficient spendable funds: need {}, spendable {}", format_amount(need), format_amount(total))));
     }
     let m = shape_at_most(merge_inputs.min(MAX_MULTI_INPUTS)).ok_or_else(|| WalletError::Format("a merge needs at least 2 inputs".into()))?;
-    let mut groups: Vec<Vec<Note>> = Vec::new();
+    let amounts: Vec<u64> = notes.iter().map(|n| n.amount).collect();
+    let (sizes, enough) = plan_round(&amounts, need, max_inputs, m, &cost);
+    let mut used = 0;
+    let groups = sizes
+        .into_iter()
+        .map(|k| {
+            used += k;
+            notes[used - k..used].to_vec()
+        })
+        .collect();
+    Ok(MergePlan { groups, enough })
+}
+
+/// One round of [`plan_for_payment_with_floor`] over amounts sorted largest first: the sizes of
+/// the merges, taken in order from the front, and whether the payment fits after them. A merged
+/// note counts at its total less `cost` of its size. The next largest merges are added until
+/// the payment fits, or until the merged notes alone cover it (the next round merges those, and
+/// the other notes are left as they are).
+fn plan_round(desc: &[u64], need: u64, max_inputs: usize, m: usize, cost: &dyn Fn(usize) -> u64) -> (Vec<usize>, bool) {
+    let mut sizes = Vec::new();
+    let mut outputs: Vec<u64> = Vec::new();
     let mut used = 0;
     let mut merged = 0u64;
-    while let Some(take) = shape_at_most((notes.len() - used).min(m)) {
-        groups.push(notes[used..used + take].to_vec());
-        merged = notes[used..used + take].iter().fold(merged, |s, n| s.saturating_add(n.amount));
+    while let Some(take) = shape_at_most((desc.len() - used).min(m)) {
+        let total = desc[used..used + take].iter().fold(0u64, |s, a| s.saturating_add(*a));
+        merged = merged.saturating_add(total).saturating_sub(cost(take));
+        let out = total.saturating_sub(cost(take));
+        let at = outputs.partition_point(|o| *o >= out);
+        outputs.insert(at, out);
+        outputs.truncate(max_inputs);
+        sizes.push(take);
         used += take;
-        let mut amounts: Vec<u64> = groups.iter().map(|g| g.iter().map(|n| n.amount).sum()).chain(notes[used..].iter().map(|n| n.amount)).collect();
-        amounts.sort_unstable_by(|a, b| b.cmp(a));
-        if fits(&amounts, need, max_inputs) {
-            return Ok(MergePlan { groups, enough: true });
+        // Only the largest `max_inputs` amounts can make the payment.
+        let mut top: Vec<u64> = outputs.iter().chain(desc[used..].iter().take(max_inputs)).copied().collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        top.truncate(max_inputs);
+        if fits_top(&top, sizes.len() + desc.len() - used, need, max_inputs) {
+            return (sizes, true);
         }
-        // The merged notes alone cover the payment: the next round merges those, and the
-        // other notes are left as they are.
         if merged >= need {
             break;
         }
     }
-    Ok(MergePlan { groups, enough: false })
+    (sizes, false)
+}
+
+/// [`fits`] from the largest `max_inputs` amounts (`top`, largest first) of `len` notes.
+fn fits_top(top: &[u64], len: usize, need: u64, max_inputs: usize) -> bool {
+    let mut sum = 0u64;
+    for (i, a) in top.iter().enumerate() {
+        sum = sum.saturating_add(*a);
+        if sum >= need {
+            let k = i + 1;
+            return INPUT_SHAPES.iter().any(|&s| s >= k && s <= max_inputs && s <= len);
+        }
+    }
+    false
 }
 
 /// The most one payment of at most `max_inputs` notes can spend now: the largest spendable
@@ -135,6 +181,63 @@ pub fn several_notes_blocked(scan: &ScanState, need: u64, why: &str) -> Option<W
             notes.len()
         ))
     })
+}
+
+/// The most one payment of at most `max_inputs` notes can send once small notes are merged
+/// (`merge_inputs` at a time): the largest amount for which the rounds of
+/// [`plan_for_payment_with_floor`], each merge paying its fee floor, end with a payment that
+/// fits, its own floor for `max_inputs` inputs included. `floor` is the chain's fee floor:
+/// atoms per payment, atoms per input and output.
+pub fn sendable_after_merges(scan: &ScanState, max_inputs: usize, merge_inputs: usize, floor: (u64, u64)) -> u64 {
+    let cost = |inputs: usize| floor.0.saturating_add(floor.1.saturating_mul((inputs + crate::send::OUTPUTS) as u64));
+    let notes: Vec<u64> = spendable_desc(scan).iter().map(|n| n.amount).collect();
+    let pay = INPUT_SHAPES.iter().rev().copied().find(|&s| s <= max_inputs.max(1)).unwrap_or(1);
+    let m = shape_at_most(merge_inputs.min(MAX_MULTI_INPUTS));
+    let delivers = |amount: u64| {
+        let need = amount.saturating_add(cost(pay));
+        let mut desc = notes.clone();
+        for _ in 0..=max_rounds(merge_inputs) {
+            if fits(&desc, need, max_inputs) {
+                return true;
+            }
+            let Some(m) = m else { return false };
+            if desc.iter().fold(0u64, |s, a| s.saturating_add(*a)) < need {
+                return false;
+            }
+            let (sizes, _) = plan_round(&desc, need, max_inputs, m, &cost);
+            let mut next = Vec::with_capacity(desc.len());
+            let mut used = 0;
+            for k in sizes {
+                let total = desc[used..used + k].iter().fold(0u64, |s, a| s.saturating_add(*a));
+                // A merge worth no more than its fee floor cannot be made.
+                if total <= cost(k) {
+                    return false;
+                }
+                next.push(total - cost(k));
+                used += k;
+            }
+            if used == 0 {
+                return false;
+            }
+            next.extend_from_slice(&desc[used..]);
+            next.sort_unstable_by(|a, b| b.cmp(a));
+            desc = next;
+        }
+        false
+    };
+    if !delivers(1) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (1u64, notes.iter().fold(0u64, |s, a| s.saturating_add(*a)).saturating_add(1));
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if delivers(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Atoms in this wallet's merges that are not final yet.
@@ -362,7 +465,8 @@ pub fn consolidate_for_payment_with(
             std::thread::sleep(std::time::Duration::from_secs(poll_secs));
             continue;
         }
-        let plan = plan_for_payment(wallet.scan(), need, max_inputs, merge_inputs)?;
+        let floor = crate::node::node_info(rpc)?.fee_floor.unwrap_or((0, 0));
+        let plan = plan_for_payment_with_floor(wallet.scan(), need, max_inputs, merge_inputs, floor)?;
         if plan.groups.is_empty() {
             return Ok(made);
         }
@@ -595,6 +699,60 @@ mod tests {
         // One input per payment: the largest note.
         assert_eq!(payable_now(&s, 1), 8 * COIN);
         assert_eq!(payable_now(&scan(&[]), 8), 0);
+    }
+
+    /// What the wallet shows as sendable is what the merges and the payment then send: for
+    /// many mixes of notes, a payment of exactly that amount gets through every round.
+    #[test]
+    fn the_sendable_amount_is_what_the_merges_deliver() {
+        let floor = crate::send::FEE_FLOOR;
+        let cost = |k: usize| floor.0 + floor.1 * (k as u64 + 2);
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        for case in 0..60 {
+            let count = 1 + next() as usize % 120;
+            let amounts: Vec<u64> = (0..count)
+                .map(|_| match next() % 4 {
+                    0 => 1 + next() % (COIN / 100),
+                    1 => 1 + next() % (8 * COIN),
+                    _ => 1 + next() % (2 * COIN),
+                })
+                .collect();
+            for (pay, merge) in [(2, 8), (2, 3), (1, 2), (8, 8), (4, 4)] {
+                let mut s = scan(&amounts);
+                let amount = sendable_after_merges(&s, pay, merge, floor);
+                assert!(amount <= amounts.iter().sum::<u64>(), "case {case}");
+                if amount == 0 {
+                    continue;
+                }
+                let need = amount + cost(pay);
+                let (mut serial, mut rounds) = (10_000, 0);
+                loop {
+                    let plan = plan_for_payment_with_floor(&s, need, pay, merge, floor).unwrap_or_else(|e| panic!("case {case} ({pay}, {merge}): {e}"));
+                    if plan.groups.is_empty() {
+                        break;
+                    }
+                    rounds += 1;
+                    assert!(rounds <= max_rounds(merge), "case {case} ({pay}, {merge})");
+                    for g in &plan.groups {
+                        settle(&mut s, g, cost(g.len()), &mut serial);
+                    }
+                }
+                let inputs = select_inputs(&s, need, pay).unwrap();
+                assert!(inputs.iter().map(|n| n.amount).sum::<u64>() >= amount + cost(inputs.len()), "case {case}");
+            }
+        }
+        // One note: itself less the payment's floor. None: nothing.
+        assert_eq!(sendable_after_merges(&scan(&[5 * COIN]), 2, 8, floor), 5 * COIN - cost(2));
+        assert_eq!(sendable_after_merges(&scan(&[]), 2, 8, floor), 0);
+        // 43 payouts of 8 Z0, merges of 8: about the total less a few merge floors.
+        let s = scan(&[8 * COIN; 43]);
+        let most = sendable_after_merges(&s, 2, 8, floor);
+        assert!(most < 344 * COIN - 6 * cost(8) && most > 344 * COIN - 10 * cost(8), "{most}");
+        assert!(sendable_after_merges(&s, 2, 3, floor) < sendable_after_merges(&s, 2, 8, floor), "smaller merges pay more floors");
     }
 
     #[test]

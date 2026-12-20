@@ -113,8 +113,8 @@ pub struct WalletView {
     pub largest_spendable: u64,
     /// The spendable balance in atoms (Stake: Max and the quick amounts).
     pub spendable_atoms: u64,
-    /// What one payment can spend once small notes are merged first: the spendable notes less a
-    /// fee allowance for each (the Send page's "Max" and its check above `largest_spendable`).
+    /// What one payment can spend once small notes are merged first ([`mergeable`]; the Send
+    /// page's "Max" and its check above `largest_spendable`).
     pub mergeable: u64,
     /// Spendable share of the total in thousandths (the Balance bar; 0 when the total is 0).
     pub spendable_share: u16,
@@ -226,7 +226,7 @@ impl WalletView {
         let notes: Vec<NoteRow> = rows.into_iter().map(|r| r.1).collect();
         let address = wallet.address();
         let largest_spendable = payable(scan);
-        let mergeable = mergeable(scan);
+        let mergeable = mergeable(scan, wallet.network(), merge_inputs_for(wallet.network()));
         let mut addresses = vec![AddressRow { index: 0, label: "Primary address".into(), address: address.clone(), fingerprint: wallet.fingerprint() }];
         for a in wallet.addresses() {
             if let Some(addr) = wallet.address_of(a.index) {
@@ -858,11 +858,21 @@ pub fn payable(scan: &z0_wallet::ScanState) -> u64 {
 /// Notes one payment from the Send page may spend: two when no single note covers it.
 pub const SEND_INPUTS: usize = 2;
 
-/// The spendable notes together, less the fee floor of a merge for each (the floor is 0.001 Z0
-/// per payment and per input). A note worth less than its share of the fees is left out.
-pub fn mergeable(scan: &z0_wallet::ScanState) -> u64 {
-    let each = z0_wallet::FEE_FLOOR.0 + 2 * z0_wallet::FEE_FLOOR.1;
-    scan.notes.iter().filter(|n| scan.is_spendable(n) && n.amount > each).map(|n| n.amount - each).sum()
+/// What one payment from the Send page can send once small notes are merged first, in merges
+/// of `merge_inputs` notes: the spendable notes less the fee floor of every merge and of the
+/// payment ([`z0_wallet::consolidate::sendable_after_merges`]).
+pub fn mergeable(scan: &z0_wallet::ScanState, network: &str, merge_inputs: usize) -> u64 {
+    let floor = z0_wallet::send::profile_fee_floor(network).unwrap_or(z0_wallet::FEE_FLOOR);
+    z0_wallet::consolidate::sendable_after_merges(scan, SEND_INPUTS, merge_inputs, floor)
+}
+
+/// Notes per merge on `network` when the prover has the memory: 8 on main and test, 4 on dev.
+pub fn merge_inputs_for(network: &str) -> usize {
+    if network == "z0-dev" {
+        crate::worker::EXACT_MERGE_INPUTS
+    } else {
+        crate::worker::MAIN_MERGE_INPUTS
+    }
 }
 
 /// [`check_amount_queued`] on the Send page: an amount above what the largest notes pay, within

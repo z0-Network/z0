@@ -350,7 +350,7 @@ fn show_wallet(ui: &AppWindow, v: Option<WalletView>) {
     // A new address was just derived: show it.
     let index = if added { v.addresses.last().map_or(0, |a| a.index) } else { LOCAL.with(|l| l.borrow().receive_index) };
     show_receive(&s, index);
-    s.set_largest_note(format::amount(v.largest_spendable).into());
+    s.set_largest_note(format::amount(v.largest_spendable.max(v.mergeable)).into());
     let (stake_max, whole) = model::stake_max(v.spendable_atoms);
     s.set_stake_max(stake_max.into());
     s.set_stake_max_whole(i32::try_from(whole).unwrap_or(i32::MAX));

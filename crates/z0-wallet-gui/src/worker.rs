@@ -1078,8 +1078,23 @@ impl Core {
     /// Notes per merge: 8 on main and test when the prover has the memory, else 4 (dev pins 4);
     /// at least 2 ([`ProverConfig::several_inputs`]).
     fn merge_inputs(&self) -> usize {
-        let cap = if self.network == "z0-dev" { EXACT_MERGE_INPUTS } else { MAIN_MERGE_INPUTS };
-        self.settings.prover.several_inputs(cap).max(2)
+        self.settings.prover.several_inputs(crate::model::merge_inputs_for(&self.network)).max(2)
+    }
+
+    /// The open wallet's views with what Send can send in merges of this machine's size (the
+    /// view assumes the network's full merges).
+    fn fit_views(&self, out: &mut [Event]) {
+        let Some(o) = &self.open else { return };
+        let m = self.merge_inputs();
+        if m == crate::model::merge_inputs_for(o.wallet.network()) {
+            return;
+        }
+        let amount = crate::model::mergeable(o.wallet.scan(), o.wallet.network(), m);
+        for e in out.iter_mut() {
+            if let Event::Wallet(Some(v)) = e {
+                v.mergeable = amount;
+            }
+        }
     }
 
     /// Check the passphrase of an action the user started: against the keys held since
@@ -1781,6 +1796,12 @@ impl Core {
     }
 
     pub fn handle(&mut self, cmd: Command, now: Instant) -> Vec<Event> {
+        let mut out = self.handle_command(cmd, now);
+        self.fit_views(&mut out);
+        out
+    }
+
+    fn handle_command(&mut self, cmd: Command, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
         self.last_activity = Some(now);
         match cmd {
@@ -2283,6 +2304,12 @@ impl Core {
 
     /// Run whatever is due: a sync when a wallet is open, otherwise a node status check.
     pub fn tick(&mut self, now: Instant) -> Vec<Event> {
+        let mut out = self.tick_events(now);
+        self.fit_views(&mut out);
+        out
+    }
+
+    fn tick_events(&mut self, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
         self.poll_job(&mut out);
         self.poll_merges(&mut out);
