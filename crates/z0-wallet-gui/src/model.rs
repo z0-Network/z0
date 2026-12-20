@@ -427,6 +427,8 @@ pub struct StakeView {
     pub queued: usize,
     pub auto_attest: bool,
     pub daemon: DaemonStatus,
+    /// The paired voter's address (empty: none).
+    pub voter: String,
 }
 
 /// About how long `blocks` take at `block_seconds` per block (60 s dev, 30 s main and test).
@@ -554,6 +556,7 @@ impl StakeView {
             queued: wallet.staking().stake_queue.len(),
             auto_attest: wallet.staking().auto_attest && daemon.running,
             daemon: daemon.clone(),
+            voter: String::new(),
         }
     }
 }

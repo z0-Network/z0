@@ -5,7 +5,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { WalletState, BondRow, RecipientCheck } from "../state.slint";
 import { Card, Caption, Chip, FieldLabel, PageHeader, Banner, Amount, Pill, ZButton, ButtonKind, TextField, Field, Toggle,
-    SectionTitle, EmptyState, Divider } from "../components.slint";
+    SectionTitle, EmptyState, Divider, PathField, Segmented } from "../components.slint";
 
 component Stat inherits VerticalLayout {
     in property <string> title;
@@ -75,6 +75,10 @@ export component StakePage inherits Rectangle {
     property <int> pick: -1;
     property <bool> withdrawing;
     property <string> pick-pass;
+    property <int> voter-mode: 0;
+    property <string> voter-code;
+    property <string> voter-host;
+    property <string> voter-path;
 
     ScrollView {
         VerticalLayout {
@@ -293,6 +297,52 @@ export component StakePage inherits Rectangle {
                 if WalletState.daemon-text != "" : Caption {
                     text: WalletState.daemon-text;
                     color: WalletState.daemon-problem ? Theme.warning : Theme.muted;
+                }
+                Divider { }
+                SectionTitle { title: @tr("Voter"); icon: @image-url("../icons/server.svg"); }
+                if WalletState.voter-address != "" : HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout { alignment: center; horizontal-stretch: 1; Caption { text: @tr("Votes from {}", WalletState.voter-address); } }
+                    ZButton { text: @tr("Remove"); kind: ButtonKind.ghost; small: true; enabled: !WalletState.busy; clicked => { WalletState.unpair-voter(); } }
+                }
+                if WalletState.voter-address == "" : VerticalLayout {
+                    spacing: 10px;
+                    Segmented {
+                        label: @tr("Voter");
+                        options: [@tr("Pairing code"), @tr("New voter key")];
+                        selected: root.voter-mode;
+                        select(i) => { root.voter-mode = i; }
+                    }
+                    if root.voter-mode == 0 : HorizontalLayout {
+                        spacing: 8px;
+                        PathField { purpose: "open-file"; text <=> root.voter-code; label: @tr("Pairing code or file"); placeholder: "z0v1:"; enabled: !WalletState.busy; }
+                        ZButton {
+                            text: @tr("Pair");
+                            kind: ButtonKind.primary;
+                            enabled: root.voter-code != "" && !WalletState.busy;
+                            clicked => {
+                                WalletState.pair-voter(root.voter-code);
+                                root.voter-code = "";
+                            }
+                        }
+                    }
+                    if root.voter-mode == 1 : VerticalLayout {
+                        spacing: 8px;
+                        TextField { text <=> root.voter-host; label: @tr("Node address"); placeholder: "203.0.113.5:39771"; enabled: !WalletState.busy; }
+                        PathField { purpose: "save-voter-setup"; text <=> root.voter-path; label: @tr("Voter setup file"); enabled: !WalletState.busy; }
+                        HorizontalLayout {
+                            alignment: end;
+                            ZButton {
+                                text: @tr("Create");
+                                kind: ButtonKind.primary;
+                                enabled: root.voter-host != "" && root.voter-path != "" && !WalletState.busy;
+                                clicked => {
+                                    WalletState.create-voter-setup(root.voter-host, root.voter-path);
+                                    root.voter-path = "";
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

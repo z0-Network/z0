@@ -144,6 +144,7 @@ fn show_stake(s: &WalletState, v: &StakeView) {
     s.set_auto_attest(v.auto_attest);
     s.set_daemon_text(i18n::t(v.daemon.text.as_str()).into());
     s.set_daemon_problem(v.daemon.problem);
+    s.set_voter_address(v.voter.as_str().into());
 }
 
 thread_local! {
@@ -1066,6 +1067,18 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let w = worker.clone();
         s.on_set_auto_attest(move |on, pass| w.send(Command::SetAutoAttest { on, pass: (on && !pass.is_empty()).then(|| Secret::new(&pass)) }));
+    }
+    {
+        let w = worker.clone();
+        s.on_pair_voter(move |code| w.send(Command::PairVoter(code.trim().to_string())));
+    }
+    {
+        let w = worker.clone();
+        s.on_unpair_voter(move || w.send(Command::UnpairVoter));
+    }
+    {
+        let w = worker.clone();
+        s.on_create_voter_setup(move |address, p| w.send(Command::CreateVoterSetup { address: address.trim().to_string(), path: path(&p) }));
     }
     s.on_check_stake(|a| {
         let c = model::check_stake(&a);

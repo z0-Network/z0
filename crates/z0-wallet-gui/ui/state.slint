@@ -352,6 +352,11 @@ export global WalletState {
     callback unstake(/* bond */ int, /* pass */ string);
     callback withdraw(/* bond */ int, /* pass */ string);
     callback set-auto-attest(/* on */ bool, /* pass */ string);
+    // The paired voter (empty: none): pair by code or pairing file, or make its key here.
+    in property <string> voter-address;
+    callback pair-voter(/* code or pairing file */ string);
+    callback unpair-voter();
+    callback create-voter-setup(/* host:port */ string, /* file */ string);
     pure callback check-stake(string) -> RecipientCheck;
 
     // Contacts
