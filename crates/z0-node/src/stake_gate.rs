@@ -28,9 +28,9 @@
 //! [`with_remembered`], where a remembered call is accepted and any other is verified at once.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use sha3::{Digest, Sha3_512};
 use z0_ledger::{StakeParams, StakeProofVerifier};
@@ -63,11 +63,34 @@ fn run(v: &dyn StakeProofVerifier, statement: &[u8], proof: &[u8], call: &Call) 
     })
 }
 
-/// Calls the real verifier accepted, bounded (oldest forgotten first).
+/// Outcome of one verification, shared with the jobs waiting for it.
+type Flight = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
+/// Calls the real verifier accepted, bounded (oldest forgotten first), and the calls being
+/// verified right now. A call relayed by several peers at once is verified by the first job;
+/// the others wait for its outcome.
 #[derive(Default)]
 struct Remembered {
     set: HashSet<Digest64>,
     order: VecDeque<Digest64>,
+    running: HashMap<Digest64, Flight>,
+}
+
+impl Remembered {
+    fn insert(&mut self, key: Digest64) {
+        if self.set.insert(key) {
+            self.order.push_back(key);
+            while self.order.len() > MAX_REMEMBERED {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// One deferred proof verification: run it without the node lock.
@@ -82,31 +105,53 @@ pub struct Job {
 
 impl Job {
     /// Verify with the real verifier; on success the next admission round accepts this call.
+    /// A job for a call another job is verifying right now waits and takes that outcome.
     pub fn run(&self) -> Result<(), String> {
-        run(self.verifier.as_ref(), &self.statement, &self.proof, &self.call)?;
-        let mut r = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
-        if r.set.insert(self.key) {
-            r.order.push_back(self.key);
-            while r.order.len() > MAX_REMEMBERED {
-                if let Some(old) = r.order.pop_front() {
-                    r.set.remove(&old);
+        let flight = {
+            let mut r = lock(&self.remembered);
+            if r.set.contains(&self.key) {
+                return Ok(());
+            }
+            if let Some(f) = r.running.get(&self.key).cloned() {
+                drop(r);
+                let (out, done) = &*f;
+                let mut out = lock(out);
+                loop {
+                    match out.as_ref() {
+                        Some(o) => return o.clone(),
+                        None => out = done.wait(out).unwrap_or_else(|e| e.into_inner()),
+                    }
                 }
             }
+            let f = Flight::default();
+            r.running.insert(self.key, f.clone());
+            f
+        };
+        // Cleared even if the verifier panics, so waiters are never left behind.
+        struct Land<'a>(&'a Job, Flight, Option<Result<(), String>>);
+        impl Drop for Land<'_> {
+            fn drop(&mut self) {
+                let out = self.2.take().unwrap_or_else(|| Err("stake proof verification aborted".into()));
+                {
+                    let mut r = lock(&self.0.remembered);
+                    if out.is_ok() {
+                        r.insert(self.0.key);
+                    }
+                    r.running.remove(&self.0.key);
+                }
+                *lock(&self.1 .0) = Some(out);
+                self.1 .1.notify_all();
+            }
         }
-        Ok(())
+        let mut land = Land(self, flight, None);
+        let out = run(self.verifier.as_ref(), &self.statement, &self.proof, &self.call);
+        land.2 = Some(out.clone());
+        out
     }
 
     /// Remember this call as verified without running it (a checkpointed block).
     pub fn assume(&self) {
-        let mut r = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
-        if r.set.insert(self.key) {
-            r.order.push_back(self.key);
-            while r.order.len() > MAX_REMEMBERED {
-                if let Some(old) = r.order.pop_front() {
-                    r.set.remove(&old);
-                }
-            }
-        }
+        lock(&self.remembered).insert(self.key);
     }
 
     /// Proof bytes this job verifies (rate limits).
@@ -190,7 +235,7 @@ impl Deferring {
             return run(self.inner.as_ref(), statement, proof, &call);
         }
         let key = self.key(statement, proof, &call);
-        if self.remembered.lock().unwrap_or_else(|e| e.into_inner()).set.contains(&key) {
+        if lock(&self.remembered).set.contains(&key) {
             return Ok(());
         }
         if !collecting {
@@ -298,5 +343,39 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 7);
         assert!(v.verify_attestation(b"s", &[1], &context(7)).is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 8);
+    }
+
+    /// As `Counting`, but each verification takes a while.
+    struct Slow(Arc<AtomicUsize>);
+    impl StakeProofVerifier for Slow {
+        fn verify_bond_create(&self, _: &[u8], _: &[u8], _: &TransportBondCreateContext) -> Result<(), String> {
+            unreachable!()
+        }
+        fn verify_bond_exit(&self, _: &[u8], _: &[u8], _: &TransportBondExitContext) -> Result<(), String> {
+            unreachable!()
+        }
+        fn verify_attestation(&self, _: &[u8], proof: &[u8], _: &TransportAttestationContext) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            (proof == [1]).then_some(()).ok_or_else(|| "bad proof".into())
+        }
+    }
+
+    #[test]
+    fn the_same_call_relayed_at_once_is_verified_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let v = Deferring::new(Box::new(Slow(calls.clone())));
+        for (proof, want, verified) in [([1u8], Ok(()), 1), ([2u8], Err("bad proof".to_string()), 2)] {
+            let jobs: Vec<Job> = (0..6).flat_map(|_| collect(|| v.verify_attestation(b"s", &proof, &context(7))).1).collect();
+            assert_eq!(jobs.len(), 6);
+            let outs: Vec<_> = std::thread::scope(|s| jobs.iter().map(|j| s.spawn(|| j.run())).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+            assert!(outs.iter().all(|o| *o == want), "{outs:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), verified);
+            assert!(lock(&v.remembered).running.is_empty());
+        }
+        // A refusal is not kept: the same call is verified again later.
+        let (_, jobs) = collect(|| v.verify_attestation(b"s", &[2], &context(7)));
+        assert!(jobs[0].run().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }
