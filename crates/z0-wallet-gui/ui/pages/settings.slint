@@ -432,6 +432,19 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                     Divider { }
+                    SettingRow {
+                        title: @tr("Small payments");
+                        text: @tr("While the wallet is open and idle, many small payments are combined into a few larger ones, so a large payment can be sent at once.");
+                        VerticalLayout {
+                            alignment: center;
+                            Toggle {
+                                label: @tr("Combine small payments in the background");
+                                checked: WalletState.tidy-enabled;
+                                toggled => { WalletState.set-tidy(!WalletState.tidy-enabled); }
+                            }
+                        }
+                    }
+                    Divider { }
                     if !root.narrow : SettingRow {
                         title: @tr("Theme");
                         text: @tr("System follows your operating system's light or dark mode.");

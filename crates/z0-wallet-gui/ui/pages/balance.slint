@@ -475,6 +475,8 @@ export component BalancePage inherits Rectangle {
             Caption { text: @tr("Maturing rewards unlock {} after their block.", WalletState.maturity-span); }
         }
 
+        if WalletState.tidy-status != "" : Caption { text: WalletState.tidy-status; }
+
         // Activity
         Card {
             pad: 0px;

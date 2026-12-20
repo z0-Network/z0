@@ -597,6 +597,13 @@ enum Command {
         /// Most merges in this run.
         #[arg(long, default_value_t = 4)]
         max_merges: usize,
+        /// Keep running: merge again every --every seconds whenever the wallet holds more than
+        /// --many spendable notes (received payments stay ready to spend in one payment).
+        #[arg(long)]
+        auto: bool,
+        /// Seconds between the passes of --auto.
+        #[arg(long, default_value_t = 600)]
+        every: u64,
         /// Show the plan only.
         #[arg(long)]
         dry_run: bool,
@@ -840,6 +847,62 @@ fn inputs_for_memory(cfg: Option<&ProverConfig>, max_inputs: usize, merge_inputs
         eprintln!("the prover's memory proves payments of up to {} input(s) at a time: larger ones are made in steps", pay.max(merge));
     }
     (pay, merge)
+}
+
+/// What `consolidate` merges with.
+struct Tidy<'a> {
+    cfg: Option<&'a ProverConfig>,
+    slot: &'a z0_wallet::prover_slot::ProverSlot,
+    many: usize,
+    merge_inputs: usize,
+    max_merges: usize,
+}
+
+/// One pass of `consolidate`: sync, then up to `max_merges` merges of the smallest spendable
+/// notes while the wallet holds more than `many`. The exact note of any bond size and notes
+/// worth less than their share of a merge's fee floor are left alone.
+fn consolidate_once(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient, t: &Tidy<'_>) -> Result<(), WalletError> {
+    print_sync(&sync(w, rpc)?);
+    receive(w, keys, rpc)?;
+    w.save(&cli.wallet)?;
+    let bonds: Vec<u64> = stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect();
+    let dust = 3 * z0_wallet::FEE_FLOOR.1;
+    let groups = z0_wallet::consolidate::plan_tidy_skipping(w.scan(), t.many, t.merge_inputs, t.max_merges, &|n| n.amount <= dust || bonds.contains(&n.amount));
+    if groups.is_empty() {
+        println!("nothing to merge (at most {} spendable notes, or merges are pending)", t.many);
+        return Ok(());
+    }
+    for (i, g) in groups.iter().enumerate() {
+        println!("merge {}: {} notes, {}", i + 1, g.len(), format_amount(g.iter().map(|n| n.amount).sum()));
+    }
+    let Some(cfg) = t.cfg else {
+        println!("dry run: nothing proven or submitted");
+        return Ok(());
+    };
+    if cfg.pa2.is_some() {
+        check_suite(cfg, rpc)?;
+    }
+    if let Some(warn) = cfg.memory_warning(t.merge_inputs) {
+        eprintln!("warning: {warn}");
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let ids = z0_wallet::consolidate::run_merges(
+        w,
+        keys,
+        rpc,
+        &groups,
+        0,
+        t.slot,
+        &mut |p| {
+            let out = prove(cfg, &p.prover_input, &mut |_| {}, &cancel).map_err(|e| cfg.explain_failure(e, p.inputs.len()))?;
+            Ok((out.proof, out.proof_suite))
+        },
+        &mut |m| eprintln!("{m}"),
+    );
+    w.save(&cli.wallet)?;
+    let ids = ids?;
+    println!("submitted {} merge(s): {}", ids.len(), ids.iter().map(|i| &i[..16.min(i.len())]).collect::<Vec<_>>().join(", "));
+    Ok(())
 }
 
 fn prover_config(p: &ProverOpts) -> Result<ProverConfig, WalletError> {
@@ -1275,49 +1338,27 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 ),
             }
         }
-        Command::Consolidate { node, prover, merge_inputs, many, max_merges, dry_run } => {
+        Command::Consolidate { node, prover, merge_inputs, many, max_merges, auto, every, dry_run } => {
             let cfg = if *dry_run { None } else { Some(prover_config(prover)?) };
-            let merge_inputs = &inputs_for_memory(cfg.as_ref(), 1, *merge_inputs).1;
+            let merge_inputs = inputs_for_memory(cfg.as_ref(), 1, *merge_inputs).1;
             let pass = passphrase(cli)?;
             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
             drop(pass);
             let mut rpc = node.connect()?;
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
-            print_sync(&sync(&mut w, &mut rpc)?);
-            receive(&mut w, &keys, &mut rpc)?;
-            w.save(&cli.wallet)?;
-            let groups = z0_wallet::consolidate::plan_tidy(w.scan(), *many, *merge_inputs, *max_merges);
-            if groups.is_empty() {
-                println!("nothing to merge (at most {many} spendable notes, or merges are pending)");
-                return Ok(());
-            }
-            for (i, g) in groups.iter().enumerate() {
-                println!("merge {}: {} notes, {}", i + 1, g.len(), format_amount(g.iter().map(|n| n.amount).sum()));
-            }
-            let Some(cfg) = cfg else {
-                println!("dry run: nothing proven or submitted");
-                return Ok(());
-            };
-            if cfg.pa2.is_some() {
-                check_suite(&cfg, &mut rpc)?;
-            }
             let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
-            let cancel = std::sync::atomic::AtomicBool::new(false);
-            let ids = z0_wallet::consolidate::run_merges(
-                &mut w,
-                &keys,
-                &mut rpc,
-                &groups,
-                0,
-                &slot,
-                &mut |p| {
-                    let out = prove(&cfg, &p.prover_input, &mut |_| {}, &cancel)?;
-                    Ok((out.proof, out.proof_suite))
-                },
-                &mut |m| eprintln!("{m}"),
-            )?;
-            w.save(&cli.wallet)?;
-            println!("submitted {} merge(s): {}", ids.len(), ids.iter().map(|i| &i[..16.min(i.len())]).collect::<Vec<_>>().join(", "));
+            let tidy = Tidy { cfg: cfg.as_ref(), slot: &slot, many: *many, merge_inputs, max_merges: *max_merges };
+            if !*auto || *dry_run {
+                consolidate_once(cli, &mut w, &keys, &mut rpc, &tidy)?;
+                return Ok(());
+            }
+            println!("merging small notes whenever the wallet holds more than {many}, checking every {every} s (Ctrl-C stops)");
+            loop {
+                if let Err(e) = consolidate_once(cli, &mut w, &keys, &mut rpc, &tidy) {
+                    eprintln!("consolidate: {e}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs((*every).max(10)));
+            }
         }
         Command::Stake { node, prover, pay, amount, max_bonds, dry_run, denomination, term, fee, send_fee } => {
             eprintln!("note: {PROOF_NOTICE}");

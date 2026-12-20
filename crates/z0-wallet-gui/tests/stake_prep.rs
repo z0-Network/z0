@@ -82,11 +82,12 @@ fn pay(node: &Mutex<Node>, m: &mut Wallet, keys: &z0_wallet::WalletKeys, to: &[u
 /// Two notes of 120 Z0 for `to`, paid by a mining wallet: its block rewards merged two by two
 /// (the dev payment shape has at most two inputs).
 fn fund(node: &Mutex<Node>, miner: &Path, to: &Wallet) {
+    let base = node.lock().unwrap().height();
     let mut m = Wallet::open(miner, PASS).unwrap();
     for _ in 0..32 {
         mine(node, m.capability_hex());
     }
-    while node.lock().unwrap().height() < 10_120 {
+    while node.lock().unwrap().height() < base + 10_120 {
         mine(node, "someone-else");
     }
     let keys = m.unlock(PASS).unwrap();
@@ -110,6 +111,11 @@ fn fund(node: &Mutex<Node>, miner: &Path, to: &Wallet) {
 }
 
 fn setup(tag: &str) -> (std::path::PathBuf, Arc<Mutex<Node>>) {
+    setup_with(tag, 0)
+}
+
+/// [`setup`] with `rewards` block rewards for wallet `a` too, mature by the end.
+fn setup_with(tag: &str, rewards: usize) -> (std::path::PathBuf, Arc<Mutex<Node>>) {
     let d = dir(tag);
     let mut p = params();
     p.note_version = Some(3);
@@ -122,6 +128,9 @@ fn setup(tag: &str) -> (std::path::PathBuf, Arc<Mutex<Node>>) {
         w.save_new(&d.join(name)).unwrap();
     }
     let a = Wallet::open(&d.join("a.json"), PASS).unwrap();
+    for _ in 0..rewards {
+        mine(&node, a.capability_hex());
+    }
     fund(&node, &d.join("m.json"), &a);
     (d, node)
 }
@@ -245,6 +254,72 @@ fn a_prepared_note_pays_only_this_wallet_and_stakes_at_once() {
     assert_eq!(r.as_deref(), Ok("1 bond submitted. Turn on auto attest to earn rewards."));
     eprintln!("{}", json!({"case": "not prepared", "press_to_submitted_s": t.elapsed().as_secs_f64(), "blocks_waited": blocks, "load": wallet_load()}));
     assert!(blocks >= 20, "the note waited for finality ({blocks} blocks)");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn tidy_line(ev: &[Event]) -> Option<String> {
+    ev.iter().rev().find_map(|e| if let Event::Tidy(t) = e { Some(t.clone()) } else { None })
+}
+
+/// A miner's wallet of 22 notes left open and idle merges its smallest notes in the
+/// background, one proof at a time, says so on the Balance page, and stops when turned off.
+#[test]
+fn an_idle_wallet_combines_small_payments_in_the_background() {
+    let (d, node) = setup_with("gui-tidy", 20);
+    let path = d.join("a.json");
+    let pw = std::str::from_utf8(PASS).unwrap();
+    let mut c = core(&node);
+    let t0 = Instant::now();
+    c.start(t0);
+    let ev = c.handle(Command::SignIn { path: path.clone(), pass: pass(pw) }, t0);
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignIn, result: Ok(_) })), "{ev:?}");
+    for i in 1.. {
+        assert!(i < 120, "never synced");
+        let ev = c.tick(t0 + Duration::from_secs(i));
+        assert!(!c.is_proving(), "not idle long enough yet");
+        if ev.iter().any(|e| matches!(e, Event::Sync(s) if format!("{s:?}").starts_with("Synced"))) {
+            break;
+        }
+    }
+
+    // Idle: the next sync starts a merge of the smallest notes. Turned off, it stops at once.
+    let now = t0 + Duration::from_secs(180);
+    let ev = c.tick(now);
+    assert!(c.is_proving(), "{ev:?}");
+    assert_eq!(tidy_line(&ev).as_deref(), Some("Combining 4 small payments into one larger note in the background."), "{ev:?}");
+    let ev = c.handle(Command::SetTidy(false), now);
+    assert!(!c.is_proving() && !c.settings().tidy.enabled, "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::Settings, result: Ok(_) })), "{ev:?}");
+    c.tick(now + Duration::from_secs(600));
+    assert!(!c.is_proving(), "off");
+
+    // On again, and idle: merges of four, one proof at a time, down to six free notes. The
+    // Send page hears nothing of them.
+    let on = now + Duration::from_secs(600);
+    c.handle(Command::SetTidy(true), on);
+    c.tick(on + Duration::from_secs(5));
+    assert!(!c.is_proving(), "used a moment ago");
+    let mut now = on + Duration::from_secs(180);
+    let (t, mut lines, mut quiet) = (Instant::now(), Vec::new(), 0);
+    while quiet < 3 {
+        assert!(t.elapsed() < Duration::from_secs(60), "{lines:?}");
+        now += Duration::from_secs(1);
+        let ev = c.tick(now);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(_))), "{ev:?}");
+        lines.extend(tidy_line(&ev));
+        quiet = if c.is_proving() { 0 } else { quiet + 1 };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(mine(&node, "someone-else"), 4, "four merges: {lines:?}");
+    let w = Wallet::open(&path, PASS).unwrap();
+    let merges: Vec<_> = w.scan().pending.iter().filter(|p| p.to == z0_wallet::consolidate::MERGE_LABEL).cloned().collect();
+    assert_eq!(merges.len(), 4);
+    assert!(merges.iter().all(|m| m.inputs.len() == 4 && m.change == 0 && m.fee == merges[0].fee), "{merges:?}");
+    drop(w);
+    let ev = c.tick(now + Duration::from_secs(5));
+    assert!(!c.is_proving(), "{ev:?}");
+    assert!(tidy_line(&ev).is_some_and(|t| t.ends_with("of combined payments is confirming.")), "{ev:?}");
     drop(c);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -171,7 +171,14 @@ pub fn not_payable_yet(scan: &ScanState, need: u64, max_inputs: usize) -> Option
 /// Merges of the smallest spendable notes when the wallet holds more than `many` of them: up to
 /// `max_groups` groups of `merge_inputs`, just enough to come back to `many` notes.
 pub fn plan_tidy(scan: &ScanState, many: usize, merge_inputs: usize, max_groups: usize) -> Vec<Vec<Note>> {
+    plan_tidy_skipping(scan, many, merge_inputs, max_groups, &|_| false)
+}
+
+/// [`plan_tidy`] among the spendable notes that `skip` does not hold back (the exact note of a
+/// bond, dust).
+pub fn plan_tidy_skipping(scan: &ScanState, many: usize, merge_inputs: usize, max_groups: usize, skip: &dyn Fn(&Note) -> bool) -> Vec<Vec<Note>> {
     let mut notes = spendable_desc(scan);
+    notes.retain(|n| !skip(n));
     notes.reverse();
     let Some(m) = shape_at_most(merge_inputs.min(MAX_MULTI_INPUTS)) else { return vec![] };
     let mut count = notes.len();

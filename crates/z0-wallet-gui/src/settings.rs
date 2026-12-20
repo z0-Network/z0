@@ -108,6 +108,8 @@ pub struct Settings {
     pub language: String,
     /// Minutes without use before the open wallet signs itself out; 0 never.
     pub auto_lock_minutes: u32,
+    /// Merging small received payments in the background ([`crate::tidy`]).
+    pub tidy: crate::tidy::TidySettings,
     /// The one-time note that the built-in node now accepts peers, for a wallet upgraded from
     /// settings without that choice; cleared once the user closes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -133,6 +135,7 @@ impl Default for Settings {
             auto_register: true,
             language: String::new(),
             auto_lock_minutes: crate::AUTO_LOCK_MINUTES,
+            tidy: crate::tidy::TidySettings::default(),
             peers_notice: false,
         }
     }

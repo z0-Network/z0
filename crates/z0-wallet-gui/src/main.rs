@@ -472,6 +472,7 @@ fn apply(ui: &AppWindow, ev: Event) {
             s.set_public_urls(set.node.public_urls.join(", ").into());
             s.set_theme_mode(set.theme.index());
             s.set_auto_register(set.auto_register);
+            s.set_tidy_enabled(set.tidy.enabled);
             s.set_auto_lock_index(z0_wallet_gui::AUTO_LOCK_CHOICES.iter().position(|m| *m == set.auto_lock_minutes).unwrap_or(1) as i32);
             s.set_accept_peers(set.node.accept_peers);
             s.set_peers_notice(set.peers_notice);
@@ -519,6 +520,7 @@ fn apply(ui: &AppWindow, ev: Event) {
             s.set_phrase_words(ModelRc::new(VecModel::from(words)));
         }
         Event::QueueHeld(h) => s.set_queued_held(h),
+        Event::Tidy(t) => s.set_tidy_status(i18n::t(&t).into()),
         Event::Stake(v) => show_stake(&s, &v),
         Event::StakePrep(t) => s.set_stake_prep(i18n::t(&t).into()),
         Event::StakeProgress(p) => {
@@ -936,6 +938,15 @@ fn main() -> Result<(), slint::PlatformError> {
             LOCAL.with(|l| l.borrow_mut().settings.language = code.to_string());
             w.send(Command::SetLanguage(code.to_string()));
             w.send(Command::CheckProver);
+        });
+    }
+    {
+        let (weak, w) = (ui.as_weak(), worker.clone());
+        s.on_set_tidy(move |on| {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.global::<WalletState>().set_tidy_enabled(on);
+            LOCAL.with(|l| l.borrow_mut().settings.tidy.enabled = on);
+            w.send(Command::SetTidy(on));
         });
     }
     {

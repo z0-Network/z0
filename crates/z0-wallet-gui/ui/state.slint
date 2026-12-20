@@ -264,6 +264,9 @@ export global WalletState {
     in property <[string]> language-names;
     in property <int> language-index;
     in property <bool> auto-register;
+    // Background merges of small received payments: the setting, and the Balance page's line.
+    in property <bool> tidy-enabled: true;
+    in property <string> tidy-status;
     in property <int> auto-lock-index;
     in property <bool> accept-peers;
     in property <string> settings-path;
@@ -307,6 +310,7 @@ export global WalletState {
     callback set-theme(int);
     callback set-language(int);
     callback set-auto-register(bool);
+    callback set-tidy(bool);
     callback set-auto-lock(int);
     callback set-accept-peers(bool);
     pure callback url-warning(string) -> string;

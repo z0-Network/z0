@@ -34,6 +34,10 @@
 //! is empty. `CancelStake` stops it and drops what is left. A queue left by a restart or a
 //! sign-out is resumed by a Stake without an amount.
 //!
+//! Received funds: while the wallet is signed in and idle, many small notes are merged into a
+//! few larger ones in the background ([`crate::tidy`]), one merge at a time like a stake
+//! preparation; anything the user starts stops it first.
+//!
 //! Staking: with auto-attest on, the worker runs the wallet's staking daemon
 //! ([`z0_wallet::stake_daemon`]) in its tick, holding only the staking keystore key `K_s` (hot
 //! keys: they attest, they cannot spend). Signing out (by hand or by the idle auto-lock) keeps
@@ -52,8 +56,8 @@ use z0_wallet::send::{prepare_send_with, resolve_address, resolve_recipient, sub
 use z0_wallet::store::{refuse_existing, write_private};
 use z0_wallet::viewkey::{ViewKey, ViewLevel};
 use z0_wallet::voter::{pairing_path, Pairing, PairingCode, PairingFile, VoterSetup};
-use z0_wallet::consolidate::{consolidate_for_payment_with, plan_for_payment, several_notes_blocked};
-use z0_wallet::prover_slot::ProverSlot;
+use z0_wallet::consolidate::{consolidate_for_payment_with, merge_request, plan_for_payment, several_notes_blocked};
+use z0_wallet::prover_slot::{ProverSlot, SlotGuard};
 use z0_wallet::{
     check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, sync_until, AddressBook,
     BackupFile, KdfParams, PreparedSend, ProveProgress, ProverConfig, SendRequest, Wallet, WalletError,
@@ -92,6 +96,8 @@ pub enum Command {
     SaveSettings { node: NodeConfig, theme: ThemeMode },
     /// Register the short address with the first funds (on by default).
     SetAutoRegister(bool),
+    /// Turn the background merges of small notes on or off.
+    SetTidy(bool),
     /// Minutes of idle time before the open wallet signs out; 0 never.
     SetAutoLock(u32),
     /// Let other nodes connect to the built-in node (it restarts with the new setting).
@@ -205,6 +211,8 @@ pub enum Event {
     MainnetAddress(Result<crate::model::MainnetAddress, String>),
     /// Whether the queued payments wait for a fresh confirmation (see [`Command::ResumeQueue`]).
     QueueHeld(bool),
+    /// The background merges of small notes, one line for the Balance page (empty: none).
+    Tidy(String),
     /// An action finished: a message for the user, or an error.
     Done { op: Op, result: Result<String, String> },
 }
@@ -218,8 +226,9 @@ struct Open {
 }
 
 /// The spending keys while a wallet is signed in, wiped at sign-out and at the idle lock, with
-/// a quick check of the passphrase. Without asking they only make stake preparations, which
-/// pay this wallet alone; every action the user starts still needs the passphrase.
+/// a quick check of the passphrase. Without asking they only make stake preparations and
+/// background merges, which pay this wallet alone; every action the user starts still needs
+/// the passphrase.
 #[derive(Clone)]
 struct Held {
     keys: Arc<z0_wallet::WalletKeys>,
@@ -262,6 +271,9 @@ pub const QUEUE_RECONFIRM_SECS: u64 = 48 * 3600;
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
+
+/// How long the background merges wait after one could not be made.
+const TIDY_RETRY: Duration = Duration::from_secs(600);
 
 /// Seconds per block on main and test (three families, 60 s each).
 const BLOCK_SECS: u64 = 20;
@@ -358,6 +370,8 @@ struct ProveJob {
     automatic: bool,
     /// A stake preparation: shown on the Stake page, and a Stake waits for it.
     prep: bool,
+    /// A background merge of small notes ([`crate::tidy`]).
+    tidy: bool,
 }
 
 pub struct Core {
@@ -405,6 +419,10 @@ pub struct Core {
     prep: Option<u64>,
     /// A Stake pressed while its note was being prepared: it starts once that is sent.
     stake_after: Option<(Vec<u64>, Arc<z0_wallet::WalletKeys>)>,
+    /// A run of background merges is going on (down to `TidySettings::down_to` notes).
+    tidy_active: bool,
+    /// No background merge starts before this (after one failed).
+    tidy_pause: Option<Instant>,
 }
 
 /// Write the backup file and recovery key as `z0-wallet backup` does (same formats: backup
@@ -586,6 +604,8 @@ impl Core {
             queue_held: false,
             prep: None,
             stake_after: None,
+            tidy_active: false,
+            tidy_pause: None,
         }
     }
 
@@ -685,7 +705,8 @@ impl Core {
 
     fn step_daemon(&mut self, now: Instant, out: &mut Vec<Event>) {
         let (Some(daemon), Some(due)) = (self.daemon.as_mut(), self.daemon_due) else { return };
-        if now < due {
+        // A stake proof waits for a background merge's proof: one proof at a time.
+        if now < due || self.job.as_ref().is_some_and(|j| j.tidy) {
             return;
         }
         daemon.set_held_bonds(self.open.as_ref().map(|o| stake::HeldBonds::of(&o.wallet)));
@@ -961,7 +982,9 @@ impl Core {
         }
         self.prep = None;
         self.stake_after = None;
+        self.tidy_active = false;
         self.query.clear();
+        out.push(Event::Tidy(String::new()));
         out.push(Event::Wallet(None));
         out.push(Event::Contacts { shown: Vec::new(), all: Vec::new() });
         out.push(Event::Sync(SyncStatus::Idle));
@@ -971,9 +994,11 @@ impl Core {
     /// the open wallet to record the payment).
     fn auto_lock(&mut self, now: Instant, out: &mut Vec<Event>) {
         let (Some(idle), Some(last)) = (self.idle_lock, self.last_activity) else { return };
-        if self.open.is_none() || self.is_proving() || now.saturating_duration_since(last) < idle {
+        let tidying = self.job.as_ref().is_some_and(|j| j.tidy);
+        if self.open.is_none() || (self.is_proving() && !tidying) || now.saturating_duration_since(last) < idle {
             return;
         }
+        self.yield_tidy();
         self.sign_out(out);
         let mins = idle.as_secs() / 60;
         out.push(Event::Done {
@@ -1185,8 +1210,9 @@ impl Core {
         out.push(Event::Registration(view));
     }
 
-    /// Nothing is being proved and the prover is usable.
+    /// Nothing is being proved and the prover is usable (a background merge stops for it).
     fn ready_to_send(&mut self) -> Result<(), WalletError> {
+        self.yield_tidy();
         if self.is_proving() {
             return Err(WalletError::Format("a payment is already being proved".into()));
         }
@@ -1269,7 +1295,12 @@ impl Core {
     }
 
     /// Start the prover thread for a prepared payment.
-    fn start_prove(&mut self, mut prepared: PreparedSend, out: &mut Vec<Event>) -> Result<(), WalletError> {
+    fn start_prove(&mut self, prepared: PreparedSend, out: &mut Vec<Event>) -> Result<(), WalletError> {
+        self.start_prove_held(prepared, None, out)
+    }
+
+    /// [`Self::start_prove`], holding the prover slot `slot` until the proof is made.
+    fn start_prove_held(&mut self, mut prepared: PreparedSend, slot: Option<SlotGuard>, out: &mut Vec<Event>) -> Result<(), WalletError> {
         self.follow_fork();
         let input = std::mem::replace(&mut prepared.prover_input, Zeroizing::new(Vec::new()));
         let (cancel, progress) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
@@ -1278,14 +1309,18 @@ impl Core {
             Some(over) => {
                 // the override sees the statement and context too (a test double binds both)
                 let job = proving_copy(&prepared, input);
-                std::thread::Builder::new().name("z0-wallet-prover".into()).spawn(move || over(&job, &c))
+                std::thread::Builder::new().name("z0-wallet-prover".into()).spawn(move || {
+                    let _slot = slot;
+                    over(&job, &c)
+                })
             }
-            None => std::thread::Builder::new()
-                .name("z0-wallet-prover".into())
-                .spawn(move || prove(&cfg, &input, &mut |p| *pr.lock().unwrap() = Some(p.clone()), &c).map_err(|e| cfg.explain_failure(e, inputs))),
+            None => std::thread::Builder::new().name("z0-wallet-prover".into()).spawn(move || {
+                let _slot = slot;
+                prove(&cfg, &input, &mut |p| *pr.lock().unwrap() = Some(p.clone()), &c).map_err(|e| cfg.explain_failure(e, inputs))
+            }),
         }
         .map_err(WalletError::Io)?;
-        self.job = Some(ProveJob { thread, cancel, progress, prepared, last_report: 0, automatic: false, prep: false });
+        self.job = Some(ProveJob { thread, cancel, progress, prepared, last_report: 0, automatic: false, prep: false, tidy: false });
         out.push(Event::Send(SendStatus::Proving { elapsed_secs: 0, percent: 0 }));
         Ok(())
     }
@@ -1445,7 +1480,7 @@ impl Core {
             Err(_) if cancelled => SendStatus::Cancelled,
             Err(e) => SendStatus::Failed(e.to_string()),
             Ok(proof) => {
-                if !job.prep {
+                if !job.prep && !job.tidy {
                     out.push(Event::Send(SendStatus::Submitting));
                 }
                 match self.submit_proof(&job.prepared, &proof) {
@@ -1462,6 +1497,14 @@ impl Core {
         };
         if let Some(o) = &self.open {
             out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
+        }
+        if job.tidy {
+            if let SendStatus::Failed(e) = &status {
+                crate::log::line(&format!("background merge failed: {e}"));
+                self.tidy_pause = Some(Instant::now() + TIDY_RETRY);
+            }
+            out.push(Event::Tidy(self.tidy_text()));
+            return;
         }
         if job.prep {
             self.after_prep(out);
@@ -1519,6 +1562,70 @@ impl Core {
                 out.push(Event::StakePrep(self.prep_text()));
             }
         }
+    }
+
+    /// Stop a background merge (its proof is dropped; nothing was submitted).
+    fn yield_tidy(&mut self) {
+        let Some(job) = self.job.take_if(|j| j.tidy) else { return };
+        job.cancel.store(true, Ordering::Relaxed);
+        let _ = job.thread.join();
+    }
+
+    /// Start the next background merge ([`crate::tidy`]) when the wallet is signed in with its
+    /// keys held, nobody used it for the idle time, nothing is proved, queued or prepared, and
+    /// the prover slot is free.
+    fn try_tidy(&mut self, now: Instant, out: &mut Vec<Event>) {
+        let s = self.settings.tidy.clone();
+        let idle = Duration::from_secs(u64::from(s.idle_minutes) * 60);
+        let (Some(o), Some(held)) = (self.open.as_ref(), self.held.clone()) else { return };
+        if !s.enabled || self.is_proving() || self.prep.is_some() || self.tidy_pause.is_some_and(|t| now < t) {
+            return;
+        }
+        if self.last_activity.is_some_and(|t| now.saturating_duration_since(t) < idle) || (self.settings.prover.pa2.is_none() && self.prove_override.is_none()) {
+            return;
+        }
+        if !o.wallet.scan().queued_sends.is_empty() || !o.wallet.staking().stake_queue.is_empty() {
+            return;
+        }
+        // The exact note of any bond size stays as it is.
+        let reserved: Vec<u64> = stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect();
+        let Some(group) = crate::tidy::next_merge(o.wallet.scan(), &reserved, &s, self.merge_inputs(), self.tidy_active) else {
+            self.tidy_active = false;
+            return;
+        };
+        let Ok(Some(slot)) = ProverSlot::from_env().try_acquire() else { return };
+        let Ok(mut rpc) = self.provider.connect(&self.settings.node) else { return };
+        let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
+        let o = self.open.as_mut().expect("checked");
+        bind_owner(&mut o.wallet, rpc.as_mut(), pa2.as_deref());
+        let prepared = (|| {
+            let floor = z0_wallet::fee_floor(&o.wallet, &node_info(rpc.as_mut())?, group.len())?;
+            let req = merge_request(&o.wallet, &group, 0, floor)?;
+            z0_wallet::send::prepare_send_notes(&o.wallet, &held.keys, rpc.as_mut(), &req, group.clone())
+        })();
+        let _ = o.wallet.save(&o.path);
+        let started = prepared.and_then(|p| self.start_prove_held(p, Some(slot), &mut Vec::new()));
+        match (started, self.job.as_mut()) {
+            (Ok(()), Some(j)) => {
+                j.automatic = true;
+                j.tidy = true;
+                self.tidy_active = true;
+                out.push(Event::Tidy(self.tidy_text()));
+            }
+            (r, _) => {
+                if let Err(e) = r {
+                    crate::log::line(&format!("background merge not started: {e}"));
+                }
+                self.tidy_pause = Some(now + TIDY_RETRY);
+            }
+        }
+    }
+
+    /// The Balance page's line about the background merges.
+    fn tidy_text(&self) -> String {
+        let Some(o) = &self.open else { return String::new() };
+        let running = self.job.as_ref().filter(|j| j.tidy).map(|j| j.prepared.inputs.len());
+        crate::tidy::status(o.wallet.scan(), running)
     }
 
     /// The Stake page's line under the amount: when its bond notes are ready.
@@ -1783,6 +1890,17 @@ impl Core {
                     out.push(Event::Done { op: Op::Settings, result: Err(e.to_string()) });
                 }
                 self.sched.request_now(now);
+            }
+            Command::SetTidy(on) => {
+                self.settings.tidy.enabled = on;
+                if !on {
+                    self.yield_tidy();
+                    self.tidy_active = false;
+                    out.push(Event::Tidy(self.tidy_text()));
+                }
+                let r = self.persist().map(|()| "Settings saved.".to_string());
+                out.push(Event::Settings(self.settings.clone()));
+                out.push(Event::Done { op: Op::Settings, result: r.map_err(|e| e.to_string()) });
             }
             Command::SetAutoRegister(on) => {
                 self.settings.auto_register = on;
@@ -2308,6 +2426,12 @@ impl Core {
         }
         if ok && self.prep.is_some() {
             self.try_prepare(&mut out);
+        }
+        if ok {
+            self.try_tidy(now, &mut out);
+            if self.open.is_some() && !self.job.as_ref().is_some_and(|j| j.tidy) {
+                out.push(Event::Tidy(self.tidy_text()));
+            }
         }
         out
     }

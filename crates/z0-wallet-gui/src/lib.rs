@@ -33,6 +33,7 @@ pub mod qr;
 pub mod schedule;
 pub mod secret;
 pub mod settings;
+pub mod tidy;
 pub mod tray;
 pub mod worker;
 
