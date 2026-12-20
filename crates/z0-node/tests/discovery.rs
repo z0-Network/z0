@@ -154,6 +154,33 @@ fn a_new_node_finds_the_others_through_one_seed_and_syncs_without_it() {
     }
 }
 
+/// A seed's address learned like any other is not dialed as a book peer: the seed stays the
+/// last resort, and the node lets it go once other peers settled.
+#[test]
+fn a_seed_is_never_a_book_peer_and_is_let_go_once_others_settled() {
+    let seed = peer("seed-book", PeerLimits::default(), true);
+    let t0 = now();
+    mine(&seed, t0 + 1, 70);
+    let others: Vec<Peer> = ["sa", "sb", "sc"].iter().map(|t| peer(t, PeerLimits::default(), true)).collect();
+    for o in &others {
+        o.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to learn the three public nodes", 30, || seed.net.address_count() >= 3);
+    let wallet = peer("wallet-book", PeerLimits::default(), false);
+    assert!(wallet.net.add_address(seed.addr));
+    wallet.net.discover(vec![seed.target()]);
+    wait_for("the wallet to dial the three it learned from the seed", 30, || wallet.kinds(PeerKind::Discovered) == 3);
+    assert!(wallet.net.peers().iter().all(|p| p.kind != PeerKind::Discovered || p.addr != Some(seed.addr)), "the seed is not a book peer");
+    wait_for("the seed to be released", 60, || wallet.kinds(PeerKind::Seed) == 0);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(wallet.kinds(PeerKind::Seed), 0, "not dialed again with enough peers");
+    assert!(wallet.net.peers().iter().all(|p| p.addr != Some(seed.addr)));
+    for p in others.iter().chain([&seed, &wallet]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
 #[test]
 fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
     // A seed with two inbound slots that never evicts.

@@ -115,7 +115,9 @@
 //! peers (`peer` arguments, `z0d.json` `peers`) are kept connected as before; seeds
 //! (`--seed`) are the last resort: dialed only while the node has fewer than two other
 //! outbound peers and its book offers nothing (or has offered nothing that connected for
-//! [`Discovery::seed_wait`]), and released once half the target is reached. Outbound peers
+//! [`Discovery::seed_wait`]), and released once [`seeds_may_go`] book peers have been
+//! connected for [`SEED_SETTLE`]. The seeds' own addresses are resolved and never dialed as book
+//! peers; a book peer that turns out to be a seed is released like one. Outbound peers
 //! that gave nothing new for [`Discovery::stall`] while others did are rotated out. A node
 //! whose tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher one (or
 //! the tip is that old) drops the outbound peers that gave it no block and dials a seed
@@ -340,6 +342,10 @@ const VOTE_STEM_FLUFF: f64 = 0.5;
 const MAX_DIALING: usize = 3;
 /// Other outbound peers below which seeds are dialed.
 const SEED_FLOOR: usize = 2;
+/// A book peer counts towards releasing the seeds once connected this long; seed names are
+/// resolved again this often.
+const SEED_SETTLE: Duration = Duration::from_secs(30);
+const SEED_RESOLVE: Duration = Duration::from_secs(3600);
 /// A stuck node keeps outbound peers connected for less than this, and drops at most
 /// [`UNSTICK_CALM`] at a time while no peer claims a higher tip.
 const UNSTICK_GRACE: Duration = Duration::from_secs(120);
@@ -491,6 +497,7 @@ struct Outbound {
     /// The tip height and since when it is unchanged, and the last time stuck peers went.
     tip: Option<(u64, Instant)>,
     last_unstick: Option<Instant>,
+    last_resolve: Option<Instant>,
 }
 
 /// Misbehaviour points (module docs).
@@ -765,6 +772,22 @@ fn unstick_victims(peers: &[Quiet], now: Instant, stale: Duration, ahead: bool) 
         quiet.truncate(UNSTICK_CALM);
     }
     quiet.into_iter().map(|p| p.id).collect()
+}
+
+/// Outbound connections to seeds: dialed as one, or a book peer at an address a seed has.
+fn seed_connections(peers: &[(PeerInfo, Instant, Option<Instant>)], seed_addrs: &HashSet<SocketAddr>) -> Vec<PeerId> {
+    peers
+        .iter()
+        .filter(|(i, _, _)| i.kind == PeerKind::Seed || (i.kind == PeerKind::Discovered && i.addr.is_some_and(|a| seed_addrs.contains(&a))))
+        .map(|(i, _, _)| i.id)
+        .collect()
+}
+
+/// Whether the seeds may go: `settled` book peers (not seeds) connected for [`SEED_SETTLE`],
+/// at least half the outbound target but never more than [`SEED_FLOOR`] + 1, and the tip not
+/// stuck.
+fn seeds_may_go(settled: usize, target_outbound: usize, stuck: bool) -> bool {
+    !stuck && settled >= (target_outbound / 2).clamp(1, SEED_FLOOR + 1)
 }
 
 /// Wait up to `wait` for the first bytes of a newcomer's handshake.
@@ -2108,6 +2131,8 @@ impl Network {
         let net = self.clone();
         thread::spawn(move || {
             let mut st = Outbound::default();
+            net.resolve_seeds(&seeds, true);
+            st.last_resolve = Some(Instant::now());
             while !net.is_stopped() {
                 let d = net.discovery();
                 thread::sleep(d.tick);
@@ -2116,6 +2141,28 @@ impl Network {
                 }
             }
         });
+    }
+
+    /// Add the addresses the seed names resolve to, so they are never dialed as book peers;
+    /// in the background unless `wait`.
+    fn resolve_seeds(&self, seeds: &[PeerTarget], wait: bool) {
+        if self.proxy().is_some() || seeds.is_empty() {
+            return;
+        }
+        let (net, names): (Self, Vec<String>) = (self.clone(), seeds.iter().map(|t| t.addr.clone()).filter(|a| !crate::socks::is_onion(a)).collect());
+        let resolve = move || {
+            let found: Vec<SocketAddr> = names.iter().filter_map(|n| n.to_socket_addrs().ok()).flatten().collect();
+            let mut known = net.seed_addrs.lock().unwrap();
+            if known.len() + found.len() > 64 {
+                known.clear();
+            }
+            known.extend(found.into_iter().take(64));
+        };
+        if wait {
+            resolve();
+        } else {
+            thread::spawn(resolve);
+        }
     }
 
     /// Whether the tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher
@@ -2164,13 +2211,19 @@ impl Network {
         let now = Instant::now();
         let unow = unix_now();
         let peers: Vec<(PeerInfo, Instant, Option<Instant>)> = self.peers.lock().unwrap().iter().map(|p| (p.info.clone(), p.since, p.tx.last_useful())).collect();
-        let count = |k: PeerKind| peers.iter().filter(|(i, _, _)| i.kind == k).count();
-        let (discovered, manual) = (count(PeerKind::Discovered), count(PeerKind::Manual));
-        let seeds_up: Vec<PeerId> = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Seed).map(|(i, _, _)| i.id).collect();
+        if st.last_resolve.is_none_or(|t| now.duration_since(t) >= SEED_RESOLVE) {
+            st.last_resolve = Some(now);
+            self.resolve_seeds(seeds, false);
+        }
+        let seed_addrs = self.seed_addrs.lock().unwrap().clone();
+        let seeds_up = seed_connections(&peers, &seed_addrs);
+        let book_peers = || peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Discovered && !seeds_up.contains(&i.id));
+        let discovered = book_peers().count();
+        let settled = book_peers().filter(|(_, since, _)| now.duration_since(*since) >= SEED_SETTLE).count();
+        let manual = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Manual).count();
         let stuck = self.check_stuck(d, st, now);
         let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap().iter().copied().collect();
         let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
-        let seed_addrs = self.seed_addrs.lock().unwrap().clone();
         let me = (self.advertised(), *self.listening.lock().unwrap());
         let skip = |a: &SocketAddr| connected.contains(a) || seed_addrs.contains(a) || dialing.contains(a) || Some(*a) == me.0 || Some(*a) == me.1 || self.is_banned(a.ip());
         st.sources.retain(|a, _| connected.contains(a) || dialing.contains(a));
@@ -2258,9 +2311,10 @@ impl Network {
                 });
             }
         }
-        if !stuck && !seeds_up.is_empty() && discovered >= (d.target_outbound / 2).max(1) {
+        if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck) {
             for p in self.peers.lock().unwrap().iter().filter(|p| seeds_up.contains(&p.info.id)) {
-                eprintln!("z0d: {discovered} other peers connected: seed {} released", p.info.target.as_deref().unwrap_or("?"));
+                let name = p.info.target.clone().or_else(|| p.info.addr.map(|a| a.to_string())).unwrap_or_else(|| "?".into());
+                eprintln!("z0d: {discovered} other peers connected: seed {name} released");
                 p.tx.disconnect();
             }
         }
@@ -4139,6 +4193,27 @@ mod tests {
         // No one claims more (the network may just be slow): a couple at a time.
         assert_eq!(unstick_victims(&peers, now, stale, false), vec![1, 6]);
         assert!(unstick_victims(&peers[1..5], now, stale, true).is_empty());
+    }
+
+    #[test]
+    fn seeds_are_let_go_once_enough_book_peers_settled() {
+        let now = Instant::now();
+        let at = |port: u16| SocketAddr::from(([198, 51, 100, 1], port));
+        let info = |id, kind, port| PeerInfo { id, addr: Some(at(port)), target: None, outbound: kind != PeerKind::Inbound, kind, identity: [0; 32] };
+        let peers = vec![
+            (info(1, PeerKind::Seed, 1), now, None),
+            (info(2, PeerKind::Discovered, 2), now, None),
+            (info(3, PeerKind::Discovered, 3), now, None),
+            (info(4, PeerKind::Inbound, 3), now, None),
+            (info(5, PeerKind::Manual, 3), now, None),
+        ];
+        let seeds: HashSet<SocketAddr> = [at(3)].into();
+        // A book peer at a seed's address is a seed; an inbound or configured one is not.
+        assert_eq!(seed_connections(&peers, &seeds), vec![1, 3]);
+        assert!(!seeds_may_go(2, 8, false));
+        assert!(seeds_may_go(3, 8, false));
+        assert!(!seeds_may_go(8, 8, true), "never while the tip is stuck");
+        assert!(seeds_may_go(1, 2, false));
     }
 
     #[test]
