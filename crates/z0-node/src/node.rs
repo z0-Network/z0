@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha3::{Digest, Sha3_512};
@@ -127,11 +127,17 @@ const REMEMBERED_GENERATION: usize = 4096;
 pub struct Remembering {
     inner: Arc<dyn PaymentProofVerifier>,
     accepted: Mutex<(HashSet<Digest64>, HashSet<Digest64>)>,
+    /// Proofs being verified right now: a payment relayed by several peers at once is verified
+    /// by the first call, the others wait for its outcome.
+    running: Mutex<HashMap<Digest64, Flight>>,
 }
+
+/// Outcome of one verification, shared with the calls waiting for it.
+type Flight = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
 
 impl Remembering {
     pub fn new(inner: Arc<dyn PaymentProofVerifier>) -> Self {
-        Self { inner, accepted: Mutex::default() }
+        Self { inner, accepted: Mutex::default(), running: Mutex::default() }
     }
 
     fn key(digests: &TxDigests, context: &TransportContext) -> Digest64 {
@@ -178,13 +184,48 @@ impl PaymentProofVerifier for Remembering {
                 return Ok(());
             }
         }
-        in_verify_slot(|| self.inner.verify(statement, proof, context))?;
-        let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.0.len() >= REMEMBERED_GENERATION {
-            seen.1 = std::mem::take(&mut seen.0);
+        let flight = {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = running.get(&key).cloned() {
+                drop(running);
+                let (out, done) = &*f;
+                let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match out.as_ref() {
+                        Some(o) => return o.clone(),
+                        None => out = done.wait(out).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            }
+            // Accepted while we took the lock: the caller that verified it is done.
+            if self.accepted(&TxDigests { statement: *digests.0, proof: *digests.1 }, context) {
+                return Ok(());
+            }
+            let f = Flight::default();
+            running.insert(key, f.clone());
+            f
+        };
+        // Cleared even if the verifier panics, so waiters are never left behind.
+        struct Land<'a>(&'a Remembering, Digest64, Flight, Option<Result<(), String>>);
+        impl Drop for Land<'_> {
+            fn drop(&mut self) {
+                let out = self.3.take().unwrap_or_else(|| Err("payment proof verification aborted".into()));
+                if out.is_ok() {
+                    let mut seen = self.0.accepted.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.0.len() >= REMEMBERED_GENERATION {
+                        seen.1 = std::mem::take(&mut seen.0);
+                    }
+                    seen.0.insert(self.1);
+                }
+                self.0.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+                *self.2 .0.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+                self.2 .1.notify_all();
+            }
         }
-        seen.0.insert(key);
-        Ok(())
+        let mut land = Land(self, key, flight, None);
+        let out = in_verify_slot(|| self.inner.verify(statement, proof, context));
+        land.3 = Some(out.clone());
+        out
     }
 }
 
@@ -2384,6 +2425,41 @@ fn unregistered_reason(to: &str) -> String {
     match z0_address::short::is_short_address(to) {
         true => format!("payout {} is not a registered address: give the long address", z0_address::short_form(to)),
         false => format!("payout {} is not a registered address", z0_address::short_form(to)),
+    }
+}
+
+#[cfg(test)]
+mod remembering_tests {
+    use super::*;
+
+    /// Accepts proof `[1]` only, slowly; counts real verifications.
+    struct Slow(AtomicUsize);
+    impl PaymentProofVerifier for Slow {
+        fn verify(&self, _: &[u8], proof: &[u8], _: &TransportContext) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            (proof == [1]).then_some(()).ok_or_else(|| "bad proof".into())
+        }
+    }
+
+    fn context() -> TransportContext {
+        TransportContext { chain_id: [1; 32], protocol_version: 1, validation_tag: [2; 32], anchor: [3; 64], origin_count: 4, origin_root: [5; 64], parent_height: 6 }
+    }
+
+    #[test]
+    fn the_same_payment_relayed_at_once_is_verified_once() {
+        let slow = Arc::new(Slow(AtomicUsize::new(0)));
+        let v = Remembering::new(slow.clone());
+        for (proof, want, verified) in [([1u8], Ok(()), 1), ([2u8], Err("bad proof".to_string()), 2)] {
+            let outs: Vec<_> = std::thread::scope(|s| (0..6).map(|_| s.spawn(|| v.verify(b"s", &proof, &context()))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+            assert!(outs.iter().all(|o| *o == want), "{outs:?}");
+            assert_eq!(slow.0.load(Ordering::SeqCst), verified);
+            assert!(v.running.lock().unwrap().is_empty());
+        }
+        // Accepted is remembered; a refusal is verified again.
+        assert!(v.verify(b"s", &[1], &context()).is_ok());
+        assert!(v.verify(b"s", &[2], &context()).is_err());
+        assert_eq!(slow.0.load(Ordering::SeqCst), 3);
     }
 }
 
