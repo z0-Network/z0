@@ -1091,7 +1091,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             };
             report_migration(w.migration_notice());
             let mut rpc = node.connect()?;
-            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
             print_sync(&sync(&mut w, &mut rpc)?);
             let r = receive(&mut w, &keys, &mut rpc)?;
             w.save(&cli.wallet)?;
@@ -1272,7 +1272,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
             drop(pass);
             let mut rpc = node.connect()?;
-            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
             print_sync(&sync(&mut w, &mut rpc)?);
             receive(&mut w, &keys, &mut rpc)?;
             w.save(&cli.wallet)?;
@@ -1316,7 +1316,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             drop(pass);
             let fee = parse_fee(fee)?;
             let mut rpc = node.connect()?;
-            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, pay.pa2_prover.as_deref())?;
             print_sync(&sync(&mut w, &mut rpc)?);
             receive(&mut w, &keys, &mut rpc)?;
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
@@ -1468,6 +1468,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
             drop(pass);
             let mut rpc = node.connect()?;
+            z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             sync(&mut w, &mut rpc)?;
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             let info = stake::staking_info(&mut rpc)?;

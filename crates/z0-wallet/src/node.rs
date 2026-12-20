@@ -376,7 +376,7 @@ pub fn attach_owner_binder(wallet: &mut crate::Wallet, rpc: &mut dyn NodeRpc, pa
     if wallet.owner_binder().is_some() {
         return Ok(true);
     }
-    let Some(exe) = pa2_prover.map(std::path::Path::to_path_buf).or_else(|| std::env::var_os("Z0_PA2_PROVER").map(std::path::PathBuf::from)) else {
+    let Some(exe) = pa2_prover.map(std::path::Path::to_path_buf).or_else(crate::prover::find_pa2_prover) else {
         return Ok(false);
     };
     let kind = match wallet.address_form() {
@@ -697,6 +697,30 @@ pub(crate) mod tests {
         s.genesis_time = now - 30 * 86_400;
         assert!(!on_another_chain(&s, now - 30 * 86_400, now));
         assert!(on_another_chain(&s, now - 3_600, now));
+    }
+
+    struct NoCalls;
+
+    impl NodeRpc for NoCalls {
+        fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
+            Err(WalletError::Node(format!("unexpected call {method}")))
+        }
+    }
+
+    #[test]
+    fn a_d2_bound_wallet_takes_its_owner_binder_from_the_given_prover() {
+        use crate::{CapabilityForm, KdfParams, Wallet};
+        let pass = b"correct horse battery";
+        let binding = |_: &[u8]| -> Result<[u8; 64], WalletError> { Ok([9; 64]) };
+        let (mut d2, _) = Wallet::create_with_phrase_as("z0-dev", pass, KdfParams::insecure_for_tests(), CapabilityForm::V3(Some(("pa2-d2", &binding)))).unwrap();
+        assert!(d2.owner_binder().is_none());
+        let exe = std::path::Path::new("pa2-prover");
+        assert!(attach_owner_binder(&mut d2, &mut NoCalls, Some(exe)).unwrap());
+        assert!(d2.owner_binder().is_some());
+        // A wallet whose owner binding is SHA3-512 of its key needs none.
+        let (mut plain, _) = Wallet::create_with_phrase_as("z0-dev", pass, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
+        assert!(!attach_owner_binder(&mut plain, &mut NoCalls, Some(exe)).unwrap());
+        assert!(plain.owner_binder().is_none());
     }
 
     /// A local port and what the peer behind it does with one request.
