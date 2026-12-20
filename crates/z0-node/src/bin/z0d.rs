@@ -3,7 +3,7 @@
 //!            [--public-rpc-trust-proxy] [--public-rpc-max-request-mib N] [--public-rpc-rate R]]
 //!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
 //!            [--seed host:port ...] [--no-discovery] [--outbound N]
-//!            [--advertise auto|off|host:port] [--upnp]
+//!            [--advertise auto|off|host:port] [--upnp] [--archive | --prune-depth N]
 //!            [--voter host:port [--voter-listen addr:port] [--voter-setup FILE]]
 //!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
 //!        z0d status [--network main|test|dev] [--json] [data_dir] [rpc_addr]
@@ -32,6 +32,11 @@
 //! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
 //! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
 //! pairing code is printed at start. `--voter-setup` first takes a voter key the wallet made.
+//!
+//! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
+//! that are under the checkpoint or the finalized height; ids, statements and rewards stay.
+//! `--archive` (z0d.json `archive`) keeps every block whole, as seeds should; `--prune-depth N`
+//! sets the depth in blocks (at least the reorg horizon).
 //!
 //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
 //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
@@ -316,6 +321,11 @@ fn main() {
         } else if a == "--seed" || a.starts_with("--seed=") {
             let v = a.strip_prefix("--seed=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
             net_args.seeds.push(PeerTarget::parse(&v).unwrap_or_else(|e| fail(format!("--seed: {e}"))));
+        } else if a == "--archive" {
+            net_args.archive = true;
+        } else if a == "--prune-depth" || a.starts_with("--prune-depth=") {
+            let v = a.strip_prefix("--prune-depth=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            net_args.prune_depth = Some(v.parse().unwrap_or_else(|_| fail("--prune-depth needs a number of blocks".into())));
         } else if a == "--no-discovery" {
             net_args.no_discovery = true;
         } else if a == "--upnp" {
@@ -422,6 +432,21 @@ fn main() {
     if let Some(fee) = min_relay_fee {
         node.set_min_relay_fee(fee);
     }
+    if net_args.archive || config.archive == Some(true) {
+        node.set_prune_depth(None);
+        eprintln!("z0d: archive node: every block is kept with its proofs");
+    } else {
+        if let Some(depth) = net_args.prune_depth.or(config.prune_depth) {
+            if depth < z0_node::votes::REORG_HORIZON {
+                fail(format!("--prune-depth must be at least {} blocks (the reorg horizon)", z0_node::votes::REORG_HORIZON));
+            }
+            node.set_prune_depth(Some(depth));
+        }
+        eprintln!(
+            "z0d: proofs of blocks {} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)",
+            node.prune_depth().unwrap_or_default()
+        );
+    }
     let pool = *node.mempool().limits();
     eprintln!(
         "z0d: mempool up to {} MiB, {} payments, minimum relay fee {} atoms per MiB",
@@ -430,6 +455,20 @@ fn main() {
         pool.min_fee_per_mib
     );
     let node = Arc::new(Mutex::new(node));
+    if node.lock().unwrap().prune_depth().is_some() {
+        let node = node.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            loop {
+                match z0_node::prune::run(&node) {
+                    Ok(p) if p.records > 0 => eprintln!("z0d: dropped the proofs of {} stored blocks ({} MiB)", p.records, p.freed >> 20),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("z0d: proof pruning: {e}"),
+                }
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            }
+        });
+    }
     let net = Network::with_identity(node.clone(), rpc::now, identity);
     net.set_dandelion(dandelion);
     let mut limits = net.limits();
@@ -576,6 +615,8 @@ struct NetArgs {
     upnp: bool,
     outbound: Option<usize>,
     advertise: Option<String>,
+    archive: bool,
+    prune_depth: Option<u64>,
 }
 
 /// `--voter` options.

@@ -376,7 +376,7 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
     let (mut answer_bytes, mut statement_bytes, mut stored_read) = (genesis_bytes, 0usize, 0usize);
     let mut decoded: Vec<Decoded> = Vec::new();
     for (height, id, r) in entries {
-        let Ok(stored) = reader.read(r) else { break };
+        let Ok(stored) = reader.read_statements(r) else { break };
         stored_read += r.len as usize;
         let (Some(header), Some((body, stake))) = (ChildHeader::from_bytes(&stored.header), decode_block_body(&stored.body)) else { break };
         drop(stored);
@@ -491,12 +491,12 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
     let mut headers: Vec<Value> = Vec::new();
     let tx = |t: &z0_ledger::TxDigest| json!({"kind": t.kind, "statement": hex::encode(t.statement), "proof": hex::encode(t.proof), "reference_height": t.reference_height, "suite": t.suite});
     for (height, id, r) in entries {
-        let Ok(stored) = reader.read(r) else { break };
+        let Ok(stored) = reader.read_opened(r) else { break };
         stored_read += r.len as usize;
-        let (Some(seal), Some((body, stake))) = (z0_mining::BlockSeal::from_bytes(&stored.seal), decode_block_body(&stored.body)) else { break };
-        let digest = z0_ledger::BodyDigest::of(&body, &stake);
+        let Some(seal) = z0_mining::BlockSeal::from_bytes(&stored.seal) else { break };
+        let (digest, header) = (stored.digest, stored.header.to_bytes());
         let plain = seal.seal.to_bytes();
-        let size = 1024 + 2 * (stored.header.len() + plain.len()) + 132 * (digest.reward_outputs.len() + digest.reward_openings.len()) + 340 * (digest.payments.len() + digest.stake.len());
+        let size = 1024 + 2 * (header.len() + plain.len()) + 132 * (digest.reward_outputs.len() + digest.reward_openings.len()) + 340 * (digest.payments.len() + digest.stake.len());
         if !headers.is_empty() && answer_bytes + size > limits.max_answer_bytes {
             more = true;
             break;
@@ -505,7 +505,7 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
         headers.push(json!({
             "height": height,
             "id": hex::encode(id),
-            "header": hex::encode(&stored.header),
+            "header": hex::encode(header),
             "seal": hex::encode(plain),
             "anchors": seal.anchors.as_ref().and_then(|s| s.digest()).map(hex::encode),
             "reward_outputs": digest.reward_outputs.iter().map(hex::encode).collect::<Vec<_>>(),

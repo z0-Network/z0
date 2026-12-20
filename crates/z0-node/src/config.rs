@@ -23,6 +23,8 @@
 //!   others (`crate::p2p` discovery). `discovery` (default true), `outbound` (default 8),
 //!   `advertise` (`auto`, `off` or `host:port`) and `upnp` (default false) as the z0d options
 //!   of the same names.
+//! * `archive` (default false) and `prune_depth`: as `--archive` and `--prune-depth`
+//!   (`crate::prune`).
 
 use std::path::Path;
 use std::time::Duration;
@@ -78,6 +80,12 @@ pub struct NodeConfig {
     /// Ask the router to open the P2P port (`--upnp`).
     #[serde(default)]
     pub upnp: Option<bool>,
+    /// Keep every block with its proofs (`--archive`; default false: `crate::prune`).
+    #[serde(default)]
+    pub archive: Option<bool>,
+    /// Blocks below the tip before proofs may be dropped (`--prune-depth`).
+    #[serde(default)]
+    pub prune_depth: Option<u64>,
 }
 
 fn targets(list: &[PeerConfig]) -> Result<Vec<PeerTarget>, String> {
@@ -167,5 +175,7 @@ mod tests {
         .unwrap();
         assert_eq!(d.seed_targets().unwrap()[0].pin, Some(id.fingerprint()));
         assert_eq!((d.discovery, d.outbound, d.advertise.as_deref(), d.upnp), (Some(false), Some(4), Some("off"), Some(true)));
+        let p: NodeConfig = serde_json::from_value(serde_json::json!({"archive": true, "prune_depth": 50000})).unwrap();
+        assert_eq!((p.archive, p.prune_depth), (Some(true), Some(50000)));
     }
 }

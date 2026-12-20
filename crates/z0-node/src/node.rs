@@ -757,6 +757,8 @@ pub struct Node {
     folded_back: Vec<z0_ledger::PaymentTx>,
     /// Co-child anchor chains whose relayed tip was last seen too old (`note_relay_ages`).
     stale_relays: std::collections::BTreeSet<u8>,
+    /// Blocks below the tip before proofs may be dropped (`crate::prune`); `None`: keep all.
+    prune_depth: Option<u64>,
 }
 
 pub struct OpenReport {
@@ -1033,7 +1035,7 @@ impl Node {
         let opened = BlockStore::open_from(&path, from, |r, b| {
             let index = replayed;
             replayed += 1;
-            let Opened { header, seal, body, stake, digest } = b;
+            let Opened { header, seal, body, stake, digest, .. } = b;
             let statements = (strip_proofs(&body), stake.iter().map(|t| StakeTx { proof: vec![], ..t.clone() }).collect::<Vec<_>>());
             let seal = BlockSeal::from_bytes(&seal).ok_or(NodeError::BadEncoding("stored seal"))?;
             let at = (header.height, block_id_of_digest(&header.parent, header.height, &digest));
@@ -1088,6 +1090,7 @@ impl Node {
         let mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
         let stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
         let reader = store.reader();
+        let prune_depth = Some(crate::prune::default_depth(params.emission().block_target_seconds));
         let mut node = Self {
             params,
             chain,
@@ -1123,6 +1126,7 @@ impl Node {
             root_check,
             folded_back: vec![],
             stale_relays: Default::default(),
+            prune_depth,
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -2189,9 +2193,35 @@ impl Node {
 
     /// The best-chain block at `height` with its stored bytes, read from disk (`None` for
     /// genesis, which has no stored record, and for heights above the tip).
+    /// A block kept in digest form (`crate::prune`) comes with the dropped proofs empty: its
+    /// statements and rewards, not a block to relay.
     pub fn best_block_at(&self, height: u64) -> Option<(BlockId, StoredBlock)> {
         let (id, r) = self.best_ref(height)?;
-        self.read(&r).map(|b| (id, b))
+        match self.reader.read_statements(r) {
+            Ok(b) => Some((id, b)),
+            Err(e) => {
+                eprintln!("z0d: block store read failed: {e}");
+                None
+            }
+        }
+    }
+
+    /// Blocks below the tip before their proofs may be dropped; `None` on an archive node.
+    pub fn prune_depth(&self) -> Option<u64> {
+        self.prune_depth
+    }
+
+    pub fn set_prune_depth(&mut self, depth: Option<u64>) {
+        self.prune_depth = depth;
+    }
+
+    pub fn store_path(&self) -> std::path::PathBuf {
+        self.dir.join("blocks.z0")
+    }
+
+    /// End of the last record of the block store.
+    pub fn store_end(&self) -> u64 {
+        self.store.end()
     }
 
     /// The id of the best-chain block at `height` and where it is stored (not genesis). Cheap:

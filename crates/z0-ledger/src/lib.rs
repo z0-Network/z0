@@ -1795,9 +1795,10 @@ impl Ledger {
 
     /// As `accept_block_full`, with the body's digest form computed by the caller: the block id
     /// and the proof checks use its statement and proof digests, so no proof is hashed here.
-    /// `digest` must be `BodyDigest::of(&body, &stake)`.
+    /// `digest` must be `BodyDigest::of(&body, &stake)`, except that a proof may be left out
+    /// (empty) of a block whose proofs need no verification: `digest` then has its digest.
     pub fn accept_block_digested(&mut self, parent: BlockId, body: BlockBody, stake: Vec<StakeTx>, digest: BodyDigest) -> Result<(BlockId, Accepted), LedgerError> {
-        debug_assert!(digest == BodyDigest::of(&body, &stake), "a body digest of other bytes");
+        debug_assert!(digest.covers(&body, &stake), "a body digest of other bytes");
         if !stake::within_block_limits(&stake) {
             return Err(LedgerError::BlockLimits);
         }
@@ -2397,6 +2398,22 @@ impl BodyDigest {
                 .collect(),
             aggregate: body.aggregate.as_ref().map(aggregate::AggregateSection::digest),
         }
+    }
+
+    /// Whether this is the digest of `body` and `stake`, where a transaction whose proof was
+    /// left out (empty) may carry any proof digest.
+    pub fn covers(&self, body: &BlockBody, stake: &[StakeTx]) -> bool {
+        let mut of = Self::of(body, stake);
+        let fill = |mine: &mut [TxDigest], given: &[TxDigest], empty: Vec<bool>| {
+            for ((m, g), e) in mine.iter_mut().zip(given).zip(empty) {
+                if e {
+                    m.proof = g.proof;
+                }
+            }
+        };
+        fill(&mut of.payments, &self.payments, body.payments.iter().map(|t| t.proof.is_empty()).collect());
+        fill(&mut of.stake, &self.stake, stake.iter().map(|t| t.proof.is_empty()).collect());
+        of == *self
     }
 
     /// `(index, suite)` of the payments whose suite is not the default.

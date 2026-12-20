@@ -5,7 +5,8 @@
 //! * [`store`]: append-only, checksummed block store. On open every stored block is replayed
 //!   through consensus validation (`z0_mining::Chain::submit`); proofs are not verified again,
 //!   they were verified before the block was written. An interrupted final record is
-//!   truncated, any other damage refuses to open.
+//!   truncated, any other damage refuses to open. [`prune`] rewrites old blocks without their
+//!   proofs ([`stripped`]), keeping ids and statements.
 //! * [`node`]: block templates for both proof families and block submission.
 //! * [`mempool`]: private-payment admission against the tip, bounded in-memory pool, template
 //!   selection and re-checks after every new tip or reorg.
@@ -46,6 +47,7 @@ pub mod pool_share;
 pub mod portmap;
 pub mod rules;
 pub mod profile;
+pub mod prune;
 pub mod public_rpc;
 pub mod rpc;
 pub mod selfcheck;
@@ -57,6 +59,7 @@ pub mod staking;
 pub mod socks;
 pub mod stake_gate;
 pub mod store;
+pub mod stripped;
 pub mod transport;
 pub mod votes;
 pub mod wire;

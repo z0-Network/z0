@@ -27,7 +27,19 @@
 //!
 //! Memory: opening streams the file one record at a time, and the node keeps only a
 //! [`BlockRef`] (offset and length) per block; bodies are read back from disk on demand through
-//! a [`BlockReader`], which needs no node lock (records are never rewritten once appended).
+//! a [`BlockReader`], which needs no node lock.
+//!
+//! Digest form (`crate::stripped`): kind 2 records hold the body without its proofs,
+//!
+//!   payload: kind u8 (2) | header [181] | seal_len u32 BE | seal | body_len u64 BE | body
+//!            (digest form) | anything up to `len`
+//!   check: as above over the payload up to the body, body_len included
+//!
+//! A fresh node writes blocks it synced in this form as such. A node that drops proofs
+//! (`crate::prune`) rewrites old kind 1 records in place as kind 2 records of the same length:
+//! the bytes after the digest-form body are unused, and freed on file systems that can punch
+//! holes. Offsets and lengths never change, so every [`BlockRef`] stays valid. A rewrite is
+//! journaled ([`PRUNE_JOURNAL`]) and applied again on open if it was interrupted.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -42,6 +54,11 @@ use z0_mining::header::{ChildHeader, HEADER_BYTES};
 
 pub const MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 const KIND_BLOCK: u8 = 1;
+const KIND_STRIPPED: u8 = 2;
+/// Kind, header and seal length: the start of every payload.
+const HEAD: usize = 1 + HEADER_BYTES + 4;
+/// Pending in-place rewrites of the block store, next to it (`crate::prune`).
+pub const PRUNE_JOURNAL: &str = "blocks.z0.prune";
 /// Upper bound on one record (a block with maximum proofs); refuses absurd lengths early.
 const MAX_RECORD: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -56,9 +73,11 @@ pub struct StoredBlock {
 pub struct Opened {
     pub header: ChildHeader,
     pub seal: Vec<u8>,
+    /// In digest form (`stripped`) the dropped proofs are empty; `digest` still has them.
     pub body: BlockBody,
     pub stake: Vec<StakeTx>,
     pub digest: BodyDigest,
+    pub stripped: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +136,17 @@ impl Record {
         Self { bytes }
     }
 
+    /// A kind 2 record: `body` in digest form (`crate::stripped`), `id` the block's id.
+    pub fn stripped(header: &[u8], seal: &[u8], body: &[u8], id: &BlockId) -> Self {
+        let len = (HEAD + seal.len() + 8 + body.len()) as u64;
+        let (payload, check) = stripped_payload(header, seal, body, id, len);
+        let mut bytes = Vec::with_capacity(8 + payload.len() + 64);
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.extend_from_slice(&check);
+        Self { bytes }
+    }
+
     /// The record of `b`, hashing its body (`None` if the block does not decode).
     pub fn of(b: &StoredBlock) -> Option<Self> {
         let header = ChildHeader::from_bytes(&b.header)?;
@@ -149,13 +179,90 @@ impl PendingSync {
     }
 }
 
-/// Reads stored blocks by [`BlockRef`] with positional reads on its own file handle: no lock,
-/// safe beside appends.
+/// Reads stored blocks by [`BlockRef`] with positional reads on its own file handle: safe
+/// beside appends, and beside rewrites made through [`BlockReader::rewriting`].
 pub struct BlockReader {
     file: File,
-    /// Offsets of records whose checksum this reader already verified: records are never
-    /// rewritten in place, so a block served again is not hashed again.
+    /// Offsets of records whose checksum this reader already verified: a record changes only
+    /// through [`BlockReader::rewriting`], which forgets it, so a block served again is not
+    /// hashed again.
     checked: Mutex<HashSet<u64>>,
+    /// Held for reading by every read, for writing while records are rewritten in place.
+    gate: RwLock<()>,
+}
+
+/// A block as stored: in full, or in digest form (`stripped`, `block.body` then in the
+/// encoding of `crate::stripped`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub block: StoredBlock,
+    pub stripped: bool,
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_write(file, buf, offset)? {
+            0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
+            n => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give the bytes `offset..offset + len` back to the file system where it supports holes;
+/// they read as zeros afterwards. Elsewhere the bytes stay as they are.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn punch_hole(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    if len == 0 {
+        return;
+    }
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else { return };
+    // Best effort: a file system without hole support keeps the bytes.
+    unsafe {
+        libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, offset, len);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn punch_hole(_: &File, _: u64, _: u64) {}
+
+/// The payload of the record whose length field is at `at` (`len` from that field), up to the
+/// end of its body: unused bytes after a digest-form body are not read.
+fn read_payload(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    let bad = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+    if len < HEAD as u64 {
+        return Err(bad("block record too short"));
+    }
+    let mut head = vec![0u8; HEAD];
+    read_at(file, &mut head, at + 8)?;
+    if head[0] != KIND_STRIPPED {
+        let mut payload = vec![0u8; len as usize];
+        payload[..HEAD].copy_from_slice(&head);
+        read_at(file, &mut payload[HEAD..], at + 8 + HEAD as u64)?;
+        return Ok(payload);
+    }
+    let seal_len = u32::from_be_bytes(head[HEAD - 4..].try_into().expect("4 bytes")) as u64;
+    if HEAD as u64 + seal_len + 8 > len {
+        return Err(bad("block record too short"));
+    }
+    head.resize(HEAD + seal_len as usize + 8, 0);
+    read_at(file, &mut head[HEAD..], at + 8 + HEAD as u64)?;
+    let body_len = u64::from_be_bytes(head[head.len() - 8..].try_into().expect("8 bytes"));
+    let end = (head.len() as u64).checked_add(body_len).filter(|&e| e <= len).ok_or_else(|| bad("block record too short"))?;
+    let start = head.len();
+    head.resize(end as usize, 0);
+    read_at(file, &mut head[start..], at + 8 + start as u64)?;
+    Ok(head)
 }
 
 #[cfg(unix)]
@@ -179,31 +286,86 @@ fn read_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
 
 impl BlockReader {
     fn new(file: File) -> Self {
-        Self { file, checked: Mutex::new(HashSet::new()) }
+        Self { file, checked: Mutex::new(HashSet::new()), gate: RwLock::new(()) }
     }
 
-    /// The block whose record payload `r` points at.
-    pub fn read(&self, r: BlockRef) -> io::Result<StoredBlock> {
-        if r.len > MAX_RECORD {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "block record too large"));
-        }
+    /// The length field, payload (up to the end of the body) and check of the record `r`.
+    fn fetch(&self, r: BlockRef) -> io::Result<([u8; 8], Vec<u8>, [u8; 64])> {
         let bad = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+        if r.len > MAX_RECORD {
+            return Err(bad("block record too large"));
+        }
         let start = r.offset.checked_sub(8).ok_or_else(|| bad("bad block record offset"))?;
-        let mut record = vec![0u8; 8 + r.len as usize + 64];
-        read_at(&self.file, &mut record, start)?;
-        let (len, rest) = record.split_at(8);
-        let (payload, check) = rest.split_at(r.len as usize);
-        let len: [u8; 8] = len.try_into().expect("8 bytes");
+        let _read = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let mut len = [0u8; 8];
+        read_at(&self.file, &mut len, start)?;
         if u64::from_be_bytes(len) != r.len {
             return Err(bad("stored block record fails its checksum"));
         }
+        let payload = read_payload(&self.file, start, r.len)?;
+        let mut check = [0u8; 64];
+        read_at(&self.file, &mut check, start + 8 + r.len)?;
+        Ok((len, payload, check))
+    }
+
+    fn verify(&self, r: BlockRef, len: &[u8; 8], payload: &[u8], check: &[u8; 64]) -> io::Result<()> {
         if !self.checked.lock().unwrap().contains(&r.offset) {
-            if open_record(&len, payload).is_none_or(|(_, c)| c[..] != *check) {
-                return Err(bad("stored block record fails its checksum"));
+            if open_record(len, payload).is_none_or(|(_, c)| c != *check) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "stored block record fails its checksum"));
             }
             self.checked.lock().unwrap().insert(r.offset);
         }
-        decode(payload).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stored block record does not decode"))
+        Ok(())
+    }
+
+    /// The block whose record payload `r` points at, in full. A block kept in digest form is
+    /// refused (`ErrorKind::NotFound`): see [`BlockReader::read_loaded`].
+    pub fn read(&self, r: BlockRef) -> io::Result<StoredBlock> {
+        let loaded = self.read_loaded(r)?;
+        if loaded.stripped {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the proofs of this block were dropped"));
+        }
+        Ok(loaded.block)
+    }
+
+    /// The block whose record payload `r` points at, as stored.
+    pub fn read_loaded(&self, r: BlockRef) -> io::Result<Loaded> {
+        let (len, payload, check) = self.fetch(r)?;
+        self.verify(r, &len, &payload, &check)?;
+        decode(&payload).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stored block record does not decode"))
+    }
+
+    /// As [`BlockReader::read`], also for a block kept in digest form, whose body then comes
+    /// with the dropped proofs empty: for readers of statements and rewards, never to relay.
+    pub fn read_statements(&self, r: BlockRef) -> io::Result<StoredBlock> {
+        let Loaded { block, stripped } = self.read_loaded(r)?;
+        if !stripped {
+            return Ok(block);
+        }
+        let (body, stake, _) = crate::stripped::decode(&block.body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stored block record does not decode"))?;
+        Ok(StoredBlock { body: crate::stripped::statements_body(&body, &stake), ..block })
+    }
+
+    /// The block whose record payload `r` points at, decoded and with its body digest (each
+    /// proof of a full block is hashed).
+    pub fn read_opened(&self, r: BlockRef) -> io::Result<Opened> {
+        let (len, payload, check) = self.fetch(r)?;
+        match open_record(&len, &payload) {
+            Some((opened, c)) if c == check => Ok(opened),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "stored block record fails its checksum")),
+        }
+    }
+
+    /// Run `f`, which rewrites the records at the payload offsets `offsets` in place, with
+    /// every read of this reader held off.
+    pub(crate) fn rewriting<T>(&self, offsets: &[u64], f: impl FnOnce() -> T) -> T {
+        let _write = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        let out = f();
+        let mut checked = self.checked.lock().unwrap();
+        for o in offsets {
+            checked.remove(o);
+        }
+        out
     }
 }
 
@@ -332,8 +494,9 @@ impl BodySource for StoreBodies {
 const OPEN_BATCH_BYTES: u64 = 32 << 20;
 const OPEN_BATCH_RECORDS: usize = 1024;
 
-/// The length field, check and payload of the record at `at`, if it is whole.
-fn read_raw(file: &File, at: u64, size: u64) -> Option<([u8; 8], [u8; 64], Vec<u8>)> {
+/// The length field, check and payload (up to the end of the body) of the record at `at`, if
+/// it is whole.
+pub(crate) fn read_raw(file: &File, at: u64, size: u64) -> Option<([u8; 8], [u8; 64], Vec<u8>)> {
     let mut len_bytes = [0u8; 8];
     if at.checked_add(8)? > size {
         return None;
@@ -347,11 +510,74 @@ fn read_raw(file: &File, at: u64, size: u64) -> Option<([u8; 8], [u8; 64], Vec<u
     if end.checked_add(64)? > size {
         return None;
     }
-    let mut payload = vec![0u8; len as usize];
-    read_at(file, &mut payload, at + 8).ok()?;
+    let payload = read_payload(file, at, len).ok()?;
     let mut check = [0u8; 64];
     read_at(file, &mut check, end).ok()?;
     Some((len_bytes, check, payload))
+}
+
+/// Whole length of a record (length field, payload and check) from its length field.
+fn whole(len: &[u8; 8]) -> u64 {
+    8 + u64::from_be_bytes(*len) + 64
+}
+
+/// The kind and height of the record at `at` and its whole length, reading only its start.
+pub(crate) fn read_head(file: &File, at: u64, size: u64) -> Option<(u8, u64, u64)> {
+    let mut b = [0u8; 8 + HEAD];
+    if at.checked_add(b.len() as u64)? > size {
+        return None;
+    }
+    read_at(file, &mut b, at).ok()?;
+    let len: [u8; 8] = b[..8].try_into().ok()?;
+    let header = ChildHeader::from_bytes(&b[9..9 + HEADER_BYTES])?;
+    let w = whole(&len);
+    (u64::from_be_bytes(len) <= MAX_RECORD && at.checked_add(w)? <= size).then_some((b[8], header.height, w))
+}
+
+/// Whether a whole record that passes its check starts at `at`.
+pub(crate) fn is_record(file: &File, at: u64, size: u64) -> bool {
+    read_raw(file, at, size).is_some_and(|(len, check, payload)| open_record(&len, &payload).is_some_and(|(_, c)| c == check))
+}
+
+/// The kind 2 payload and check of a record with length field `len`, its body in digest form.
+fn stripped_payload(header: &[u8], seal: &[u8], body: &[u8], id: &BlockId, len: u64) -> (Vec<u8>, [u8; 64]) {
+    let mut p = Vec::with_capacity(HEAD + seal.len() + 8 + body.len());
+    p.push(KIND_STRIPPED);
+    p.extend_from_slice(header);
+    p.extend_from_slice(&(seal.len() as u32).to_be_bytes());
+    p.extend_from_slice(seal);
+    p.extend_from_slice(&(body.len() as u64).to_be_bytes());
+    let check = checksum(&len.to_be_bytes(), &p, id);
+    p.extend_from_slice(body);
+    (p, check)
+}
+
+/// The record at `at` rewritten in digest form, in the same space: its payload, which may be
+/// shorter than the old one, and its check. `None` if the record is not a full block with
+/// proofs to drop, or the digest form would not be shorter.
+pub(crate) fn strip_record(file: &File, at: u64, size: u64) -> Option<(u64, Vec<u8>, [u8; 64])> {
+    let (len, check, payload) = read_raw(file, at, size)?;
+    let (opened, expected) = open_record(&len, &payload)?;
+    if expected != check || opened.stripped || !crate::stripped::has_droppable_proofs(&opened.body, &opened.stake) {
+        return None;
+    }
+    let lean = crate::stripped::encode(&opened.body, &opened.stake, &opened.digest);
+    let id = block_id_of_digest(&opened.header.parent, opened.header.height, &opened.digest);
+    let slot = u64::from_be_bytes(len);
+    let (p, c) = stripped_payload(&opened.header.to_bytes(), &opened.seal, &lean, &id, slot);
+    (p.len() as u64 + 64 < slot).then_some((slot, p, c))
+}
+
+/// Write a record rewritten by [`strip_record`] over the one at `at` (`slot`: its payload
+/// length), then free the space after the new payload. Not synced.
+pub(crate) fn overwrite(file: &File, at: u64, slot: u64, payload: &[u8], check: &[u8; 64]) -> io::Result<()> {
+    if payload.len() as u64 > slot {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "rewritten record longer than its space"));
+    }
+    write_at(file, payload, at + 8)?;
+    write_at(file, check, at + 8 + slot)?;
+    punch_hole(file, at + 8 + payload.len() as u64, slot - payload.len() as u64);
+    Ok(())
 }
 
 /// Read the records of the store file at `path` in order without changing it. `each` gets
@@ -369,9 +595,8 @@ pub fn scan(path: &Path, mut each: impl FnMut(u64, u64, Opened) -> Result<(), St
     while let Some((len, check, payload)) = read_raw(&file, at, size) {
         match open_record(&len, &payload) {
             Some((block, expected)) if expected == check => {
-                let whole = 8 + payload.len() as u64 + 64;
-                each(at, whole, block)?;
-                at += whole;
+                each(at, whole(&len), block)?;
+                at += whole(&len);
             }
             _ => break,
         }
@@ -390,18 +615,42 @@ fn checksum(len: &[u8; 8], head: &[u8], id: &BlockId) -> [u8; 64] {
 }
 
 /// Decode a record payload and compute the check it must carry; `None` if it does not decode.
+/// A kind 2 payload may run on past its body (a record rewritten in place): that part is
+/// ignored.
 fn open_record(len: &[u8; 8], p: &[u8]) -> Option<(Opened, [u8; 64])> {
-    if p.first() != Some(&KIND_BLOCK) || p.len() < 1 + HEADER_BYTES + 4 {
+    let (kind, header, seal, head_len, body) = split(p)?;
+    let header = ChildHeader::from_bytes(header)?;
+    let (body, stake, digest, stripped) = match kind {
+        KIND_BLOCK => {
+            let (body, stake) = decode_block_body(body)?;
+            let digest = BodyDigest::of(&body, &stake);
+            (body, stake, digest, false)
+        }
+        _ => {
+            let (body, stake, digest) = crate::stripped::decode(body)?;
+            (body, stake, digest, true)
+        }
+    };
+    let check = checksum(len, &p[..head_len], &block_id_of_digest(&header.parent, header.height, &digest));
+    Some((Opened { header, seal: seal.to_vec(), body, stake, digest, stripped }, check))
+}
+
+/// Kind, header, seal, the length of the part the check covers, and the body of a payload.
+fn split(p: &[u8]) -> Option<(u8, &[u8], &[u8], usize, &[u8])> {
+    let kind = *p.first()?;
+    if !(kind == KIND_BLOCK || kind == KIND_STRIPPED) || p.len() < HEAD {
         return None;
     }
-    let at = 1 + HEADER_BYTES;
-    let seal_len = u32::from_be_bytes(p[at..at + 4].try_into().ok()?) as usize;
-    let body_at = (at + 4).checked_add(seal_len).filter(|&end| end <= p.len())?;
-    let header = ChildHeader::from_bytes(&p[1..at])?;
-    let (body, stake) = decode_block_body(&p[body_at..])?;
-    let digest = BodyDigest::of(&body, &stake);
-    let check = checksum(len, &p[..body_at], &block_id_of_digest(&header.parent, header.height, &digest));
-    Some((Opened { header, seal: p[at + 4..body_at].to_vec(), body, stake, digest }, check))
+    let seal_len = u32::from_be_bytes(p[HEAD - 4..HEAD].try_into().ok()?) as usize;
+    let seal_end = HEAD.checked_add(seal_len).filter(|&end| end <= p.len())?;
+    let (header, seal) = (&p[1..1 + HEADER_BYTES], &p[HEAD..seal_end]);
+    if kind == KIND_BLOCK {
+        return Some((kind, header, seal, seal_end, &p[seal_end..]));
+    }
+    let body_at = seal_end.checked_add(8).filter(|&end| end <= p.len())?;
+    let body_len = usize::try_from(u64::from_be_bytes(p[seal_end..body_at].try_into().ok()?)).ok()?;
+    let body = p.get(body_at..body_at.checked_add(body_len)?)?;
+    Some((kind, header, seal, body_at, body))
 }
 
 pub fn encode(b: &StoredBlock) -> Vec<u8> {
@@ -414,16 +663,9 @@ pub fn encode(b: &StoredBlock) -> Vec<u8> {
     p
 }
 
-fn decode(p: &[u8]) -> Option<StoredBlock> {
-    if p.first() != Some(&KIND_BLOCK) || p.len() < 1 + HEADER_BYTES + 4 {
-        return None;
-    }
-    let header = p[1..1 + HEADER_BYTES].to_vec();
-    let at = 1 + HEADER_BYTES;
-    let seal_len = u32::from_be_bytes(p[at..at + 4].try_into().ok()?) as usize;
-    let seal = p.get(at + 4..at + 4 + seal_len)?.to_vec();
-    let body = p[at + 4 + seal_len..].to_vec();
-    Some(StoredBlock { header, seal, body })
+fn decode(p: &[u8]) -> Option<Loaded> {
+    let (kind, header, seal, _, body) = split(p)?;
+    Some(Loaded { block: StoredBlock { header: header.to_vec(), seal: seal.to_vec(), body: body.to_vec() }, stripped: kind == KIND_STRIPPED })
 }
 
 impl BlockStore {
@@ -433,7 +675,7 @@ impl BlockStore {
     pub fn open(path: &Path) -> Result<(Self, Vec<StoredBlock>, bool), StoreError> {
         let mut blocks = Vec::new();
         let (store, truncated) = Self::open_with(path, |_, b| {
-            let body = z0_ledger::encode_block_body(&b.body, &b.stake);
+            let body = if b.stripped { crate::stripped::encode(&b.body, &b.stake, &b.digest) } else { z0_ledger::encode_block_body(&b.body, &b.stake) };
             blocks.push(StoredBlock { header: b.header.to_bytes().to_vec(), seal: b.seal, body });
             Ok::<(), StoreError>(())
         })?;
@@ -451,6 +693,7 @@ impl BlockStore {
     /// batches on up to four threads, then handed to `each` in order.
     pub fn open_from<E: From<StoreError>>(path: &Path, from: u64, mut each: impl FnMut(BlockRef, Opened) -> Result<(), E>) -> Result<(Self, bool), E> {
         let io = |e: io::Error| E::from(StoreError::Io(e));
+        crate::prune::recover(path).map_err(io)?;
         let mut file = OpenOptions::new().read(true).append(true).create(true).open(path).map_err(io)?;
         let size = file.metadata().map_err(io)?.len();
         if size == 0 && from == MAGIC.len() as u64 {
@@ -477,7 +720,7 @@ impl BlockStore {
             while next < size && bytes < OPEN_BATCH_BYTES && raw.len() < OPEN_BATCH_RECORDS {
                 let Some(r) = read_raw(&file, next, size) else { break };
                 bytes += r.2.len() as u64;
-                next += 8 + r.2.len() as u64 + 64;
+                next += whole(&r.0);
                 raw.push((next, r.0, r.2, r.1));
             }
             let opened: Vec<Option<(Opened, [u8; 64])>> = if threads > 1 && raw.len() > 1 {
@@ -490,10 +733,10 @@ impl BlockStore {
                 raw.iter().map(|(_, len, p, _)| open_record(len, p)).collect()
             };
             let mut damaged = raw.is_empty();
-            for ((end, _, payload, check), o) in raw.iter().zip(opened) {
+            for ((end, len, _, check), o) in raw.iter().zip(opened) {
                 match o {
                     Some((block, expected)) if expected == *check => {
-                        each(BlockRef { offset: at + 8, len: payload.len() as u64 }, block)?;
+                        each(BlockRef { offset: at + 8, len: u64::from_be_bytes(*len) }, block)?;
                         at = *end;
                     }
                     _ => {
@@ -695,6 +938,52 @@ mod tests {
         assert!(!truncated);
         assert_eq!(blocks, vec![a, b]);
         assert_eq!((ra.len, rb.offset), (encode(&block(1, 300)).len() as u64, ra.offset + ra.len + 64 + 8));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_record_rewritten_in_digest_form_keeps_its_place_and_its_id() {
+        let path = std::env::temp_dir().join(format!("z0store-strip-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let (a, b, c) = (block(1, 300_000), block(2, 40), block(3, 200_000));
+        let refs: Vec<BlockRef> = [&a, &b, &c].iter().map(|x| store.append(x).unwrap()).collect();
+        let reader = store.reader();
+        assert!(reader.read(refs[0]).is_ok());
+        let file = File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let (slot, payload, check) = strip_record(&file, refs[0].offset - 8, size).unwrap();
+        assert_eq!(slot, refs[0].len);
+        assert!(strip_record(&file, refs[1].offset - 8, size).is_none(), "a digest form that is not shorter is not written");
+        let w = OpenOptions::new().write(true).open(&path).unwrap();
+        reader.rewriting(&[refs[0].offset], || overwrite(&w, refs[0].offset - 8, slot, &payload, &check)).unwrap();
+        let digest = |x: &StoredBlock| {
+            let (body, stake) = decode_block_body(&x.body).unwrap();
+            BodyDigest::of(&body, &stake)
+        };
+        assert_eq!(reader.read(refs[0]).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(reader.read_loaded(refs[0]).unwrap().stripped);
+        let opened = reader.read_opened(refs[0]).unwrap();
+        assert!(opened.stripped && opened.body.payments[0].proof.is_empty());
+        assert_eq!(opened.digest, digest(&a));
+        assert_eq!(reader.read(refs[2]).unwrap(), c);
+        // A synced block in digest form is appended as such.
+        let id = block_id_of_digest(&opened.header.parent, opened.header.height, &opened.digest);
+        let lean = crate::stripped::encode(&opened.body, &opened.stake, &opened.digest);
+        let rd = store.append_unsynced(&Record::stripped(&a.header, &a.seal, &lean, &id)).unwrap().0;
+        store.sync().unwrap();
+        assert_eq!(reader.read_loaded(rd).unwrap().block.body, lean);
+        drop(store);
+        let mut seen = vec![];
+        let (_, truncated) = BlockStore::open_with(&path, |r, o| {
+            seen.push((r, o.stripped, o.digest));
+            Ok::<(), StoreError>(())
+        })
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(seen[..3], [(refs[0], true, digest(&a)), (refs[1], false, digest(&b)), (refs[2], false, digest(&c))]);
+        assert_eq!(seen.len(), 4);
+        assert_eq!(scan(&path, |_, _, _| Ok(())).unwrap().0, size + Record::stripped(&a.header, &a.seal, &lean, &id).bytes.len() as u64);
         let _ = std::fs::remove_file(&path);
     }
 

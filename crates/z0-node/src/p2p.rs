@@ -3339,7 +3339,7 @@ impl Network {
                     }
                     last_asked = Some(locator.clone());
                     // Only the positions under the lock; the blocks are read after it.
-                    let ((refs, more), reader) = {
+                    let ((refs, mut more), reader) = {
                         let n = self.node.lock().unwrap();
                         if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
                             tx.note_height(h);
@@ -3359,6 +3359,11 @@ impl Network {
                     for r in refs {
                         match reader.read(r) {
                             Ok(b) => blocks.push(WireBlock::from(b)),
+                            // Kept without its proofs: this answer ends before it.
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                more = false;
+                                break;
+                            }
                             Err(e) => {
                                 eprintln!("z0d: block store read failed: {e}");
                                 break;

@@ -1,0 +1,300 @@
+//! Proof pruning: old blocks of the block store are rewritten in digest form
+//! (`crate::stripped`), which keeps their ids, body roots and statements and drops their
+//! payment and stake proofs.
+//!
+//! A best-chain block is pruned once it is both at or below the assume-valid checkpoint or the
+//! finalized height, and [`Node::prune_depth`] blocks below the tip; a side-branch block once
+//! it is that deep. Either way it must be at or below the ledger's reorg base, so no
+//! reorganization this node can still make needs it whole. A node started with `--archive`
+//! prunes nothing.
+//!
+//! The store is walked in file order from a cursor. Each batch of rewrites is first written to
+//! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
+//! it all) and synced, then applied to the store and synced, then the journal is emptied. On
+//! open a complete journal is applied again ([`recover`]); a torn one never reached the store.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use sha3::{Digest, Sha3_512};
+
+use crate::node::{assumed_valid, checkpoint_height, Node};
+use crate::store::{self, PRUNE_JOURNAL};
+
+const MAGIC: &[u8; 16] = b"z0.prune.v1\0\0\0\0\0";
+/// Records looked at per batch; the node lock is taken once per batch.
+const BATCH: usize = 256;
+
+/// One record rewritten in digest form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rewrite {
+    /// Offset of the record's length field.
+    at: u64,
+    /// Its payload length, unchanged.
+    slot: u64,
+    payload: Vec<u8>,
+    check: [u8; 64],
+}
+
+/// What a pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub records: usize,
+    /// Payload bytes no longer used.
+    pub freed: u64,
+}
+
+/// The default depth: two weeks of blocks at `block_seconds`, never less than the reorg horizon.
+pub fn default_depth(block_seconds: u64) -> u64 {
+    (14 * 86_400 / block_seconds.max(1)).max(crate::votes::REORG_HORIZON)
+}
+
+fn journal_path(store: &Path) -> PathBuf {
+    store.with_file_name(PRUNE_JOURNAL)
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static FLOOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// TEST HOOK (feature `test-hooks`, never in z0d): run `f` on this thread as if the reorg
+/// base, the finalized height and the checkpoint were all `floor`.
+#[cfg(feature = "test-hooks")]
+pub fn with_floor<T>(floor: u64, f: impl FnOnce() -> T) -> T {
+    FLOOR.with(|c| c.set(Some(floor)));
+    let out = f();
+    FLOOR.with(|c| c.set(None));
+    out
+}
+
+/// The two heights at or below which proofs may go, best chain and side branches, or `None`
+/// on an archive node.
+pub fn limits(node: &Node) -> Option<(u64, u64)> {
+    let depth = node.prune_depth()?;
+    let ledger = node.chain().ledger();
+    let tip = ledger.tip_height();
+    let checkpoint = checkpoint_height().min(tip);
+    let assumed = match ledger.block_at(checkpoint) {
+        Some(id) if checkpoint > 0 && assumed_valid(checkpoint, &id) => checkpoint,
+        _ => 0,
+    };
+    let (base, settled) = (ledger.reorg_base(), ledger.finalized_height().max(assumed));
+    #[cfg(feature = "test-hooks")]
+    let (base, settled) = FLOOR.with(std::cell::Cell::get).map_or((base, settled), |f| (f, f));
+    let deep = tip.saturating_sub(depth).min(base);
+    Some((deep.min(settled), deep))
+}
+
+fn encode(cursor: u64, rewrites: &[Rewrite]) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.extend_from_slice(&cursor.to_be_bytes());
+    out.extend_from_slice(&(rewrites.len() as u32).to_be_bytes());
+    for r in rewrites {
+        out.extend_from_slice(&r.at.to_be_bytes());
+        out.extend_from_slice(&r.slot.to_be_bytes());
+        out.extend_from_slice(&(r.payload.len() as u64).to_be_bytes());
+        out.extend_from_slice(&r.payload);
+        out.extend_from_slice(&r.check);
+    }
+    let check: [u8; 64] = Sha3_512::digest(&out).into();
+    out.extend_from_slice(&check);
+    out
+}
+
+fn decode(bytes: &[u8]) -> Option<(u64, Vec<Rewrite>)> {
+    let (body, check) = bytes.split_at_checked(bytes.len().checked_sub(64)?)?;
+    if Sha3_512::digest(body)[..] != *check || !body.starts_with(MAGIC) {
+        return None;
+    }
+    let mut at = MAGIC.len();
+    let mut take = |n: usize| {
+        let s = body.get(at..at.checked_add(n)?)?;
+        at += n;
+        Some(s)
+    };
+    let word = |s: &[u8]| u64::from_be_bytes(s.try_into().expect("8 bytes"));
+    let cursor = word(take(8)?);
+    let count = u32::from_be_bytes(take(4)?.try_into().ok()?);
+    let mut rewrites = Vec::new();
+    for _ in 0..count {
+        let (at, slot) = (word(take(8)?), word(take(8)?));
+        let len = usize::try_from(word(take(8)?)).ok()?;
+        let payload = take(len)?.to_vec();
+        let check = take(64)?.try_into().ok()?;
+        rewrites.push(Rewrite { at, slot, payload, check });
+    }
+    Some((cursor, rewrites))
+}
+
+/// The cursor and the rewrites of the journal next to the store at `path` (empty if there is
+/// none or it is torn).
+fn read_journal(path: &Path) -> io::Result<(u64, Vec<Rewrite>)> {
+    let mut bytes = Vec::new();
+    match File::open(journal_path(path)) {
+        Ok(mut f) => f.read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, vec![])),
+        Err(e) => return Err(e),
+    };
+    Ok(decode(&bytes).unwrap_or((0, vec![])))
+}
+
+fn write_journal(path: &Path, cursor: u64, rewrites: &[Rewrite]) -> io::Result<()> {
+    let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(journal_path(path))?;
+    let bytes = encode(cursor, rewrites);
+    f.write_all(&bytes)?;
+    f.set_len(bytes.len() as u64)?;
+    f.sync_data()
+}
+
+fn apply(store: &File, rewrites: &[Rewrite]) -> io::Result<()> {
+    for r in rewrites {
+        store::overwrite(store, r.at, r.slot, &r.payload, &r.check)?;
+    }
+    store.sync_data()
+}
+
+/// Finish the rewrites of an interrupted pass on the store at `path`. Opening the store calls
+/// it first.
+pub fn recover(path: &Path) -> io::Result<()> {
+    let (cursor, rewrites) = read_journal(path)?;
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+    let store = OpenOptions::new().write(true).open(path)?;
+    apply(&store, &rewrites)?;
+    write_journal(path, cursor, &[])
+}
+
+/// Prune what the limits allow, a batch at a time, without holding the node lock while
+/// records are read, hashed or written.
+pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
+    let (path, reader) = {
+        let n = node.lock().unwrap();
+        if n.prune_depth().is_none() {
+            return Ok(Pruned::default());
+        }
+        (n.store_path(), n.block_reader())
+    };
+    let (mut cursor, _) = read_journal(&path)?;
+    let file = File::open(&path)?;
+    let store = OpenOptions::new().write(true).open(&path)?;
+    // A cursor left behind by a store cut short since is no record start: walk from the top.
+    let size = node.lock().unwrap().store_end();
+    if cursor < size && !store::is_record(&file, cursor, size) {
+        cursor = 0;
+    }
+    let mut done = Pruned::default();
+    loop {
+        let size = node.lock().unwrap().store_end();
+        cursor = cursor.max(store::MAGIC.len() as u64).min(size);
+        let mut heads = Vec::new();
+        let mut at = cursor;
+        while heads.len() < BATCH {
+            let Some((kind, height, whole)) = store::read_head(&file, at, size) else { break };
+            heads.push((at, kind, height, whole));
+            at += whole;
+        }
+        if heads.is_empty() {
+            return Ok(done);
+        }
+        let (limits, best): (Option<(u64, u64)>, Vec<Option<u64>>) = {
+            let n = node.lock().unwrap();
+            (limits(&n), heads.iter().map(|h| n.best_ref_at(h.2).map(|(_, r)| r.offset)).collect())
+        };
+        let Some((main, side)) = limits else { return Ok(done) };
+        let mut rewrites = Vec::new();
+        let mut next = cursor;
+        let mut stop = false;
+        for (&(at, kind, height, whole), best) in heads.iter().zip(best) {
+            let limit = if best == Some(at + 8) { main } else { side };
+            if height > limit {
+                stop = true;
+                break;
+            }
+            if kind == 1 {
+                if let Some((slot, payload, check)) = store::strip_record(&file, at, size) {
+                    rewrites.push(Rewrite { at, slot, payload, check });
+                }
+            }
+            next = at + whole;
+        }
+        if next == cursor {
+            return Ok(done);
+        }
+        if !rewrites.is_empty() {
+            write_journal(&path, next, &rewrites)?;
+            let offsets: Vec<u64> = rewrites.iter().map(|r| r.at + 8).collect();
+            reader.rewriting(&offsets, || apply(&store, &rewrites))?;
+            done.records += rewrites.len();
+            done.freed += rewrites.iter().map(|r| r.slot - r.payload.len() as u64).sum::<u64>();
+        }
+        write_journal(&path, next, &[])?;
+        cursor = next;
+        if stop {
+            return Ok(done);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{BlockStore, StoredBlock};
+    use z0_mining::header::ChildHeader;
+
+    fn block(n: u8, proof: usize) -> StoredBlock {
+        let header = ChildHeader { version: 2, family: 1, parent: [n; 64], height: n.into(), body_root: [n; 64], time: n.into(), target: [0xFF; 32] };
+        let body = z0_ledger::BlockBody {
+            header_commitment: [n; 64],
+            reward_outputs: vec![[n; 64]],
+            payments: vec![z0_ledger::PaymentTx::new(vec![n; 3], vec![n; proof], 1)],
+            reward_openings: vec![],
+            aggregate: None,
+        };
+        StoredBlock { header: header.to_bytes().to_vec(), seal: vec![n ^ 0xFF; 7], body: z0_ledger::encode_block_body(&body, &[]) }
+    }
+
+    #[test]
+    fn an_interrupted_rewrite_is_finished_when_the_store_opens() {
+        let dir = std::env::temp_dir().join(format!("z0prune-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.z0");
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let ra = store.append(&block(1, 100_000)).unwrap();
+        store.append(&block(2, 10)).unwrap();
+        drop(store);
+        let file = File::open(&path).unwrap();
+        let (slot, payload, check) = store::strip_record(&file, ra.offset - 8, file.metadata().unwrap().len()).unwrap();
+        write_journal(&path, 777, &[Rewrite { at: ra.offset - 8, slot, payload: payload.clone(), check }]).unwrap();
+        // The crash came after the new payload, before its check: damage before the last record.
+        store::overwrite(&OpenOptions::new().write(true).open(&path).unwrap(), ra.offset - 8, slot, &payload, &[0; 64]).unwrap();
+        let (store, blocks, truncated) = BlockStore::open(&path).unwrap();
+        assert!(!truncated && blocks.len() == 2);
+        assert!(store.reader().read_loaded(ra).unwrap().stripped);
+        assert_eq!(blocks[1], block(2, 10));
+        assert_eq!(read_journal(&path).unwrap(), (777, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_default_depth_is_two_weeks_and_never_below_the_reorg_horizon() {
+        assert_eq!(default_depth(30), 40_320);
+        assert_eq!(default_depth(120), crate::votes::REORG_HORIZON);
+    }
+
+    #[test]
+    fn a_journal_round_trips_and_a_torn_one_is_ignored() {
+        let r = Rewrite { at: 16, slot: 900, payload: vec![2; 300], check: [7; 64] };
+        let bytes = encode(4242, std::slice::from_ref(&r));
+        assert_eq!(decode(&bytes), Some((4242, vec![r])));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+        let mut flipped = bytes.clone();
+        flipped[40] ^= 1;
+        assert_eq!(decode(&flipped), None);
+        assert_eq!(decode(&encode(9, &[])), Some((9, vec![])));
+    }
+}
