@@ -644,15 +644,25 @@ the Dandelion stem, so the submitting node's IP is not trivially linked to the b
 
 On networks with weekly keys the daemon registers one voting key per bond for the next week and
 falls back to per-period keys only for a week it missed. Open the wallet at least once a week,
-or pair a `z0-voter` on an always-on machine and let the wallet register its keys:
+or pair a voter on an always-on machine and let the wallet register its keys. A node operator
+adds one option to z0d, which runs `z0-voter` beside it and prints the pairing code:
 
 ```
-z0-voter init --address 203.0.113.5:39771        # prints the pairing code
-z0-voter run --node http://127.0.0.1:9930
+z0d --voter 203.0.113.5:39771                     # prints the pairing code at start
 z0-wallet voter-pair z0v1:203.0.113.5:39771:<fingerprint>
 ```
 
-The voter holds voting keys only (`docs/finality.md`, section 10).
+Or the wallet makes the voter key and writes it to a setup file, which z0d takes once and
+removes:
+
+```
+z0-wallet voter-setup --address 203.0.113.5:39771 voter-setup.json
+z0d --voter 203.0.113.5:39771 --voter-setup voter-setup.json
+```
+
+The desktop wallet does both from the Voter section of the Stake page. `z0-voter` also runs on
+its own (`z0-voter init --address ...`, `z0-voter run --node ...`, `z0-voter import FILE`). The
+voter holds voting keys only (`docs/finality.md`, section 10).
 
 ### Anti-double-sign (the main safety property)
 

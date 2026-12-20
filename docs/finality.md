@@ -303,6 +303,9 @@ never slashed for being offline. Pairing: `z0-voter init --address host:port` pr
 a file. Each week the daemon asks the voter (`POST /keys`) with a fresh ML-KEM-1024 key; the
 answer is sealed to it and signed with the voter's ML-DSA-87 identity named by the fingerprint.
 Without a connection: `z0-wallet voter-request`, `z0-voter answer`, `z0-wallet voter-import`.
+`z0d --voter host:port` runs the voter beside the node. The wallet can also make the voter's
+secret and hand it over once in a setup file (`z0-wallet voter-setup`, `z0d --voter-setup` or
+`z0-voter import`); it keeps only the pairing, so the key votes from one place.
 If the voter gives no key by the last epoch of the window, the daemon registers its own. The
 voter runs on 1 vCPU and well under 1 GB beside the staker's own z0d.
 
