@@ -47,6 +47,8 @@
 //!   the first one, also after a restart of the server (ids are stored in the wallet file for
 //!   [`REQUEST_ID_KEEP_SECS`], [`WalletService::with_job_keep`]). The same id with another
 //!   address, amount or fee is refused. `idempotency_key` is another name for `request_id`.
+//!   A transfer that can be paid only once notes on their way are spendable (its change,
+//!   deposits below the spend depth) waits for them as `preparing`, up to [`NOTE_WAIT`].
 //!   Jobs are records in the wallet file: a restarted server answers for them and takes up
 //!   the unfinished ones ([`WalletService::resume_jobs`]). `address` is a full address or a short one (resolved with the node's registry and
 //!   checked against its handle; a tag in it credits the recipient's subaddress). A transfer to
@@ -95,14 +97,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use z0_relation::WalletKeys;
 
 use crate::consolidate::{merge_request, merges_in_flight, merging, not_payable_yet, payable_now, plan_for_payment, plan_tidy, MAX_ROUNDS};
 use crate::node::NodeRpc;
-use crate::note_split::{plan_splits, splits_in_flight, SPLIT_LABEL};
+use crate::note_split::{payable_soon, plan_splits, splits_in_flight, SPLIT_LABEL};
 use crate::prover_slot::ProverSlot;
 use crate::rewards::{RewardAccount, RewardAccountState};
 use crate::scan::{JobRecord, Note, PendingSpend, ScanState, TransferRequest};
@@ -119,6 +121,9 @@ pub const REQUEST_ID_KEEP_SECS: u64 = 30 * 86_400;
 const LIST_JOBS: usize = 1000;
 /// Notes a transfer spends unless the caller says otherwise; one that needs more merges first.
 pub const TRANSFER_INPUTS: usize = 4;
+
+/// How long a transfer waits, `queued`, for notes on their way before it fails: 30 minutes.
+pub const NOTE_WAIT: Duration = Duration::from_secs(1800);
 
 /// Most merges of one pass of the automatic consolidation.
 pub const AUTO_MERGES: usize = 4;
@@ -228,6 +233,8 @@ struct Proving {
     /// wallet may spend it).
     own_spend_wait: u64,
     syncer: Arc<Syncer>,
+    /// How long a transfer waits for notes on their way.
+    note_wait: Duration,
 }
 
 struct State {
@@ -362,6 +369,7 @@ pub struct WalletService {
     credit_depth: u64,
     /// Seconds request ids and finished jobs are kept.
     job_keep: u64,
+    note_wait: Duration,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -766,8 +774,32 @@ fn plan_consolidation(state: &Shared, syncer: &Syncer, job: Option<u64>, many: u
     Ok(groups)
 }
 
+/// Wait while job `id` cannot pay `need` in `max_inputs` notes now but can once notes on their
+/// way are spendable, until `until`. Returns as soon as the notes are there, or when waiting
+/// cannot help; the payment then reports what is missing.
+fn wait_for_notes(state: &Shared, pv: &Proving, id: u64, need: u64, max_inputs: usize, until: Instant) -> Result<(), WalletError> {
+    loop {
+        {
+            let g = state.lock().unwrap();
+            let scan = job_scan(&g.wallet, id);
+            if select_inputs(&scan, need, max_inputs).is_ok() || !payable_soon(&scan, need, max_inputs) {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= until {
+            return Ok(());
+        }
+        if pv.cancel.load(Ordering::SeqCst) {
+            return Err(WalletError::Format("cancelled".into()));
+        }
+        std::thread::sleep(pv.poll);
+        pv.syncer.run(state)?;
+    }
+}
+
 /// The job of a `transfer` or `register_address`: merge in rounds while the payment needs more
-/// notes than one payment spends, then pay. Everything it needs is in the job's record, so a
+/// notes than one payment spends, then pay. A payment that waits only for notes on their way
+/// (its change, deposits below the spend depth) stays `queued` until they are spendable. Everything it needs is in the job's record, so a
 /// restarted server runs the same function. Several of these jobs run at the same time: each
 /// plans with the notes no other job has reserved and reserves its own at once.
 #[allow(clippy::while_immutable_condition)]
@@ -784,6 +816,7 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
     let info = crate::node::node_info(rpc)?;
     let floor = crate::send::fee_floor(&state.lock().unwrap().wallet, &info, max_inputs)?;
     let need = amount.saturating_add(fee).saturating_add(floor);
+    let until = Instant::now() + pv.note_wait;
     // Too many notes for one payment: merge in rounds first, each waited for.
     let mut rounds = 0;
     while auto_merge {
@@ -798,6 +831,15 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
                 let scan = job_scan(&st.wallet, id);
                 let plan = match plan_for_payment(&scan, need, max_inputs, MAX_MULTI_INPUTS.min(max_inputs.max(2))) {
                     Ok(p) => p,
+                    // Short now, enough once notes on their way are spendable: wait for them.
+                    Err(_) if Instant::now() < until && payable_soon(&scan, need, usize::MAX) => {
+                        drop(g);
+                        if pv.cancel.load(Ordering::SeqCst) {
+                            return Err(WalletError::Format("cancelled".into()));
+                        }
+                        std::thread::sleep(pv.poll);
+                        continue;
+                    }
                     Err(_) => break, // insufficient: the payment itself reports it
                 };
                 if plan.groups.is_empty() {
@@ -833,6 +875,7 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
             }
         }
     }
+    wait_for_notes(state, pv, id, need, max_inputs, until)?;
     // Merging was declined: say what one payment can spend now instead of how many notes are
     // missing.
     if max_inputs > 1 && !auto_merge {
@@ -918,7 +961,16 @@ impl WalletService {
             input_cap: MAX_MULTI_INPUTS,
             credit_depth: transfers::CREDIT_DEPTH,
             job_keep: REQUEST_ID_KEEP_SECS,
+            note_wait: NOTE_WAIT,
         }
+    }
+
+    /// Let a transfer that cannot be paid now only because its notes are on their way (change
+    /// and deposits below the spend depth) wait for them up to `wait` (default [`NOTE_WAIT`]);
+    /// zero fails it at once.
+    pub fn with_note_wait(mut self, wait: Duration) -> Self {
+        self.note_wait = wait;
+        self
     }
 
     /// Keep request ids and finished jobs for `secs` seconds (default
@@ -962,6 +1014,7 @@ impl WalletService {
             poll: self.poll,
             own_spend_wait: self.own_spend_wait,
             syncer: self.syncer.clone(),
+            note_wait: self.note_wait,
         })
     }
 

@@ -32,6 +32,16 @@ pub fn plan_splits(scan: &ScanState, keep: usize, min_note: u64, floor: u64, mos
     big.into_iter().take((keep - have).min(most)).map(|n| (n.clone(), (n.amount - floor) / 2)).collect()
 }
 
+/// Whether a payment of `need` atoms in at most `max_inputs` notes can be made once the notes
+/// on their way are spendable: payment notes and change below the spend depth, and the change
+/// of the wallet's payments not mined yet. Notes a payment or a job holds do not count.
+pub fn payable_soon(scan: &ScanState, need: u64, max_inputs: usize) -> bool {
+    let mut amounts: Vec<u64> = scan.notes.iter().filter(|n| n.spent_height.is_none() && !scan.is_pending(n) && (scan.is_spendable(n) || !n.is_reward())).map(|n| n.amount).collect();
+    amounts.extend(scan.pending.iter().filter(|p| p.mined_height.is_none() && p.change > 0).map(|p| p.change));
+    amounts.sort_unstable_by(|a, b| b.cmp(a));
+    amounts.iter().take(max_inputs).fold(0u64, |s, a| s.saturating_add(*a)) >= need
+}
+
 /// Whether a split of this wallet is still on its way: with the node and not settled.
 pub fn splits_in_flight(scan: &ScanState) -> bool {
     scan.pending.iter().any(|p| p.to == SPLIT_LABEL && crate::consolidate::unsettled(scan, p))
@@ -101,5 +111,37 @@ mod tests {
         assert_eq!(usable_notes(&s, 1), 0);
         assert!(plan_splits(&s, 4, 1, 4, 8).is_empty());
         assert!(splits_in_flight(&s));
+    }
+
+    #[test]
+    fn notes_on_their_way_make_a_payment_payable_soon() {
+        // cc is spendable, dd below the spend depth, aa locked by a payment whose change is 600.
+        let mut s = scan(vec![note("aa", 10, 1_000), note("cc", 10, 300), note("dd", 90, 500)]);
+        assert!(payable_soon(&s, 1_000, 1));
+        s.pending.push(PendingSpend {
+            id: "p".into(),
+            inputs: vec!["aa".into()],
+            nullifiers: vec![],
+            outputs: vec![],
+            amount: 396,
+            fee: 0,
+            change: 600,
+            to: String::new(),
+            reference_height: 99,
+            valid_until_height: 300,
+            created_unix: 1,
+            mined_height: None,
+            registration: false,
+        });
+        assert!(!payable_soon(&s, 1_000, 1), "the locked note does not count");
+        assert!(payable_soon(&s, 600, 1), "its change does");
+        assert!(payable_soon(&s, 1_100, 2));
+        assert!(!payable_soon(&s, 1_101, 2));
+        assert!(payable_soon(&s, 1_400, 8));
+        // Once mined the change is a note of its own, counted once.
+        s.pending[0].mined_height = Some(99);
+        s.notes[0].spent_height = Some(99);
+        s.notes.push(note("ee", 99, 600));
+        assert!(payable_soon(&s, 1_400, 8) && !payable_soon(&s, 1_401, 8));
     }
 }

@@ -149,6 +149,10 @@ struct Cli {
     /// answered for that long.
     #[arg(long, env = "Z0_KEEP_JOBS_DAYS", default_value_t = 30)]
     keep_jobs_days: u64,
+    /// Seconds a withdrawal waits, queued, for notes on their way (its change, deposits below
+    /// the spend depth) before it fails. 0: fail at once.
+    #[arg(long, env = "Z0_NOTE_WAIT", default_value_t = 1800)]
+    note_wait: u64,
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
@@ -261,6 +265,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             .with_own_spend_wait(cli.own_spend_wait)
             .with_credit_depth(cli.credit_depth)
             .with_job_keep(cli.keep_jobs_days.saturating_mul(86_400))
+            .with_note_wait(std::time::Duration::from_secs(cli.note_wait))
             .with_input_cap(cap),
     );
     // Before the first request: locks of stopped proofs are lifted and unfinished jobs go on.
