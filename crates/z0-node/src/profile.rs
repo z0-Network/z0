@@ -238,7 +238,7 @@ pub mod rules {
     /// Largest payment and stake proof a node pools and relays (policy, not validity): a
     /// margin above the proofs wallets make, payments up to 2.8 MB and stake about 4 MB.
     pub const RELAY_PAYMENT_PROOF_BYTES: usize = 4 << 20;
-    pub const RELAY_STAKE_PROOF_BYTES: usize = 6 << 20;
+    pub const RELAY_STAKE_PROOF_BYTES: usize = 12 << 20;
     /// First height of the second difficulty rules on main and test
     /// (`z0_mining::work::WorkParams::rules_v2_height`): from the genesis on the public
     /// mainnet; on the one-day pre-mainnet chain, which started under the first rules, at the
