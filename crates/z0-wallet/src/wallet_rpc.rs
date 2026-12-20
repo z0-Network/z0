@@ -61,6 +61,9 @@
 //!   payment was sent and the node's answer was lost (`error` says how). It may be mined; its
 //!   inputs stay locked until it is, or until its window passes. Do not send it again before
 //!   `get_transfers` shows it or the lock is gone.
+//! * [`WalletService::keep_notes`] (`z0-wallet-rpc --keep-notes N`) keeps at least N notes of
+//!   a minimum size for steady withdrawals: while no job runs it splits the largest notes in
+//!   two, payments to the wallet itself (job kind `auto-split`, [`crate::note_split`]).
 //! * `consolidate {merge_inputs?: 8, many?: 32, max_merges?: 4}` -> `{job, status, merges}`: when
 //!   the wallet holds more than `many` spendable notes, merge the smallest ones in the background
 //!   (`merges` planned; the job's status as for `transfer`). [`WalletService::auto_consolidate`]
@@ -93,6 +96,7 @@ use z0_relation::WalletKeys;
 
 use crate::consolidate::{merge_request, merges_in_flight, merging, not_payable_yet, payable_now, plan_for_payment, plan_tidy, MAX_ROUNDS};
 use crate::node::NodeRpc;
+use crate::note_split::{plan_splits, splits_in_flight, SPLIT_LABEL};
 use crate::prover_slot::ProverSlot;
 use crate::rewards::{RewardAccount, RewardAccountState};
 use crate::scan::{JobRecord, Note, PendingSpend, ScanState, TransferRequest};
@@ -656,13 +660,24 @@ fn request_digest(address: &str, amount: u64, fee: u64) -> String {
 /// for a free prover, so as many are proven at a time as the service has provers. Returns how
 /// many were submitted. A group that lost a note to another payment in the meantime is left out.
 fn job_merges(state: &Shared, pv: &Proving, job: u64, groups: Vec<Vec<Note>>, fee: u64) -> Result<usize, WalletError> {
-    let one = |i: usize, g: &Vec<Note>| -> Result<bool, WalletError> {
+    job_self_payments(state, pv, job, groups.into_iter().map(|g| (g, None)).collect(), fee)
+}
+
+/// [`job_merges`] for payments to the wallet itself: a group with an amount is a split (that
+/// amount to the wallet, the rest as change), one without a merge.
+fn job_self_payments(state: &Shared, pv: &Proving, job: u64, groups: Vec<(Vec<Note>, Option<u64>)>, fee: u64) -> Result<usize, WalletError> {
+    let one = |i: usize, (g, split): &(Vec<Note>, Option<u64>)| -> Result<bool, WalletError> {
         let mut rpc = (pv.node)();
         let info = crate::node::node_info(rpc.as_mut())?;
         let req = {
             let st = state.lock().unwrap();
-            let floor = crate::send::fee_floor(&st.wallet, &info, g.len())?;
-            merge_request(&st.wallet, g, fee, floor)?
+            match split {
+                Some(amount) => SendRequest { recipient: st.wallet.capability().to_vec(), label: SPLIT_LABEL.into(), amount: *amount, fee },
+                None => {
+                    let floor = crate::send::fee_floor(&st.wallet, &info, g.len())?;
+                    merge_request(&st.wallet, g, fee, floor)?
+                }
+            }
         };
         match job_send(state, rpc.as_mut(), pv, job, &format!("{JOB_TAG}{job}-merge-{i}"), req, Some(g.clone()), g.len(), SendOptions::default()) {
             Ok(_) => {
@@ -1002,7 +1017,7 @@ impl WalletService {
                 if j.status == "sending" {
                     "unconfirmed".clone_into(&mut j.status);
                     j.error = Some("the wallet server stopped while it sent this payment".into());
-                } else if !can_prove || j.kind == "auto-consolidate" || j.updated_unix.saturating_add(within_secs) <= now {
+                } else if !can_prove || j.kind.starts_with("auto-") || j.updated_unix.saturating_add(within_secs) <= now {
                     "failed".clone_into(&mut j.status);
                     j.error = Some("stopped by a restart of the wallet server; no payment was sent".into());
                 } else {
@@ -1081,6 +1096,49 @@ impl WalletService {
                 s.auto_pass(many, merge_inputs);
             }
         });
+    }
+
+    /// Keep at least `keep` notes of at least `min_note` atoms from now on: every `every`, while
+    /// no job is unfinished and no merge or split is on its way, split the largest notes in two
+    /// (as many at a time as the server has provers). A split costs the fee floor of a payment.
+    /// Off unless the server is started with it.
+    pub fn keep_notes(self: &Arc<Self>, keep: usize, min_note: u64, every: Duration) {
+        let s = self.clone();
+        std::thread::spawn(move || {
+            while !s.cancel.load(Ordering::SeqCst) {
+                std::thread::sleep(every);
+                s.split_pass(keep, min_note);
+            }
+        });
+    }
+
+    /// One pass of [`Self::keep_notes`]. Returns the job it ran, if any.
+    pub fn split_pass(&self, keep: usize, min_note: u64) -> Option<u64> {
+        let pv = self.proving()?;
+        self.spending_chain().ok()?;
+        self.refresh().ok()?;
+        let info = crate::node::node_info((self.node)().as_mut()).ok()?;
+        let (id, plan) = {
+            let mut g = self.state.lock().unwrap();
+            let st = &mut *g;
+            let scan = st.wallet.scan();
+            if scan.jobs.values().any(|j| !j.is_done()) || merges_in_flight(scan) || splits_in_flight(scan) {
+                return None;
+            }
+            let floor = crate::send::fee_floor(&st.wallet, &info, 1).ok()?;
+            let plan = plan_splits(scan, keep, min_note, floor, pv.seats.all.len());
+            if plan.is_empty() {
+                return None;
+            }
+            let rec = JobRecord { kind: "auto-split".into(), status: "splitting".into(), ..JobRecord::default() };
+            let id = self.add_job(st, rec, None).ok()?;
+            hold(&mut st.wallet, id, plan.iter().map(|(n, _)| n.commitment.clone()));
+            st.save().ok()?;
+            (id, plan)
+        };
+        let r = job_self_payments(&self.state, &pv, id, plan.into_iter().map(|(n, amount)| (vec![n], Some(amount))).collect(), 0);
+        merges_done(&self.state, &pv, id, r);
+        Some(id)
     }
 
     /// Register this wallet's short address with its first incoming funds, checked every

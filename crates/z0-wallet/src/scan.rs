@@ -253,7 +253,8 @@ pub struct QueuedSend {
 /// One background job of the wallet server: what was asked and how far it got.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRecord {
-    /// `transfer`, `register`, `register-others`, `consolidate` or `auto-consolidate`.
+    /// `transfer`, `register`, `register-others`, `consolidate`, `auto-consolidate` or
+    /// `auto-split`.
     pub kind: String,
     /// `preparing`, `consolidating`, `proving`, `sending`, `submitted`, `unconfirmed` or
     /// `failed`. `sending`: the payment is recorded as pending under `payment_id` and is being

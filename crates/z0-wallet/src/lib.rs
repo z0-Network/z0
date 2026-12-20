@@ -35,6 +35,7 @@ pub mod headers;
 pub mod light;
 pub mod mnemonic;
 pub mod node;
+pub mod note_split;
 pub mod payproof;
 pub mod prover;
 pub mod prover_slot;

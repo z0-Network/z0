@@ -136,6 +136,15 @@ struct Cli {
     /// syncs before every read instead.
     #[arg(long, env = "Z0_SYNC_EVERY", default_value_t = 10)]
     sync_every: u64,
+    /// Keep at least this many spendable notes for withdrawals: when no job runs, the largest
+    /// notes are split in two (payments to this wallet, each costing the fee floor). Off by
+    /// default.
+    #[arg(long, env = "Z0_KEEP_NOTES")]
+    keep_notes: Option<usize>,
+    /// Smallest note, in atoms, that counts towards `--keep-notes`; a split never makes a
+    /// smaller one.
+    #[arg(long, env = "Z0_KEEP_NOTES_MIN", default_value_t = 100_000_000)]
+    keep_notes_min: u64,
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
@@ -259,6 +268,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
     }
     if let Some(many) = cli.auto_consolidate {
         service.auto_consolidate(many, cli.auto_merge_inputs, std::time::Duration::from_secs(300));
+    }
+    if let Some(keep) = cli.keep_notes.filter(|k| *k > 0) {
+        service.keep_notes(keep, cli.keep_notes_min, std::time::Duration::from_secs(60));
     }
     if cli.auto_register {
         service.auto_register(std::time::Duration::from_secs(60));
