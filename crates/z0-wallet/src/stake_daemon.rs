@@ -53,6 +53,9 @@
 //! # Finality (S2a)
 //!
 //! When the node reports `getfinality.enabled`, every step also
+//! * when a bond's weekly key was ejected (proven double or surround vote), registers its
+//!   per-period keys for the rest of that week, its own even when a paired voter held the
+//!   weekly key, and goes back to weekly keys with the next week's registration
 //! * registers each active bond's session key for the key periods the next block may register
 //!   (`getfinality.registration`): an attestation with duty `session_key_duty_id(q)`, the
 //!   session key derived by [`crate::vote_duty`] (bond secrets, period, installation id), and a
@@ -676,6 +679,7 @@ impl StakingDaemon {
             .filter_map(|r| Some((r.get("period")?.as_u64()?, r.get("first_height")?.as_u64()?, r.get("deadline_height")?.as_u64()?)))
             .filter(|(_, _, deadline)| *deadline >= next)
             .collect();
+        let mut noticed = std::collections::BTreeSet::new();
         for (q, first, deadline) in periods {
             let keys = rpc.call("getvotekeys", json!({"period": q}))?;
             let week = keys.get("week").and_then(Value::as_u64);
@@ -684,13 +688,16 @@ impl StakingDaemon {
                 if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) || has_key(&keys, &duty.session_public_key(vb, q)) {
                     continue;
                 }
-                // A week with weekly keys needs per-period keys only when its weekly key is missing.
+                // A week with weekly keys needs per-period keys only when its weekly key is
+                // missing, or was ejected for a double or surround vote.
                 if let Some(w) = week {
-                    let theirs = self.pairing.as_ref().and_then(|p| p.key(w, hb.index));
-                    if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w))
-                        || has_key(&keys, &duty.term_public_key(vb, KeyTerm::Week(w)))
-                        || theirs.is_some_and(|pk| has_key(&keys, &pk))
-                    {
+                    let weekly = [Some(duty.term_public_key(vb, KeyTerm::Week(w))), self.pairing.as_ref().and_then(|p| p.key(w, hb.index))];
+                    let ejected = weekly.iter().flatten().any(|pk| key_ejected(&keys, pk));
+                    if ejected {
+                        if noticed.insert(hb.index) {
+                            rep.messages.push(format!("bond #{}: its weekly key for week {w} was ejected; it votes with per-period keys until the week ends, and with a new weekly key from week {}", hb.index, w + 1));
+                        }
+                    } else if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || weekly.iter().flatten().any(|pk| has_key(&keys, pk)) {
                         continue;
                     }
                 }
@@ -1222,6 +1229,14 @@ fn weekly_window(fin: &Value) -> Result<Option<WeeklyWindow>, WalletError> {
 fn has_key(keys: &Value, public_key: &[u8]) -> bool {
     let kid = hex::encode(z0_ledger::finality::key_id(public_key));
     keys.get("keys").and_then(Value::as_array).is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str())))
+}
+
+/// Whether `public_key` is among the keys of a `getvotekeys` answer and was ejected.
+fn key_ejected(keys: &Value, public_key: &[u8]) -> bool {
+    let kid = hex::encode(z0_ledger::finality::key_id(public_key));
+    keys.get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str()) && k.get("ejected").and_then(Value::as_bool) == Some(true)))
 }
 
 fn names_bond(fin: &Value) -> bool {

@@ -318,12 +318,14 @@ impl DaemonStatus {
             Err(e) => Self { running: true, text: format!("Auto attest: {}", NodeStatus::from_error(e).label()), problem: true },
             Ok(s) => {
                 // One short line; the per-bond votes are counted, only failures are named.
-                let mut voted = 0;
+                let (mut voted, mut short_keys) = (0, false);
                 let mut issues = Vec::new();
                 for m in &s.messages {
                     // `pending`: the node already holds this epoch's vote of the bond.
                     if m.ends_with(" vote: voted") || m.ends_with(" vote: pending") {
                         voted += 1;
+                    } else if m.contains("per-period keys") {
+                        short_keys = true;
                     } else {
                         issues.push(m.replacen(" vote: ", " did not vote: ", 1));
                     }
@@ -341,6 +343,9 @@ impl DaemonStatus {
                 let votes = voted + issues.iter().filter(|m| m.contains(" did not vote: ")).count();
                 if votes > 0 {
                     parts.push(format!("{voted} of {votes} bonds voted this epoch."));
+                }
+                if short_keys {
+                    parts.push("Voting with 3-hour keys until next week's key.".into());
                 }
                 if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
                     parts.push(format!("Epoch {b} is skipped after a restore."));
@@ -1498,6 +1503,19 @@ mod tests {
             "Auto attest on. Next attestation around height 12,268. 1 of 2 bonds voted this epoch. Warning: bond #19 did not vote: not accepted: late."
         );
         assert!(bad.problem);
+        let fallback = DaemonStatus::from_step(
+            &Ok(votes(&[
+                "bond #18: its weekly key for week 3 was ejected; it votes with per-period keys until the week ends, and with a new weekly key from week 4",
+                "bond #18: still votes with per-period keys; weekly keys take over from its next weekly registration",
+                "bond #18 vote: voted",
+            ])),
+            None,
+        );
+        assert_eq!(
+            fallback.text,
+            "Auto attest on. Next attestation around height 12,268. 1 of 1 bonds voted this epoch. Voting with 3-hour keys until next week's key."
+        );
+        assert!(!fallback.problem);
         let off = DaemonStatus::from_step(&Err(WalletError::Node("cannot reach x".into())), None);
         assert!(off.problem && off.text.contains("offline"), "{}", off.text);
         assert_eq!(blocks_duration(30, 60), "~30 min");

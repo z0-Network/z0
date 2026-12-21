@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use stake_fixtures::{MintRewards, D1000};
 use z0_ledger::issuance::{RewardOpening, RewardRole};
-use z0_ledger::finality::session_key_duty_id;
+use z0_ledger::finality::{session_key_duty_id, VoteEvidence, VoteLink, VoteSigner};
 use z0_ledger::{StakeKind, DEFAULT_STAKE_PROOF_SUITE};
 use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
@@ -403,5 +403,116 @@ fn a_paired_voter_votes_with_its_own_weekly_key() {
     assert!(voted >= 20, "votes by the voter: {voted}");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+const WEEK4: u64 = 40_320;
+const K: u64 = 60;
+
+/// The registration statement of the weekly key `key_id` for week `week`, from its block.
+fn weekly_registration(node: &Mutex<Node>, height: u64, week: u64) -> Vec<u8> {
+    let (_, b) = node.lock().unwrap().best_block_at(height).unwrap();
+    let (_, stake) = z0_ledger::decode_block_body(&b.body).unwrap();
+    stake
+        .into_iter()
+        .find(|t| z0_stake::AttestationStatement::from_bytes(&t.statement).is_ok_and(|s| s.duty_id == z0_stake::week_key_duty_id(week)))
+        .expect("the weekly registration in its block")
+        .statement
+}
+
+/// The paired voter's weekly key for week 3 double-votes and is ejected in the middle of the
+/// week. Within a key period the wallet votes with per-period keys of its own and says so; the
+/// next week it is back on the voter's weekly key alone, with nothing done by the user.
+#[test]
+fn an_ejected_weekly_key_falls_back_to_period_keys_for_the_rest_of_its_week() {
+    let (d, node, wpath, key, chain) = weekly_setup("ejected");
+    let mut rpc = Local(&node);
+    let vdir = d.join("voter");
+    std::fs::create_dir_all(&vdir).unwrap();
+    let vkey = VoterKey::create(&vdir.join("voter.key")).unwrap();
+    let voter = Arc::new(Mutex::new(Voter::open(&vdir, Some(chain)).unwrap()));
+    let next_week = Arc::new(AtomicU64::new(0));
+    let at = voter::serve("127.0.0.1:0", voter.clone(), next_week.clone()).unwrap();
+    let fp = vkey.fingerprint().unwrap();
+    Pairing::new(&PairingCode { address: at.clone(), fingerprint: fp, secret: Some(vkey.pairing(&at)) }).save(&wpath).unwrap();
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+
+    let mut step = |rpc: &mut Local, every: u64| -> Vec<String> {
+        let h = node.lock().unwrap().height();
+        let w = fin(rpc)["weekly"]["registration"]["week"].as_u64().unwrap_or(0);
+        next_week.store(w, Ordering::Relaxed);
+        let mut messages = vec![];
+        if h % every == 0 {
+            messages = daemon.step(rpc).unwrap().messages;
+        }
+        if h >= WEEK3 {
+            voter.lock().unwrap().step(rpc).unwrap();
+        }
+        mine(&node, &[]);
+        messages
+    };
+    mine_to(&node, 20_160 + 70);
+    while node.lock().unwrap().height() < WEEK3 + 300 {
+        step(&mut rpc, 25);
+    }
+    let theirs = Pairing::load(&wpath).unwrap().unwrap().key(3, 0).expect("the voter's key for week 3");
+    let q = node.lock().unwrap().chain().ledger().finality_params().unwrap().period_of(WEEK3 + 301);
+    let k = rpc.call("getvotekeys", json!({"period": q, "public_keys": true})).unwrap();
+    assert_eq!(k["keys"].as_array().unwrap().len(), 1, "{k}");
+    assert_eq!(k["keys"][0]["public_key"].as_str().unwrap(), hex::encode(&theirs));
+
+    // A double vote by the voter's key: the evidence ejects it.
+    let issued: Value = serde_json::from_slice(&std::fs::read(vdir.join("voter.json")).unwrap()).unwrap();
+    let bond: [u8; 32] = issued["issued"].as_array().unwrap().iter().find(|i| i[1] == json!(3)).map(|i| hex::decode(i[0].as_str().unwrap()).unwrap().try_into().unwrap()).unwrap();
+    let signer = VoteSigner::from_seed(&vkey.session_seed(&chain, &bond, 3));
+    assert_eq!(signer.public_key(), theirs);
+    let t = rpc.call("getvotetarget", json!({})).unwrap();
+    let first = VoteLink::from_bytes(&hex::decode(t["link_hex"].as_str().unwrap()).unwrap()).unwrap();
+    // A weekly key is judged by slots: the same target slot from another source is a double vote.
+    let other_source = if first.source_slot > 0 { first.source_slot - 1 } else { first.source_slot + 1 };
+    let second = VoteLink { source_slot: other_source, source_id: [0xEE; 64], target_id: [0xEE; 64], ..first };
+    let registration = weekly_registration(&node, k["keys"][0]["height"].as_u64().unwrap(), 3);
+    let ev = VoteEvidence { first: (first, signer.sign(&chain, &first).unwrap()), second: (second, signer.sign(&chain, &second).unwrap()), registration, second_registration: None };
+    let tx = ev.to_tx(vec![]);
+    rpc.call("submitvoteevidence", json!({"statement_hex": hex::encode(&tx.statement), "proof_hex": ""})).unwrap();
+    mine(&node, &[]);
+    let ejected_at = node.lock().unwrap().height();
+    let k = rpc.call("getvotekeys", json!({"period": first.period})).unwrap();
+    assert_eq!(k["keys"][0]["ejected"], json!(true), "{k}");
+
+    // Per-period keys of the wallet vote within one key period, and the wallet says so.
+    let (mut notice, mut voted_at) = (false, None);
+    while node.lock().unwrap().height() < ejected_at + 3 * K {
+        notice |= step(&mut rpc, 1).iter().any(|m| m.contains("weekly key for week 3 was ejected"));
+        let h = node.lock().unwrap().height();
+        let p = node.lock().unwrap().chain().ledger().finality_params().unwrap().period_of(h);
+        let k = rpc.call("getvotekeys", json!({"period": p})).unwrap();
+        let own_voted = k["keys"].as_array().unwrap().iter().any(|k| k["weekly"] == json!(false) && !k["links"].as_array().unwrap().is_empty());
+        if own_voted && voted_at.is_none() {
+            voted_at = Some(h);
+        }
+    }
+    assert!(notice, "no notice for the fallback");
+    let voted_at = voted_at.expect("a per-period key voted");
+    let period_start = (ejected_at / K + 1) * K;
+    assert!(voted_at <= period_start + K, "ejected at {ejected_at}, first per-period vote at {voted_at}");
+
+    // The rest of week 3 on per-period keys, then week 4 on the voter's new weekly key only.
+    while node.lock().unwrap().height() < WEEK4 + 300 {
+        let h = node.lock().unwrap().height();
+        step(&mut rpc, if h + 1500 >= WEEK4 { 5 } else { 20 });
+    }
+    let p4 = WEEK4 / K;
+    let week4 = Pairing::load(&wpath).unwrap().unwrap().key(4, 0).expect("the voter's key for week 4");
+    for q in [p4, p4 + 1, p4 + 4] {
+        let k = rpc.call("getvotekeys", json!({"period": q, "public_keys": true})).unwrap();
+        let ks = k["keys"].as_array().unwrap();
+        assert_eq!(ks.len(), 1, "period {q}: {k}");
+        assert_eq!((ks[0]["weekly"].clone(), ks[0]["public_key"].as_str().unwrap()), (json!(true), hex::encode(&week4).as_str()));
+    }
+    let k = rpc.call("getvotekeys", json!({"period": p4 + 1})).unwrap();
+    assert!(!k["keys"][0]["links"].as_array().unwrap().is_empty(), "the voter votes in week 4: {k}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK4 + 100, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }
