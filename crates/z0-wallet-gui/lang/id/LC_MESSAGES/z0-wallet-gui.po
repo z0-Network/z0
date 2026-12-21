@@ -2700,3 +2700,11 @@ msgstr "Dikirim di blok {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Setelah pembayaran sebelumnya"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Dompet tetap masuk sampai pembayaran yang mengantre terkirim."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Keluar akun. Pembayaran yang mengantre menunggu sampai Anda masuk lagi."

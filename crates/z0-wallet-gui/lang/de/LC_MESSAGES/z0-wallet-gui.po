@@ -2702,3 +2702,11 @@ msgstr "Wird bei Block {} gesendet"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Nach der Zahlung davor"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Die Wallet bleibt angemeldet, bis die eingereihten Zahlungen gesendet sind."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Abgemeldet. Die eingereihten Zahlungen warten auf die nächste Anmeldung."

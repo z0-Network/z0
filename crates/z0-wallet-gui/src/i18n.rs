@@ -353,6 +353,8 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "Payment queued, {0} {1} to {2}, {3} of {4} in the queue",
             "{0} of {1} in the queue, to {2}",
             "After the payment before it",
+            "The wallet stays signed in until the queued payments are sent.",
+            "Signed out. The queued payments wait for the next sign-in.",
         ];
         for (code, po) in CATALOGS {
             let all = entries(po);

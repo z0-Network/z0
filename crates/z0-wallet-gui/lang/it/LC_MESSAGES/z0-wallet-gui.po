@@ -2702,3 +2702,11 @@ msgstr "Invio al blocco {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Dopo il pagamento precedente"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Il portafoglio resta connesso finché i pagamenti in coda non sono inviati."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Uscita effettuata. I pagamenti in coda attendono il prossimo accesso."

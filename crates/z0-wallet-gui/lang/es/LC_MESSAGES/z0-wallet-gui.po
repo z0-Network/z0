@@ -2702,3 +2702,11 @@ msgstr "Se envía en el bloque {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Después del pago anterior"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "El monedero sigue con la sesión iniciada hasta que se envíen los pagos en cola."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Sesión cerrada. Los pagos en cola esperan al próximo inicio de sesión."

@@ -460,6 +460,65 @@ fn stake_and_send_merge_mixed_amounts() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Idle past the auto-lock with a payment queued on confirming change, the wallet stays signed
+/// in with its keys, sends the payment once the change is spendable and locks right after.
+#[test]
+fn the_idle_lock_waits_for_the_queued_payment_then_locks() {
+    let (d, node) = setup("gui-queue-lock");
+    let path = d.join("a.json");
+    let pw = std::str::from_utf8(PASS).unwrap();
+    let to = Wallet::open(&d.join("m.json"), PASS).unwrap().capability_hex().to_string();
+    let send = |amount: &str| Command::Send { recipient: to.clone(), amount: amount.into(), fee: String::new(), pass: pass(pw) };
+    let idle = Duration::from_secs(600);
+    let mut c = core(&node).with_idle_lock(Some(idle));
+    let t0 = Instant::now();
+    c.start(t0);
+    let ev = c.handle(Command::SignIn { path: path.clone(), pass: pass(pw) }, t0);
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignIn, result: Ok(_) })), "{ev:?}");
+    c.tick(Instant::now());
+
+    // Both 120 Z0 notes are spent: what is left is confirming change.
+    for amount in ["115", "116"] {
+        c.handle(send(amount), Instant::now());
+        let t = Instant::now();
+        while c.is_proving() || !Wallet::open(&path, PASS).unwrap().scan().pending.iter().any(|p| p.amount == z0_wallet::send::parse_amount(amount).unwrap()) {
+            assert!(t.elapsed() < Duration::from_secs(60), "not submitted");
+            c.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(mine(&node, "someone-else"), 2);
+    let ev = c.handle(send("2"), Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Queued { .. }))), "{ev:?}");
+
+    // From here on nobody touches the wallet: every tick is past the idle time.
+    let mut at = Instant::now() + idle;
+    let mut blocks = 0;
+    loop {
+        assert!(blocks < 60, "the queued payment never went out");
+        mine(&node, "someone-else");
+        blocks += 1;
+        at += Duration::from_secs(2);
+        let ev = c.tick(at);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Failed(_)))), "{ev:?}");
+        let submitted = ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. })));
+        let locked = ev.iter().any(|e| matches!(e, Event::Done { op: Op::AutoLock, .. }));
+        assert_eq!(locked, submitted, "the lock comes with the submission: {ev:?}");
+        if locked {
+            break;
+        }
+        assert!(c.is_signed_in() && c.keys_held());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!c.is_signed_in() && !c.keys_held());
+    let w = Wallet::open(&path, PASS).unwrap();
+    assert!(w.scan().queued_sends.is_empty());
+    assert!(w.scan().pending.iter().any(|p| p.amount == 2 * COIN && p.mined_height.is_none()), "recorded before the lock");
+    assert_eq!(mine(&node, "someone-else"), 1, "the queued payment");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// After a send the total drops by amount and fee at once and the change counts as
 /// confirming; a payment that only confirming change covers is queued, survives a restart and
 /// is sent once the change is spendable; a queued payment can be cancelled.

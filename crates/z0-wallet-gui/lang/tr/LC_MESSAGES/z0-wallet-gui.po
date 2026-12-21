@@ -2702,3 +2702,11 @@ msgstr "{}. blokta gönderilir"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Önceki ödemeden sonra"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Sıradaki ödemeler gönderilene kadar cüzdanın oturumu açık kalır."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Oturum kapatıldı. Sıradaki ödemeler bir sonraki oturum açmayı bekliyor."

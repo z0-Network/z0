@@ -2704,3 +2704,11 @@ msgstr "Wyśle w bloku {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Po poprzedniej płatności"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Portfel pozostaje zalogowany, dopóki płatności z kolejki nie zostaną wysłane."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Wylogowano. Płatności w kolejce czekają na następne logowanie."

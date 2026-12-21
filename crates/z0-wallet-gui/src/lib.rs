@@ -102,7 +102,8 @@ pub fn public_nodes() -> Vec<String> {
 /// Default auto-sync interval in seconds.
 pub const AUTO_SYNC_SECS: u64 = 30;
 /// Sign out (wiping the in-memory wallet data key) after this many minutes without a user
-/// command, unless Settings say otherwise. Not while a payment is being proved.
+/// command, unless Settings say otherwise. Not while a payment is being proved or queued
+/// payments wait to go out.
 pub const AUTO_LOCK_MINUTES: u32 = 30;
 /// The idle times Settings offers, in minutes; 0 never signs out.
 pub const AUTO_LOCK_CHOICES: [u32; 6] = [15, 30, 60, 120, 240, 0];

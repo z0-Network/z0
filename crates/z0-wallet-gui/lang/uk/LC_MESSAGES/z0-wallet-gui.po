@@ -2704,3 +2704,11 @@ msgstr "Надсилання в блоці {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Після попереднього платежу"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Гаманець залишається в системі, доки платежі з черги не буде надіслано."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Вихід виконано. Платежі в черзі чекають наступного входу."

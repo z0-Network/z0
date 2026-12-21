@@ -2701,3 +2701,11 @@ msgstr ""
 #: src/model.rs
 msgid "After the payment before it"
 msgstr ""
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr ""
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr ""

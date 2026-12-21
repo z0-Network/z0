@@ -172,6 +172,8 @@ pub enum Op {
     Stake,
     /// Signed out by the idle auto-lock.
     AutoLock,
+    /// Signed out by the user.
+    SignOut,
     /// A new receive address.
     Address,
     /// A view key file written.
@@ -992,12 +994,19 @@ impl Core {
         out.push(Event::Sync(SyncStatus::Idle));
     }
 
-    /// Sign out if no command arrived for the idle period (never while proving: the job needs
-    /// the open wallet to record the payment).
+    /// Whether the idle lock waits: while a payment is proved (the job needs the open wallet to
+    /// record it) and while queued payments wait to go out with the keys held since sign-in.
+    fn lock_waits(&self) -> bool {
+        let tidying = self.job.as_ref().is_some_and(|j| j.tidy);
+        let queued = self.held.is_some() && !self.queue_held && self.open.as_ref().is_some_and(|o| !o.wallet.scan().queued_sends.is_empty());
+        (self.is_proving() && !tidying) || queued
+    }
+
+    /// Sign out if no command arrived for the idle period, unless [`Self::lock_waits`]: then
+    /// right after the last queued payment is submitted.
     fn auto_lock(&mut self, now: Instant, out: &mut Vec<Event>) {
         let (Some(idle), Some(last)) = (self.idle_lock, self.last_activity) else { return };
-        let tidying = self.job.as_ref().is_some_and(|j| j.tidy);
-        if self.open.is_none() || (self.is_proving() && !tidying) || now.saturating_duration_since(last) < idle {
+        if self.open.is_none() || self.lock_waits() || now.saturating_duration_since(last) < idle {
             return;
         }
         self.yield_tidy();
@@ -1887,7 +1896,13 @@ impl Core {
                 })();
                 out.push(Event::Done { op: Op::SignIn, result: r.map_err(|e| e.to_string()) });
             }
-            Command::SignOut => self.sign_out(&mut out),
+            Command::SignOut => {
+                let queued = self.open.as_ref().is_some_and(|o| !o.wallet.scan().queued_sends.is_empty());
+                self.sign_out(&mut out);
+                if queued {
+                    out.push(Event::Done { op: Op::SignOut, result: Ok("Signed out. The queued payments wait for the next sign-in.".into()) });
+                }
+            }
             Command::SyncNow => self.sched.request_now(now),
             Command::ExportBackup { pass, backup, recovery_key } => {
                 let r = match &self.open {
@@ -2468,7 +2483,7 @@ impl Core {
     /// How long the worker thread may wait for a command before calling [`tick`](Self::tick).
     pub fn wait(&self, now: Instant) -> Duration {
         let mut wait = self.sched.wait(now).unwrap_or(Duration::from_secs(3600));
-        if let (Some(idle), Some(last), Some(_)) = (self.idle_lock, self.last_activity, &self.open) {
+        if let (Some(idle), Some(last), Some(_), false) = (self.idle_lock, self.last_activity, &self.open, self.lock_waits()) {
             wait = wait.min((last + idle).saturating_duration_since(now));
         }
         if let Some(due) = self.daemon_due {
@@ -3175,6 +3190,87 @@ mod tests {
         c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
         c.tick(t0 + Duration::from_secs(100_000));
         assert!(c.is_signed_in());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A queued payment to `to` of 2 Z0, as Send keeps it.
+    fn queue_one(c: &mut Core, to: &str) {
+        let o = c.open.as_mut().unwrap();
+        o.wallet.scan_mut().queued_sends.push(z0_wallet::scan::QueuedSend {
+            to: to.into(),
+            tag: String::new(),
+            label: String::new(),
+            amount: "2".into(),
+            fee: String::new(),
+            created_unix: unix_now(),
+        });
+        o.wallet.save(&o.path).unwrap();
+    }
+
+    #[test]
+    fn the_idle_lock_waits_for_queued_payments_and_locks_once_they_are_sent() {
+        let d = dir("autolock-queue");
+        let t0 = Instant::now();
+        let wp = d.join("w.json");
+        let mut c = core(Box::new(Offline));
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        let mut c = core(Box::new(Offline)).with_idle_lock(Some(Duration::from_secs(600)));
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
+        let to = c.open.as_ref().unwrap().wallet.capability_hex().to_string();
+        queue_one(&mut c, &to);
+        queue_one(&mut c, &to);
+
+        // Idle long past the lock: still signed in with the keys, and the lock that is past due
+        // does not wake the worker over and over.
+        let late = t0 + Duration::from_secs(3600);
+        let ev = c.tick(late);
+        assert!(c.is_signed_in() && c.keys_held(), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::Done { op: Op::AutoLock, .. })));
+        let wait = c.wait(late);
+        c.idle_lock = None;
+        assert_eq!(c.wait(late), wait);
+        c.idle_lock = Some(Duration::from_secs(600));
+
+        // One payment is submitted: the other still holds the lock back.
+        c.open.as_mut().unwrap().wallet.scan_mut().queued_sends.remove(0);
+        c.tick(late + Duration::from_secs(30));
+        assert!(c.is_signed_in());
+
+        // The last one is submitted: the wallet locks at once.
+        c.open.as_mut().unwrap().wallet.scan_mut().queued_sends.remove(0);
+        let ev = c.tick(late + Duration::from_secs(31));
+        assert!(!c.is_signed_in() && !c.keys_held(), "{ev:?}");
+        assert!(done(&ev, Op::AutoLock).unwrap().contains("Signed out after 10 minutes"));
+
+        // A queue that waits for the passphrase again does not keep the keys.
+        let mut c = core(Box::new(Offline)).with_idle_lock(Some(Duration::from_secs(600)));
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
+        queue_one(&mut c, &to);
+        c.queue_held = true;
+        c.tick(late);
+        assert!(!c.is_signed_in());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn signing_out_keeps_the_queue_for_the_next_sign_in() {
+        let d = dir("signout-queue");
+        let t0 = Instant::now();
+        let wp = d.join("w.json");
+        let mut c = core(Box::new(Offline));
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
+        let to = c.open.as_ref().unwrap().wallet.capability_hex().to_string();
+        queue_one(&mut c, &to);
+        let ev = c.handle(Command::SignOut, t0);
+        assert!(!c.is_signed_in() && ev.contains(&Event::Wallet(None)));
+        assert_eq!(done(&ev, Op::SignOut).unwrap(), "Signed out. The queued payments wait for the next sign-in.");
+        assert_eq!(Wallet::open(&wp, b"a good passphrase").unwrap().scan().queued_sends.len(), 1);
+        // Nothing queued: signing out says nothing more.
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
+        c.open.as_mut().unwrap().wallet.scan_mut().queued_sends.clear();
+        let ev = c.handle(Command::SignOut, t0);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Done { .. })), "{ev:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

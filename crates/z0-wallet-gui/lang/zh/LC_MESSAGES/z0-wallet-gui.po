@@ -2700,3 +2700,11 @@ msgstr "于区块 {} 发送"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "在前一笔付款之后"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "在排队的付款发送完成前，钱包保持登录。"
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "已退出登录。排队的付款将等待下次登录。"

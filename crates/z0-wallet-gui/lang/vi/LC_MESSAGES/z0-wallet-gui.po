@@ -2700,3 +2700,11 @@ msgstr "Gửi ở khối {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Sau khoản thanh toán trước"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Ví vẫn đăng nhập cho đến khi các khoản thanh toán đang chờ được gửi."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Đã đăng xuất. Các khoản thanh toán đang chờ sẽ đợi lần đăng nhập tới."

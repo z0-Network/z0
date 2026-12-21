@@ -2702,3 +2702,11 @@ msgstr "Envoi au bloc {}"
 #: src/model.rs
 msgid "After the payment before it"
 msgstr "Après le paiement précédent"
+
+#: ui/pages/balance.slint ui/pages/send.slint
+msgid "The wallet stays signed in until the queued payments are sent."
+msgstr "Le portefeuille reste connecté jusqu'à l'envoi des paiements en file."
+
+#: src/worker.rs
+msgid "Signed out. The queued payments wait for the next sign-in."
+msgstr "Déconnecté. Les paiements en file attendent la prochaine connexion."
