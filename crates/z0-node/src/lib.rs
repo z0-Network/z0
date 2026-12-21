@@ -39,6 +39,8 @@ pub mod compact;
 pub mod conflict;
 pub mod config;
 pub mod dandelion;
+#[cfg(feature = "pqzk")]
+pub mod epoch_verifier;
 pub mod explorer;
 pub mod fds;
 pub mod mempool;

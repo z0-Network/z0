@@ -359,6 +359,19 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const SA2_MAIN: SuitePackage = SuitePackage { name: "SA2-MAIN", keys: "stake-suites/sa2-main", manifest_sha3_512: SA2_TEST.manifest_sha3_512 };
 
+    /// An epoch root key package (`epoch_verifier`): its name, its directory under the node's
+    /// data directory, and the SHA3-512 of its `manifest.txt`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RootKeyPackage {
+        pub name: &'static str,
+        pub keys: &'static str,
+        pub manifest_sha3_512: &'static str,
+    }
+
+    /// Epoch root keys of main and test: none pinned until the root circuits are final.
+    pub const ER_MAIN: Option<RootKeyPackage> = None;
+    pub const ER_TEST: Option<RootKeyPackage> = None;
+
     /// PA2-D2G: the key package of the fork suite (kind `pa2-d2g-pqzk`, circuit revision 2 with
     /// the Keccak GKR) for main: the PA2-MAIN shapes, reward maturity 20,160, note version 3.
     /// Export: `export_keys d2g <dir> --maturity 20160 --note 3 <shapes>`.

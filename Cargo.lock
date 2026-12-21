@@ -7779,6 +7779,7 @@ dependencies = [
  "openvm-stark-sdk 2.1.0",
  "payment-air",
  "payment-air-zk",
+ "rayon",
  "serde",
  "serde_json",
  "sha3 0.12.0",
