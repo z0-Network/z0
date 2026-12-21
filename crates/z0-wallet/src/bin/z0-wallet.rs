@@ -538,9 +538,10 @@ enum Command {
         #[command(flatten)]
         prover: ProverOpts,
         /// Recipient: an address-book label, a z0 address (z0dev1...), a `z0:` payment-request link,
-        /// or a legacy hex receive identity.
-        #[arg(long)]
-        to: String,
+        /// or a legacy hex receive identity. Several `--to <recipient>:<amount>` pay up to 7
+        /// recipients in one payment (one note or two, payment suite 4 keys); no --amount then.
+        #[arg(long, required = true)]
+        to: Vec<String>,
         /// Amount in Z0 (up to 8 decimals). Optional when the `z0:` link names an amount; if both
         /// are given they must agree.
         #[arg(long)]
@@ -836,6 +837,100 @@ fn prove_and_submit(
     let outcome = z0_wallet::submit_and_record(w, rpc, &prepared, &out.proof, out.proof_suite, now_unix())?;
     w.save(&cli.wallet)?;
     Ok(outcome.submitted().id[..16].to_string())
+}
+
+/// The `--to <recipient>:<amount>` list of a payment to several recipients, or `None` for one
+/// `--to` in the plain form (with --amount, or a `z0:` link).
+fn destinations(to: &[String], amount: Option<&str>) -> Result<Option<Vec<(String, u64)>>, WalletError> {
+    let split = |t: &str| -> Option<(String, u64)> {
+        let (who, a) = t.rsplit_once(':')?;
+        Some((who.trim().to_string(), parse_amount(a).ok()?)).filter(|(w, _)| !w.is_empty())
+    };
+    if to.len() == 1 && (amount.is_some() || z0_wallet::uri::is_uri(&to[0]) || split(&to[0]).is_none()) {
+        return Ok(None);
+    }
+    if amount.is_some() {
+        return Err(WalletError::Format("with several --to, each names its amount (--to <recipient>:<amount>) and --amount is not used".into()));
+    }
+    if to.len() > z0_wallet::MAX_RECIPIENTS {
+        return Err(WalletError::Format(format!("one payment pays at most {} recipients", z0_wallet::MAX_RECIPIENTS)));
+    }
+    to.iter().map(|t| split(t).ok_or_else(|| WalletError::Format(format!("--to {t}: expected <recipient>:<amount>")))).collect::<Result<Vec<_>, _>>().map(Some)
+}
+
+/// `send` with several `--to <recipient>:<amount>`: one payment, one output per recipient.
+fn send_many(cli: &Cli, node: &NodeOpts, prover: &ProverOpts, destinations: &[(String, u64)], fee: u64, max_inputs: usize, dry_run: bool) -> Result<(), WalletError> {
+    let cfg = if dry_run { None } else { Some(prover_config(prover)?) };
+    let shapes = match &cfg {
+        Some(c) => c.shapes(),
+        None => prover_config(prover).map(|c| c.shapes()).unwrap_or_else(|_| ProverConfig::default().shapes()),
+    };
+    if !is_standard_fee(fee) {
+        eprintln!("warning: fee {} is not a standard tier; the fee is public and an unusual value fingerprints this wallet", format_amount(fee));
+    }
+    let pass = passphrase(cli)?;
+    let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+    drop(pass);
+    report_migration(w.migration_notice());
+    let book = AddressBook::load_or_new(&cli.wallet, &w)?;
+    let mut rpc = node.connect()?;
+    let mut payees = Vec::with_capacity(destinations.len());
+    for (to, amount) in destinations {
+        let (recipient, label, tag) = if to.eq_ignore_ascii_case("self") {
+            (w.capability().to_vec(), "self".to_string(), [0u8; 4])
+        } else {
+            z0_wallet::resolve_address(&mut rpc, &book, w.chain_id(), to)?
+        };
+        payees.push(z0_wallet::Payee { recipient, label, amount: *amount, tag });
+    }
+    z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, prover.pa2_prover.as_deref())?;
+    print_sync(&sync(&mut w, &mut rpc)?);
+    receive(&mut w, &keys, &mut rpc)?;
+    w.save(&cli.wallet)?;
+    if let Some(cfg) = cfg.as_ref().filter(|c| c.pa2.is_some()) {
+        check_suite(cfg, &mut rpc)?;
+    }
+    let slot = z0_wallet::prover_slot::ProverSlot { path: prover.prover_slot.clone() };
+    let guard = slot.acquire(&mut || eprintln!("another proof holds the prover slot: waiting for it"))?;
+    let prepared = z0_wallet::prepare_send_many(&w, &keys, &mut rpc, &payees, fee, max_inputs, &shapes);
+    drop(keys);
+    w.save(&cli.wallet)?;
+    let prepared = prepared?;
+    println!(
+        "payment to {} recipients: {} + fee {}, change {}; {} input(s), {} outputs; reference height {}, anchor height {}",
+        payees.len(),
+        format_amount(prepared.total()),
+        format_amount(prepared.fee),
+        format_amount(prepared.change),
+        prepared.inputs.len(),
+        prepared.outputs.len(),
+        prepared.reference_height,
+        prepared.anchor_height
+    );
+    println!("  {} to {}", format_amount(prepared.amount), prepared.to);
+    for o in &prepared.more {
+        println!("  {} to {}", format_amount(o.amount), o.to);
+    }
+    let Some(cfg) = cfg else {
+        println!("dry run: not proving, nothing submitted");
+        return Ok(());
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let out = prove(&cfg, &prepared.prover_input, &mut |_| {}, &cancel)?;
+    drop(guard);
+    println!("proof: {} bytes in {:.0} s", out.proof.len(), out.elapsed.as_secs_f64());
+    let outcome = z0_wallet::submit_and_record(&mut w, &mut rpc, &prepared, &out.proof, out.proof_suite, now_unix())?;
+    w.save(&cli.wallet)?;
+    let submitted = outcome.submitted();
+    match outcome.unconfirmed() {
+        None => println!("submitted payment {}; it can be mined until height {} (the inputs are locked until then)", &submitted.id[..16], submitted.valid_until_height),
+        Some(why) => println!(
+            "payment {} was sent and the node did not confirm it ({why}); it may still be mined. The inputs stay locked until height {}: do not send this payment again before then",
+            &submitted.id[..16],
+            submitted.valid_until_height
+        ),
+    }
+    Ok(())
 }
 
 /// Input and merge counts within what the prover's memory proves in one step
@@ -1177,6 +1272,13 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             }
         }
         Command::Send { node, prover, to, amount, fee, max_inputs, no_consolidate, merge_inputs, dry_run, register, auto_register, no_auto_register } => {
+            if let Some(destinations) = destinations(to, amount.as_deref())? {
+                if *register || *auto_register {
+                    return Err(WalletError::Format("a payment to several recipients carries no registration".into()).into());
+                }
+                return send_many(cli, node, prover, &destinations, parse_fee(fee)?, *max_inputs, *dry_run);
+            }
+            let to = &to[0];
             let cfg = if *dry_run { None } else { Some(prover_config(prover)?) };
             let (max_inputs, merge_inputs) = &inputs_for_memory(cfg.as_ref(), *max_inputs, *merge_inputs);
             let pass = passphrase(cli)?;
@@ -1668,5 +1770,23 @@ fn main() -> ExitCode {
             eprintln!("z0-wallet: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destinations;
+
+    #[test]
+    fn several_recipients_each_name_their_amount() {
+        let to = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(destinations(&to(&["z0abc"]), Some("1")).unwrap(), None);
+        assert_eq!(destinations(&to(&["z0abc"]), None).unwrap(), None, "one plain recipient keeps --amount");
+        assert_eq!(destinations(&to(&["z0abc:1.5"]), None).unwrap(), Some(vec![("z0abc".into(), 150_000_000)]));
+        assert_eq!(destinations(&to(&["z0abc:1", "z0def:0.25"]), None).unwrap(), Some(vec![("z0abc".into(), 100_000_000), ("z0def".into(), 25_000_000)]));
+        assert!(destinations(&to(&["z0abc:1", "z0def:2"]), Some("3")).is_err());
+        assert!(destinations(&to(&["z0abc:1", "z0def"]), None).is_err());
+        assert!(destinations(&to(&["z0abc:1", ":2"]), None).is_err());
+        assert!(destinations(&vec!["z0abc:1".to_string(); 8], None).is_err());
     }
 }

@@ -309,6 +309,23 @@ pub struct JobRecord {
     /// The height of the block that holds the job's payment, as the last sync saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mined_height: Option<u64>,
+    /// The recipients of a `transfer-many` job, in the caller's order (`recipient`, `tag` and
+    /// `amount` above are then the first one's and the total).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<JobDestination>,
+    /// The recipient outputs (hex) of a `transfer-many` payment, in the order of `destinations`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commitments: Vec<String>,
+}
+
+/// One recipient of a `transfer-many` job.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDestination {
+    /// Capability and subaddress tag (hex).
+    pub recipient: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tag: String,
+    pub amount: u64,
 }
 
 impl JobRecord {
@@ -776,13 +793,18 @@ impl ScanState {
         let lag = tip.saturating_sub(self.spendable_height());
         let mut out = Vec::new();
         for p in &self.pending {
-            let Some(s) = self.sent.iter().find(|s| s.id == p.id) else { continue };
+            // A payment to several recipients has one entry per recipient; the change is the
+            // first of its other outputs.
+            let mut sent = self.sent.iter().filter(|s| s.id == p.id).peekable();
+            let Some(first) = sent.peek() else { continue };
             let mut own_outputs = Vec::new();
-            if p.change > 0 && s.change_outputs.len() == 1 {
-                own_outputs.push((s.change_outputs[0].as_str(), p.change));
+            if p.change > 0 && !first.change_outputs.is_empty() {
+                own_outputs.push((first.change_outputs[0].as_str(), p.change));
             }
-            if !own.is_empty() && s.recipient == own && p.amount > 0 {
-                own_outputs.push((s.commitment.as_str(), p.amount));
+            for s in sent {
+                if !own.is_empty() && s.recipient == own && s.amount > 0 {
+                    own_outputs.push((s.commitment.as_str(), s.amount));
+                }
             }
             let at = p.mined_height.unwrap_or(tip + 1) + lag;
             for (c, amount) in own_outputs {

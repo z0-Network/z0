@@ -354,6 +354,8 @@ fn proving_copy(p: &PreparedSend, prover_input: Zeroizing<Vec<u8>>) -> PreparedS
         recipient_commitment: p.recipient_commitment.clone(),
         recipient_opening: p.recipient_opening.clone(),
         registration: p.registration,
+        more: p.more.clone(),
+        own_outputs: p.own_outputs.clone(),
     }
 }
 
@@ -513,11 +515,11 @@ fn peerless(rpc: &mut dyn z0_wallet::NodeRpc) -> Option<String> {
 /// The payment that registers the short address, when the wallet's funds allow it
 /// ([`z0_wallet::auto_register_when_funded`], best effort). `suite`: a prover whose keys must
 /// be the ones the node pins.
-fn registration_with_funds(wallet: &Wallet, keys: &z0_wallet::WalletKeys, rpc: &mut dyn z0_wallet::NodeRpc, suite: Option<&ProverConfig>, fork: &Option<z0_wallet::Pa2Config>) -> Option<PreparedSend> {
+fn registration_with_funds(wallet: &Wallet, keys: &z0_wallet::WalletKeys, rpc: &mut dyn z0_wallet::NodeRpc, suite: Option<&ProverConfig>, fork: &[z0_wallet::Pa2Config]) -> Option<PreparedSend> {
     let (req, opts, _) = z0_wallet::auto_register_when_funded(wallet, rpc).ok()??;
     if let Some(cfg) = suite {
-        let (mut cfg, mut fork) = (cfg.clone(), fork.clone());
-        let _ = z0_wallet::follow_node(&mut cfg, &mut fork, rpc);
+        let (mut cfg, mut fork) = (cfg.clone(), fork.to_vec());
+        let _ = z0_wallet::follow_node_among(&mut cfg, &mut fork, rpc);
         check_suite(&cfg, rpc).ok()?;
     }
     prepare_send_with(wallet, keys, rpc, &req, MAX_INPUTS, &opts).ok()
@@ -1301,11 +1303,11 @@ impl Core {
 
     /// Prove with the suite the node accepts now: after a payment suite fork that is the new one.
     fn follow_fork(&mut self) {
-        if self.settings.fork_pa2.is_none() || self.prove_override.is_some() {
+        if self.settings.fork_pa2.is_empty() || self.prove_override.is_some() {
             return;
         }
         if let Ok(mut rpc) = self.provider.connect(&self.settings.node) {
-            let _ = z0_wallet::follow_node(&mut self.settings.prover, &mut self.settings.fork_pa2, rpc.as_mut());
+            let _ = z0_wallet::follow_node_among(&mut self.settings.prover, &mut self.settings.fork_pa2, rpc.as_mut());
         }
     }
 

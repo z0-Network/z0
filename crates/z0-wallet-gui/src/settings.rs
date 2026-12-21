@@ -99,7 +99,7 @@ pub struct Settings {
     /// The payment prover of the suite a fork adds (from the bundle; [`z0_wallet::follow_node`]
     /// swaps it with the configured one once the node accepts it).
     #[serde(skip)]
-    pub fork_pa2: Option<z0_wallet::Pa2Config>,
+    pub fork_pa2: Vec<z0_wallet::Pa2Config>,
     /// Register the short address with the first funds the wallet holds the keys for (sign-in,
     /// or a payment), paying the registry burn and the fee floor.
     pub auto_register: bool,
@@ -131,7 +131,7 @@ impl Default for Settings {
             theme: ThemeMode::System,
             prover: ProverConfig::default(),
             stake_prover: None,
-            fork_pa2: None,
+            fork_pa2: Vec::new(),
             auto_register: true,
             language: String::new(),
             auto_lock_minutes: crate::AUTO_LOCK_MINUTES,
@@ -152,12 +152,12 @@ impl Settings {
     /// release's). Proving keys are cached under `cache`.
     pub fn with_bundle(mut self, bundle: &Bundle, cache: &Path) -> Self {
         let kind = crate::network::Kind::of(crate::network());
-        self.fork_pa2 = bundle.fork_payment_prover(kind, cache);
+        self.fork_pa2 = bundle.fork_payment_provers(kind, cache);
         if let Some(p) = bundle.payment_prover(kind, cache) {
             let keys = |c: &ProverConfig| c.pa2.as_ref().map(|x| x.manifest_sha3_512.clone());
             let (old, new) = (keys(&self.prover), keys(&p));
-            let fork = self.fork_pa2.as_ref().map(|x| x.manifest_sha3_512.clone());
-            if old.is_some() && old != new && old != fork {
+            let fork = self.fork_pa2.iter().any(|x| Some(&x.manifest_sha3_512) == old.as_ref());
+            if old.is_some() && old != new && !fork {
                 // Proving keys cached for other key packages are only rebuilt work.
                 if let Some(x) = &p.pa2 {
                     let _ = std::fs::remove_dir_all(&x.cache);

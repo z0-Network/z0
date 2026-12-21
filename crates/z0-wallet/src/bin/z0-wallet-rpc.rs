@@ -156,8 +156,9 @@ struct Cli {
 }
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
-/// against the node before each proof, and a line for the start-up message. `None`: no prover.
-type Prover = (Vec<Seat>, u16, Option<SuiteCheck>, String, usize);
+/// against the node before each proof, a line for the start-up message, the most inputs of one
+/// proof and the shapes its keys pin. `None`: no prover.
+type Prover = (Vec<Seat>, u16, Option<SuiteCheck>, String, usize, Vec<(usize, usize)>);
 
 fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Prover>, WalletError> {
     let bad = |m: String| WalletError::Format(m);
@@ -188,6 +189,7 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
     }
     cfg.check()?;
     let cap = cfg.max_inputs();
+    let shapes = cfg.shapes();
     let what = match &cfg.pa2 {
         Some(p) => format!("payment-air prover, suite {} ({})", p.suite, p.kind),
         None => "OpenVM prover, suite 1".to_string(),
@@ -210,7 +212,7 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
             Err(e) => return Err(e),
         }
     }
-    Ok(Some((seats, suite, check, what, cap)))
+    Ok(Some((seats, suite, check, what, cap, shapes)))
 }
 
 fn run(cli: &Cli) -> Result<(), WalletError> {
@@ -250,12 +252,12 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
     let prover = if watch { None } else { prover(cli, &node, &slot)? };
     let how = match &prover {
         _ if watch => String::new(),
-        Some((_, _, _, what, _)) => format!(", {what}"),
+        Some((_, _, _, what, _, _)) => format!(", {what}"),
         None => ", transfers disabled: no prover configured".to_string(),
     };
-    let (seats, suite, check, cap) = match prover {
-        Some((p, s, c, _, cap)) => (p, s, c, cap),
-        None => (vec![], 1, None, z0_wallet::MAX_MULTI_INPUTS),
+    let (seats, suite, check, cap, shapes) = match prover {
+        Some((p, s, c, _, cap, shapes)) => (p, s, c, cap, shapes),
+        None => (vec![], 1, None, z0_wallet::MAX_MULTI_INPUTS, z0_wallet::ProverConfig::default().shapes()),
     };
     let service = Arc::new(
         WalletService::new(wallet, cli.wallet.clone(), keys, node, seats.first().map(|s| s.prove.clone()))
@@ -266,7 +268,8 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             .with_credit_depth(cli.credit_depth)
             .with_job_keep(cli.keep_jobs_days.saturating_mul(86_400))
             .with_note_wait(std::time::Duration::from_secs(cli.note_wait))
-            .with_input_cap(cap),
+            .with_input_cap(cap)
+            .with_shapes(shapes),
     );
     // Before the first request: locks of stopped proofs are lifted and unfinished jobs go on.
     let resumed = service.resume_jobs(cli.resume_jobs_within)?;

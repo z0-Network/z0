@@ -107,10 +107,10 @@ use crate::node::NodeRpc;
 use crate::note_split::{payable_soon, plan_splits, splits_in_flight, SPLIT_LABEL};
 use crate::prover_slot::ProverSlot;
 use crate::rewards::{RewardAccount, RewardAccountState};
-use crate::scan::{JobRecord, Note, PendingSpend, ScanState, TransferRequest};
+use crate::scan::{JobDestination, JobRecord, Note, PendingSpend, ScanState, TransferRequest};
 use crate::send::{
-    expected_submitted, prepare_send_notes_with, prepare_send_with, record_pending, resolve_short_address, select_inputs, short_address_state, submit_outcome, PreparedSend, SendOptions,
-    SendRequest, ShortState, SubmitOutcome, MAX_MULTI_INPUTS, MAX_REGISTRATIONS,
+    expected_submitted, fee_floor_of_shape, prepare_send_many, prepare_send_notes_with, prepare_send_with, record_pending, resolve_short_address, select_inputs, short_address_state,
+    submit_outcome, Payee, PreparedSend, SendOptions, SendRequest, ShortState, SubmitOutcome, MAX_MULTI_INPUTS, MAX_RECIPIENTS, MAX_REGISTRATIONS,
 };
 use crate::journal::{self, Outcome};
 use crate::{payproof, receive, sync, transfers, Wallet, WalletError};
@@ -235,6 +235,8 @@ struct Proving {
     syncer: Arc<Syncer>,
     /// How long a transfer waits for notes on their way.
     note_wait: Duration,
+    /// The payment shapes the prover's keys pin.
+    shapes: Vec<(usize, usize)>,
 }
 
 struct State {
@@ -370,6 +372,8 @@ pub struct WalletService {
     /// Seconds request ids and finished jobs are kept.
     job_keep: u64,
     note_wait: Duration,
+    /// The payment shapes (inputs, outputs) the prover can prove.
+    shapes: Vec<(usize, usize)>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -475,7 +479,18 @@ fn own_spend_depth(pv: &Proving, rpc: &mut dyn NodeRpc) -> Result<u64, WalletErr
 /// sent) or the payment under its id with the job as `sending`. Returns the node's answer (or
 /// that it was lost) and the recipient output.
 #[allow(clippy::too_many_arguments)]
-fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: &str, req: SendRequest, notes: Option<Vec<Note>>, max_inputs: usize, opts: SendOptions) -> Result<(SubmitOutcome, String), WalletError> {
+fn job_send(
+    state: &Shared,
+    rpc: &mut dyn NodeRpc,
+    pv: &Proving,
+    job: u64,
+    tag: &str,
+    req: SendRequest,
+    more: Vec<Payee>,
+    notes: Option<Vec<Note>>,
+    max_inputs: usize,
+    opts: SendOptions,
+) -> Result<(SubmitOutcome, String), WalletError> {
     let merge = notes.is_some();
     // The prover must prove for a suite the node accepts in the next block, with the node's keys
     // and parameter set: refuse here, before any note is locked or any witness leaves the wallet.
@@ -500,6 +515,11 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
         }
         let prepared = match notes {
             Some(n) => prepare_send_notes_with(&st.wallet, keys, rpc, &req, n, &opts),
+            None if !more.is_empty() => {
+                let first = Payee { recipient: req.recipient.clone(), label: req.label.clone(), amount: req.amount, tag: opts.tag };
+                let payees: Vec<Payee> = std::iter::once(first).chain(more).collect();
+                prepare_send_many(&st.wallet, keys, rpc, &payees, req.fee, max_inputs, &pv.shapes)
+            }
             None => prepare_send_with(&st.wallet, keys, rpc, &req, max_inputs, &opts),
         };
         let prepared = match prepared {
@@ -540,6 +560,9 @@ fn job_send(state: &Shared, rpc: &mut dyn NodeRpc, pv: &Proving, job: u64, tag: 
                 j.status = "sending".into();
                 j.payment_id = Some(expected.id.clone());
                 j.commitment = Some(prepared.recipient_commitment.clone());
+                if !prepared.more.is_empty() {
+                    j.commitments = std::iter::once(prepared.recipient_commitment.clone()).chain(prepared.more.iter().map(|o| o.commitment.clone())).collect();
+                }
             }
             j.updated_unix = now_unix();
         }
@@ -604,6 +627,7 @@ fn end_job(wallet: &mut Wallet, id: u64, result: &Result<(SubmitOutcome, String)
             j.error = Some(e.to_string());
             j.payment_id = None;
             j.commitment = None;
+            j.commitments.clear();
         }
     }
 }
@@ -680,6 +704,23 @@ fn request_digest(address: &str, amount: u64, fee: u64) -> String {
     hex::encode(h.finalize())
 }
 
+/// What a repeated `transfer_many` must match: SHA3-256 (hex) over the fee and every
+/// destination's amount and address, in order.
+fn request_digest_many(destinations: &[(String, u64)], fee: u64) -> String {
+    use sha3::{Digest, Sha3_256};
+    let mut h = Sha3_256::new();
+    h.update(b"z0.wallet-rpc.transfer-many-request.v1");
+    h.update(fee.to_be_bytes());
+    h.update((destinations.len() as u64).to_be_bytes());
+    for (address, amount) in destinations {
+        let a = address.trim().as_bytes();
+        h.update(amount.to_be_bytes());
+        h.update((a.len() as u64).to_be_bytes());
+        h.update(a);
+    }
+    hex::encode(h.finalize())
+}
+
 /// Merge `groups` (reserved for `job`), one [`job_send`] each on its own thread: each waits
 /// for a free prover, so as many are proven at a time as the service has provers. Returns how
 /// many were submitted. A group that lost a note to another payment in the meantime is left out.
@@ -703,7 +744,7 @@ fn job_self_payments(state: &Shared, pv: &Proving, job: u64, groups: Vec<(Vec<No
                 }
             }
         };
-        match job_send(state, rpc.as_mut(), pv, job, &format!("{JOB_TAG}{job}-merge-{i}"), req, Some(g.clone()), g.len(), SendOptions::default()) {
+        match job_send(state, rpc.as_mut(), pv, job, &format!("{JOB_TAG}{job}-merge-{i}"), req, vec![], Some(g.clone()), g.len(), SendOptions::default()) {
             Ok(_) => {
                 set_job(state, job, |j| j.merges += 1);
                 Ok(true)
@@ -811,10 +852,27 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
     let tag = hex::decode(&j.tag).ok().and_then(|t| t.try_into().ok()).unwrap_or([0; 4]);
     let others = j.registrations.iter().map(|c| hex::decode(c).map_err(|_| WalletError::Format("job record: registrations".into()))).collect::<Result<Vec<_>, _>>()?;
     let opts = SendOptions { tag, register: j.kind == "register", others };
-    let (amount, fee, max_inputs, auto_merge) = (j.amount, j.fee, (j.max_inputs as usize).max(1), j.auto_merge);
+    let (amount, fee, mut max_inputs, auto_merge) = (j.amount, j.fee, (j.max_inputs as usize).max(1), j.auto_merge);
+    // A payment to several recipients: the first one's request, the others besides it. Its
+    // shapes have at most two inputs and up to eight outputs.
+    let mut first_amount = amount;
+    let mut more = Vec::new();
+    let mut outputs = crate::send::OUTPUTS;
+    if let Some((first, rest)) = j.destinations.split_first() {
+        first_amount = first.amount;
+        for d in rest {
+            let recipient = hex::decode(&d.recipient).map_err(|_| WalletError::Format("job record: destinations".into()))?;
+            let tag = hex::decode(&d.tag).ok().and_then(|t| t.try_into().ok()).unwrap_or([0; 4]);
+            more.push(Payee { recipient, label: String::new(), amount: d.amount, tag });
+        }
+        if !more.is_empty() {
+            max_inputs = max_inputs.min(2);
+            outputs = 8;
+        }
+    }
     // With the fee floor of the largest payment allowed, so merges leave room for it.
     let info = crate::node::node_info(rpc)?;
-    let floor = crate::send::fee_floor(&state.lock().unwrap().wallet, &info, max_inputs)?;
+    let floor = fee_floor_of_shape(&state.lock().unwrap().wallet, &info, max_inputs, outputs)?;
     let need = amount.saturating_add(fee).saturating_add(floor);
     let until = Instant::now() + pv.note_wait;
     // Too many notes for one payment: merge in rounds first, each waited for.
@@ -885,8 +943,8 @@ fn transfer_job(state: &Shared, pv: &Proving, id: u64) -> Result<(), WalletError
             return Err(e);
         }
     }
-    let req = SendRequest { recipient, label: String::new(), amount, fee };
-    job_send(state, rpc, pv, id, &format!("{JOB_TAG}{id}"), req, None, max_inputs, opts).map(drop)
+    let req = SendRequest { recipient, label: String::new(), amount: first_amount, fee };
+    job_send(state, rpc, pv, id, &format!("{JOB_TAG}{id}"), req, more, None, max_inputs, opts).map(drop)
 }
 
 /// What the API shows of a job: `sending` is still `proving` to the caller, and the payment
@@ -908,6 +966,7 @@ fn job_view(id: u64, j: &JobRecord, scan: &ScanState, depth: u64) -> Value {
         "amount": j.amount,
         "fee": j.fee,
         "merges": j.merges,
+        "commitments": if done && !j.commitments.is_empty() { json!(j.commitments) } else { Value::Null },
     })
 }
 
@@ -962,7 +1021,15 @@ impl WalletService {
             credit_depth: transfers::CREDIT_DEPTH,
             job_keep: REQUEST_ID_KEEP_SECS,
             note_wait: NOTE_WAIT,
+            shapes: crate::ProverConfig::default().shapes(),
         }
+    }
+
+    /// The payment shapes the prover can prove ([`crate::ProverConfig::shapes`]); by default
+    /// every shape the wallet builds.
+    pub fn with_shapes(mut self, shapes: Vec<(usize, usize)>) -> Self {
+        self.shapes = shapes;
+        self
     }
 
     /// Let a transfer that cannot be paid now only because its notes are on their way (change
@@ -1015,6 +1082,7 @@ impl WalletService {
             own_spend_wait: self.own_spend_wait,
             syncer: self.syncer.clone(),
             note_wait: self.note_wait,
+            shapes: self.shapes.clone(),
         })
     }
 
@@ -1403,18 +1471,7 @@ impl WalletService {
             return seen;
         }
         let (chain, tagged) = self.spending_chain()?;
-        // A short address is looked up in the node's registry and checked against its handle
-        // (a note version 2 network has no registry: the address is refused).
-        let (recipient, tag) = if tagged && crate::address::short::is_short_address(&to) {
-            resolve_short_address((self.node)().as_mut(), chain, &to).map_err(|e| format!("address: {e}"))?
-        } else {
-            (crate::address::decode(&to, chain).map_err(|e| format!("address: {e}"))?, [0; 4])
-        };
-        // Refused here, before a job exists, not when the witness is built.
-        let (theirs, ours) = (note_version_of(&recipient, chain), self.network_note_version());
-        if theirs != Some(ours) {
-            return Err(not_payable(theirs, ours));
-        }
+        let (recipient, tag) = self.payable_recipient(&to, chain, tagged)?;
         let rec = JobRecord {
             kind: "transfer".into(),
             status: "preparing".into(),
@@ -1440,6 +1497,92 @@ impl WalletService {
         Ok(json!({"job": job, "status": "preparing"}))
     }
 
+    /// The capability and subaddress tag of an address this wallet can pay, refused here, before
+    /// a job exists, and not when the witness is built. A short address is looked up in the
+    /// node's registry and checked against its handle (a note version 2 network has no
+    /// registry: the address is refused).
+    fn payable_recipient(&self, to: &str, chain: [u8; 32], tagged: bool) -> Result<(Vec<u8>, [u8; 4]), String> {
+        let (recipient, tag) = if tagged && crate::address::short::is_short_address(to) {
+            resolve_short_address((self.node)().as_mut(), chain, to).map_err(|e| format!("address: {e}"))?
+        } else {
+            (crate::address::decode(to, chain).map_err(|e| format!("address: {e}"))?, [0; 4])
+        };
+        let (theirs, ours) = (note_version_of(&recipient, chain), self.network_note_version());
+        if theirs != Some(ours) {
+            return Err(not_payable(theirs, ours));
+        }
+        Ok((recipient, tag))
+    }
+
+    /// `transfer_many`: one payment to 1..=7 destinations (`[{address, amount}]`), each an
+    /// output of its own, with the change. It needs a prover whose keys have the batch shapes
+    /// (payment suite 4); its notes are at most two. Request ids, the journal and the job
+    /// states are those of `transfer`; the job lists the recipient outputs in `commitments`.
+    fn start_transfer_many(&self, p: &Value) -> Result<Value, String> {
+        if self.seats.is_none() {
+            return Err("transfers are disabled: no prover configured (--prover, --openvm-toml, --vmexe)".into());
+        }
+        let list = p.get("destinations").and_then(Value::as_array).ok_or("missing destinations: [{address, amount}]")?;
+        if list.is_empty() || list.len() > MAX_RECIPIENTS {
+            return Err(format!("destinations must list 1..={MAX_RECIPIENTS} payments"));
+        }
+        let mut wanted = Vec::with_capacity(list.len());
+        for d in list {
+            let amount = u64_param(d, "amount")?.ok_or("missing amount (atoms) in a destination")?;
+            if amount == 0 {
+                return Err("every destination's amount must be above zero".into());
+            }
+            wanted.push((str_param(d, "address")?.to_string(), amount));
+        }
+        let fee = u64_param(p, "fee")?.unwrap_or(0);
+        let total = wanted.iter().try_fold(0u64, |t, (_, a)| t.checked_add(*a)).ok_or("the amounts overflow")?;
+        let max_inputs = u64_param(p, "max_inputs")?.unwrap_or(TRANSFER_INPUTS as u64) as usize;
+        if !(1..=MAX_MULTI_INPUTS).contains(&max_inputs) {
+            return Err(format!("max_inputs must be 1..={MAX_MULTI_INPUTS}"));
+        }
+        let max_inputs = max_inputs.min(self.input_cap);
+        if wanted.len() > 1 && !self.shapes.iter().any(|&(_, o)| o > crate::send::OUTPUTS) {
+            return Err("this prover's keys have no shape for several recipients: payments to several recipients need payment suite 4".into());
+        }
+        let auto_merge = p.get("consolidate").and_then(Value::as_bool).unwrap_or(true) && max_inputs > 1;
+        let request_id = match p.get("request_id").filter(|v| !v.is_null()).or_else(|| p.get("idempotency_key")) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())).ok_or("request_id must be 1..=64 printable ASCII characters")?),
+        };
+        let digest = request_digest_many(&wanted, fee);
+        if let Some(seen) = request_id.and_then(|id| self.repeated(id, &digest).transpose()) {
+            return seen;
+        }
+        let (chain, tagged) = self.spending_chain()?;
+        let mut destinations = Vec::with_capacity(wanted.len());
+        for (k, (to, amount)) in wanted.iter().enumerate() {
+            let (recipient, tag) = self.payable_recipient(to, chain, tagged).map_err(|e| format!("destination {k}: {e}"))?;
+            destinations.push(JobDestination { recipient: hex::encode(recipient), tag: hex::encode(tag), amount: *amount });
+        }
+        let rec = JobRecord {
+            kind: "transfer-many".into(),
+            status: "preparing".into(),
+            request_id: request_id.map(str::to_string),
+            recipient: destinations[0].recipient.clone(),
+            tag: destinations[0].tag.clone(),
+            amount: total,
+            fee,
+            max_inputs: max_inputs as u32,
+            auto_merge,
+            destinations,
+            ..JobRecord::default()
+        };
+        let job = {
+            let mut g = self.state.lock().unwrap();
+            if let Some(seen) = request_id.and_then(|id| self.repeated_in(&g.wallet, id, &digest).transpose()) {
+                return seen;
+            }
+            self.add_job(&mut g, rec, Some(digest))?
+        };
+        self.run_transfer(job);
+        Ok(json!({"job": job, "status": "preparing"}))
+    }
+
     /// The answer to a `transfer` whose request id was used before (`None`: a new id).
     fn repeated(&self, id: &str, digest: &str) -> Result<Option<Value>, String> {
         let g = self.state.lock().unwrap();
@@ -1454,7 +1597,7 @@ impl WalletService {
         let mut v = match wallet.scan().jobs.get(&r.job) {
             Some(j) => {
                 let v = job_view(r.job, j, wallet.scan(), self.credit_depth);
-                json!({"job": r.job, "status": v["status"], "state": v["state"], "payment_id": v["payment_id"], "commitment": v["commitment"], "error": v["error"]})
+                json!({"job": r.job, "status": v["status"], "state": v["state"], "payment_id": v["payment_id"], "commitment": v["commitment"], "commitments": v["commitments"], "error": v["error"]})
             }
             // A wallet file from before jobs were kept across restarts.
             None if r.status == "started" => {
@@ -1665,6 +1808,7 @@ impl WalletService {
         let p = request.get("params").cloned().unwrap_or(json!({}));
         let r: Result<Value, String> = match request.get("method").and_then(Value::as_str).unwrap_or("") {
             "transfer" => self.start_transfer(&p),
+            "transfer_many" => self.start_transfer_many(&p),
             "register_address" => self.start_registration(&p),
             "register_addresses" => self.start_registrations(&p),
             "get_registration" => self.registration(),
@@ -1946,6 +2090,56 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("job {job} did not end");
+    }
+
+    #[test]
+    fn transfer_many_checks_its_destinations_and_keeps_its_request_id() {
+        let d = std::env::temp_dir().join(format!("z0wallet-rpc-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.json");
+        let wallet = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+        wallet.save(&path).unwrap();
+        let address = wallet.address();
+        let s = service(wallet, &path, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let many = |s: &WalletService, id: Option<&str>, amounts: &[u64]| {
+            let destinations: Vec<Value> = amounts.iter().map(|a| json!({"address": address, "amount": a})).collect();
+            s.handle(&json!({"method": "transfer_many", "params": {"destinations": destinations, "fee": 10, "request_id": id}}))
+        };
+        let error = |v: Value| v["error"].as_str().unwrap_or_default().to_string();
+        assert!(error(many(&s, None, &[])).contains("1..=7"));
+        assert!(error(many(&s, None, &[1; 8])).contains("1..=7"));
+        assert!(error(many(&s, None, &[5, 0])).contains("above zero"));
+        assert!(error(s.handle(&json!({"method": "transfer_many", "params": {"destinations": [{"amount": 5}]}}))).contains("address"));
+        assert!(error(s.handle(&json!({"method": "transfer_many", "params": {}}))).contains("destinations"));
+        assert_eq!(jobs(&s), 0);
+
+        let first = many(&s, Some("batch-1"), &[100, 200, 300]);
+        assert_eq!((first["result"]["job"].as_u64(), first["result"]["status"].as_str()), (Some(1), Some("preparing")), "{first}");
+        {
+            let st = s.state.lock().unwrap();
+            let j = &st.wallet.scan().jobs[&1];
+            assert_eq!((j.kind.as_str(), j.amount, j.fee, j.destinations.len()), ("transfer-many", 600, 10, 3));
+            assert_eq!(j.destinations.iter().map(|x| x.amount).collect::<Vec<_>>(), [100, 200, 300]);
+            assert_eq!(j.recipient, j.destinations[0].recipient);
+        }
+        let again = many(&s, Some("batch-1"), &[100, 200, 300]);
+        assert_eq!((again["result"]["job"].as_u64(), again["result"]["repeated"].as_bool()), (Some(1), Some(true)), "{again}");
+        // The id covers every destination, in order.
+        assert!(error(many(&s, Some("batch-1"), &[100, 300, 200])).contains("another address, amount or fee"));
+        assert!(error(many(&s, Some("batch-1"), &[100, 200])).contains("another address, amount or fee"));
+        assert_eq!(jobs(&s), 1);
+        // Here the job fails (no node), and its record keeps no outputs.
+        let done = wait_done(&s, 1);
+        assert_eq!((done["status"].as_str(), done["kind"].as_str(), &done["commitments"]), (Some("failed"), Some("transfer-many"), &Value::Null), "{done}");
+        drop(s);
+
+        // A prover whose keys have no batch shape takes one destination only.
+        let wallet = Wallet::open(&path, b"correct horse battery").unwrap();
+        let s = service(wallet, &path, Arc::new(std::sync::atomic::AtomicUsize::new(0))).with_shapes([1, 2, 3, 4, 6, 8].iter().map(|&i| (i, 2)).collect());
+        assert!(error(many(&s, None, &[100, 200])).contains("payment suite 4"));
+        assert_eq!(many(&s, None, &[100])["result"]["status"], "preparing");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

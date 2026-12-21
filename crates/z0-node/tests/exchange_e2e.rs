@@ -1075,6 +1075,7 @@ fn documented_rpc_is_what_the_servers_serve() {
         ("list_addresses", vec![json!({})]),
         ("get_transfers", vec![json!({}), json!({"in": true, "out": false, "min_height": 1, "subaddress": 1})]),
         ("transfer", vec![]),
+        ("transfer_many", vec![]),
         ("consolidate", vec![json!({"merge_inputs": 8, "many": 32, "max_merges": 4})]),
         ("get_transfer_status", vec![]),
         ("list_jobs", vec![json!({"kind": "transfer", "since": 0, "limit": 10}), json!({"state": "failed"})]),
@@ -1099,6 +1100,15 @@ fn documented_rpc_is_what_the_servers_serve() {
             let again = http(&ex.hot_url, WALLET_TOKEN, "transfer", json!({"address": customer.address(), "amount": 100_000, "fee": FEE, "max_inputs": 1, "consolidate": false})).unwrap();
             ex.wait_job(again["job"].as_u64().unwrap());
             samples.push((json!({"address": "...", "amount": 100_000}), again));
+        }
+        if *method == "transfer_many" {
+            let to = [customer.address(), customer.address()];
+            let params = json!({"destinations": [{"address": to[0], "amount": 70_000}, {"address": to[1], "amount": 30_000}], "fee": FEE, "max_inputs": 1, "consolidate": false, "idempotency_key": "batch-1"});
+            let started = http(&ex.hot_url, WALLET_TOKEN, "transfer_many", params).unwrap();
+            let done = ex.wait_job(started["job"].as_u64().unwrap());
+            assert_eq!((done["kind"].as_str(), done["amount"].as_u64()), (Some("transfer-many"), Some(100_000)), "{done}");
+            assert_eq!(done["commitments"].as_array().map(Vec::len), Some(2), "{done}");
+            samples.push((json!({"destinations": "..."}), started));
         }
         if *method == "get_transfer_status" {
             samples.push((json!({"job": sent["job"]}), sent.clone()));

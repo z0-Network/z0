@@ -197,6 +197,15 @@ impl ProverConfig {
         ))
     }
 
+    /// The payment shapes (inputs, outputs) this prover can prove: those its key package pins,
+    /// or for the OpenVM prover every shape the wallet builds.
+    pub fn shapes(&self) -> Vec<(usize, usize)> {
+        match &self.pa2 {
+            Some(p) => key_shapes(&p.keys).unwrap_or_default(),
+            None => crate::send::INPUT_SHAPES.iter().map(|&i| (i, crate::send::OUTPUTS)).chain(crate::send::BATCH_SHAPES).collect(),
+        }
+    }
+
     /// The payment suite this configuration proves for.
     pub fn proof_suite(&self) -> u16 {
         self.pa2.as_ref().map_or(z0_ledger::DEFAULT_PROOF_SUITE, |p| p.suite)
@@ -357,6 +366,20 @@ pub fn find_pa2_prover() -> Option<PathBuf> {
     beside.into_iter().chain(on_path).find(|p| p.is_file())
 }
 
+/// The payment shapes (inputs, outputs) the key package in `keys` pins: one manifest line per
+/// shape, `<n_in> <n_out> <digest> <file>`; other lines are skipped.
+pub fn key_shapes(keys: &Path) -> Result<Vec<(usize, usize)>, WalletError> {
+    let path = keys.join("manifest.txt");
+    let text = std::fs::read_to_string(&path).map_err(|e| WalletError::Format(format!("{}: {e}", path.display())))?;
+    Ok(text
+        .lines()
+        .filter_map(|l| match l.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [i, o, d, _] if d.len() == 128 => Some((i.parse().ok()?, o.parse().ok()?)),
+            _ => None,
+        })
+        .collect())
+}
+
 /// A payment-air suite kind: `pa2-` and a name of lower-case letters, digits and dashes. Which
 /// kinds exist is the node's business ([`check_suite`]) and the prover's (`serve --kind`).
 pub fn is_pa2_kind(kind: &str) -> bool {
@@ -420,7 +443,18 @@ impl Pa2Options {
 /// configured one or only an older one: after a payment suite fork the wallet proves with the new
 /// suite and, until the old one retires, the node accepts both.
 pub fn follow_node(cfg: &mut ProverConfig, alt: &mut Option<Pa2Config>, rpc: &mut dyn crate::NodeRpc) -> Result<(), WalletError> {
-    let (Some(cur), Some(other)) = (cfg.pa2.as_mut(), alt.as_mut()) else { return Ok(()) };
+    follow_node_among(cfg, alt.as_mut_slice(), rpc)
+}
+
+/// [`follow_node`] with several suites to move to: the configured suite becomes the newest one
+/// of `alts` the node accepts in the next block when it does not accept the configured one or
+/// accepts a newer one, and the configured one takes its place in `alts`. A wallet that ships
+/// the keys of two forks proves with the right suite before, between and after them.
+pub fn follow_node_among(cfg: &mut ProverConfig, alts: &mut [Pa2Config], rpc: &mut dyn crate::NodeRpc) -> Result<(), WalletError> {
+    let Some(cur) = cfg.pa2.as_mut() else { return Ok(()) };
+    if alts.is_empty() {
+        return Ok(());
+    }
     let v = rpc.call("getpaymentsuites", serde_json::json!({}))?;
     let suites = v.get("suites").and_then(|s| s.as_array()).ok_or_else(|| WalletError::Format("getpaymentsuites: bad answer".into()))?;
     let accepts = |p: &Pa2Config| {
@@ -431,8 +465,9 @@ pub fn follow_node(cfg: &mut ProverConfig, alt: &mut Option<Pa2Config>, rpc: &mu
                 && s.get("active_next").and_then(|x| x.as_bool()) == Some(true)
         })
     };
-    if accepts(other) && (other.suite > cur.suite || !accepts(cur)) {
-        std::mem::swap(cur, other);
+    let Some(best) = (0..alts.len()).filter(|&k| accepts(&alts[k])).max_by_key(|&k| alts[k].suite) else { return Ok(()) };
+    if alts[best].suite > cur.suite || !accepts(cur) {
+        std::mem::swap(cur, &mut alts[best]);
     }
     Ok(())
 }
@@ -1516,6 +1551,48 @@ mod tests {
         let mut alt = Some(pa(3, "pa2-d2g-pqzk", &"cc".repeat(64)));
         follow_node(&mut cfg, &mut alt, &mut node(true, true)).unwrap();
         assert_eq!(cfg.pa2.unwrap().suite, 2, "other keys than the node pins");
+    }
+
+    #[test]
+    fn the_wallet_follows_two_payment_suite_forks_in_turn() {
+        let m = |suite: u16| format!("{suite:02x}").repeat(64);
+        let pa = |suite: u16| Pa2Config { exe: "/x".into(), suite, kind: "pa2-d2g-pqzk".into(), keys: "/k".into(), manifest_sha3_512: m(suite), cache: format!("/c{suite}").into() };
+        let node = |active: [bool; 3]| {
+            let suites: Vec<_> = [2u16, 3, 4].iter().zip(active).map(|(s, a)| serde_json::json!({"suite": s, "kind": "pa2-d2g-pqzk", "manifest_sha3_512": m(*s), "active_next": a})).collect();
+            Suites(serde_json::json!({ "suites": suites }))
+        };
+        let run = |active: [bool; 3]| {
+            let mut cfg = ProverConfig::pa2(pa(2));
+            let mut alts = vec![pa(3), pa(4)];
+            follow_node_among(&mut cfg, &mut alts, &mut node(active)).unwrap();
+            let mut rest: Vec<u16> = alts.iter().map(|a| a.suite).collect();
+            rest.sort();
+            (cfg.pa2.unwrap().suite, rest)
+        };
+        assert_eq!(run([true, false, false]), (2, vec![3, 4]), "before the first fork");
+        assert_eq!(run([false, true, false]), (3, vec![2, 4]), "between the forks");
+        assert_eq!(run([false, true, true]), (4, vec![2, 3]), "both forks accepted: the newest");
+        assert_eq!(run([false, false, true]), (4, vec![2, 3]), "after the second retirement");
+        assert_eq!(run([false, false, false]), (2, vec![3, 4]), "none: unchanged");
+        // The configured suite keeps its place while the node accepts it and nothing newer.
+        let mut cfg = ProverConfig::pa2(pa(4));
+        let mut alts = vec![pa(2), pa(3)];
+        follow_node_among(&mut cfg, &mut alts, &mut node([true, true, true])).unwrap();
+        assert_eq!(cfg.pa2.unwrap().suite, 4);
+    }
+
+    #[test]
+    fn the_shapes_come_from_the_key_package() {
+        let d = std::env::temp_dir().join(format!("z0-key-shapes-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let digest = "ab".repeat(64);
+        std::fs::write(d.join("manifest.txt"), format!("maturity 20160\nnote 3\n1 2 {digest} vk_1x2.bin\n8 2 {digest} vk_8x2.bin\n1 8 {digest} vk_1x8.bin\n")).unwrap();
+        assert_eq!(key_shapes(&d).unwrap(), vec![(1, 2), (8, 2), (1, 8)]);
+        let cfg = ProverConfig::pa2(Pa2Config { exe: "/x".into(), suite: 4, kind: "pa2-d2g-pqzk".into(), keys: d.clone(), manifest_sha3_512: digest, cache: "/c".into() });
+        assert_eq!(cfg.shapes(), vec![(1, 2), (8, 2), (1, 8)]);
+        assert!(ProverConfig::default().shapes().contains(&(2, 8)), "the OpenVM prover takes every shape");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(key_shapes(&d).is_err());
     }
 
     #[test]

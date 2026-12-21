@@ -69,6 +69,13 @@ pub const INPUT_SHAPES: [usize; 6] = [1, 2, 3, 4, 6, 8];
 /// Outputs of every payment this wallet builds (recipient + change, the change possibly zero).
 pub const OUTPUTS: usize = 2;
 
+/// Payment shapes (inputs, outputs) with more than two outputs: one note paying up to three or
+/// up to seven recipients plus change, or two notes paying up to seven. Payment suite 4 pins
+/// them next to suite 3's n -> 2 shapes.
+pub const BATCH_SHAPES: [(usize, usize); 3] = [(1, 4), (1, 8), (2, 8)];
+/// Most recipients of one payment ([`prepare_send_many`]): eight outputs less the change.
+pub const MAX_RECIPIENTS: usize = 7;
+
 /// Atoms burned per address registration on main and test: 0.01 Z0 (z0-node
 /// `profile::rules::REGISTRY_BURN`).
 pub const REGISTRY_BURN: u64 = crate::ATOMS_PER_COIN / 100;
@@ -148,6 +155,30 @@ impl SendOptions {
 /// one block (`profile::rules`).
 pub const MAX_REGISTRATIONS: usize = 32;
 
+/// One recipient of a payment to several ([`prepare_send_many`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payee {
+    /// The recipient's `RecipientCapability` bytes.
+    pub recipient: Vec<u8>,
+    /// Shown in `pending` (contact label or fingerprint).
+    pub label: String,
+    /// Atoms to the recipient (> 0).
+    pub amount: u64,
+    /// Subaddress tag of the recipient's output (all zero: none).
+    pub tag: [u8; 4],
+}
+
+/// A recipient output of a payment besides the first ([`PreparedSend::more`]).
+#[derive(Clone)]
+pub struct SentOutput {
+    pub to: String,
+    pub recipient: Vec<u8>,
+    pub amount: u64,
+    pub commitment: String,
+    /// The output's opening (SECRET-ish, see [`PreparedSend::recipient_opening`]).
+    pub opening: Zeroizing<Vec<u8>>,
+}
+
 /// A payment ready to prove. Holds the private prover input: never log, print or store it.
 pub struct PreparedSend {
     /// Canonical public statement bytes.
@@ -175,6 +206,18 @@ pub struct PreparedSend {
     pub recipient_opening: Zeroizing<Vec<u8>>,
     /// The payment carries this wallet's address registration ([`SendOptions::register`]).
     pub registration: bool,
+    /// The other recipients of a payment to several ([`prepare_send_many`]); `amount`, `to`
+    /// and the `recipient` fields above are the first recipient's.
+    pub more: Vec<SentOutput>,
+    /// This wallet's outputs other than recipients (hex), the change first.
+    pub own_outputs: Vec<String>,
+}
+
+impl PreparedSend {
+    /// Atoms to all recipients.
+    pub fn total(&self) -> u64 {
+        self.more.iter().fold(self.amount, |t, o| t.saturating_add(o.amount))
+    }
 }
 
 impl std::fmt::Debug for PreparedSend {
@@ -325,6 +368,11 @@ fn profile_network(network: &str) -> bool {
 /// main and test the numbers are the profile's ([`profile_fee_floor`]) and a node that reports
 /// others, or none, is refused; elsewhere the node's, bounded by [`crate::node::MAX_FEE_FLOOR`].
 pub fn fee_floor(wallet: &Wallet, info: &NodeInfo, inputs: usize) -> Result<u64, WalletError> {
+    fee_floor_of_shape(wallet, info, inputs, OUTPUTS)
+}
+
+/// [`fee_floor`] of a payment with `inputs` inputs and `outputs` outputs.
+pub fn fee_floor_of_shape(wallet: &Wallet, info: &NodeInfo, inputs: usize, outputs: usize) -> Result<u64, WalletError> {
     if let Some(floor) = profile_fee_floor(wallet.network()) {
         if info.fee_floor != Some(floor) {
             let shown = |f: Option<(u64, u64)>| match f {
@@ -339,7 +387,7 @@ pub fn fee_floor(wallet: &Wallet, info: &NodeInfo, inputs: usize) -> Result<u64,
             )));
         }
     }
-    info.fee_floor_of(inputs, OUTPUTS)
+    info.fee_floor_of(inputs, outputs)
 }
 
 /// Spendable notes for `base` atoms plus the fee floor of the payment they make. The floor
@@ -780,6 +828,82 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     if notes.is_empty() || !INPUT_SHAPES.contains(&notes.len()) {
         return Err(WalletError::Format(format!("{} input notes: no payment shape has that many inputs (shapes: 1, 2, 3, 4, 6, 8)", notes.len())));
     }
+    let payee = Payee { recipient: req.recipient.clone(), label: req.label.clone(), amount: req.amount, tag: opts.tag };
+    prepare_payment(wallet, keys, rpc, &[payee], req.fee, notes, opts, OUTPUTS)
+}
+
+/// The smallest shape of `shapes` with exactly `inputs` inputs and room for `outputs` outputs
+/// (the rest are zero-value notes to this wallet).
+pub fn smallest_shape(shapes: &[(usize, usize)], inputs: usize, outputs: usize) -> Option<(usize, usize)> {
+    shapes.iter().copied().filter(|&(i, o)| i == inputs && o >= outputs).min_by_key(|&(_, o)| o)
+}
+
+/// One payment to several recipients (1..=[`MAX_RECIPIENTS`]): one output each, the change,
+/// and zero-value notes to this wallet up to the smallest shape of `shapes` that fits (the
+/// shapes of the prover's key package). `fee` is the sender's fee on top of the fee floor of
+/// that shape. Inputs as [`prepare_send_inputs`], as many as a shape with that many outputs
+/// takes (at most `max_inputs`). The output count is public; one recipient is the usual
+/// 1 -> 2 payment.
+pub fn prepare_send_many(
+    wallet: &Wallet,
+    keys: &WalletKeys,
+    rpc: &mut dyn NodeRpc,
+    payees: &[Payee],
+    fee: u64,
+    max_inputs: usize,
+    shapes: &[(usize, usize)],
+) -> Result<PreparedSend, WalletError> {
+    if payees.is_empty() || payees.len() > MAX_RECIPIENTS {
+        return Err(WalletError::Format(format!("a payment pays 1..={MAX_RECIPIENTS} recipients")));
+    }
+    if payees.iter().any(|p| p.amount == 0) {
+        return Err(WalletError::Format("every amount must be above zero".into()));
+    }
+    let outputs = payees.len() + 1;
+    let fits = |inputs: usize| smallest_shape(shapes, inputs, outputs);
+    let most = (1..=max_inputs.min(MAX_MULTI_INPUTS)).rev().find(|&i| fits(i).is_some() && INPUT_SHAPES.contains(&i)).ok_or_else(|| {
+        WalletError::Format(format!("no payment shape of this prover's keys has {outputs} outputs ({} recipients and the change); payments to several recipients start with payment suite 4", payees.len()))
+    })?;
+    let info = node_info(rpc)?;
+    let total = payees.iter().try_fold(fee, |t, p| t.checked_add(p.amount)).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
+    // The floor depends on the shape, and the shape on the number of notes: choose again until
+    // the notes cover it.
+    let floor_for = |inputs: usize| -> Result<u64, WalletError> {
+        let (i, o) = fits(inputs).ok_or_else(|| WalletError::Format(format!("no payment shape with {inputs} inputs and {outputs} outputs")))?;
+        fee_floor_of_shape(wallet, &info, i, o)
+    };
+    let mut notes = select_inputs(wallet.scan(), total.saturating_add(floor_for(1)?), most)?;
+    loop {
+        let need = total.saturating_add(floor_for(notes.len())?);
+        if notes.iter().map(|n| n.amount).sum::<u64>() >= need {
+            break;
+        }
+        let next = select_inputs(wallet.scan(), need, most)?;
+        if next.len() <= notes.len() {
+            return Err(WalletError::Format("the spendable notes do not cover the amounts and the fee with the fee floor".into()));
+        }
+        notes = next;
+    }
+    let (_, n_out) = fits(notes.len()).ok_or_else(|| WalletError::Format(format!("no payment shape with {} inputs and {outputs} outputs", notes.len())))?;
+    prepare_payment(wallet, keys, rpc, payees, fee, notes, &SendOptions::default(), n_out)
+}
+
+/// Build the payment: `payees`, the change and zero-value notes to this wallet up to `n_out`
+/// outputs, in random order.
+#[allow(clippy::too_many_arguments)]
+fn prepare_payment(
+    wallet: &Wallet,
+    keys: &WalletKeys,
+    rpc: &mut dyn NodeRpc,
+    payees: &[Payee],
+    sender_fee: u64,
+    notes: Vec<Note>,
+    opts: &SendOptions,
+    n_out: usize,
+) -> Result<PreparedSend, WalletError> {
+    if payees.is_empty() || payees.len() >= n_out {
+        return Err(WalletError::Format(format!("{} recipients do not fit a payment with {n_out} outputs", payees.len())));
+    }
     if notes.iter().any(|n| !wallet.scan().is_spendable(n)) {
         return Err(WalletError::Format("a chosen input note is not spendable (spent, pending or immature)".into()));
     }
@@ -791,24 +915,26 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     if !info.payments {
         return Err(WalletError::Node("this node does not accept payments (no payment verifier configured)".into()));
     }
-    if req.amount == 0 && !opts.registers() {
+    let total = payees.iter().try_fold(0u64, |t, p| t.checked_add(p.amount)).ok_or_else(|| WalletError::Format("amount overflows".into()))?;
+    if total == 0 && !opts.registers() {
         return Err(WalletError::Format("amount must be above zero".into()));
     }
     // The statement's fee: the sender's fee, the chain's fee floor for this shape and, with a
     // registration, the registry burn.
-    let floor = fee_floor(wallet, &info, notes.len())?;
-    let fee = req
-        .fee
+    let floor = fee_floor_of_shape(wallet, &info, notes.len(), n_out)?;
+    let fee = sender_fee
         .checked_add(registration_burn(wallet, &info, opts)?)
         .and_then(|f| f.checked_add(floor))
         .ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
-    let need = req.amount.checked_add(fee).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
+    let need = total.checked_add(fee).ok_or_else(|| WalletError::Format("amount + fee overflows".into()))?;
     if notes.iter().try_fold(0u64, |s, n| s.checked_add(n.amount)).is_none_or(|t| t < need) {
         return Err(WalletError::Format("the chosen notes do not cover amount + fee".into()));
     }
     let own = RecipientCapability::from_bytes(wallet.capability(), chain).map_err(|e| WalletError::Keys(format!("capability: {e:?}")))?;
-    let to = RecipientCapability::from_bytes(&req.recipient, chain)
-        .map_err(|e| WalletError::Format(format!("recipient is not a receive identity for this network: {e:?}")))?;
+    let caps = payees
+        .iter()
+        .map(|p| RecipientCapability::from_bytes(&p.recipient, chain).map_err(|e| WalletError::Format(format!("recipient is not a receive identity for this network: {e:?}"))))
+        .collect::<Result<Vec<_>, _>>()?;
     // Notes have the chain's note version, and so must both addresses.
     if own.version() != info.note_version {
         return Err(WalletError::Format(format!(
@@ -817,17 +943,21 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
             info.note_version
         )));
     }
-    if to.version() != info.note_version {
+    if let Some(to) = caps.iter().find(|c| c.version() != info.note_version) {
         return Err(WalletError::Format(format!("the recipient's address is for note version {}; this network has note version {}", to.version(), info.note_version)));
     }
     let tagged_chain = info.note_version == TAGGED_NOTE_VERSION;
-    if opts.tag != NO_SUBADDRESS_TAG && !tagged_chain {
+    if payees.iter().any(|p| p.tag != NO_SUBADDRESS_TAG) && !tagged_chain {
         return Err(WalletError::Format("subaddress tags need a note version 3 network".into()));
     }
     // A payment to the burn address is a burn: its output's opening is published.
-    let burning = tagged_chain && to == burn_capability(chain);
-    if burning && (opts.tag != NO_SUBADDRESS_TAG || opts.registers()) {
-        return Err(WalletError::Format("a burn carries no subaddress tag and no registration".into()));
+    let burn_address = burn_capability(chain);
+    let burning = tagged_chain && caps[0] == burn_address;
+    if burning && (payees[0].tag != NO_SUBADDRESS_TAG || opts.registers() || payees.len() > 1) {
+        return Err(WalletError::Format("a burn carries no subaddress tag and no registration, and pays the burn address alone".into()));
+    }
+    if tagged_chain && caps[1..].iter().any(|c| *c == burn_address) {
+        return Err(WalletError::Format("a burn pays the burn address alone".into()));
     }
     // Per input: its opening, its owner keys (a staking claim note is owned by its own derived
     // keys: a fresh capability per claim, never a subaddress, see `crate::stake`) and its
@@ -900,16 +1030,19 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     }
     let input_total = notes.iter().try_fold(0u64, |s, n| s.checked_add(n.amount)).ok_or_else(|| WalletError::Format("input total overflows".into()))?;
 
-    // Outputs: the recipient, and change to ourselves (a zero-value note when there is none, so
-    // the shape is always 1 -> 2); random order.
+    // Outputs: the recipients, change to ourselves (a zero-value note when there is none, so a
+    // payment to one recipient is always 1 -> 2) and zero-value notes up to the shape; random
+    // order. The slot of each output: `Some(k)` for recipient k, `None` for this wallet.
     let change = input_total - need;
-    let mut targets: Vec<(&RecipientCapability, u64, [u8; 4])> = vec![(&to, req.amount, opts.tag), (&own, change, NO_SUBADDRESS_TAG)];
-    let mut recipient_pos = 0;
-    if random::<1>()?[0] & 1 == 1 {
-        targets.swap(0, 1);
-        recipient_pos = 1;
+    let mut targets: Vec<(&RecipientCapability, u64, [u8; 4], Option<usize>)> = caps.iter().zip(payees).enumerate().map(|(k, (c, p))| (c, p.amount, p.tag, Some(k))).collect();
+    targets.push((&own, change, NO_SUBADDRESS_TAG, None));
+    targets.resize(n_out, (&own, 0, NO_SUBADDRESS_TAG, None));
+    let shuffle = random::<8>()?;
+    for i in (1..targets.len()).rev() {
+        targets.swap(i, usize::from(shuffle[i]) % (i + 1));
     }
-    let mut recipient_output = (String::new(), Zeroizing::new(Vec::new()));
+    let mut paid: Vec<(String, Zeroizing<Vec<u8>>)> = vec![(String::new(), Zeroizing::new(Vec::new())); payees.len()];
+    let mut own_outputs = Vec::new();
     let (pv, tag) = (context.protocol_version, context.validation_tag);
     let mut outputs = Vec::new();
     let mut output_witnesses = Vec::new();
@@ -924,14 +1057,17 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
         }
         entries.push(AttachmentEntry::Registration(c));
     }
-    for (j, (cap, amount, subaddress)) in targets.iter().enumerate() {
+    for (j, (cap, amount, subaddress, slot)) in targets.iter().enumerate() {
         let (serial, blinding): ([u8; 32], [u8; 32]) = (random()?, random()?);
         let parameters = NoteParameters { chain_id: chain, creation_version: pv, asset_id: NATIVE_ASSET_ID, amount: Amount::from_atomic(*amount), serial, policy: NotePolicy::Payment };
         let opening = if *subaddress == NO_SUBADDRESS_TAG { NoteOpening::new_recipient(parameters, cap, blinding) } else { NoteOpening::new_recipient_tagged(parameters, cap, blinding, *subaddress) }
             .map_err(|e| WalletError::Format(format!("output note: {e:?}")))?;
         let c = opening.commitment();
-        if j == recipient_pos {
-            recipient_output = (hex::encode(c), opening.private_opening_bytes());
+        if slot.is_none() {
+            own_outputs.push((*amount, hex::encode(c)));
+        }
+        if let Some(k) = *slot {
+            paid[k] = (hex::encode(c), opening.private_opening_bytes());
             if burning {
                 let burn = BurnOpening { output_index: j as u8, amount: *amount, serial, blinding };
                 if burn.commitment(chain, pv).ok() != Some(c) {
@@ -988,6 +1124,15 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
     hex::encode_to_slice(&*bytes, &mut hexbuf).map_err(|_| WalletError::Format("hex".into()))?;
     prover_input.extend_from_slice(&hexbuf);
     prover_input.extend_from_slice(b"\"]}");
+    own_outputs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut paid = paid.into_iter();
+    let (recipient_commitment, recipient_opening) = paid.next().unwrap_or_default();
+    let label = |p: &Payee| if p.label.is_empty() { fingerprint(&p.recipient) } else { p.label.clone() };
+    let more = payees[1..]
+        .iter()
+        .zip(paid)
+        .map(|(p, (commitment, opening))| SentOutput { to: label(p), recipient: p.recipient.clone(), amount: p.amount, commitment, opening })
+        .collect();
     Ok(PreparedSend {
         statement: statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e:?}")))?,
         prover_input,
@@ -998,14 +1143,16 @@ pub fn prepare_send_notes_with(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn
         inputs: notes.iter().map(|n| n.commitment.clone()).collect(),
         nullifiers: nullifiers.iter().map(hex::encode).collect(),
         outputs: output_commitments,
-        amount: req.amount,
+        amount: payees[0].amount,
         fee,
         change,
-        to: if req.label.is_empty() { fingerprint(&req.recipient) } else { req.label.clone() },
-        recipient: req.recipient.clone(),
-        recipient_commitment: recipient_output.0,
-        recipient_opening: recipient_output.1,
+        to: label(&payees[0]),
+        recipient: payees[0].recipient.clone(),
+        recipient_commitment,
+        recipient_opening,
         registration: opts.register,
+        more,
+        own_outputs: own_outputs.into_iter().map(|(_, c)| c).collect(),
     })
 }
 
@@ -1095,7 +1242,7 @@ pub fn record_pending(wallet: &mut Wallet, prepared: &PreparedSend, submitted: &
         inputs: prepared.inputs.clone(),
         nullifiers: prepared.nullifiers.clone(),
         outputs: prepared.outputs.clone(),
-        amount: prepared.amount,
+        amount: prepared.total(),
         fee: prepared.fee,
         change: prepared.change,
         to: prepared.to.clone(),
@@ -1106,24 +1253,52 @@ pub fn record_pending(wallet: &mut Wallet, prepared: &PreparedSend, submitted: &
         registration: prepared.registration,
     });
     if !prepared.recipient_commitment.is_empty() {
-        scan.sent.push(crate::scan::SentPayment {
-            id: submitted.id.clone(),
-            commitment: prepared.recipient_commitment.clone(),
-            opening: hex::encode(&*prepared.recipient_opening),
-            recipient: hex::encode(&prepared.recipient),
+        let change_outputs: Vec<String> = if prepared.own_outputs.is_empty() {
+            prepared.outputs.iter().filter(|c| **c != prepared.recipient_commitment).cloned().collect()
+        } else {
+            prepared.own_outputs.clone()
+        };
+        let first = SentOutput {
             to: prepared.to.clone(),
+            recipient: prepared.recipient.clone(),
             amount: prepared.amount,
-            fee: prepared.fee,
-            inputs: prepared.inputs.clone(),
-            change_outputs: prepared.outputs.iter().filter(|c| **c != prepared.recipient_commitment).cloned().collect(),
-            created_unix: now_unix,
-        });
+            commitment: prepared.recipient_commitment.clone(),
+            opening: prepared.recipient_opening.clone(),
+        };
+        for (k, o) in std::iter::once(&first).chain(&prepared.more).enumerate() {
+            scan.sent.push(crate::scan::SentPayment {
+                id: submitted.id.clone(),
+                commitment: o.commitment.clone(),
+                opening: hex::encode(&*o.opening),
+                recipient: hex::encode(&o.recipient),
+                to: o.to.clone(),
+                amount: o.amount,
+                // The fee once per payment, with its first recipient.
+                fee: if k == 0 { prepared.fee } else { 0 },
+                inputs: prepared.inputs.clone(),
+                change_outputs: change_outputs.clone(),
+                created_unix: now_unix,
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smallest_shape_that_fits_is_chosen() {
+        let suite4: Vec<(usize, usize)> = [1, 2, 3, 4, 6, 8].iter().map(|&i| (i, 2)).chain(BATCH_SHAPES).collect();
+        assert_eq!(smallest_shape(&suite4, 1, 2), Some((1, 2)));
+        assert_eq!(smallest_shape(&suite4, 1, 3), Some((1, 4)));
+        assert_eq!(smallest_shape(&suite4, 1, 4), Some((1, 4)));
+        assert_eq!(smallest_shape(&suite4, 1, 5), Some((1, 8)));
+        assert_eq!(smallest_shape(&suite4, 2, 3), Some((2, 8)), "no 2x4: the next wider shape");
+        assert_eq!(smallest_shape(&suite4, 1, 9), None);
+        assert_eq!(smallest_shape(&suite4, 3, 4), None);
+        assert_eq!(smallest_shape(&suite4[..6], 1, 3), None, "suite 3 has no batch shape");
+    }
 
     fn final_payment_notes(amounts: &[u64]) -> ScanState {
         let mut s = ScanState::default();
@@ -1280,6 +1455,8 @@ mod tests {
             recipient_commitment: "01".repeat(64),
             recipient_opening: Zeroizing::new(vec![9]),
             registration: false,
+            more: vec![],
+            own_outputs: vec![],
         }
     }
 
