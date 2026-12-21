@@ -851,7 +851,7 @@ impl StakingDaemon {
         let mut changed = false;
         for chunk in missing.chunks(crate::voter::MAX_BONDS_PER_REQUEST) {
             let refs: Vec<[u8; 32]> = chunk.iter().map(|(_, r)| *r).collect();
-            let req = crate::voter::PendingRequest::new(&self.chain, week, &refs)?;
+            let req = p.request(&self.chain, week, &refs)?;
             match crate::voter::fetch(&p.address, &req.request).and_then(|a| req.open(&self.chain, &voter, &a)) {
                 Ok(keys) => {
                     for ((index, _), (_, pk)) in chunk.iter().zip(keys) {

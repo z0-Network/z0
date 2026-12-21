@@ -31,7 +31,9 @@
 //!
 //! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
 //! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
-//! pairing code is printed at start. `--voter-setup` first takes a voter key the wallet made.
+//! pairing code is printed at start. The voter listens on 127.0.0.1 at that port unless
+//! `--voter-listen` names another address. `--voter-setup` first takes a voter key the wallet
+//! made.
 //!
 //! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
 //! that are under the compiled checkpoint; ids, statements and rewards stay, and every block a
@@ -652,7 +654,7 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         return;
     };
     let port = address.rsplit_once(':').map(|(_, p)| p).filter(|p| p.parse::<u16>().is_ok()).unwrap_or_else(|| fail("--voter needs host:port".into()));
-    let listen = args.listen.unwrap_or_else(|| format!("0.0.0.0:{port}"));
+    let listen = args.listen.unwrap_or_else(|| format!("127.0.0.1:{port}"));
     let exe = std::env::current_exe().unwrap_or_else(|e| fail(format!("--voter: {e}")));
     let bin = exe.with_file_name(format!("z0-voter{}", std::env::consts::EXE_SUFFIX));
     if !bin.exists() {

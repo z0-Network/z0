@@ -190,6 +190,9 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
             };
             Pairing::new(&code).save(&cli.wallet)?;
             println!("paired with the voter at {}; the staking daemon registers its keys from the next week", code.address);
+            if code.secret.is_none() {
+                println!("this code carries no pairing secret: the voter answers it only by file (voter-request); take the code from an updated voter to pair over the network");
+            }
         }
         Extra::VoterSetup { address, out } => {
             refuse_existing(out)?;

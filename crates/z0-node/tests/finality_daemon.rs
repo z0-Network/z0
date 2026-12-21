@@ -369,8 +369,11 @@ fn a_paired_voter_votes_with_its_own_weekly_key() {
     let voter = Arc::new(Mutex::new(Voter::open(&vdir, Some(chain)).unwrap()));
     let next_week = Arc::new(AtomicU64::new(0));
     let at = voter::serve("127.0.0.1:0", voter.clone(), next_week.clone()).unwrap();
-    let fp = voter.lock().unwrap().key().fingerprint().unwrap();
-    Pairing::new(&PairingCode { address: at, fingerprint: fp }).save(&wpath).unwrap();
+    let (fp, secret) = {
+        let v = voter.lock().unwrap();
+        (v.key().fingerprint().unwrap(), v.key().pairing(&at))
+    };
+    Pairing::new(&PairingCode { address: at, fingerprint: fp, secret: Some(secret) }).save(&wpath).unwrap();
 
     let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
     mine_to(&node, 20_160 + 70);

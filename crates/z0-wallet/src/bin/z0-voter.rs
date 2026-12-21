@@ -2,6 +2,9 @@
 //! and no coins; the paired wallet registers the keys' public halves each week. Being offline
 //! only loses votes. Runs on 1 vCPU and well under 1 GB next to the staker's own z0d, on its
 //! own or started by `z0d --voter`.
+//!
+//! `run` answers key requests on 127.0.0.1 unless `--listen` names another address, and only
+//! requests signed with a pairing secret from one of its codes.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -56,7 +59,8 @@ enum Cmd {
         /// z0d RPC token file.
         #[arg(long, default_value = "z0-data/rpc-token")]
         token_file: PathBuf,
-        #[arg(long, default_value = "0.0.0.0:39771")]
+        /// Address for key requests (give 0.0.0.0:39771 to take them from other machines).
+        #[arg(long, default_value = "127.0.0.1:39771")]
         listen: String,
         /// Seconds between votes.
         #[arg(long, default_value_t = 10)]
@@ -69,7 +73,7 @@ enum Cmd {
 
 fn code(dir: &std::path::Path, address: &str) -> Result<PairingCode, WalletError> {
     let k = VoterKey::open(&dir.join("voter.key"))?;
-    Ok(PairingCode { address: address.to_string(), fingerprint: k.fingerprint()? })
+    Ok(PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(address)) })
 }
 
 fn run(cli: &Cli) -> Result<(), WalletError> {
@@ -87,7 +91,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
         }
         Cmd::PairingFile { address, out } => {
             let k = VoterKey::open(&cli.dir.join("voter.key"))?;
-            let f = PairingFile { format: PairingFile::FORMAT.into(), address: address.clone(), signing_public_key: hex::encode(k.signing_public_key()?) };
+            let f = PairingFile::for_voter(&k, address)?;
             std::fs::write(out, serde_json::to_vec_pretty(&f).expect("pairing file serializes"))?;
         }
         Cmd::Answer { request, out } => {

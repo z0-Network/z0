@@ -5,10 +5,13 @@
 //! never learns the private keys, and the voter never sees a bond secret. A voter that goes
 //! offline only loses votes.
 //!
-//! Pairing is a code (`z0v1:<host:port>:<fingerprint>`) or a pairing file. Each key request
-//! carries a fresh ML-KEM-1024 key of the wallet; the answer is sealed to it and signed with the
-//! voter's ML-DSA-87 identity, whose fingerprint the pairing names. The same request and answer
-//! also travel as files when the wallet cannot reach the voter.
+//! Pairing is a code (`z0v1:<host:port>:<fingerprint>:<pairing secret>`) or a pairing file.
+//! Each key request carries a fresh ML-KEM-1024 key of the wallet; the answer is sealed to it
+//! and signed with the voter's ML-DSA-87 identity, whose fingerprint the pairing names. Over the
+//! network a request also carries the pairing's id and a MAC under its secret, which the voter
+//! derives from its own secret; it answers no other request, and counts the keys it gives out
+//! per pairing. The same request and answer also travel as files when the wallet cannot reach
+//! the voter.
 //!
 //! The wallet can also make the voter's secret itself and hand it over once as a setup file
 //! (`z0-voter import`, `z0d --voter-setup`); it keeps only the pairing.
@@ -35,6 +38,8 @@ const SIGN_DOMAIN: &[u8] = b"z0.voter.identity.v1";
 const SESSION_DOMAIN: &[u8] = b"z0.voter.week-session.v1";
 const REF_DOMAIN: &[u8] = b"z0.voter.bond-ref.v1";
 const CONTEXT_DOMAIN: &[u8] = b"z0.voter.keys.v1";
+const PAIR_DOMAIN: &[u8] = b"z0.voter.pairing.v1";
+const MAC_DOMAIN: &[u8] = b"z0.voter.request-mac.v1";
 const CODE_PREFIX: &str = "z0v1";
 /// Bonds per request: an answer must fit one sealed envelope.
 pub const MAX_BONDS_PER_REQUEST: usize = 4;
@@ -113,6 +118,24 @@ impl VoterKey {
         Ok(fingerprint(&self.signing_public_key()?))
     }
 
+    /// The pairing for wallets that reach this voter at `address`.
+    pub fn pairing(&self, address: &str) -> PairingSecret {
+        let id: [u8; 8] = hash(&[PAIR_DOMAIN, b"id", self.0.as_slice(), address.as_bytes()])[..8].try_into().expect("8 bytes");
+        PairingSecret { id, key: self.pairing_key(&id) }
+    }
+
+    fn pairing_key(&self, id: &[u8; 8]) -> [u8; 32] {
+        hash(&[PAIR_DOMAIN, b"key", self.0.as_slice(), id])
+    }
+
+    /// The pairing a request is authenticated with; `None` if it carries none or its MAC is wrong.
+    fn pairing_of(&self, req: &KeyRequest) -> Option<[u8; 8]> {
+        let id: [u8; 8] = hex::decode(req.pairing.as_ref()?).ok()?.try_into().ok()?;
+        let mac = hex::decode(req.mac.as_ref()?).ok()?;
+        let want = request_mac(&self.pairing_key(&id), req);
+        (mac.len() == want.len() && mac.iter().zip(&want).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0).then_some(id)
+    }
+
     pub fn session_seed(&self, chain: &ChainId, bond: &[u8; 32], week: u64) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(hash(&[SESSION_DOMAIN, self.0.as_slice(), chain, bond, &week.to_be_bytes()]))
     }
@@ -155,6 +178,16 @@ pub struct KeyRequest {
     pub week: u64,
     pub bonds: Vec<String>,
     pub kem_public_key: String,
+    /// The pairing's id, and the MAC of the request under its secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+}
+
+fn request_mac(key: &[u8; 32], req: &KeyRequest) -> [u8; 32] {
+    let unsigned = KeyRequest { mac: None, ..req.clone() };
+    hash(&[MAC_DOMAIN, key, &serde_json::to_vec(&unsigned).expect("request serializes")])
 }
 
 impl KeyRequest {
@@ -195,8 +228,22 @@ impl PendingRequest {
         if bonds.is_empty() || bonds.len() > MAX_BONDS_PER_REQUEST {
             return Err(bad(format!("1 to {MAX_BONDS_PER_REQUEST} bonds per request")));
         }
-        let request = KeyRequest { chain_id: hex::encode(chain), week, bonds: bonds.iter().map(hex::encode).collect(), kem_public_key: hex::encode(kem.public_key()) };
+        let request = KeyRequest {
+            chain_id: hex::encode(chain),
+            week,
+            bonds: bonds.iter().map(hex::encode).collect(),
+            kem_public_key: hex::encode(kem.public_key()),
+            pairing: None,
+            mac: None,
+        };
         Ok(Self { request, kem })
+    }
+
+    /// Sign the request with the pairing's secret, as a voter on the network requires.
+    pub fn authenticate(&mut self, secret: &PairingSecret) {
+        self.request.pairing = Some(hex::encode(secret.id));
+        self.request.mac = None;
+        self.request.mac = Some(hex::encode(request_mac(&secret.key, &self.request)));
     }
 
     pub fn kem_seed(&self) -> Zeroizing<[u8; 64]> {
@@ -234,29 +281,65 @@ impl PendingRequest {
     }
 }
 
-/// Where a voter listens and who it is.
+/// The secret a wallet shares with a voter at pairing: an id the voter derives the key from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PairingSecret {
+    pub id: [u8; 8],
+    pub key: [u8; 32],
+}
+
+impl PairingSecret {
+    const HEX_LEN: usize = 80;
+
+    fn to_hex(self) -> String {
+        hex::encode([&self.id[..], &self.key[..]].concat())
+    }
+
+    fn from_hex(text: &str) -> Option<Self> {
+        let b = hex::decode(text).ok().filter(|_| text.len() == Self::HEX_LEN)?;
+        Some(Self { id: b[..8].try_into().ok()?, key: b[8..].try_into().ok()? })
+    }
+}
+
+impl std::fmt::Debug for PairingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PairingSecret({})", hex::encode(self.id))
+    }
+}
+
+/// Where a voter listens, who it is, and the pairing secret (absent in codes of earlier voters).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingCode {
     pub address: String,
     pub fingerprint: [u8; 16],
+    pub secret: Option<PairingSecret>,
 }
 
 impl PairingCode {
     pub fn parse(code: &str) -> Result<Self, WalletError> {
         let code = code.trim();
         let rest = code.strip_prefix(CODE_PREFIX).and_then(|r| r.strip_prefix(':')).ok_or_else(|| bad("not a z0 voter pairing code"))?;
+        let (mut rest, mut secret) = (rest, None);
+        if let Some((head, s)) = rest.rsplit_once(':').filter(|(_, s)| s.len() == PairingSecret::HEX_LEN) {
+            secret = Some(PairingSecret::from_hex(s).ok_or_else(|| bad("pairing code: secret"))?);
+            rest = head;
+        }
         let (address, fp) = rest.rsplit_once(':').ok_or_else(|| bad("pairing code: no fingerprint"))?;
         let fingerprint = hex::decode(fp).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| bad("pairing code: fingerprint"))?;
         if address.is_empty() {
             return Err(bad("pairing code: no address"));
         }
-        Ok(Self { address: address.to_string(), fingerprint })
+        Ok(Self { address: address.to_string(), fingerprint, secret })
     }
 }
 
 impl std::fmt::Display for PairingCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{CODE_PREFIX}:{}:{}", self.address, hex::encode(self.fingerprint))
+        write!(f, "{CODE_PREFIX}:{}:{}", self.address, hex::encode(self.fingerprint))?;
+        match &self.secret {
+            Some(s) => write!(f, ":{}", s.to_hex()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -266,17 +349,28 @@ pub struct PairingFile {
     pub format: String,
     pub address: String,
     pub signing_public_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
 }
 
 impl PairingFile {
     pub const FORMAT: &'static str = "z0-voter-pairing-v1";
+
+    /// The pairing file of the voter with key `key` for wallets that reach it at `address`.
+    pub fn for_voter(key: &VoterKey, address: &str) -> Result<Self, WalletError> {
+        Ok(Self { format: Self::FORMAT.into(), address: address.to_string(), signing_public_key: hex::encode(key.signing_public_key()?), secret: key.pairing(address).to_hex() })
+    }
 
     pub fn code(&self) -> Result<PairingCode, WalletError> {
         if self.format != Self::FORMAT {
             return Err(bad("not a z0 voter pairing file"));
         }
         let spk = hex::decode(&self.signing_public_key).map_err(|_| bad("pairing file: key"))?;
-        Ok(PairingCode { address: self.address.clone(), fingerprint: fingerprint(&spk) })
+        let secret = match self.secret.as_str() {
+            "" => None,
+            s => Some(PairingSecret::from_hex(s).ok_or_else(|| bad("pairing file: secret"))?),
+        };
+        Ok(PairingCode { address: self.address.clone(), fingerprint: fingerprint(&spk), secret })
     }
 }
 
@@ -298,7 +392,8 @@ impl VoterSetup {
             return Err(bad("voter address: host:port"));
         }
         let k = VoterKey::generate()?;
-        let code = PairingCode { address: address.trim().to_string(), fingerprint: k.fingerprint()? };
+        let address = address.trim();
+        let code = PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(address)) };
         let setup = Self { format: Self::FORMAT.into(), chain_id: hex::encode(chain), address: code.address.clone(), secret: hex::encode(k.0.as_slice()) };
         Ok((setup, Pairing::new(&code)))
     }
@@ -331,7 +426,7 @@ impl VoterSetup {
             }
         }
         Voter::open(dir, Some(chain))?;
-        Ok(PairingCode { address: self.address.clone(), fingerprint: k.fingerprint()? })
+        Ok(PairingCode { address: self.address.clone(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(&self.address)) })
     }
 }
 
@@ -341,6 +436,9 @@ impl VoterSetup {
 pub struct Pairing {
     pub address: String,
     pub fingerprint: String,
+    /// The pairing secret (hex), when the code carried one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
     #[serde(default)]
     pub keys: std::collections::BTreeMap<String, String>,
     /// A request written to a file, waiting for its answer.
@@ -362,7 +460,22 @@ pub fn pairing_path(wallet: &Path) -> std::path::PathBuf {
 
 impl Pairing {
     pub fn new(code: &PairingCode) -> Self {
-        Self { address: code.address.clone(), fingerprint: hex::encode(code.fingerprint), ..Default::default() }
+        let secret = code.secret.map(PairingSecret::to_hex).unwrap_or_default();
+        Self { address: code.address.clone(), fingerprint: hex::encode(code.fingerprint), secret, ..Default::default() }
+    }
+
+    /// The pairing secret, if the pairing has one.
+    pub fn secret(&self) -> Option<PairingSecret> {
+        PairingSecret::from_hex(&self.secret)
+    }
+
+    /// A key request for `bonds` (refs) for `week`, signed with the pairing secret if there is one.
+    pub fn request(&self, chain: &ChainId, week: u64, bonds: &[[u8; 32]]) -> Result<PendingRequest, WalletError> {
+        let mut req = PendingRequest::new(chain, week, bonds)?;
+        if let Some(s) = self.secret() {
+            req.authenticate(&s);
+        }
+        Ok(req)
     }
 
     pub fn load(wallet: &Path) -> Result<Option<Self>, WalletError> {
@@ -395,7 +508,7 @@ impl Pairing {
         let voter = self.voter()?;
         let refs: Vec<(u32, [u8; 32])> = bonds.iter().map(|(i, k)| (*i, bond_ref(k, &voter))).collect();
         let r: Vec<[u8; 32]> = refs.iter().map(|(_, r)| *r).collect();
-        let req = PendingRequest::new(chain, week, &r)?;
+        let req = self.request(chain, week, &r)?;
         self.pending = Some(PendingFile { week, bonds: refs.iter().map(|(i, r)| (*i, hex::encode(r))).collect(), kem_seed: hex::encode(req.kem_seed().as_slice()) });
         Ok(req.request)
     }
@@ -405,7 +518,10 @@ impl Pairing {
         let p = self.pending.clone().ok_or_else(|| WalletError::Refused("no key request is waiting for an answer".into()))?;
         let refs: Vec<[u8; 32]> = p.bonds.iter().map(|(_, r)| hex::decode(r).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| bad("pending request"))).collect::<Result<_, _>>()?;
         let seed = Zeroizing::new(hex::decode(&p.kem_seed).map_err(|_| bad("pending request"))?);
-        let req = PendingRequest::from_seed(chain, p.week, &refs, &seed)?;
+        let mut req = PendingRequest::from_seed(chain, p.week, &refs, &seed)?;
+        if let Some(s) = self.secret() {
+            req.authenticate(&s);
+        }
         let keys = req.open(chain, &self.voter()?, answer)?;
         for ((index, _), (_, pk)) in p.bonds.iter().zip(&keys) {
             self.set_key(p.week, *index, pk);
@@ -428,13 +544,16 @@ pub fn fetch(address: &str, req: &KeyRequest) -> Result<KeyAnswer, WalletError> 
     r.into_json().map_err(|e| WalletError::Node(format!("voter: {e}")))
 }
 
-/// Keys a voter gives out per week at most: it answers anyone who can reach it.
+/// Keys a voter gives out per pairing and week at most.
 pub const MAX_KEYS_PER_WEEK: usize = 256;
 
 #[derive(Default, Serialize, Deserialize)]
 struct VoterState {
     chain_id: String,
     issued: Vec<(String, u64)>,
+    /// Keys given out per (pairing id, week); requests from files without a pairing count as "".
+    #[serde(default)]
+    counted: Vec<(String, u64, usize)>,
 }
 
 /// The voter in its directory: `voter.key`, `voter.json` (its chain and the keys it gave out)
@@ -445,6 +564,7 @@ pub struct Voter {
     key: VoterKey,
     journal: VoteJournal,
     issued: BTreeSet<([u8; 32], u64)>,
+    counted: std::collections::BTreeMap<(String, u64), usize>,
 }
 
 impl Voter {
@@ -470,8 +590,9 @@ impl Voter {
             .iter()
             .map(|(b, w)| hex::decode(b).ok().and_then(|v| v.try_into().ok()).map(|b| (b, *w)).ok_or_else(|| bad("voter.json: issued")))
             .collect::<Result<_, _>>()?;
+        let counted = state.counted.iter().map(|(p, w, n)| ((p.clone(), *w), *n)).collect();
         let journal = VoteJournal::open_or_create(&dir.join("votes"), chain)?;
-        let v = Self { dir: dir.to_path_buf(), chain, key, journal, issued };
+        let v = Self { dir: dir.to_path_buf(), chain, key, journal, issued, counted };
         v.save()?;
         Ok(v)
     }
@@ -485,13 +606,30 @@ impl Voter {
     }
 
     fn save(&self) -> Result<(), WalletError> {
-        let state = VoterState { chain_id: hex::encode(self.chain), issued: self.issued.iter().map(|(b, w)| (hex::encode(b), *w)).collect() };
+        let state = VoterState {
+            chain_id: hex::encode(self.chain),
+            issued: self.issued.iter().map(|(b, w)| (hex::encode(b), *w)).collect(),
+            counted: self.counted.iter().map(|((p, w), n)| (p.clone(), *w, *n)).collect(),
+        };
         crate::store::write_private(&self.dir.join("voter.json"), &serde_json::to_vec_pretty(&state).expect("state serializes"))
     }
 
-    /// Answer a key request; `next_week` (the week now registering), when known, bounds the
-    /// weeks asked for.
+    /// Answer a key request carried by hand (a file); `next_week` (the week now registering),
+    /// when known, bounds the weeks asked for. A request signed by a pairing counts for it.
     pub fn answer(&mut self, req: &KeyRequest, next_week: Option<u64>) -> Result<KeyAnswer, WalletError> {
+        let pairing = self.key.pairing_of(req).map(hex::encode).unwrap_or_default();
+        self.answer_for(&pairing, req, next_week)
+    }
+
+    /// Answer a key request that came over the network: only one signed by a pairing.
+    pub fn answer_paired(&mut self, req: &KeyRequest, next_week: Option<u64>) -> Result<KeyAnswer, WalletError> {
+        let Some(id) = self.key.pairing_of(req) else {
+            return Err(WalletError::Refused("the request is not signed with a pairing of this voter; pair the wallet again with the voter's current code".into()));
+        };
+        self.answer_for(&hex::encode(id), req, next_week)
+    }
+
+    fn answer_for(&mut self, pairing: &str, req: &KeyRequest, next_week: Option<u64>) -> Result<KeyAnswer, WalletError> {
         if let Some(n) = next_week {
             if req.week + 1 < n || req.week > n + 1 {
                 return Err(WalletError::Refused(format!("week {} is not open (next: {n})", req.week)));
@@ -499,11 +637,14 @@ impl Voter {
         }
         let bonds = req.bonds()?;
         let new: Vec<([u8; 32], u64)> = bonds.iter().map(|b| (*b, req.week)).filter(|k| !self.issued.contains(k)).collect();
-        if self.issued.iter().filter(|(_, w)| *w == req.week).count() + new.len() > MAX_KEYS_PER_WEEK {
+        let slot = (pairing.to_string(), req.week);
+        let used = self.counted.get(&slot).copied().unwrap_or(0);
+        if used + new.len() > MAX_KEYS_PER_WEEK {
             return Err(WalletError::Refused("too many keys for this week".into()));
         }
         let a = self.key.answer(&self.chain, req)?;
         if !new.is_empty() {
+            self.counted.insert(slot, used + new.len());
             self.issued.extend(new);
             self.save()?;
         }
@@ -534,9 +675,10 @@ impl Voter {
                 out.push((hex::encode(&b[..4]), status));
             }
         }
-        let before = self.issued.len();
+        let before = self.issued.len() + self.counted.len();
         self.issued.retain(|(_, w)| *w + 1 >= week);
-        if self.issued.len() != before {
+        self.counted.retain(|(_, w), _| *w + 1 >= week);
+        if self.issued.len() + self.counted.len() != before {
             self.save()?;
         }
         Ok(out)
@@ -564,7 +706,7 @@ pub fn serve(listen: &str, voter: Arc<Mutex<Voter>>, next_week: Arc<AtomicU64>) 
                             Err(e) => Err((400, format!("request: {e}"))),
                             Ok(k) => match Some(next_week.load(Ordering::Relaxed)).filter(|w| *w > 0) {
                                 None => Err((503, "the voter's node has no weekly keys open".to_string())),
-                                n => voter.lock().unwrap().answer(&k, n).map_err(|e| (400, e.to_string())),
+                                n => voter.lock().unwrap().answer_paired(&k, n).map_err(|e| (400, e.to_string())),
                             },
                         },
                     }
@@ -614,8 +756,10 @@ mod tests {
         assert_eq!(again.request, p.request);
         assert_eq!(again.open(&chain, &fp, &a).unwrap(), keys);
 
-        let code = PairingCode { address: "10.0.0.2:39771".into(), fingerprint: fp };
+        let code = PairingCode { address: "10.0.0.2:39771".into(), fingerprint: fp, secret: Some(v.pairing("10.0.0.2:39771")) };
         assert_eq!(PairingCode::parse(&code.to_string()).unwrap(), code);
+        let earlier = format!("z0v1:10.0.0.2:39771:{}", hex::encode(fp));
+        assert_eq!(PairingCode::parse(&earlier).unwrap(), PairingCode { secret: None, ..code.clone() });
         assert!(PairingCode::parse("z0v1:host").is_err());
         assert!(PendingRequest::new(&chain, 9, &[[0u8; 32]; MAX_BONDS_PER_REQUEST + 1]).is_err());
         std::fs::remove_dir_all(&dir).ok();
@@ -640,6 +784,49 @@ mod tests {
         assert!(wrong.install(&dir.join("w")).is_ok());
         assert!(VoterSetup { chain_id: hex::encode([7u8; 32]), ..wrong }.install(&dir.join("w")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_voter_on_the_network_answers_only_its_pairings_and_counts_keys_per_pairing() {
+        let dir = std::env::temp_dir().join(format!("z0-voter-paired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chain = [5u8; 32];
+        let key = VoterKey::create(&dir.join("voter.key")).unwrap();
+        let (home, away) = (key.pairing("127.0.0.1:39771"), key.pairing("203.0.113.5:39771"));
+        assert_ne!(home, away);
+        let mut v = Voter::open(&dir, Some(chain)).unwrap();
+        let fp = v.key().fingerprint().unwrap();
+        let request = |n: u32, secret: Option<&PairingSecret>| {
+            let bonds: Vec<[u8; 32]> = (0..MAX_BONDS_PER_REQUEST as u32).map(|i| hash(&[&n.to_be_bytes(), &i.to_be_bytes()])).collect();
+            let mut p = PendingRequest::new(&chain, 4, &bonds).unwrap();
+            if let Some(s) = secret {
+                p.authenticate(s);
+            }
+            p
+        };
+        // Unsigned, signed with another voter's secret, or altered after signing: refused.
+        assert!(v.answer_paired(&request(0, None).request, Some(4)).is_err());
+        let stranger = VoterKey::generate().unwrap().pairing("127.0.0.1:39771");
+        assert!(v.answer_paired(&request(0, Some(&stranger)).request, Some(4)).is_err());
+        let mut altered = request(0, Some(&home)).request;
+        altered.week = 5;
+        assert!(v.answer_paired(&altered, Some(4)).is_err());
+        // A signed request opens as before.
+        let p = request(0, Some(&home));
+        assert_eq!(p.open(&chain, &fp, &v.answer_paired(&p.request, Some(4)).unwrap()).unwrap().len(), MAX_BONDS_PER_REQUEST);
+        // One pairing that uses up its keys for the week leaves the other's untouched.
+        for n in 1..(MAX_KEYS_PER_WEEK / MAX_BONDS_PER_REQUEST) as u32 {
+            v.answer_paired(&request(n, Some(&home)).request, Some(4)).unwrap();
+        }
+        let refused = v.answer_paired(&request(999, Some(&home)).request, Some(4)).unwrap_err();
+        assert!(refused.to_string().contains("too many keys"), "{refused}");
+        v.answer_paired(&request(1000, Some(&away)).request, Some(4)).unwrap();
+        // The counts survive a restart.
+        drop(v);
+        let mut v = Voter::open(&dir, Some(chain)).unwrap();
+        assert!(v.answer_paired(&request(999, Some(&home)).request, Some(4)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
