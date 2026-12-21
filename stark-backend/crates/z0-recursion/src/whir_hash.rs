@@ -29,6 +29,11 @@
 //! right position. Which nodes the queries share is witness (the indices), not shape: unused room
 //! repeats a node of its level with both multiplicities zero.
 //!
+//! The union walk ([`HashPlan::union_at`]) takes this down to the query digests: [`TopAir`] holds
+//! every level, there is no path AIR, and [`LeafBindAir`] takes `(tree, 0, index, digest)` for
+//! the query digest at the sampled index. A level `j` below the root has room for
+//! `min(2^j, queries)` nodes, so the room is the worst case of the union and fits every proof.
+//!
 //! Digest ids: a `(round, query, tree)` group `g` owns the ids `32 g + n` for the heap nodes
 //! `n = 1 .. 2^(k+1) - 1` of its coset tree (leaves `2^k + j`, the query digest `n = 1`); the
 //! multiplier is `2^(k+1)`.
@@ -40,6 +45,7 @@
 use std::borrow::Borrow;
 
 use openvm_stark_backend::{
+    MerkleLeaf,
     air_builders::sub::SubAirBuilder,
     hasher::MerkleHasher,
     hasher_p24::p24_merkle_hasher,
@@ -85,11 +91,13 @@ fn hash_rows(inputs: Vec<[BabyBear; WIDTH]>, extra: Vec<[BabyBear; 2 * RATE]>, r
 /// What a leaf hashes, and where the hashed data goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeafKind {
-    /// An opened row of the initial round: element `c` goes to the cell bus as
-    /// `(query, j, tree, c, cell)`.
+    /// Opened cells of the initial round, rows of the coset from row `j` on: data element `e`
+    /// goes to the cell bus as `(query, tree, j * len + e, cell)`. The third field is the cell's
+    /// position in the coset in opening order (`row * width + column`): a leaf of one row has
+    /// `len = width`, a leaf of the whole coset (coset leaves) has `j = 0`.
     Cells { query: usize, j: usize, tree: usize },
-    /// An opened codeword value of a later round (10 coefficients): goes to the value bus as
-    /// `(round, query, j, value[10])`.
+    /// Opened codeword values of a later round (10 coefficients each), from value `j` on: value
+    /// `i` of the leaf goes to the value bus as `(round, query, j + i, value[10])`.
     Value { round: usize, query: usize, j: usize },
 }
 
@@ -112,13 +120,37 @@ const PL_CELL: usize = PL_MASK + RATE;
 const PL_A: usize = PL_CELL + RATE;
 /// Column of the row's first cell.
 const PL_C0: usize = PL_A + 3;
-/// Second row of a value leaf (the row that completes the value).
+/// The row completes a codeword value that began at position `2 t` of the previous block
+/// (selector `t`). A value takes 10 positions and a block 8, so a row completes at most one.
 const PL_VALUE: usize = PL_C0 + 1;
+const VALUE_SHIFTS: usize = RATE / 2;
 /// Last row of a leaf.
-const PL_DIGEST: usize = PL_VALUE + 1;
+const PL_DIGEST: usize = PL_VALUE + VALUE_SHIFTS;
 const PL_DIGEST_ID: usize = PL_DIGEST + 1;
 /// Preprocessed width of [`LeafHashAir`].
 pub const LEAF_PREP_WIDTH: usize = PL_DIGEST_ID + 1;
+
+impl LeafShape {
+    /// The cell bus messages of the leaf, `(query, tree, position, cell)`, for its hashed input.
+    pub fn cell_messages(&self, input: &[BabyBear]) -> Vec<(usize, usize, usize, BabyBear)> {
+        match self.kind {
+            LeafKind::Cells { query, j, tree } => (0..self.len).map(|e| (query, tree, j * self.len + e, input[e])).collect(),
+            LeafKind::Value { .. } => Vec::new(),
+        }
+    }
+
+    /// The value bus messages of the leaf, `(round, query, j, value[10])`, for its hashed input.
+    pub fn value_messages(&self, input: &[BabyBear]) -> Vec<(usize, usize, usize, [BabyBear; D])> {
+        match self.kind {
+            LeafKind::Cells { .. } => Vec::new(),
+            LeafKind::Value { round, query, j } => input[..self.len]
+                .chunks_exact(D)
+                .enumerate()
+                .map(|(i, v)| (round, query, j + i, core::array::from_fn(|k| v[k])))
+                .collect(),
+        }
+    }
+}
 
 /// Rows the leaves need.
 pub fn leaf_rows(shapes: &[LeafShape]) -> usize {
@@ -128,8 +160,10 @@ pub fn leaf_rows(shapes: &[LeafShape]) -> usize {
 /// Leaf hashing (the native `hash_slice`: the Poseidon2-24 sponge with tag 0), one row per
 /// permutation.
 ///
-/// Buses (all sent): cell bus `(query, j, tree, column, cell)` per hashed cell; value bus
+/// Buses (all sent): cell bus `(query, tree, position, cell)` per hashed cell; value bus
 /// `(round, query, j, value[10])` per hashed codeword value; digest bus `(id, digest[16])`.
+/// A leaf is one opened row or value, or with coset leaves a whole opened coset; the salt of
+/// a hiding tree is absorbed after the data and goes to no bus.
 pub struct LeafHashAir {
     perm: P24Sub,
     cell_bus: BusIndex,
@@ -149,7 +183,7 @@ impl LeafHashAir {
             let (ids, cells) = match s.kind {
                 LeafKind::Cells { query, j, tree } => ([query, j, tree], true),
                 LeafKind::Value { round, query, j } => {
-                    assert_eq!(s.len, D, "a value leaf hashes one extension element");
+                    assert_eq!(s.len % D, 0, "a value leaf hashes whole extension elements");
                     ([round, query, j], false)
                 }
             };
@@ -166,8 +200,13 @@ impl LeafHashAir {
                 for (i, &id) in ids.iter().enumerate() {
                     p[PL_A + i] = BabyBear::from_usize(id);
                 }
-                p[PL_C0] = BabyBear::from_usize(b * RATE);
-                p[PL_VALUE] = BabyBear::from_bool(!cells && b == 1);
+                if cells {
+                    p[PL_C0] = BabyBear::from_usize(ids[1] * s.len + b * RATE);
+                } else if let Some(i) = (0..s.len / D).find(|i| i * D / RATE + 1 == b) {
+                    // Value `i` begins in the previous block and ends in this one.
+                    p[PL_A + 2] = BabyBear::from_usize(ids[2] + i);
+                    p[PL_VALUE + (i * D % RATE) / 2] = BabyBear::ONE;
+                }
                 if b == blocks - 1 {
                     p[PL_DIGEST] = BabyBear::ONE;
                     p[PL_DIGEST_ID] = BabyBear::from_usize(s.digest_id);
@@ -237,14 +276,25 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for LeafHashAir
 
         let ids = [p[PL_A].clone(), p[PL_A + 1].clone(), p[PL_A + 2].clone()];
         for i in 0..RATE {
-            let mut cell = ids.to_vec();
-            cell.extend([p[PL_C0].clone() + AB::Expr::from_usize(i), local[BLOCK + i].into()]);
+            let cell = vec![ids[0].clone(), ids[2].clone(), p[PL_C0].clone() + AB::Expr::from_usize(i), local[BLOCK + i].into()];
             builder.push_interaction(self.cell_bus, cell, p[PL_CELL + i].clone(), 1);
         }
+        // The completed value: its 10 positions start at `2 t` of the previous block.
         let mut value = ids.to_vec();
-        value.extend((0..RATE).map(|i| local[PREV + i].into()));
-        value.extend((0..D - RATE).map(|i| local[BLOCK + i].into()));
-        builder.push_interaction(self.value_bus, value, p[PL_VALUE].clone(), 1);
+        let mut completes = AB::Expr::ZERO;
+        for t in 0..VALUE_SHIFTS {
+            completes += p[PL_VALUE + t].clone();
+        }
+        for k in 0..D {
+            let mut coeff = AB::Expr::ZERO;
+            for t in 0..VALUE_SHIFTS {
+                let at = 2 * t + k;
+                let x: AB::Expr = if at < RATE { local[PREV + at].into() } else { local[BLOCK + at - RATE].into() };
+                coeff += p[PL_VALUE + t].clone() * x;
+            }
+            value.push(coeff);
+        }
+        builder.push_interaction(self.value_bus, value, completes, 1);
         let mut digest = vec![p[PL_DIGEST_ID].clone()];
         digest.extend((0..DIGEST).map(|i| output(lc, i).into()));
         builder.push_interaction(self.digest_bus, digest, p[PL_DIGEST].clone(), 1);
@@ -559,12 +609,17 @@ pub struct CommitAir {
 impl CommitAir {
     /// `depths[tree]`: the levels between the query digest and the root.
     pub fn new(transcript_bus: BusIndex, auth_bus: BusIndex, t_commit: &[usize], lookups: &[usize], depths: &[usize]) -> Self {
+        Self::new_at(transcript_bus, auth_bus, t_commit, lookups, depths, HashBase::default())
+    }
+
+    /// As [`Self::new`] for a circuit whose trees start at `base.tree` on the authentication bus.
+    pub fn new_at(transcript_bus: BusIndex, auth_bus: BusIndex, t_commit: &[usize], lookups: &[usize], depths: &[usize], base: HashBase) -> Self {
         assert!(t_commit.len() == lookups.len() && t_commit.len() == depths.len());
         let rows = t_commit.len().next_power_of_two();
         let mut prep = vec![BabyBear::ZERO; rows * 5];
         for (tree, (&t, &k)) in t_commit.iter().zip(lookups).enumerate() {
             prep[tree * 5] = BabyBear::ONE;
-            prep[tree * 5 + 1] = BabyBear::from_usize(tree);
+            prep[tree * 5 + 1] = BabyBear::from_usize(base.tree + tree);
             prep[tree * 5 + 2] = BabyBear::from_usize(t);
             prep[tree * 5 + 3] = BabyBear::from_usize(k);
             prep[tree * 5 + 4] = BabyBear::from_usize(depths[tree]);
@@ -640,16 +695,22 @@ pub struct BindAir {
 impl BindAir {
     /// Path `i` of `MerklePathAir` is `paths[i]`.
     pub fn new(root_bus: BusIndex, index_bus: BusIndex, auth_bus: BusIndex, paths: &[PathBinding]) -> Self {
+        Self::new_at(root_bus, index_bus, auth_bus, paths, HashBase::default())
+    }
+
+    /// As [`Self::new`] for a circuit whose paths start at `base.path` on the root bus and whose
+    /// trees start at `base.tree` on the authentication bus.
+    pub fn new_at(root_bus: BusIndex, index_bus: BusIndex, auth_bus: BusIndex, paths: &[PathBinding], base: HashBase) -> Self {
         let rows = paths.len().next_power_of_two();
         let mut prep = vec![BabyBear::ZERO; rows * 7];
         for (i, b) in paths.iter().enumerate() {
             assert!(b.level <= 27);
             let p = &mut prep[i * 7..(i + 1) * 7];
             p[0] = BabyBear::ONE;
-            p[1] = BabyBear::from_usize(i);
+            p[1] = BabyBear::from_usize(base.path + i);
             p[2] = BabyBear::from_usize(b.round);
             p[3] = BabyBear::from_usize(b.query);
-            p[4] = BabyBear::from_usize(b.tree);
+            p[4] = BabyBear::from_usize(base.tree + b.tree);
             p[5] = BabyBear::from_usize(b.level);
             p[6] = BabyBear::from_usize(1 << b.level);
         }
@@ -702,12 +763,91 @@ pub fn bind_trace(paths: &[(u32, u32, Digest)]) -> RowMajorMatrix<BabyBear> {
     RowMajorMatrix::new(values, w)
 }
 
+/// The binding of the union walk, one row per opened coset: receives `(id, digest)` of the query
+/// digest from the digest bus, looks `(round, query, index)` up on the index bus and takes
+/// `(tree, 0, index, digest)` from the authentication bus. There is no path AIR: [`TopAir`] holds
+/// every level of every tree, each node of the union of the paths once.
+pub struct LeafBindAir {
+    digest_bus: BusIndex,
+    index_bus: BusIndex,
+    auth_bus: BusIndex,
+    prep: RowMajorMatrix<BabyBear>,
+}
+
+const LB_PREP: usize = 5;
+
+impl LeafBindAir {
+    /// `ids[i]`: the digest id of the query digest of `paths[i]`, whose level must be 0.
+    pub fn new_at(digest_bus: BusIndex, index_bus: BusIndex, auth_bus: BusIndex, paths: &[PathBinding], ids: &[usize], base: HashBase) -> Self {
+        assert_eq!(paths.len(), ids.len());
+        let rows = paths.len().next_power_of_two();
+        let mut prep = vec![BabyBear::ZERO; rows * LB_PREP];
+        for (i, (b, &id)) in paths.iter().zip(ids).enumerate() {
+            assert_eq!(b.level, 0, "the union walk binds the query digest itself");
+            let p = &mut prep[i * LB_PREP..(i + 1) * LB_PREP];
+            p[0] = BabyBear::ONE;
+            p[1] = BabyBear::from_usize(id);
+            p[2] = BabyBear::from_usize(b.round);
+            p[3] = BabyBear::from_usize(b.query);
+            p[4] = BabyBear::from_usize(base.tree + b.tree);
+        }
+        Self { digest_bus, index_bus, auth_bus, prep: RowMajorMatrix::new(prep, LB_PREP) }
+    }
+}
+
+impl BaseAirWithPublicValues<BabyBear> for LeafBindAir {}
+impl PartitionedBaseAir<BabyBear> for LeafBindAir {}
+impl BaseAir<BabyBear> for LeafBindAir {
+    fn width(&self) -> usize {
+        1 + DIGEST
+    }
+    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<BabyBear>> {
+        Some(self.prep.clone())
+    }
+}
+
+impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for LeafBindAir {
+    fn eval(&self, builder: &mut AB) {
+        let prep = builder.preprocessed();
+        let pl = prep.row_slice(0).unwrap();
+        let p: Vec<AB::Expr> = pl.iter().map(|&x| x.into()).collect();
+        let main = builder.main();
+        let lr = main.row_slice(0).unwrap();
+        let local: &[AB::Var] = &lr;
+        let active = p[0].clone();
+        let index: AB::Expr = local[0].into();
+        let digest: Vec<AB::Expr> = (0..DIGEST).map(|i| local[1 + i].into()).collect();
+        let mut leaf = vec![p[1].clone()];
+        leaf.extend(digest.iter().cloned());
+        builder.push_interaction(self.digest_bus, leaf, -active.clone(), 1);
+        builder.push_interaction(self.index_bus, [p[2].clone(), p[3].clone(), index.clone()], active.clone(), 1);
+        let mut key = vec![p[4].clone(), AB::Expr::ZERO, index];
+        key.extend(digest);
+        builder.push_interaction(self.auth_bus, key, active, 1);
+    }
+}
+
+/// Main trace of [`LeafBindAir`]: `(index, digest)` per opened coset, from the plan's `bound`.
+pub fn leaf_bind_trace(bound: &[(u32, u32, Digest)]) -> RowMajorMatrix<BabyBear> {
+    let rows = bound.len().next_power_of_two();
+    let w = 1 + DIGEST;
+    let mut values = vec![BabyBear::ZERO; rows * w];
+    for (r, (low, index, digest)) in bound.iter().enumerate() {
+        assert_eq!(*low, 0);
+        values[r * w] = BabyBear::from_u32(*index);
+        values[r * w + 1..(r + 1) * w].copy_from_slice(digest);
+    }
+    RowMajorMatrix::new(values, w)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The plan for a set of opened cosets.
 // ---------------------------------------------------------------------------------------------
 
 /// One opened coset of one tree: the `2^k` leaf inputs, the query index and the Merkle path of
-/// the query digest.
+/// the query digest. The query digest is the root of the `2^k` leaf hashes, or with
+/// coset leaves ([`MerkleLeaf::Coset`]) one hash of the whole coset (rows in opening order, then
+/// the salt).
 #[derive(Clone, Debug)]
 pub struct CosetOpening {
     pub round: usize,
@@ -723,16 +863,33 @@ pub struct CosetOpening {
     pub siblings: Vec<Digest>,
 }
 
+/// Offsets that keep several verifier circuits apart on shared hashing buses: one set of leaf,
+/// path and tree-top AIRs can then hash for all children of a node. The first circuit has the
+/// default (all zero); the next one starts where the previous one's ids end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HashBase {
+    /// Added to the digest ids (digest bus).
+    pub digest: usize,
+    /// Added to the path numbers (root bus).
+    pub path: usize,
+    /// Added to the tree numbers (cell bus and authentication bus).
+    pub tree: usize,
+    /// Added to the round numbers on the value bus.
+    pub round: usize,
+}
+
 /// Shapes and witness data of the hashing AIRs for a list of opened cosets.
 #[derive(Clone, Debug, Default)]
 pub struct HashPlan {
     pub leaf_shapes: Vec<LeafShape>,
     pub leaf_inputs: Vec<Vec<BabyBear>>,
-    /// `(left id, right id, out id)` and the two child digests per node.
+    /// `(left id, right id, out id)` and the two child digests per node of the cosets' own
+    /// trees; empty with coset leaves.
     pub nodes: Vec<(usize, usize, usize)>,
     pub node_inputs: Vec<(Digest, Digest)>,
-    /// The lower levels of every path (below the levels of [`TopAir`]).
+    /// The lower levels of every path (below the levels of [`TopAir`]); none in the union walk.
     pub paths: Vec<MerklePath>,
+    /// The digest id of every coset's query digest.
     pub path_leaf_ids: Vec<usize>,
     pub bindings: Vec<PathBinding>,
     /// `(low, high, node)` per path: the main trace of [`BindAir`].
@@ -746,6 +903,10 @@ pub struct HashPlan {
     /// `(tree, level)` per node of [`TopAir`], and its witness.
     pub top_shape: Vec<(usize, usize)>,
     pub top_nodes: Vec<TopNode>,
+    /// The offsets the ids of this plan carry.
+    pub base: HashBase,
+    /// The union walk: [`TopAir`] holds every level, the cosets are bound by [`LeafBindAir`].
+    pub union: bool,
 }
 
 /// Levels of a tree of `depth` levels that [`TopAir`] hashes for `queries` paths: as many as
@@ -758,10 +919,41 @@ pub fn top_levels(depth: usize, queries: usize) -> usize {
 }
 
 impl HashPlan {
-    pub fn new(cosets: &[CosetOpening]) -> Self {
+    /// The plan of `cosets` of a proof whose WHIR commitments have Merkle leaves `leaf` (from
+    /// its verifying key).
+    pub fn new(cosets: &[CosetOpening], leaf: MerkleLeaf) -> Self {
+        Self::new_at(cosets, leaf, HashBase::default())
+    }
+
+    /// The base of the circuit after this one on shared hashing buses. `rounds`: the WHIR rounds
+    /// of the proof.
+    pub fn next_base(&self, rounds: usize) -> HashBase {
+        HashBase {
+            digest: self.leaf_shapes.iter().map(|s| s.digest_id + 1).chain(self.nodes.iter().map(|n| n.2 + 1)).max().unwrap_or(self.base.digest),
+            path: self.base.path + self.paths.len(),
+            tree: self.base.tree + self.depths.len(),
+            round: self.base.round + rounds,
+        }
+    }
+
+    /// As [`Self::new`], with the ids on the shared buses starting at `base`. Path bindings and
+    /// commitment lists keep the trees of this proof numbered from zero; [`BindAir::new_at`] and
+    /// [`CommitAir::new_at`] add the base.
+    pub fn new_at(cosets: &[CosetOpening], leaf: MerkleLeaf, base: HashBase) -> Self {
+        Self::build(cosets, leaf, base, false)
+    }
+
+    /// The union walk of `cosets`: every node a query path visits is hashed once in [`TopAir`],
+    /// from the root down to the query digests. The level `j` levels below the root has room for
+    /// `min(2^j, queries)` nodes, which depends on the shape only.
+    pub fn union_at(cosets: &[CosetOpening], leaf: MerkleLeaf, base: HashBase) -> Self {
+        Self::build(cosets, leaf, base, true)
+    }
+
+    fn build(cosets: &[CosetOpening], leaf: MerkleLeaf, base: HashBase, union: bool) -> Self {
         use std::collections::HashMap;
         let hasher = p24_merkle_hasher();
-        let mut plan = Self::default();
+        let mut plan = Self { base, union, ..Self::default() };
         let trees = cosets.iter().map(|c| c.commit + 1).max().unwrap_or(0);
         let mut queries = vec![0usize; trees];
         plan.depths = vec![0; trees];
@@ -771,7 +963,7 @@ impl HashPlan {
             plan.depths[c.commit] = c.siblings.len();
         }
         // The level the paths of a tree reach.
-        let reach: Vec<usize> = (0..trees).map(|t| plan.depths[t] - top_levels(plan.depths[t], queries[t])).collect();
+        let reach: Vec<usize> = (0..trees).map(|t| if union { 0 } else { plan.depths[t] - top_levels(plan.depths[t], queries[t]) }).collect();
         // The nodes of the upper levels the proof contains, `(tree, level, index)`: on a path or
         // a sibling of one. A node on a path is written last, so that a path that does not
         // lead to the commitment cannot borrow another path's node.
@@ -780,23 +972,34 @@ impl HashPlan {
         for (g, c) in cosets.iter().enumerate() {
             let n = c.leaves.len();
             assert!(n.is_power_of_two() && n >= 2);
-            let id = |node: usize| g * 2 * n + node;
+            let id = |node: usize| base.digest + g * 2 * n + node;
             let mut heap = vec![[BabyBear::ZERO; DIGEST]; 2 * n];
-            for (j, leaf) in c.leaves.iter().enumerate() {
-                let kind = if c.round == 0 {
-                    LeafKind::Cells { query: c.query, j, tree: c.tree }
+            let kind = |j: usize| {
+                if c.round == 0 {
+                    LeafKind::Cells { query: c.query, j, tree: base.tree + c.tree }
                 } else {
-                    LeafKind::Value { round: c.round, query: c.query, j }
-                };
-                let input: Vec<BabyBear> = leaf.iter().chain(&c.salt).copied().collect();
-                plan.leaf_shapes.push(LeafShape { kind, len: leaf.len(), salt: c.salt.len(), digest_id: id(n + j) });
-                heap[n + j] = hasher.hash_slice(&input);
+                    LeafKind::Value { round: base.round + c.round, query: c.query, j }
+                }
+            };
+            if leaf == MerkleLeaf::Coset {
+                // The engine's `coset_leaf_input`: the rows in opening order, then the salt.
+                let len = c.leaves.iter().map(Vec::len).sum();
+                let input: Vec<BabyBear> = c.leaves.iter().flatten().chain(&c.salt).copied().collect();
+                plan.leaf_shapes.push(LeafShape { kind: kind(0), len, salt: c.salt.len(), digest_id: id(1) });
+                heap[1] = hasher.hash_slice(&input);
                 plan.leaf_inputs.push(input);
-            }
-            for node in (1..n).rev() {
-                plan.nodes.push((id(2 * node), id(2 * node + 1), id(node)));
-                plan.node_inputs.push((heap[2 * node], heap[2 * node + 1]));
-                heap[node] = hasher.compress(heap[2 * node], heap[2 * node + 1]);
+            } else {
+                for (j, leaf) in c.leaves.iter().enumerate() {
+                    let input: Vec<BabyBear> = leaf.iter().chain(&c.salt).copied().collect();
+                    plan.leaf_shapes.push(LeafShape { kind: kind(j), len: leaf.len(), salt: c.salt.len(), digest_id: id(n + j) });
+                    heap[n + j] = hasher.hash_slice(&input);
+                    plan.leaf_inputs.push(input);
+                }
+                for node in (1..n).rev() {
+                    plan.nodes.push((id(2 * node), id(2 * node + 1), id(node)));
+                    plan.node_inputs.push((heap[2 * node], heap[2 * node + 1]));
+                    heap[node] = hasher.compress(heap[2 * node], heap[2 * node + 1]);
+                }
             }
             let level = reach[c.commit];
             let mut cur = heap[1];
@@ -816,7 +1019,9 @@ impl HashPlan {
                 end = cur;
             }
             let low = c.index & ((1u32 << level) - 1);
-            plan.paths.push(MerklePath { leaf: heap[1], index: low, siblings: c.siblings[..level].to_vec() });
+            if !union {
+                plan.paths.push(MerklePath { leaf: heap[1], index: low, siblings: c.siblings[..level].to_vec() });
+            }
             plan.path_leaf_ids.push(id(1));
             plan.bindings.push(PathBinding { round: c.round, query: c.query, tree: c.commit, level });
             plan.bound.push((low, c.index >> level, end));
@@ -850,7 +1055,7 @@ impl HashPlan {
         for &(tree, level, idx, first) in &placed {
             let child = |i: u32| known.get(&(tree, level - 1, i)).copied().unwrap_or([BabyBear::ZERO; DIGEST]);
             let used = |i: u32| if first { uses.get(&(tree, level - 1, i)).copied().unwrap_or(0) } else { 0 };
-            plan.top_shape.push((tree, level));
+            plan.top_shape.push((base.tree + tree, level));
             plan.top_nodes.push(TopNode { left: child(2 * idx), right: child(2 * idx + 1), idx, left_uses: used(2 * idx), right_uses: used(2 * idx + 1) });
         }
         plan.commit_lookups = (0..trees).map(|t| if reach[t] == plan.depths[t] { queries[t] } else { 1 }).collect();

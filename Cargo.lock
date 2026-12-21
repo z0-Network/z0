@@ -7775,6 +7775,8 @@ dependencies = [
  "libc",
  "ml-dsa",
  "ml-kem",
+ "openvm-stark-backend 2.1.0",
+ "openvm-stark-sdk 2.1.0",
  "payment-air",
  "payment-air-zk",
  "serde",
@@ -7791,6 +7793,7 @@ dependencies = [
  "z0-mining",
  "z0-node",
  "z0-qpow",
+ "z0-recursion",
  "z0-relation",
  "z0-stake",
  "z0-wallet",
@@ -7822,6 +7825,16 @@ dependencies = [
  "derive-new 0.6.0",
  "openvm-circuit-primitives-derive",
  "openvm-stark-backend 2.1.0",
+]
+
+[[package]]
+name = "z0-recursion"
+version = "2.1.0"
+dependencies = [
+ "openvm-stark-backend 2.1.0",
+ "openvm-stark-sdk 2.1.0",
+ "p3-baby-bear",
+ "p3-poseidon2-air",
 ]
 
 [[package]]

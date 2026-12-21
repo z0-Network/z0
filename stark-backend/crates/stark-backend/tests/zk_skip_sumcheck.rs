@@ -112,6 +112,7 @@ fn mask_config(log_len: usize) -> SC {
             pow_bits: 0,
         },
         max_constraint_degree: 3,
+        plain: false,
     })
 }
 

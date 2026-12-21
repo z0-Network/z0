@@ -1095,6 +1095,7 @@ mod tests {
                 pow_bits: 16,
             },
             max_constraint_degree: 5,
+            plain: false,
         }
     }
 

@@ -87,6 +87,7 @@ pub fn proof_shape_verifier_rng_system_params<E: StarkEngine<SC = SC>>() -> eyre
             whir,
             logup: log_up_security_params_baby_bear_100_bits(0.0),
             max_constraint_degree: 3,
+            plain: false,
         };
         let engine = E::new(params);
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
@@ -201,6 +202,7 @@ pub fn fib_air_roundtrip<E: StarkEngine<SC = SC>>(
         whir,
         logup: log_up_security_params_baby_bear_100_bits(0.0),
         max_constraint_degree: 3,
+        plain: false,
     };
     let fib = FibFixture::new(0, 1, 1 << log_trace_degree);
 
@@ -1168,6 +1170,7 @@ pub fn whir_single_fib(
         whir,
         logup: log_up_security_params_baby_bear_100_bits(0.0),
         max_constraint_degree: 3,
+        plain: false,
     };
     run_whir_fib_test(params)
 }
@@ -1203,6 +1206,7 @@ pub fn whir_multiple_commitments() -> eyre::Result<()> {
         whir: whir_test_config(2),
         logup: log_up_security_params_baby_bear_100_bits(0.0),
         max_constraint_degree: 3,
+        plain: false,
     };
     let config = BabyBearPoseidon2Config::default_from_params(params);
     let params = config.params();
@@ -1284,6 +1288,7 @@ pub fn whir_multiple_commitments_negative() {
         whir: whir_test_config(2),
         logup: log_up_security_params_baby_bear_100_bits(0.0),
         max_constraint_degree: 3,
+        plain: false,
     };
     let config = BabyBearPoseidon2Config::default_from_params(params);
     let params = config.params();

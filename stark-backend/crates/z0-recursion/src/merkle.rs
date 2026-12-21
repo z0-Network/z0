@@ -90,6 +90,12 @@ impl MerklePathAir {
 
     /// As [`Self::new`], with the id under which each path's leaf digest is received.
     pub fn with_leaf_ids(leaf_bus: BusIndex, root_bus: BusIndex, depths: &[usize], leaf_ids: &[usize], log_rows: usize) -> Self {
+        Self::part(leaf_bus, root_bus, depths, leaf_ids, 0, log_rows)
+    }
+
+    /// A part of the paths in its own AIR: the paths `first_path ..` of the circuit's list (two
+    /// AIRs of different heights hold a list that would leave a single table half empty).
+    pub fn part(leaf_bus: BusIndex, root_bus: BusIndex, depths: &[usize], leaf_ids: &[usize], first_path: usize, log_rows: usize) -> Self {
         assert_eq!(depths.len(), leaf_ids.len());
         let rows = 1usize << log_rows;
         assert!(merkle_rows(depths) <= rows, "Merkle path AIR: more permutations than rows");
@@ -105,7 +111,7 @@ impl MerklePathAir {
                     p[P_LINK] = BabyBear::from_bool(level > 0 && pos == 0);
                     p[P_END] = BabyBear::from_bool(level == depth - 1 && pos == ROWS_PER_LEVEL - 1);
                     p[P_POW] = BabyBear::from_u32(1 << level);
-                    p[P_PATH] = BabyBear::from_usize(path);
+                    p[P_PATH] = BabyBear::from_usize(first_path + path);
                     p[P_LEAF_ID] = BabyBear::from_usize(leaf_ids[path]);
                     row += 1;
                 }

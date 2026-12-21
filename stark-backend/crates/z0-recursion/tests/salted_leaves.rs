@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use openvm_stark_backend::{
-    hasher::MerkleHasher,
+    MerkleLeaf,
     hasher_p24::p24_merkle_hasher,
     p3_field::{PrimeCharacteristicRing, PrimeField32},
     prover::{AirProvingContext, ColMajorMatrix, CpuColMajorBackend, ProvingContext},
@@ -43,13 +43,14 @@ enum Tamper {
 
 struct SaltFixture {
     plan: HashPlan,
+    leaf: MerkleLeaf,
     /// `(digest id, digest)` of every query digest, computed with the native hasher.
     expected: Vec<(usize, Digest)>,
     tamper: Tamper,
 }
 
 impl SaltFixture {
-    fn new(tamper: Tamper) -> Self {
+    fn new(tamper: Tamper, leaf: MerkleLeaf) -> Self {
         let hasher = p24_merkle_hasher();
         let mut rng = StdRng::seed_from_u64(11);
         let mut random = |n: usize| -> Vec<BabyBear> { (0..n).map(|_| BabyBear::from_u32(rng.random_range(0..2_013_265_921))).collect() };
@@ -65,25 +66,26 @@ impl SaltFixture {
             if tamper == Tamper::OtherSalt && g == 1 {
                 used[3] += BabyBear::ONE;
             }
-            // The native leaf: `hash_slice(salted_leaf_input(row, salt))`, then `tree_compress`.
-            let digests = leaves.iter().map(|l| hasher.hash_slice(&[l.as_slice(), used.as_slice()].concat())).collect();
-            expected.push((g * 8 + 1, hasher.tree_compress(digests)));
+            let digest = leaf.query_digest(&hasher, &leaves, &used);
+            expected.push((g * 8 + 1, digest));
             cosets.push(CosetOpening { round, query: g, tree: 0, commit: 0, leaves, salt, index: 0, siblings: vec![] });
         }
-        Self { plan: HashPlan::new(&cosets), expected, tamper }
+        Self { plan: HashPlan::new(&cosets, leaf), leaf, expected, tamper }
     }
 
     fn outside(&self) -> [DummyInteractionChip<SC>; 3] {
         let mut cells: Vec<Vec<u32>> = Vec::new();
         let mut values: Vec<Vec<u32>> = Vec::new();
         for (shape, input) in self.plan.leaf_shapes.iter().zip(&self.plan.leaf_inputs) {
-            let v: Vec<u32> = input.iter().map(|x| x.as_canonical_u32()).collect();
-            match shape.kind {
-                LeafKind::Cells { query, j, tree } => {
-                    let n = if self.tamper == Tamper::SaltAsCell && query == 0 && j == 0 { shape.len + 1 } else { shape.len };
-                    cells.extend(v[..n].iter().enumerate().map(|(c, &x)| vec![query as u32, j as u32, tree as u32, c as u32, x]));
+            cells.extend(shape.cell_messages(input).iter().map(|&(q, t, pos, x)| vec![q as u32, t as u32, pos as u32, x.as_canonical_u32()]));
+            if let LeafKind::Cells { query: 0, j: 0, tree } = shape.kind {
+                if self.tamper == Tamper::SaltAsCell {
+                    // The first salt element, offered as the cell after the leaf's last one.
+                    cells.push(vec![0, tree as u32, shape.len as u32, input[shape.len].as_canonical_u32()]);
                 }
-                LeafKind::Value { round, query, j } => values.push([vec![round as u32, query as u32, j as u32], v[..D].to_vec()].concat()),
+            }
+            for (r, q, j, v) in shape.value_messages(input) {
+                values.push([vec![r as u32, q as u32, j as u32], v.iter().map(|x| x.as_canonical_u32()).collect()].concat());
             }
         }
         let digests: Vec<Vec<u32>> = self
@@ -112,31 +114,38 @@ impl TestFixture<SC> for SaltFixture {
             Arc::new(LeafHashAir::new(CELL_BUS, VALUE_BUS, DIGEST_BUS, &p.leaf_shapes, log2_rows(leaf_rows(&p.leaf_shapes)))),
             Arc::new(NodeAir::new(DIGEST_BUS, &p.nodes, log2_rows(p.nodes.len() * ROWS_PER_NODE))),
         ];
+        // A coset leaf leaves no coset nodes.
+        if self.leaf == MerkleLeaf::Coset {
+            airs.pop();
+        }
         airs.extend(self.outside().iter().map(|c| c.air()));
         airs
     }
 
     fn generate_proving_ctx(&self) -> ProvingContext<CpuColMajorBackend<SC>> {
         let p = &self.plan;
-        let traces = [
+        let mut traces = vec![
             leaf_hash_trace(&p.leaf_inputs, log2_rows(leaf_rows(&p.leaf_shapes))).0,
             node_trace(&p.node_inputs, log2_rows(p.nodes.len() * ROWS_PER_NODE)).0,
         ];
+        if p.nodes.is_empty() {
+            traces.pop();
+        }
         let mut per_air: Vec<(usize, AirProvingContext<CpuColMajorBackend<SC>>)> = traces
             .iter()
             .enumerate()
             .map(|(i, t)| (i, AirProvingContext::simple(ColMajorMatrix::from_row_major(t), vec![])))
             .collect();
         for (i, c) in self.outside().iter().enumerate() {
-            per_air.push((2 + i, c.generate_proving_ctx()));
+            per_air.push((traces.len() + i, c.generate_proving_ctx()));
         }
         ProvingContext::new(per_air)
     }
 }
 
-fn accepted(tamper: Tamper) -> bool {
+fn accepted(tamper: Tamper, leaf: MerkleLeaf) -> bool {
     let engine = PqRefEngine::<SC>::new(z0_recursion::circuit_params(pq_app_params(12).unwrap()));
-    let fx = SaltFixture::new(tamper);
+    let fx = SaltFixture::new(tamper, leaf);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (vk, proof) = fx.keygen_and_prove(&engine);
         engine.verify(&vk, &proof).is_ok()
@@ -146,15 +155,18 @@ fn accepted(tamper: Tamper) -> bool {
 
 #[test]
 fn salted_leaves_hash_to_the_native_query_digest() {
-    assert!(accepted(Tamper::None));
+    assert!(accepted(Tamper::None, MerkleLeaf::Row));
+    assert!(accepted(Tamper::None, MerkleLeaf::Coset));
 }
 
 #[test]
 fn another_salt_gives_another_digest() {
-    assert!(!accepted(Tamper::OtherSalt));
+    assert!(!accepted(Tamper::OtherSalt, MerkleLeaf::Row));
+    assert!(!accepted(Tamper::OtherSalt, MerkleLeaf::Coset));
 }
 
 #[test]
 fn the_salt_is_not_offered_as_data() {
-    assert!(!accepted(Tamper::SaltAsCell));
+    assert!(!accepted(Tamper::SaltAsCell, MerkleLeaf::Row));
+    assert!(!accepted(Tamper::SaltAsCell, MerkleLeaf::Coset));
 }

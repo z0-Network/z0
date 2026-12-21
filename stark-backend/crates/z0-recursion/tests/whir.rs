@@ -38,7 +38,7 @@ struct Native {
 fn native() -> &'static Native {
     static NATIVE: std::sync::OnceLock<Native> = std::sync::OnceLock::new();
     NATIVE.get_or_init(|| {
-        let params = pq_app_params(16).unwrap();
+        let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
         let engine = PqRefEngine::<SC>::new(params.clone());
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
@@ -917,7 +917,7 @@ impl InitialFixture {
         let mut claim = vec![[vec![0u32, 0], ext_u32(s.witness.rounds[0].claim_in)].concat()];
         let n_cells = (queries * coset * total).next_power_of_two();
         let mut cell_count = vec![0u32; n_cells];
-        let mut cells = vec![vec![0u32; 5]; n_cells];
+        let mut cells = vec![vec![0u32; 4]; n_cells];
         let n_values = (queries * coset).next_power_of_two();
         let mut value_count = vec![0u32; n_values];
         let mut values = vec![vec![0u32; 3 + D]; n_values];
@@ -927,7 +927,7 @@ impl InitialFixture {
                 for (tree, &w) in widths.iter().enumerate() {
                     for c in 0..w {
                         cell_count[at] = 1;
-                        cells[at] = vec![q as u32, j as u32, tree as u32, c as u32, rows[tree][q][j][c].as_canonical_u32()];
+                        cells[at] = vec![q as u32, tree as u32, (j * w + c) as u32, rows[tree][q][j][c].as_canonical_u32()];
                         at += 1;
                     }
                 }
@@ -938,7 +938,7 @@ impl InitialFixture {
         let bump = |x: &mut u32| *x = (*x + 1) % 2_013_265_921;
         match self.tamper {
             InitialTamper::Claim => bump(&mut claim[0][4]),
-            InitialTamper::Cell => bump(&mut cells[11][4]),
+            InitialTamper::Cell => bump(&mut cells[11][3]),
             InitialTamper::Value => bump(&mut values[11][7]),
             InitialTamper::None => {}
         }
@@ -949,7 +949,7 @@ impl InitialFixture {
         };
         [
             chip(2 + D, false, CLAIM_BUS, vec![1], claim),
-            chip(5, true, CELL_BUS, cell_count, cells),
+            chip(4, true, CELL_BUS, cell_count, cells),
             chip(3 + D, false, VALUE_BUS, value_count, values),
         ]
     }

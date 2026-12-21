@@ -53,7 +53,7 @@ pub type Val<SC> = <SC as StarkProtocolConfig>::F;
 /// Type alias for backwards compatibility. New implementations should use `SC::Digest`.
 pub type Com<SC> = <SC as StarkProtocolConfig>::Digest;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Getters)]
+#[derive(Clone, Debug, PartialEq, Eq, Getters)]
 pub struct SystemParams {
     pub l_skip: usize,
     pub n_stack: usize,
@@ -67,9 +67,24 @@ pub struct SystemParams {
     pub logup: LogUpSecurityParameters,
     /// Global max constraint degree enforced across all AIR and Interaction constraints
     pub max_constraint_degree: usize,
+    /// z0 fork: in a build with feature `zk`, proofs of these parameters run without the ZK
+    /// layer (no masks, no salts). For proofs over public data only, such as proofs of a
+    /// verifier circuit. Part of the verifying key.
+    pub plain: bool,
 }
 
 impl SystemParams {
+    /// Whether proofs of these parameters carry the ZK layer.
+    pub fn zk(&self) -> bool {
+        cfg!(feature = "zk") && !self.plain
+    }
+
+    /// The same parameters, proved without the ZK layer.
+    pub fn with_plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
     /// The same parameters with Merkle leaves `leaf` in the WHIR commitments.
     pub fn with_leaf(mut self, leaf: MerkleLeaf) -> Self {
         self.whir.leaf = leaf;
@@ -152,7 +167,119 @@ impl SystemParams {
             ),
             logup,
             max_constraint_degree,
+            plain: false,
         }
+    }
+}
+
+// As for `WhirConfig`: parameters with the ZK layer encode as before `plain` existed; plain
+// ones are written behind a tag that no `l_skip` can take.
+const PLAIN_TAG: u64 = u64::MAX;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "SystemParams")]
+struct SystemParamsFields<W> {
+    l_skip: usize,
+    n_stack: usize,
+    w_stack: usize,
+    log_blowup: usize,
+    whir: W,
+    logup: LogUpSecurityParameters,
+    max_constraint_degree: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "SystemParams")]
+struct SystemParamsText {
+    l_skip: usize,
+    n_stack: usize,
+    w_stack: usize,
+    log_blowup: usize,
+    whir: WhirConfig,
+    logup: LogUpSecurityParameters,
+    max_constraint_degree: usize,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    plain: bool,
+}
+
+impl Serialize for SystemParams {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        if s.is_human_readable() {
+            return SystemParamsText {
+                l_skip: self.l_skip,
+                n_stack: self.n_stack,
+                w_stack: self.w_stack,
+                log_blowup: self.log_blowup,
+                whir: self.whir.clone(),
+                logup: self.logup,
+                max_constraint_degree: self.max_constraint_degree,
+                plain: self.plain,
+            }
+            .serialize(s);
+        }
+        let fields = SystemParamsFields {
+            l_skip: self.l_skip,
+            n_stack: self.n_stack,
+            w_stack: self.w_stack,
+            log_blowup: self.log_blowup,
+            whir: &self.whir,
+            logup: self.logup,
+            max_constraint_degree: self.max_constraint_degree,
+        };
+        if !self.plain {
+            return fields.serialize(s);
+        }
+        let mut t = s.serialize_tuple(2)?;
+        t.serialize_element(&PLAIN_TAG)?;
+        t.serialize_element(&fields)?;
+        t.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SystemParams {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        if d.is_human_readable() {
+            let t = SystemParamsText::deserialize(d)?;
+            return Ok(SystemParams {
+                l_skip: t.l_skip,
+                n_stack: t.n_stack,
+                w_stack: t.w_stack,
+                log_blowup: t.log_blowup,
+                whir: t.whir,
+                logup: t.logup,
+                max_constraint_degree: t.max_constraint_degree,
+                plain: t.plain,
+            });
+        }
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SystemParams;
+            fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                f.write_str("system parameters")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SystemParams, A::Error> {
+                let missing = || A::Error::custom("system parameters too short");
+                let first: u64 = seq.next_element()?.ok_or_else(missing)?;
+                let (plain, l_skip) = if first == PLAIN_TAG {
+                    (true, seq.next_element::<u64>()?.ok_or_else(missing)?)
+                } else {
+                    (false, first)
+                };
+                Ok(SystemParams {
+                    l_skip: usize::try_from(l_skip).map_err(|_| A::Error::custom("l_skip out of range"))?,
+                    n_stack: seq.next_element()?.ok_or_else(missing)?,
+                    w_stack: seq.next_element()?.ok_or_else(missing)?,
+                    log_blowup: seq.next_element()?.ok_or_else(missing)?,
+                    whir: seq.next_element()?.ok_or_else(missing)?,
+                    logup: seq.next_element()?.ok_or_else(missing)?,
+                    max_constraint_degree: seq.next_element()?.ok_or_else(missing)?,
+                    plain,
+                })
+            }
+        }
+        d.deserialize_tuple(8, V)
     }
 }
 

@@ -442,6 +442,8 @@ pub struct WhirFoldAir {
     query_bus: BusIndex,
     value_bus: BusIndex,
     fold_bus: BusIndex,
+    /// Added to the round number on the value bus (see [`crate::whir_hash::HashBase`]).
+    value_round: usize,
     prep: RowMajorMatrix<BabyBear>,
 }
 
@@ -506,7 +508,13 @@ impl WhirFoldAir {
                 row += 1;
             }
         }
-        Self { k, transcript_bus, query_bus, value_bus, fold_bus, prep: RowMajorMatrix::new(prep, prep_width) }
+        Self { k, transcript_bus, query_bus, value_bus, fold_bus, value_round: 0, prep: RowMajorMatrix::new(prep, prep_width) }
+    }
+
+    /// The same AIR for a circuit whose rounds start at `round` on the value bus.
+    pub fn with_value_round(mut self, round: usize) -> Self {
+        self.value_round = round;
+        self
     }
 
     pub fn cols(&self) -> FoldCols {
@@ -576,7 +584,7 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for WhirFoldAir
         query.push(local[c.x_pow(0)].into());
         builder.push_interaction(self.query_bus, query, -active.clone(), 1);
         for j in 0..1usize << k {
-            let mut value = id.to_vec();
+            let mut value = vec![id[0].clone() + AB::Expr::from_usize(self.value_round), id[1].clone()];
             value.push(AB::Expr::from_usize(j));
             value.extend((0..D).map(|i| local[c.value(j) + i].into()));
             builder.push_interaction(self.value_bus, value, -active.clone(), 1);
@@ -1018,13 +1026,10 @@ pub fn batch_trace(layout: &WhirLayout, witness: &WhirWitness) -> (RowMajorMatri
 pub const IN_ACC: usize = 0;
 pub const IN_MUPOW: usize = D;
 pub const IN_MU: usize = 2 * D;
-/// The stacking opening (10 columns) in [`WhirInitialClaimAir`]; the opened cell (1 column) in
-/// [`WhirInitialBatchAir`].
+/// The stacking opening (10 columns) in [`WhirInitialClaimAir`].
 pub const IN_X: usize = 3 * D;
 /// Main width of [`WhirInitialClaimAir`].
 pub const INITIAL_CLAIM_WIDTH: usize = 4 * D;
-/// Main width of [`WhirInitialBatchAir`].
-pub const INITIAL_BATCH_WIDTH: usize = 3 * D + 1;
 
 const PI_FIRST: usize = 0;
 const PI_STEP: usize = 1;
@@ -1132,6 +1137,17 @@ pub fn initial_claim_trace(mu: Ef10, openings: &[Ef10]) -> (RowMajorMatrix<BabyB
     (RowMajorMatrix::new(values, INITIAL_CLAIM_WIDTH), acc)
 }
 
+/// Opened cells per row of [`WhirInitialBatchAir`]: the Horner step of a row has degree
+/// `BATCH_CELLS + 1` in the witness and is gated by one preprocessed selector.
+pub const BATCH_CELLS: usize = crate::MAX_CONSTRAINT_DEGREE - 2;
+
+/// Main columns of [`WhirInitialBatchAir`]: `acc[10]`, `mu[10]`, then the cells of the row.
+pub const NB_ACC: usize = 0;
+pub const NB_MU: usize = D;
+pub const NB_X: usize = 2 * D;
+/// Main width of [`WhirInitialBatchAir`].
+pub const INITIAL_BATCH_WIDTH: usize = 2 * D + BATCH_CELLS;
+
 const PN_FIRST: usize = 0;
 /// First row of a `(query, coset element)` block.
 const PN_START: usize = 1;
@@ -1139,30 +1155,54 @@ const PN_STEP: usize = 2;
 const PN_TAIL: usize = 3;
 const PN_QUERY: usize = 4;
 const PN_J: usize = 5;
-const PN_TREE: usize = 6;
-const PN_COL: usize = 7;
-const PN_T_MU: usize = 8;
+const PN_T_MU: usize = 6;
+/// Per cell of the row: the cell is an opened cell (the leading cells of a block's first row
+/// may be padding).
+const PN_ACTIVE: usize = 7;
+const PN_TREE: usize = PN_ACTIVE + BATCH_CELLS;
+/// Position of the cell in the coset of its tree: `j * width + column`.
+const PN_POS: usize = PN_TREE + BATCH_CELLS;
 /// Preprocessed width of [`WhirInitialBatchAir`].
-pub const INITIAL_BATCH_PREP_WIDTH: usize = 9;
+pub const INITIAL_BATCH_PREP_WIDTH: usize = PN_POS + BATCH_CELLS;
 
 /// The coset values of the initial round: for every query `q` and coset element `j`,
 /// `v_j = sum_c mu^c row_j[c]` over the opened rows of all commitments (in commitment, then
-/// column order). One block per `(q, j)`: a row per opened cell and a tail row.
+/// column order). One block per `(q, j)`: the cells from the last to the first,
+/// [`BATCH_CELLS`] per row with `acc' = (..((acc mu + x_0) mu + x_1)..) mu + x_last` (padding in
+/// front of the last cell is zero and leaves the sum unchanged), then a tail row with
+/// `acc = v_j`.
 ///
 /// Buses:
 /// * transcript bus: looks up `mu` on the first row (then carried down the trace);
-/// * cell bus: receives `(query, j, tree, column, cell)` from the leaf hashing of the opened rows;
+/// * cell bus: receives `(query, tree, j * width + column, cell)` from the leaf hashing of the
+///   opened rows (the third field is the cell's position in the opened coset);
 /// * value bus: sends `(0, query, j, v_j[10])` to the fold AIR.
 pub struct WhirInitialBatchAir {
     transcript_bus: BusIndex,
     cell_bus: BusIndex,
     value_bus: BusIndex,
+    /// The round number of the initial round on the value bus (0 unless the bus is shared).
+    value_round: usize,
     prep: RowMajorMatrix<BabyBear>,
+}
+
+/// Rows of one `(query, coset element)` block for `cells` opened cells.
+fn batch_block_rows(cells: usize) -> usize {
+    cells.div_ceil(BATCH_CELLS) + 1
 }
 
 /// Rows of [`WhirInitialBatchAir`].
 pub fn initial_batch_rows(layout: &WhirLayout, widths: &[usize]) -> usize {
-    layout.rounds[0].num_queries * (1 << layout.k_whir) * (widths.iter().sum::<usize>() + 1)
+    layout.rounds[0].num_queries * (1 << layout.k_whir) * batch_block_rows(widths.iter().sum())
+}
+
+/// The cells of a block in row order: `None` for the leading padding, then the opened cells
+/// from the last to the first as `(tree, column)`.
+fn batch_block_cells(widths: &[usize]) -> Vec<Option<(usize, usize)>> {
+    let total: usize = widths.iter().sum();
+    let mut cells: Vec<Option<(usize, usize)>> = vec![None; total.next_multiple_of(BATCH_CELLS) - total];
+    cells.extend(widths.iter().enumerate().flat_map(|(tree, &w)| (0..w).map(move |c| Some((tree, c)))).rev());
+    cells
 }
 
 impl WhirInitialBatchAir {
@@ -1177,22 +1217,27 @@ impl WhirInitialBatchAir {
     ) -> Self {
         let rows = initial_batch_rows(layout, widths).next_power_of_two();
         let mut prep = vec![BabyBear::ZERO; rows * INITIAL_BATCH_PREP_WIDTH];
+        let cells = batch_block_cells(widths);
         let mut row = 0;
         for q in 0..layout.rounds[0].num_queries {
             for j in 0..1usize << layout.k_whir {
-                let cells = widths.iter().enumerate().flat_map(|(tree, &w)| (0..w).map(move |c| Some((tree, c))));
-                for (i, cell) in cells.chain([None]).enumerate() {
+                for (i, chunk) in cells.chunks(BATCH_CELLS).map(Some).chain([None]).enumerate() {
                     let p = &mut prep[row * INITIAL_BATCH_PREP_WIDTH..(row + 1) * INITIAL_BATCH_PREP_WIDTH];
                     p[PN_FIRST] = BabyBear::from_bool(row == 0);
                     p[PN_START] = BabyBear::from_bool(i == 0);
                     p[PN_QUERY] = BabyBear::from_usize(q);
                     p[PN_J] = BabyBear::from_usize(j);
                     p[PN_T_MU] = BabyBear::from_usize(whir_start + layout.mu);
-                    match cell {
-                        Some((tree, c)) => {
+                    match chunk {
+                        Some(chunk) => {
                             p[PN_STEP] = BabyBear::ONE;
-                            p[PN_TREE] = BabyBear::from_usize(tree);
-                            p[PN_COL] = BabyBear::from_usize(c);
+                            for (s, cell) in chunk.iter().enumerate() {
+                                if let Some((tree, c)) = *cell {
+                                    p[PN_ACTIVE + s] = BabyBear::ONE;
+                                    p[PN_TREE + s] = BabyBear::from_usize(tree);
+                                    p[PN_POS + s] = BabyBear::from_usize(j * widths[tree] + c);
+                                }
+                            }
                         }
                         None => p[PN_TAIL] = BabyBear::ONE,
                     }
@@ -1200,7 +1245,21 @@ impl WhirInitialBatchAir {
                 }
             }
         }
-        Self { transcript_bus, cell_bus, value_bus, prep: RowMajorMatrix::new(prep, INITIAL_BATCH_PREP_WIDTH) }
+        Self { transcript_bus, cell_bus, value_bus, value_round: 0, prep: RowMajorMatrix::new(prep, INITIAL_BATCH_PREP_WIDTH) }
+    }
+
+    /// The same AIR for a circuit whose trees start at `tree` on the cell bus and whose rounds
+    /// start at `round` on the value bus (see [`crate::whir_hash::HashBase`]).
+    pub fn with_base(mut self, tree: usize, round: usize) -> Self {
+        self.value_round = round;
+        for row in self.prep.values.chunks_mut(INITIAL_BATCH_PREP_WIDTH) {
+            for s in 0..BATCH_CELLS {
+                if row[PN_ACTIVE + s] == BabyBear::ONE {
+                    row[PN_TREE + s] += BabyBear::from_usize(tree);
+                }
+            }
+        }
+        self
     }
 }
 
@@ -1224,62 +1283,65 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for WhirInitial
         let (lr, nr) = (main.row_slice(0).unwrap(), main.row_slice(1).unwrap());
         let local: &[AB::Var] = &lr;
         let next: &[AB::Var] = &nr;
-        let acc: Ext<AB::Expr> = ef10::read(local, IN_ACC);
-        let mupow: Ext<AB::Expr> = ef10::read(local, IN_MUPOW);
-        let mu: Ext<AB::Expr> = ef10::read(local, IN_MU);
-        let cell: AB::Expr = local[IN_X].clone().into();
+        let acc: Ext<AB::Expr> = ef10::read(local, NB_ACC);
+        let mu: Ext<AB::Expr> = ef10::read(local, NB_MU);
         let (start, step, tail) = (p[PN_START].clone(), p[PN_STEP].clone(), p[PN_TAIL].clone());
 
-        ef10::assert_eq_when(builder, &start, &mupow, &ef10::one());
         ef10::assert_eq_when(builder, &start, &acc, &ef10::from_base(AB::Expr::ZERO));
-        ef10::assert_eq_when(builder, &step, &ef10::read(next, IN_ACC), &ef10::add(&acc, &ef10::scale(&mupow, &cell)));
-        ef10::assert_eq_when(builder, &step, &ef10::read(next, IN_MUPOW), &ef10::mul(&mupow, &mu));
+        // The Horner steps of the row; a cell that is not an opened cell is zero.
+        let mut stepped = acc.clone();
+        for s in 0..BATCH_CELLS {
+            let x: AB::Expr = local[NB_X + s].clone().into();
+            builder.assert_zero((step.clone() - p[PN_ACTIVE + s].clone()) * x.clone());
+            stepped = ef10::add(&ef10::mul(&stepped, &mu), &ef10::from_base(x));
+        }
+        ef10::assert_eq_when(builder, &step, &ef10::read(next, NB_ACC), &stepped);
         // `mu` is the same on every row (padding included); the first row binds it.
-        let next_mu: Ext<AB::Expr> = ef10::read(next, IN_MU);
+        let next_mu: Ext<AB::Expr> = ef10::read(next, NB_MU);
         for k in 0..D {
             builder.when_transition().assert_zero(next_mu[k].clone() - mu[k].clone());
+        }
+        for k in 0..D {
             let at = p[PN_T_MU].clone() + AB::Expr::from_usize(k);
             builder.push_interaction(self.transcript_bus, [at, mu[k].clone()], p[PN_FIRST].clone(), 1);
         }
-        let id = [p[PN_QUERY].clone(), p[PN_J].clone()];
-        let mut opened = id.to_vec();
-        opened.extend([p[PN_TREE].clone(), p[PN_COL].clone(), cell]);
-        builder.push_interaction(self.cell_bus, opened, -step, 1);
-        let mut value: Vec<AB::Expr> = vec![AB::Expr::ZERO];
-        value.extend(id);
+        for s in 0..BATCH_CELLS {
+            let opened = vec![p[PN_QUERY].clone(), p[PN_TREE + s].clone(), p[PN_POS + s].clone(), local[NB_X + s].clone().into()];
+            builder.push_interaction(self.cell_bus, opened, -p[PN_ACTIVE + s].clone(), 1);
+        }
+        let mut value: Vec<AB::Expr> = vec![AB::Expr::from_usize(self.value_round), p[PN_QUERY].clone(), p[PN_J].clone()];
         value.extend(acc.iter().cloned());
         builder.push_interaction(self.value_bus, value, tail, 1);
     }
 }
 
-/// Main trace of [`WhirInitialBatchAir`]: `opened_rows[tree][query][j]` is the opened row of
-/// coset element `j` (the proof's `initial_round_opened_rows`). Returns the trace and
-/// `v[query][j]`.
+/// Main trace of [`WhirInitialBatchAir`] and the coset values `v[q][j]`.
 pub fn initial_batch_trace(layout: &WhirLayout, mu: Ef10, opened_rows: &[Vec<Vec<Vec<BabyBear>>>]) -> (RowMajorMatrix<BabyBear>, Vec<Vec<Ef10>>) {
     let widths: Vec<usize> = opened_rows.iter().map(|t| t[0][0].len()).collect();
     let rows = initial_batch_rows(layout, &widths).next_power_of_two();
     let mut values = vec![BabyBear::ZERO; rows * INITIAL_BATCH_WIDTH];
     for r in 0..rows {
-        values[r * INITIAL_BATCH_WIDTH + IN_MU..r * INITIAL_BATCH_WIDTH + IN_MU + D].copy_from_slice(&coeffs(mu));
+        values[r * INITIAL_BATCH_WIDTH + NB_MU..r * INITIAL_BATCH_WIDTH + NB_MU + D].copy_from_slice(&coeffs(mu));
     }
+    let cells = batch_block_cells(&widths);
     let mut out = Vec::with_capacity(layout.rounds[0].num_queries);
     let mut at = 0;
     for q in 0..layout.rounds[0].num_queries {
         let mut vs = Vec::with_capacity(1 << layout.k_whir);
         for j in 0..1usize << layout.k_whir {
-            let (mut acc, mut mupow) = (Ef10::ZERO, Ef10::ONE);
-            let cells = opened_rows.iter().flat_map(|t| t[q][j].iter().copied().map(Some));
-            for cell in cells.chain([None]) {
+            let mut acc = Ef10::ZERO;
+            for chunk in cells.chunks(BATCH_CELLS) {
                 let row = &mut values[at * INITIAL_BATCH_WIDTH..(at + 1) * INITIAL_BATCH_WIDTH];
-                row[IN_ACC..IN_ACC + D].copy_from_slice(&coeffs(acc));
-                row[IN_MUPOW..IN_MUPOW + D].copy_from_slice(&coeffs(mupow));
-                if let Some(cell) = cell {
-                    row[IN_X] = cell;
-                    acc += mupow * cell;
-                    mupow *= mu;
+                row[NB_ACC..NB_ACC + D].copy_from_slice(&coeffs(acc));
+                for (s, cell) in chunk.iter().enumerate() {
+                    let x = cell.map_or(BabyBear::ZERO, |(tree, c)| opened_rows[tree][q][j][c]);
+                    row[NB_X + s] = x;
+                    acc = acc * mu + x;
                 }
                 at += 1;
             }
+            values[at * INITIAL_BATCH_WIDTH + NB_ACC..at * INITIAL_BATCH_WIDTH + NB_ACC + D].copy_from_slice(&coeffs(acc));
+            at += 1;
             vs.push(acc);
         }
         out.push(vs);

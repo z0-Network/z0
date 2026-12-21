@@ -109,8 +109,9 @@ impl<SC: StarkProtocolConfig, PB: ProverBackend, PD, TS> Coordinator<SC, PB, PD,
     }
 }
 
-#[cfg(not(feature = "zk"))]
-impl<SC, PB, PD, TS> Prover for Coordinator<SC, PB, PD, TS>
+/// The proof without the ZK layer: always without feature `zk`, and for parameters marked
+/// `plain` with it. Merkle leaves stay salted when the build hides them.
+impl<SC, PB, PD, TS> Coordinator<SC, PB, PD, TS>
 where
     SC: StarkProtocolConfig,
     PB: ProverBackend<Val = SC::F, Challenge = SC::EF, Commitment = SC::Digest>,
@@ -120,35 +121,11 @@ where
     PD::OpeningProof: Into<(StackingProof<SC>, WhirProof<SC>)>,
     TS: FiatShamirTranscript<SC>,
 {
-    type Proof = Proof<SC>;
-    type Error = <PD as ProverDevice<PB, TS>>::Error;
-    type ProvingKeyView<'a>
-        = &'a DeviceMultiStarkProvingKey<PB>
-    where
-        Self: 'a;
-
-    type ProvingContext<'a>
-        = ProvingContext<PB>
-    where
-        Self: 'a;
-
-    /// Specialized prove for InteractiveAirs.
-    /// Handles trace generation of the permutation traces.
-    /// Assumes the main traces have been generated and committed already.
-    ///
-    /// The [DeviceMultiStarkProvingKey] should already be filtered to only include the relevant
-    /// AIR's proving keys.
-    #[instrument(
-        name = "stark_prove_excluding_trace",
-        level = "info",
-        skip_all,
-        fields(phase = "prover")
-    )]
-    fn prove<'a>(
-        &'a mut self,
-        mpk: &'a DeviceMultiStarkProvingKey<PB>,
+    fn prove_plain(
+        &mut self,
+        mpk: &DeviceMultiStarkProvingKey<PB>,
         unsorted_ctx: ProvingContext<PB>,
-    ) -> Result<Self::Proof, Self::Error> {
+    ) -> Result<Proof<SC>, <PD as ProverDevice<PB, TS>>::Error> {
         let transcript = &mut self.transcript;
         transcript.observe_commit(mpk.vk_pre_hash);
 
@@ -243,7 +220,53 @@ where
             batch_constraint_proof,
             stacking_proof,
             whir_proof,
+            #[cfg(feature = "zk")]
+            zk: crate::zk::protocol::ZkProofData::empty_for_experimental(),
         })
+    }
+}
+
+#[cfg(not(feature = "zk"))]
+impl<SC, PB, PD, TS> Prover for Coordinator<SC, PB, PD, TS>
+where
+    SC: StarkProtocolConfig,
+    PB: ProverBackend<Val = SC::F, Challenge = SC::EF, Commitment = SC::Digest>,
+    PD: ProverDevice<PB, TS>,
+    PD::Artifacts: Into<PD::OpeningPoints>,
+    PD::PartialProof: Into<(GkrProof<SC>, BatchConstraintProof<SC>)>,
+    PD::OpeningProof: Into<(StackingProof<SC>, WhirProof<SC>)>,
+    TS: FiatShamirTranscript<SC>,
+{
+    type Proof = Proof<SC>;
+    type Error = <PD as ProverDevice<PB, TS>>::Error;
+    type ProvingKeyView<'a>
+        = &'a DeviceMultiStarkProvingKey<PB>
+    where
+        Self: 'a;
+
+    type ProvingContext<'a>
+        = ProvingContext<PB>
+    where
+        Self: 'a;
+
+    /// Specialized prove for InteractiveAirs.
+    /// Handles trace generation of the permutation traces.
+    /// Assumes the main traces have been generated and committed already.
+    ///
+    /// The [DeviceMultiStarkProvingKey] should already be filtered to only include the relevant
+    /// AIR's proving keys.
+    #[instrument(
+        name = "stark_prove_excluding_trace",
+        level = "info",
+        skip_all,
+        fields(phase = "prover")
+    )]
+    fn prove<'a>(
+        &'a mut self,
+        mpk: &'a DeviceMultiStarkProvingKey<PB>,
+        unsorted_ctx: ProvingContext<PB>,
+    ) -> Result<Self::Proof, Self::Error> {
+        self.prove_plain(mpk, unsorted_ctx)
     }
 }
 
@@ -288,6 +311,9 @@ where
         mpk: &'a DeviceMultiStarkProvingKey<PB>,
         unsorted_ctx: ProvingContext<PB>,
     ) -> Result<Self::Proof, Self::Error> {
+        if mpk.params.plain {
+            return self.prove_plain(mpk, unsorted_ctx);
+        }
         let transcript = &mut self.transcript;
         transcript.observe_commit(mpk.vk_pre_hash);
 

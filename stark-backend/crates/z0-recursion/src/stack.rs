@@ -13,7 +13,10 @@
 //!    (`eq` / rotation kernels per slice): not written yet.
 //!
 //! In the transcript the stacked reduction sits directly before WHIR: `lambda`, the univariate
-//! coefficients, `u_0`, per round `s(1)`, `s(2)`, `u_j`, then the stacking openings.
+//! coefficients, `u_0`, per round `s(1)`, `s(2)`, `u_j`, then the stacking openings. With the
+//! ZK layer (feature `zk-inner`, inner parameters not `plain`) `gamma`, `zeta_1`, `zeta_2`, `G` and `rho_s` follow `lambda`,
+//! and `s_0` has the offset of [`crate::zk::program_offset`]; with linked traces the Keccak GKR
+//! comes first ([`crate::keccak::KeccakSection`]).
 
 use openvm_stark_backend::{
     interaction::{BusIndex, InteractionBuilder},
@@ -24,7 +27,11 @@ use openvm_stark_backend::{
 };
 use p3_baby_bear::BabyBear;
 
-use crate::ef10::{self, coeffs, Ef10, Ext, D};
+use crate::{
+    ef10::{self, coeffs, Ef10, Ext, D},
+    keccak::{KeccakGeometry, KeccakSection},
+    zk::{StackZk, ZK_PREFIX},
+};
 
 /// Transcript positions (absolute) of the stacked reduction's messages.
 #[derive(Clone, Debug)]
@@ -40,6 +47,8 @@ pub struct StackLayout {
     pub rounds: Vec<(usize, usize, usize)>,
     /// The first stacking opening.
     pub t_openings: usize,
+    /// The messages of the ZK layer.
+    pub zk: Option<StackZk>,
 }
 
 impl StackLayout {
@@ -52,21 +61,42 @@ impl StackLayout {
         let first_round = t_openings - 3 * D * n_stack;
         let t_u0 = first_round - D;
         let t_coeffs = t_u0 - n_uni * D;
+        let zk = crate::inner_zk(params).unwrap_or_else(|e| panic!("{e}")).then(|| StackZk::before(t_coeffs, n_stack));
         Self {
             l_skip,
             n_stack,
-            t_lambda: t_coeffs - D,
+            t_lambda: zk.as_ref().map_or(t_coeffs, |z| z.start()) - D,
             t_coeffs,
             n_uni,
             t_u0,
             rounds: (0..n_stack).map(|j| (first_round + 3 * D * j, first_round + 3 * D * j + D, first_round + 3 * D * j + 2 * D)).collect(),
             t_openings,
+            zk,
         }
+    }
+
+    /// The layout of a proof with the Keccak GKR of `keccak` (unchanged for `None`): its messages
+    /// come between `lambda` and `gamma`.
+    pub fn with_keccak(mut self, keccak: Option<&KeccakGeometry>) -> Self {
+        if let (Some(k), Some(z)) = (keccak, self.zk.as_mut()) {
+            let len = KeccakSection::new(0, k.log_instances).end;
+            let section = KeccakSection::new(z.t_gamma - len, k.log_instances);
+            assert_eq!(section.mask_len, k.mask_len, "Keccak GKR mask segment");
+            self.t_lambda = section.start - D;
+            z.keccak = Some(section);
+        }
+        self
     }
 
     /// `true` = sampled, for every operation from `lambda` to the last opening.
     pub fn is_sample(&self, total_width: usize) -> Vec<bool> {
         let mut ops = vec![true; D];
+        if let Some(z) = &self.zk {
+            ops.resize(self.t_coeffs - self.t_lambda, false);
+            for t in z.samples() {
+                ops[t - self.t_lambda..t - self.t_lambda + D].fill(true);
+            }
+        }
         ops.extend(vec![false; self.n_uni * D]);
         ops.extend(vec![true; D]);
         for _ in 0..self.n_stack {
@@ -75,6 +105,14 @@ impl StackLayout {
         }
         ops.extend(vec![false; total_width * D]);
         ops
+    }
+
+    /// Adds the transcript lookups of [`StackClaimAir`] (`lambda`), [`StackUniAir`] and the
+    /// sumcheck rounds (per base element); the ZK messages are read by the final program.
+    pub fn add_lookups(&self, lookups: &mut [u32]) {
+        let mut span = |from: usize, to: usize| lookups[from..to].iter_mut().for_each(|x| *x += 1);
+        span(self.t_lambda, self.t_lambda + D);
+        span(self.t_coeffs, self.t_openings);
     }
 }
 
@@ -93,11 +131,19 @@ pub struct StackWitness {
     pub first_claim: Ef10,
     /// The claim after the last round (the native `final_sum` must equal it).
     pub last_claim: Ef10,
+    /// The ZK layer: the offset added to `s_0`.
+    pub offset: Option<Ef10>,
 }
 
 /// Replays the native stacked reduction on the claims `t_claims` (in the native order). Returns
 /// `None` if the univariate round check `s_0 == |D| sum a_{k |D|}` fails.
 pub fn stack_witness(sl: &StackLayout, t_claims: &[(Ef10, Ef10)], transcript: &[BabyBear]) -> Option<StackWitness> {
+    let (w, accepted) = stack_replay(sl, t_claims, None, transcript);
+    accepted.then_some(w)
+}
+
+/// As [`stack_witness`], with the ZK offset of `s_0`, returning the witness with the verdict.
+pub fn stack_replay(sl: &StackLayout, t_claims: &[(Ef10, Ef10)], offset: Option<Ef10>, transcript: &[BabyBear]) -> (StackWitness, bool) {
     use openvm_stark_backend::poly_common::{horner_eval, interpolate_quadratic_at_012};
     let ext = |at: usize| ef10::from_coeffs(&core::array::from_fn(|k| transcript[at + k]));
     let lambda = ext(sl.t_lambda);
@@ -110,9 +156,7 @@ pub fn stack_witness(sl: &StackLayout, t_claims: &[(Ef10, Ef10)], transcript: &[
     let uni_coeffs: Vec<Ef10> = (0..sl.n_uni).map(|c| ext(sl.t_coeffs + c * D)).collect();
     let order = 1usize << sl.l_skip;
     let sum: Ef10 = uni_coeffs.iter().step_by(order).copied().sum();
-    if s_0 != sum * BabyBear::from_usize(order) {
-        return None;
-    }
+    let accepted = s_0 + offset.unwrap_or(Ef10::ZERO) == sum * BabyBear::from_usize(order);
     let mut u = vec![ext(sl.t_u0)];
     let first_claim: Ef10 = horner_eval::<Ef10, Ef10, Ef10>(&uni_coeffs, u[0]);
     let mut claim = first_claim;
@@ -123,7 +167,8 @@ pub fn stack_witness(sl: &StackLayout, t_claims: &[(Ef10, Ef10)], transcript: &[
         claim = interpolate_quadratic_at_012(&[claim - s1, s1, s2], uj);
         u.push(uj);
     }
-    Some(StackWitness { lambda, t_claims: t_claims.to_vec(), s_0, uni_coeffs, u, rounds, first_claim, last_claim: claim })
+    let w = StackWitness { lambda, t_claims: t_claims.to_vec(), s_0, uni_coeffs, u, rounds, first_claim, last_claim: claim, offset };
+    (w, accepted)
 }
 
 fn put(row: &mut [BabyBear], at: usize, x: Ef10) {
@@ -146,6 +191,8 @@ pub const SC_T1: usize = 5 * D;
 pub const SC_M: usize = 6 * D;
 /// Main width of [`StackClaimAir`].
 pub const STACK_CLAIM_WIDTH: usize = 7 * D;
+/// With the ZK layer: the offset on the tail row.
+pub const SC_OFF: usize = 7 * D;
 
 const PC_FIRST: usize = 0;
 const PC_STEP: usize = 1;
@@ -160,13 +207,15 @@ const PC_WIDTH: usize = 5;
 ///
 /// Buses: transcript bus (`lambda` on the first row, then carried); opening bus (receives
 /// `(i, t_i.0[10], t_i.1[10])` from the batch-constraint side, which owns the column openings);
-/// stack bus (sends `(0, s_0[10])` on the tail row).
+/// stack bus (sends `(0, s_0[10])` on the tail row). With the ZK layer ([`Self::with_zk`]) the
+/// tail row receives `(ZK_PREFIX, 3, offset)` on the given output bus and adds it to `s_0`.
 pub struct StackClaimAir {
     transcript_bus: BusIndex,
     opening_bus: BusIndex,
     stack_bus: BusIndex,
     t_lambda: usize,
     from_transcript: bool,
+    zk_bus: Option<BusIndex>,
     prep: RowMajorMatrix<BabyBear>,
 }
 
@@ -192,7 +241,13 @@ impl StackClaimAir {
             prep[i * PC_WIDTH + PC_T] = BabyBear::from_usize(t);
         }
         prep[num_claims * PC_WIDTH + PC_TAIL] = BabyBear::ONE;
-        Self { transcript_bus, opening_bus, stack_bus, t_lambda: sl.t_lambda, from_transcript, prep: RowMajorMatrix::new(prep, PC_WIDTH) }
+        Self { transcript_bus, opening_bus, stack_bus, t_lambda: sl.t_lambda, from_transcript, zk_bus: None, prep: RowMajorMatrix::new(prep, PC_WIDTH) }
+    }
+
+    /// The ZK layer: the offset of `s_0` is received on `out_bus`.
+    pub fn with_zk(mut self, out_bus: BusIndex) -> Self {
+        self.zk_bus = Some(out_bus);
+        self
     }
 }
 
@@ -200,7 +255,7 @@ impl BaseAirWithPublicValues<BabyBear> for StackClaimAir {}
 impl PartitionedBaseAir<BabyBear> for StackClaimAir {}
 impl BaseAir<BabyBear> for StackClaimAir {
     fn width(&self) -> usize {
-        STACK_CLAIM_WIDTH
+        STACK_CLAIM_WIDTH + if self.zk_bus.is_some() { D } else { 0 }
     }
     fn preprocessed_trace(&self) -> Option<RowMajorMatrix<BabyBear>> {
         Some(self.prep.clone())
@@ -246,7 +301,15 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for StackClaimA
             builder.push_interaction(self.opening_bus, claim, -step, 1);
         }
         let mut s_0 = vec![AB::Expr::ZERO];
-        s_0.extend(acc.iter().cloned());
+        if let Some(bus) = self.zk_bus {
+            let off = at(SC_OFF);
+            let mut message = vec![AB::Expr::from_u32(ZK_PREFIX), AB::Expr::from_u32(3)];
+            message.extend(off.iter().cloned());
+            builder.push_interaction(bus, message, -tail.clone(), 1);
+            s_0.extend(ef10::add(&acc, &off));
+        } else {
+            s_0.extend(acc.iter().cloned());
+        }
         builder.push_interaction(self.stack_bus, s_0, tail, 1);
     }
 }
@@ -254,11 +317,12 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for StackClaimA
 /// Main trace of [`StackClaimAir`] and `s_0`.
 pub fn stack_claim_trace(w: &StackWitness) -> (RowMajorMatrix<BabyBear>, Ef10) {
     let rows = (w.t_claims.len() + 1).next_power_of_two();
-    let mut values = vec![BabyBear::ZERO; rows * STACK_CLAIM_WIDTH];
+    let width = STACK_CLAIM_WIDTH + if w.offset.is_some() { D } else { 0 };
+    let mut values = vec![BabyBear::ZERO; rows * width];
     let l2 = w.lambda * w.lambda;
     let (mut acc, mut lpow) = (Ef10::ZERO, Ef10::ONE);
     for r in 0..rows {
-        let row = &mut values[r * STACK_CLAIM_WIDTH..(r + 1) * STACK_CLAIM_WIDTH];
+        let row = &mut values[r * width..(r + 1) * width];
         put(row, SC_LAMBDA, w.lambda);
         put(row, SC_L2, l2);
         if r <= w.t_claims.len() {
@@ -272,9 +336,13 @@ pub fn stack_claim_trace(w: &StackWitness) -> (RowMajorMatrix<BabyBear>, Ef10) {
             put(row, SC_M, m);
             acc += m * lpow;
             lpow *= l2;
+        } else if r == w.t_claims.len() {
+            if let Some(off) = w.offset {
+                put(row, SC_OFF, off);
+            }
         }
     }
-    (RowMajorMatrix::new(values, STACK_CLAIM_WIDTH), acc)
+    (RowMajorMatrix::new(values, width), acc)
 }
 
 // ---------------------------------------------------------------------------------------------

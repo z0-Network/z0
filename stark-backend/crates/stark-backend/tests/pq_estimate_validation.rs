@@ -31,6 +31,7 @@ fn params() -> SystemParams {
             pow_bits: 0,
         },
         max_constraint_degree: 3,
+        plain: false,
     }
 }
 

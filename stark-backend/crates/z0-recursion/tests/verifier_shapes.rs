@@ -51,7 +51,7 @@ struct Native {
 }
 
 fn prove_native(fixture: &dyn Fn(&PqRefEngine<SC>) -> (MultiStarkVerifyingKey<SC>, Proof<SC>)) -> Native {
-    let params = pq_app_params(16).unwrap();
+    let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
     let engine = PqRefEngine::<SC>::new(params.clone());
     let (vk, proof) = fixture(&engine);
     let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());

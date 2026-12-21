@@ -95,11 +95,29 @@ pub fn transcript_rows(is_sample: &[bool]) -> Vec<TranscriptRow> {
     rows
 }
 
-/// The transcript AIR for a fixed operation sequence.
+/// Extra preprocessed columns of a transcript AIR cut in two: `send` (last row of the first
+/// part), `recv` (first row of the second part), and on the send row the absorb mask of the
+/// row after the cut.
+const P_SEND: usize = TRANSCRIPT_PREP_WIDTH;
+const P_RECV: usize = TRANSCRIPT_PREP_WIDTH + 1;
+const P_NEXT_MASK: usize = TRANSCRIPT_PREP_WIDTH + 2;
+const CHAIN_PREP_WIDTH: usize = TRANSCRIPT_PREP_WIDTH + 2 + RATE;
+
+/// Where to cut a transcript of `perms` permutations: `(cut, rows of the second part)` when two
+/// tables hold fewer rows than one (the table is at most three quarters full).
+pub fn transcript_split(perms: usize) -> Option<(usize, usize)> {
+    let full = perms.max(1).next_power_of_two();
+    (perms >= 8 && 4 * perms <= 3 * full).then(|| (full / 2, (perms - full / 2).next_power_of_two().max(4)))
+}
+
+/// The transcript AIR for a fixed operation sequence, or one part of it.
 pub struct TranscriptAir {
     perm: P24Sub,
     bus: BusIndex,
     prep: RowMajorMatrix<BabyBear>,
+    /// For a part: the bus that carries the sponge state across the cut, and whether this is
+    /// the second part.
+    chain: Option<(BusIndex, bool)>,
 }
 
 impl TranscriptAir {
@@ -128,7 +146,39 @@ impl TranscriptAir {
             perm: P24Sub(Poseidon2Air::new(constants())),
             bus,
             prep: RowMajorMatrix::new(prep, TRANSCRIPT_PREP_WIDTH),
+            chain: None,
         }
+    }
+
+    /// The table cut after row `cut` (the first part's height) into two AIRs, the second of
+    /// `tail_rows` rows. The first part sends the sponge state after its last permutation on
+    /// `chain_bus`; the second receives it as the input of its first permutation, positions it
+    /// absorbs there overwritten.
+    pub fn split(self, chain_bus: BusIndex, cut: usize, tail_rows: usize) -> (Self, Self) {
+        let w = TRANSCRIPT_PREP_WIDTH;
+        assert!(cut + tail_rows <= self.prep.height(), "transcript split past the table");
+        let part = |rows: core::ops::Range<usize>, tail: bool| {
+            let mut prep = vec![BabyBear::ZERO; rows.len() * CHAIN_PREP_WIDTH];
+            for (i, r) in rows.clone().enumerate() {
+                prep[i * CHAIN_PREP_WIDTH..i * CHAIN_PREP_WIDTH + w].copy_from_slice(&self.prep.values[r * w..(r + 1) * w]);
+            }
+            if tail {
+                prep[P_RECV] = BabyBear::ONE;
+            } else {
+                let last = (rows.len() - 1) * CHAIN_PREP_WIDTH;
+                prep[last + P_SEND] = BabyBear::ONE;
+                for i in 0..RATE {
+                    prep[last + P_NEXT_MASK + i] = self.prep.values[cut * w + P_MASK + i];
+                }
+            }
+            Self {
+                perm: P24Sub(Poseidon2Air::new(constants())),
+                bus: self.bus,
+                prep: RowMajorMatrix::new(prep, CHAIN_PREP_WIDTH),
+                chain: Some((chain_bus, tail)),
+            }
+        };
+        (part(0..cut, false), part(cut..cut + tail_rows, true))
     }
 }
 
@@ -161,10 +211,41 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for TranscriptA
         let nc: &P24Cols<AB::Var> = next[..P24_COLS].borrow();
 
         // First permutation: the observed values over the zero state.
-        for i in 0..WIDTH {
-            let expected: AB::Expr =
-                if i < RATE { p[P_MASK + i].clone() * local[BLOCK + i].into() } else { AB::Expr::ZERO };
-            builder.when_first_row().assert_zero(lc.inputs[i].into() - expected);
+        if !matches!(self.chain, Some((_, true))) {
+            for i in 0..WIDTH {
+                let expected: AB::Expr =
+                    if i < RATE { p[P_MASK + i].clone() * local[BLOCK + i].into() } else { AB::Expr::ZERO };
+                builder.when_first_row().assert_zero(lc.inputs[i].into() - expected);
+            }
+        }
+        // Across a cut: the state after the first part's last permutation is the input of the
+        // second part's first one, except where that absorbs.
+        match self.chain {
+            Some((chain_bus, false)) => {
+                let msg: Vec<AB::Expr> = (0..WIDTH)
+                    .map(|i| {
+                        let out: AB::Expr = output(lc, i).into();
+                        if i < RATE { (AB::Expr::ONE - p[P_NEXT_MASK + i].clone()) * out } else { out }
+                    })
+                    .collect();
+                builder.push_interaction(chain_bus, msg, p[P_SEND].clone(), 1);
+            }
+            Some((chain_bus, true)) => {
+                let recv = p[P_RECV].clone();
+                let mut msg: Vec<AB::Expr> = Vec::with_capacity(WIDTH);
+                for i in 0..WIDTH {
+                    let input: AB::Expr = lc.inputs[i].into();
+                    if i < RATE {
+                        let m = p[P_MASK + i].clone();
+                        builder.assert_zero(recv.clone() * m.clone() * (input.clone() - local[BLOCK + i].into()));
+                        msg.push((AB::Expr::ONE - m) * input);
+                    } else {
+                        msg.push(input);
+                    }
+                }
+                builder.push_interaction(chain_bus, msg, -recv, 1);
+            }
+            None => {}
         }
         // Every later permutation: the previous output, observed positions overwritten.
         for i in 0..WIDTH {

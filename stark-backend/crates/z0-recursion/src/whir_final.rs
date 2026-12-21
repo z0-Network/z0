@@ -252,20 +252,45 @@ pub fn final_coeff_trace(final_poly: &[Ef10]) -> RowMajorMatrix<BabyBear> {
 // Horner evaluation.
 // ---------------------------------------------------------------------------------------------
 
+/// Coefficients per row of [`FinalHornerAir`]: the Horner step of a row has degree
+/// `HORNER_STEPS + 1` in the witness and is gated by one preprocessed selector.
+pub const HORNER_STEPS: usize = crate::MAX_CONSTRAINT_DEGREE - 2;
+
 pub const HO_ACC: usize = 0;
 pub const HO_X: usize = D;
+/// The coefficients of the row, 10 columns each.
 pub const HO_COEFF: usize = 2 * D;
 /// Main width of [`FinalHornerAir`].
-pub const HORNER_WIDTH: usize = 3 * D;
+pub const HORNER_WIDTH: usize = (2 + HORNER_STEPS) * D;
 
-const PH_ACTIVE: usize = 0;
-const PH_START: usize = 1;
-const PH_CONT: usize = 2;
-const PH_END: usize = 3;
-const PH_POINT: usize = 4;
-const PH_C: usize = 5;
+const PH_START: usize = 0;
+/// The row holds coefficients and the next row continues the point.
+const PH_STEP: usize = 1;
+/// The row after the last coefficients of a point: `acc = p(x)`.
+const PH_END: usize = 2;
+const PH_POINT: usize = 3;
+/// Per coefficient of the row: it is a coefficient (the leading ones of a point's first row may
+/// be padding) and its index.
+const PH_ACTIVE: usize = 4;
+const PH_C: usize = PH_ACTIVE + HORNER_STEPS;
+const HORNER_PREP_WIDTH: usize = PH_C + HORNER_STEPS;
 
-/// `p(x)` for every point: rows `c = 2^f - 1 .. 0` per point with `acc = acc_prev x + coeff_c`.
+/// Rows of one point in [`FinalHornerAir`].
+fn horner_rows(n: usize) -> usize {
+    n.div_ceil(HORNER_STEPS) + 1
+}
+
+/// The coefficient indices of a point in row order: `None` for the leading padding, then
+/// `n - 1 .. 0`.
+fn horner_slots(n: usize) -> Vec<Option<usize>> {
+    let mut slots = vec![None; n.next_multiple_of(HORNER_STEPS) - n];
+    slots.extend((0..n).rev().map(Some));
+    slots
+}
+
+/// `p(x)` for every point: the coefficients `c = 2^f - 1 .. 0`, [`HORNER_STEPS`] per row with
+/// `acc' = (..(acc x + coeff_0) x ..) x + coeff_last` from `acc = 0` (padding in front of the
+/// highest coefficient is zero), then a row with `acc = p(x)`.
 ///
 /// Buses: table bus (looks up `(c, coeff)`); eval bus (sends `(point, x[10], p(x)[10])` on the
 /// last row of a point to [`FinalPointAir`]).
@@ -277,21 +302,50 @@ pub struct FinalHornerAir {
 
 impl FinalHornerAir {
     pub fn new(table_bus: BusIndex, eval_bus: BusIndex, fl: &FinalLayout) -> Self {
+        Self::for_points(table_bus, eval_bus, fl, &(0..fl.num_points()).collect::<Vec<_>>())
+    }
+
+    /// The AIR for the points `ids` only (the others are evaluated by [`LaneHornerAir`]).
+    pub fn for_points(table_bus: BusIndex, eval_bus: BusIndex, fl: &FinalLayout, ids: &[usize]) -> Self {
         let n = 1usize << fl.f;
-        let rows = (fl.num_points() * n).next_power_of_two();
-        let mut prep = vec![BabyBear::ZERO; rows * 6];
-        for point in 0..fl.num_points() {
-            for i in 0..n {
-                let p = &mut prep[(point * n + i) * 6..(point * n + i + 1) * 6];
-                p[PH_ACTIVE] = BabyBear::ONE;
+        let per_point = horner_rows(n);
+        let rows = (ids.len() * per_point).max(1).next_power_of_two();
+        let slots = horner_slots(n);
+        let w = HORNER_PREP_WIDTH;
+        let mut prep = vec![BabyBear::ZERO; rows * w];
+        for (point, &id) in ids.iter().enumerate() {
+            for i in 0..per_point {
+                let p = &mut prep[(point * per_point + i) * w..(point * per_point + i + 1) * w];
                 p[PH_START] = BabyBear::from_bool(i == 0);
-                p[PH_CONT] = BabyBear::from_bool(i > 0);
-                p[PH_END] = BabyBear::from_bool(i == n - 1);
-                p[PH_POINT] = BabyBear::from_usize(point);
-                p[PH_C] = BabyBear::from_usize(n - 1 - i);
+                p[PH_POINT] = BabyBear::from_usize(id);
+                if i == per_point - 1 {
+                    p[PH_END] = BabyBear::ONE;
+                    continue;
+                }
+                p[PH_STEP] = BabyBear::ONE;
+                for (s, slot) in slots[i * HORNER_STEPS..(i + 1) * HORNER_STEPS].iter().enumerate() {
+                    if let Some(c) = *slot {
+                        p[PH_ACTIVE + s] = BabyBear::ONE;
+                        p[PH_C + s] = BabyBear::from_usize(c);
+                    }
+                }
             }
         }
-        Self { table_bus, eval_bus, prep: RowMajorMatrix::new(prep, 6) }
+        Self { table_bus, eval_bus, prep: RowMajorMatrix::new(prep, w) }
+    }
+
+    /// Rows of one point.
+    pub fn rows_per_point(fl: &FinalLayout) -> usize {
+        horner_rows(1 << fl.f)
+    }
+
+    /// The points `points` in an AIR of their own (see [`crate::split_point`]): a point is a
+    /// block of [`Self::rows_per_point`] rows that starts with `acc = 0` and ends with its
+    /// message on the eval bus. Its main trace is [`crate::rows_part`] of the same rows.
+    pub fn part(mut self, fl: &FinalLayout, points: core::ops::Range<usize>) -> Self {
+        let n = Self::rows_per_point(fl);
+        self.prep = crate::rows_part(&self.prep, points.start * n..points.end * n);
+        self
     }
 }
 
@@ -309,26 +363,31 @@ impl BaseAir<BabyBear> for FinalHornerAir {
 impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for FinalHornerAir {
     fn eval(&self, builder: &mut AB) {
         let prep = builder.preprocessed();
-        let (pl, pn) = (prep.row_slice(0).unwrap(), prep.row_slice(1).unwrap());
+        let pl = prep.row_slice(0).unwrap();
         let p: Vec<AB::Expr> = pl.iter().map(|&x| x.into()).collect();
-        let next_cont: AB::Expr = pn[PH_CONT].into();
+        let step = p[PH_STEP].clone();
         let main = builder.main();
         let (lr, nr) = (main.row_slice(0).unwrap(), main.row_slice(1).unwrap());
         let acc: Ext<AB::Expr> = ef10::read(&lr, HO_ACC);
         let x: Ext<AB::Expr> = ef10::read(&lr, HO_X);
-        let coeff: Ext<AB::Expr> = ef10::read(&lr, HO_COEFF);
-        let next_acc: Ext<AB::Expr> = ef10::read(&nr, HO_ACC);
-        let next_x: Ext<AB::Expr> = ef10::read(&nr, HO_X);
-        let next_coeff: Ext<AB::Expr> = ef10::read(&nr, HO_COEFF);
 
-        ef10::assert_eq_when(builder, &p[PH_START], &acc, &coeff);
-        // The first row of the trace starts a point, so the wrap-around pair is excluded.
-        ef10::assert_eq_when(builder, &next_cont, &next_x, &x);
-        ef10::assert_eq_when(builder, &next_cont, &next_acc, &ef10::add(&ef10::mul(&acc, &x), &next_coeff));
+        ef10::assert_eq_when(builder, &p[PH_START], &acc, &ef10::from_base(AB::Expr::ZERO));
+        // The Horner steps of the row; a slot that holds no coefficient is zero. A step row is
+        // never the last row of the trace (the row after it ends its point).
+        let mut stepped = acc.clone();
+        for s in 0..HORNER_STEPS {
+            let coeff: Ext<AB::Expr> = ef10::read(&lr, HO_COEFF + s * D);
+            for k in 0..D {
+                builder.assert_zero((step.clone() - p[PH_ACTIVE + s].clone()) * coeff[k].clone());
+            }
+            stepped = ef10::add(&ef10::mul(&stepped, &x), &coeff);
+            let mut key = vec![p[PH_C + s].clone()];
+            key.extend(coeff.iter().cloned());
+            builder.push_interaction(self.table_bus, key, p[PH_ACTIVE + s].clone(), 1);
+        }
+        ef10::assert_eq_when(builder, &step, &ef10::read(&nr, HO_X), &x);
+        ef10::assert_eq_when(builder, &step, &ef10::read(&nr, HO_ACC), &stepped);
 
-        let mut key = vec![p[PH_C].clone()];
-        key.extend(coeff.iter().cloned());
-        builder.push_interaction(self.table_bus, key, p[PH_ACTIVE].clone(), 1);
         let mut eval = vec![p[PH_POINT].clone()];
         eval.extend(x.iter().cloned());
         eval.extend(acc.iter().cloned());
@@ -338,23 +397,209 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for FinalHorner
 
 /// Main trace of [`FinalHornerAir`] and `p(x)` per point.
 pub fn final_horner_trace(fl: &FinalLayout, w: &FinalWitness) -> (RowMajorMatrix<BabyBear>, Vec<Ef10>) {
+    final_horner_trace_for(fl, w, &(0..w.points.len()).collect::<Vec<_>>())
+}
+
+/// As [`final_horner_trace`], for the points `ids`.
+pub fn final_horner_trace_for(fl: &FinalLayout, w: &FinalWitness, ids: &[usize]) -> (RowMajorMatrix<BabyBear>, Vec<Ef10>) {
     let n = 1usize << fl.f;
-    let rows = (w.points.len() * n).next_power_of_two();
+    let per_point = horner_rows(n);
+    let rows = (ids.len() * per_point).max(1).next_power_of_two();
+    let slots = horner_slots(n);
     let mut values = vec![BabyBear::ZERO; rows * HORNER_WIDTH];
-    let mut out = Vec::with_capacity(w.points.len());
-    for (point, pt) in w.points.iter().enumerate() {
+    let mut out = Vec::with_capacity(ids.len());
+    for (point, pt) in ids.iter().map(|&id| &w.points[id]).enumerate() {
         let mut acc = Ef10::ZERO;
-        for i in 0..n {
-            let coeff = w.final_poly[n - 1 - i];
-            acc = acc * pt.zmax + coeff;
-            let row = &mut values[(point * n + i) * HORNER_WIDTH..(point * n + i + 1) * HORNER_WIDTH];
+        for i in 0..per_point {
+            let row = &mut values[(point * per_point + i) * HORNER_WIDTH..(point * per_point + i + 1) * HORNER_WIDTH];
             put(row, HO_ACC, acc);
             put(row, HO_X, pt.zmax);
-            put(row, HO_COEFF, coeff);
+            if i == per_point - 1 {
+                break;
+            }
+            for (s, slot) in slots[i * HORNER_STEPS..(i + 1) * HORNER_STEPS].iter().enumerate() {
+                let coeff = slot.map_or(Ef10::ZERO, |c| w.final_poly[c]);
+                put(row, HO_COEFF + s * D, coeff);
+                acc = acc * pt.zmax + coeff;
+            }
         }
         out.push(acc);
     }
     (RowMajorMatrix::new(values, HORNER_WIDTH), out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Horner evaluation, many base-field points per row.
+// ---------------------------------------------------------------------------------------------
+
+/// The ids of the points whose evaluation point `z^(2^L)` is a base-field element: the query
+/// points (the out-of-domain points are extension elements).
+pub fn base_points(fl: &FinalLayout) -> Vec<usize> {
+    fl.points().iter().enumerate().filter(|(_, (_, q))| q.is_some()).map(|(id, _)| id).collect()
+}
+
+/// Main width of [`LaneHornerAir`] with `lanes` lanes.
+pub fn lane_width(lanes: usize) -> usize {
+    HORNER_STEPS * D + lanes * (D + 1)
+}
+
+/// Lanes of [`LaneHornerAir`] for `points` points: the count with the fewest padded cells, each
+/// column counted as `2^10` cells more (about what a column costs the verifier of the proof).
+pub fn lane_count(fl: &FinalLayout, points: usize) -> usize {
+    let per_point = horner_rows(1 << fl.f);
+    let cost = |lanes: usize| (points.div_ceil(lanes) * per_point).next_power_of_two() * lane_width(lanes) + (lane_width(lanes) << 10);
+    (1..=points.clamp(1, 128)).min_by_key(|&l| cost(l)).unwrap()
+}
+
+const PL_START: usize = 0;
+const PL_STEP: usize = 1;
+const PL_ACTIVE: usize = 2;
+const PL_C: usize = PL_ACTIVE + HORNER_STEPS;
+/// Per lane: the point id and the multiplicity of its message (one on the last row of a block).
+const PL_LANES: usize = PL_C + HORNER_STEPS;
+
+/// `p(x)` for base-field points `x`, `lanes` points side by side. A block of rows walks the
+/// coefficients once for all its lanes, [`HORNER_STEPS`] per row from `acc = 0`, with
+/// `acc' = acc x^S + c_0 x^(S-1) + .. + c_(S-1)` per lane. A lane holds `acc` and `x` (11
+/// columns); the coefficients of a row are shared by the lanes and looked up once per block. The
+/// row after the last coefficients holds `acc = p(x)` and sends `(point, x, 0.., p(x)[10])` per
+/// lane, the message [`FinalPointAir`] receives for a query point.
+///
+/// The step constraint has degree `HORNER_STEPS + 2`.
+pub struct LaneHornerAir {
+    table_bus: BusIndex,
+    eval_bus: BusIndex,
+    lanes: usize,
+    prep: RowMajorMatrix<BabyBear>,
+}
+
+impl LaneHornerAir {
+    pub fn new(table_bus: BusIndex, eval_bus: BusIndex, fl: &FinalLayout, ids: &[usize], lanes: usize) -> Self {
+        let n = 1usize << fl.f;
+        let per_point = horner_rows(n);
+        let blocks = ids.len().div_ceil(lanes);
+        let rows = (blocks * per_point).max(1).next_power_of_two();
+        let slots = horner_slots(n);
+        let w = PL_LANES + 2 * lanes;
+        let mut prep = vec![BabyBear::ZERO; rows * w];
+        for b in 0..blocks {
+            for i in 0..per_point {
+                let p = &mut prep[(b * per_point + i) * w..(b * per_point + i + 1) * w];
+                p[PL_START] = BabyBear::from_bool(i == 0);
+                if i == per_point - 1 {
+                    for (l, &id) in ids[b * lanes..].iter().take(lanes).enumerate() {
+                        p[PL_LANES + 2 * l] = BabyBear::from_usize(id);
+                        p[PL_LANES + 2 * l + 1] = BabyBear::ONE;
+                    }
+                    continue;
+                }
+                p[PL_STEP] = BabyBear::ONE;
+                for (s, slot) in slots[i * HORNER_STEPS..(i + 1) * HORNER_STEPS].iter().enumerate() {
+                    if let Some(c) = *slot {
+                        p[PL_ACTIVE + s] = BabyBear::ONE;
+                        p[PL_C + s] = BabyBear::from_usize(c);
+                    }
+                }
+            }
+        }
+        Self { table_bus, eval_bus, lanes, prep: RowMajorMatrix::new(prep, w) }
+    }
+
+    /// Coefficient walks for `points` points: every coefficient is looked up this often.
+    pub fn blocks(points: usize, lanes: usize) -> usize {
+        points.div_ceil(lanes)
+    }
+}
+
+impl BaseAirWithPublicValues<BabyBear> for LaneHornerAir {}
+impl PartitionedBaseAir<BabyBear> for LaneHornerAir {}
+impl BaseAir<BabyBear> for LaneHornerAir {
+    fn width(&self) -> usize {
+        lane_width(self.lanes)
+    }
+    fn preprocessed_trace(&self) -> Option<RowMajorMatrix<BabyBear>> {
+        Some(self.prep.clone())
+    }
+}
+
+impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for LaneHornerAir {
+    fn eval(&self, builder: &mut AB) {
+        let prep = builder.preprocessed();
+        let pl = prep.row_slice(0).unwrap();
+        let p: Vec<AB::Expr> = pl.iter().map(|&x| x.into()).collect();
+        let (start, step) = (p[PL_START].clone(), p[PL_STEP].clone());
+        let main = builder.main();
+        let (lr, nr) = (main.row_slice(0).unwrap(), main.row_slice(1).unwrap());
+        let coeffs: Vec<Ext<AB::Expr>> = (0..HORNER_STEPS).map(|s| ef10::read(&lr, s * D)).collect();
+        for (s, c) in coeffs.iter().enumerate() {
+            for k in 0..D {
+                builder.assert_zero((step.clone() - p[PL_ACTIVE + s].clone()) * c[k].clone());
+            }
+            let mut key = vec![p[PL_C + s].clone()];
+            key.extend(c.iter().cloned());
+            builder.push_interaction(self.table_bus, key, p[PL_ACTIVE + s].clone(), 1);
+        }
+        for l in 0..self.lanes {
+            let at = HORNER_STEPS * D + l * (D + 1);
+            let acc: Ext<AB::Expr> = ef10::read(&lr, at);
+            let next_acc: Ext<AB::Expr> = ef10::read(&nr, at);
+            let x: AB::Expr = lr[at + D].into();
+            let next_x: AB::Expr = nr[at + D].into();
+            let mut pows = vec![AB::Expr::ONE];
+            for s in 0..HORNER_STEPS {
+                pows.push(pows[s].clone() * x.clone());
+            }
+            for k in 0..D {
+                builder.assert_zero(start.clone() * acc[k].clone());
+                let mut stepped = acc[k].clone() * pows[HORNER_STEPS].clone();
+                for (s, c) in coeffs.iter().enumerate() {
+                    stepped += c[k].clone() * pows[HORNER_STEPS - 1 - s].clone();
+                }
+                builder.assert_zero(step.clone() * (next_acc[k].clone() - stepped));
+            }
+            builder.assert_zero(step.clone() * (next_x - x.clone()));
+            let mut eval = vec![p[PL_LANES + 2 * l].clone(), x];
+            eval.extend((1..D).map(|_| AB::Expr::ZERO));
+            eval.extend(acc.iter().cloned());
+            builder.push_interaction(self.eval_bus, eval, p[PL_LANES + 2 * l + 1].clone(), 1);
+        }
+    }
+}
+
+/// Main trace of [`LaneHornerAir`] for the base-field points `ids`.
+pub fn lane_horner_trace(fl: &FinalLayout, w: &FinalWitness, ids: &[usize], lanes: usize) -> RowMajorMatrix<BabyBear> {
+    let n = 1usize << fl.f;
+    let per_point = horner_rows(n);
+    let blocks = ids.len().div_ceil(lanes);
+    let rows = (blocks * per_point).max(1).next_power_of_two();
+    let slots = horner_slots(n);
+    let width = lane_width(lanes);
+    let mut values = vec![BabyBear::ZERO; rows * width];
+    for b in 0..blocks {
+        // a lane without a point walks x = 0, so the step constraint holds there too
+        let mut xs: Vec<BabyBear> = ids[b * lanes..].iter().take(lanes).map(|&id| coeffs(w.points[id].zmax)[0]).collect();
+        xs.resize(lanes, BabyBear::ZERO);
+        let mut accs = vec![Ef10::ZERO; lanes];
+        for i in 0..per_point {
+            let row = &mut values[(b * per_point + i) * width..(b * per_point + i + 1) * width];
+            for (l, (acc, x)) in accs.iter().zip(&xs).enumerate() {
+                let at = HORNER_STEPS * D + l * (D + 1);
+                put(row, at, *acc);
+                row[at + D] = *x;
+            }
+            if i == per_point - 1 {
+                break;
+            }
+            for (s, slot) in slots[i * HORNER_STEPS..(i + 1) * HORNER_STEPS].iter().enumerate() {
+                let c = slot.map_or(Ef10::ZERO, |c| w.final_poly[c]);
+                put(row, s * D, c);
+                for (acc, x) in accs.iter_mut().zip(&xs) {
+                    *acc = *acc * Ef10::from(*x) + c;
+                }
+            }
+        }
+    }
+    RowMajorMatrix::new(values, width)
 }
 
 // ---------------------------------------------------------------------------------------------

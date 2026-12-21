@@ -45,6 +45,11 @@ stake-air = { path = "../../circuits/stake-air", optional = true }
 # packages so they link next to the upstream builds above.
 payment-air-zk = { path = "../../circuits/payment-air/zk", optional = true }
 stake-air-zk = { path = "../../circuits/stake-air/zk", optional = true }
+# Epoch root verifier (feature `pqzk`): the recursion circuits of the same engine build, whose
+# root proofs attest the payment proofs of a range of blocks.
+z0-recursion = { path = "../../stark-backend/crates/z0-recursion", optional = true, features = ["keccak-gkr", "shared-preprocessed", "compact-proof"] }
+openvm-stark-backend = { path = "../../stark-backend/crates/stark-backend", optional = true, default-features = false, features = ["pq128", "parallel"] }
+openvm-stark-sdk = { path = "../../stark-backend/crates/stark-sdk", optional = true, default-features = false, features = ["pq128"] }
 # Stake relation context types (stake suite verifiers).
 z0-stake = { path = "../z0-stake" }
 
@@ -61,7 +66,7 @@ stake-air = ["dep:stake-air"]
 # Verify the zero-knowledge suites: payment kinds pa2-d2-pqzk / pa2-v1-pqzk and stake kind
 # sa2-pqzk (PQ128, params_id `params::PQZK_PARAMS_ID`). Main and test accept only these; a
 # mainnet z0d is built with this feature (and without `payment-air` / `stake-air`).
-pqzk = ["dep:payment-air-zk", "dep:stake-air-zk"]
+pqzk = ["dep:payment-air-zk", "dep:stake-air-zk", "dep:z0-recursion", "dep:openvm-stark-backend", "dep:openvm-stark-sdk"]
 # Test-only constructors (fixture chain params/reward policy, template rewards, finality). Never
 # enable for a z0d you run.
 test-hooks = []

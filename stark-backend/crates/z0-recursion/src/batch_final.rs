@@ -195,7 +195,12 @@ where
     }
 
     let items: Vec<Node> = interactions_evals.into_iter().chain(constraints_evals).collect();
-    let evaluated = p.horner(&items, mu);
+    let mut evaluated = p.horner(&items, mu);
+    // The ZK layer adds `rho_b g*(r)`.
+    if let Some(z) = &layout.zk {
+        let (rho, eval) = (p.ext(z.t_rho), p.ext(z.t_mask_eval));
+        evaluated = p.muladd(rho, eval, evaluated);
+    }
     let tag = u32::from(!layout.rounds.is_empty());
     p.receive([0, tag], evaluated);
     prog

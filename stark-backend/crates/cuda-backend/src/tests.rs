@@ -118,6 +118,7 @@ fn test_bn254_fib_air_roundtrip(l_skip: usize, log_trace_degree: usize) {
         whir,
         logup: log_up_security_params_baby_bear_100_bits(0.0),
         max_constraint_degree: 3,
+        plain: false,
     };
 
     let fib = FibFixture::new(0, 1, 1 << log_trace_degree);

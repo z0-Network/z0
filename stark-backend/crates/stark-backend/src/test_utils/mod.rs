@@ -563,6 +563,7 @@ pub fn test_system_params_small_with_poly_len(
             pow_bits: 2,
         },
         max_constraint_degree,
+        plain: false,
     }
 }
 

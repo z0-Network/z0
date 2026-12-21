@@ -66,7 +66,7 @@ struct Native {
 fn native() -> &'static Native {
     static NATIVE: OnceLock<Native> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let params = pq_app_params(16).unwrap();
+        let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
         let engine = PqRefEngine::<SC>::new(params.clone());
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
@@ -221,7 +221,7 @@ impl<RC: PqConfig> WhirCircuit<RC> {
             for j in 0..coset {
                 for (tree, &w) in widths.iter().enumerate() {
                     for c in 0..w {
-                        cells.push(vec![q as u32, j as u32, tree as u32, c as u32, rows[tree][q][j][c].as_canonical_u32()]);
+                        cells.push(vec![q as u32, tree as u32, (j * w + c) as u32, rows[tree][q][j][c].as_canonical_u32()]);
                     }
                 }
             }
@@ -243,7 +243,7 @@ impl<RC: PqConfig> WhirCircuit<RC> {
         }
         let bump = |x: &mut u32| *x = (*x + 1) % 2_013_265_921;
         match self.tamper {
-            Tamper::Cell => bump(&mut cells[40][4]),
+            Tamper::Cell => bump(&mut cells[40][3]),
             Tamper::Value => bump(&mut values[40][6]),
             Tamper::None => {}
         }

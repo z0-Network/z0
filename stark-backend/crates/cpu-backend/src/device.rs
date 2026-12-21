@@ -25,7 +25,7 @@ use tracing::instrument;
 use crate::{
     backend::CpuBackend,
     error::CpuProverError,
-    merkle::{rs_encode_and_merkle_cpu, CpuMerkleTree},
+    merkle::CpuMerkleTree,
     pcs_data::CpuStackedPcsData,
     stacked_reduction::StackedReductionCpuNew,
     two_adic::DftTwiddles,
@@ -112,7 +112,8 @@ where
 
         let params = self.params();
         let (q_trace, layout) = stacked_matrix(params.l_skip, params.n_stack, &col_major_refs)?;
-        let tree = rs_encode_and_merkle_cpu(
+        drop(col_major_traces);
+        let tree = crate::merkle::rs_commit_lean(
             self.config().hasher(),
             params.l_skip,
             params.log_blowup,

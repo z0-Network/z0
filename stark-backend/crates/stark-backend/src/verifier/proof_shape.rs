@@ -406,8 +406,15 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
     };
     // z0 fork, feature `zk`: the GKR layers live in the ZK section (one masked step per layer);
     // the plain GKR claim and sumcheck lists must be empty.
+    // Plain parameters: the ZK section must be empty.
     #[cfg(feature = "zk")]
-    let num_gkr_rounds = {
+    if mvk.params.plain && proof.zk != crate::zk::protocol::ZkProofData::empty_for_experimental() {
+        return Err(ProofShapeError::ZkLayout("plain proof with a ZK section".into()));
+    }
+    #[cfg(feature = "zk")]
+    let num_gkr_rounds = if mvk.params.plain {
+        num_gkr_rounds
+    } else {
         if proof.zk.gkr_steps.len() != num_gkr_rounds {
             return ProofShapeError::invalid_gkr(GkrProofShapeError::InvalidClaimsPerLayer {
                 expected: num_gkr_rounds,
@@ -447,7 +454,7 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
     let s_0_deg = (mvk.max_constraint_degree() + 1) * ((1 << l_skip) - 1);
     // z0 fork, feature `zk` (M3.5): blinded columns raise the univariate degree by `D * D_EF`.
     #[cfg(feature = "zk")]
-    let s_0_deg = s_0_deg + mvk.max_constraint_degree() * SC::D_EF;
+    let s_0_deg = if mvk.params.plain { s_0_deg } else { s_0_deg + mvk.max_constraint_degree() * SC::D_EF };
     if batch_proof.numerator_term_per_air.len() != num_airs_present {
         return ProofShapeError::invalid_batch_constraint(
             BatchProofShapeError::InvalidNumeratorTerms {
@@ -548,19 +555,24 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
     // Preserve legacy ordering: stacking round shapes precede layout construction.
     verify_pcs_shape_head(&mvk.params, &proof.stacking_proof)?;
 
+    let plain_layout = || {
+        StackedLayout::new(
+            l_skip,
+            mvk.params.n_stack + l_skip,
+            per_trace
+                .iter()
+                .map(|(_, vk, vdata)| (vk.params.width.common_main, vdata.log_height))
+                .collect_vec(),
+        )
+        .unwrap()
+    };
     #[cfg(not(feature = "zk"))]
-    let common_main_layout = StackedLayout::new(
-        l_skip,
-        mvk.params.n_stack + l_skip,
-        per_trace
-            .iter()
-            .map(|(_, vk, vdata)| (vk.params.width.common_main, vdata.log_height))
-            .collect_vec(),
-    )
-    .unwrap();
+    let common_main_layout = plain_layout();
     // z0 fork, feature `zk`: reserved blocks and the ZK columns (M3.5/M3.6).
     #[cfg(feature = "zk")]
-    let common_main_layout = {
+    let common_main_layout = if mvk.params.plain {
+        plain_layout()
+    } else {
         let zk_layout = crate::decode::zk_layout_from_preamble(mvk, &proof.trace_vdata);
         StackedLayout::new_zk(
             l_skip,
@@ -620,7 +632,9 @@ pub fn verify_proof_shape<SC: StarkProtocolConfig>(
 
     // z0 fork, feature `zk`: `w_stack` bounds the trace columns; the ZK columns come on top.
     #[cfg(feature = "zk")]
-    let zk_params = {
+    let zk_params = if mvk.params.plain {
+        mvk.params.clone()
+    } else {
         let mut p = mvk.params.clone();
         p.w_stack += crate::decode::zk_layout_from_preamble(mvk, &proof.trace_vdata).zk_cols();
         p

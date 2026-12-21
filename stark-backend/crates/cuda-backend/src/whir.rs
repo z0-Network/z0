@@ -808,6 +808,7 @@ mod tests {
             whir,
             logup: log_up_security_params_baby_bear_100_bits(0.0),
             max_constraint_degree: 3,
+            plain: false,
         }
     }
 

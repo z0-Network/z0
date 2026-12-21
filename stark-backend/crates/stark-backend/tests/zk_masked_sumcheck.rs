@@ -77,6 +77,7 @@ fn mask_config_for<C: PqConfig>(log_len: usize) -> C {
             pow_bits: 0,
         },
         max_constraint_degree: 3,
+        plain: false,
     })
 }
 

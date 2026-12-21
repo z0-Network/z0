@@ -37,7 +37,7 @@ struct Native {
 fn native() -> &'static Native {
     static NATIVE: OnceLock<Native> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let engine = PqRefEngine::<SC>::new(pq_app_params(16).unwrap());
+        let engine = PqRefEngine::<SC>::new(z0_recursion::inner_params(pq_app_params(16).unwrap()));
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
         verify(engine.config(), &vk, &proof, &mut recorder).expect("native verification");

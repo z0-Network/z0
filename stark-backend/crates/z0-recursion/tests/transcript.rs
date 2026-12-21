@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use openvm_stark_backend::{
     p3_field::{PrimeCharacteristicRing, PrimeField32},
+    p3_matrix::dense::RowMajorMatrix,
     prover::{AirProvingContext, ColMajorMatrix, CpuColMajorBackend, ProvingContext},
     test_utils::{
         dummy_airs::interaction::dummy_interaction_air::{DummyInteractionChip, DummyInteractionData},
@@ -15,10 +16,11 @@ use openvm_stark_backend::{
 };
 use openvm_stark_sdk::config::pq::{p24_perm, pq_app_params, P24DuplexSpongeRecorder, Pq128InnerConfig, PqRefEngine};
 use p3_baby_bear::BabyBear;
-use z0_recursion::transcript::{transcript_rows, transcript_trace, TranscriptAir};
+use z0_recursion::transcript::{transcript_rows, transcript_split, transcript_trace, TranscriptAir};
 
 type SC = Pq128InnerConfig;
 const BUS: u16 = 3;
+const CHAIN_BUS: u16 = 30;
 
 struct NativeLog {
     is_sample: Vec<bool>,
@@ -28,7 +30,7 @@ struct NativeLog {
 
 /// The transcript of the native verifier on a real proof (two AIRs with interactions).
 fn native_log() -> NativeLog {
-    let engine = PqRefEngine::<SC>::new(pq_app_params(12).unwrap());
+    let engine = PqRefEngine::<SC>::new(z0_recursion::inner_params(pq_app_params(12).unwrap()));
     let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
     let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
     verify(engine.config(), &vk, &proof, &mut recorder).expect("native verification");
@@ -66,6 +68,9 @@ struct TranscriptFixture {
     log: NativeLog,
     /// Position whose looked-up value is changed.
     tamper: Option<usize>,
+    /// The table in two parts at this row; with `true` the second part gets the trace rows
+    /// one further on, so its first permutation does not continue the first part.
+    split: Option<(usize, bool)>,
 }
 
 impl TranscriptFixture {
@@ -91,30 +96,65 @@ impl TranscriptFixture {
 impl TestFixture<SC> for TranscriptFixture {
     fn airs(&self) -> Vec<AirRef<SC>> {
         let s = &self.log.is_sample;
-        vec![Arc::new(TranscriptAir::new(BUS, s, &lookups(s), log_rows(s))), self.reader().air()]
+        let whole = TranscriptAir::new(BUS, s, &lookups(s), log_rows(s));
+        match self.split {
+            None => vec![Arc::new(whole), self.reader().air()],
+            Some((cut, _)) => {
+                let (head, tail) = whole.split(CHAIN_BUS, cut, cut);
+                vec![Arc::new(head), Arc::new(tail), self.reader().air()]
+            }
+        }
     }
 
     fn generate_proving_ctx(&self) -> ProvingContext<CpuColMajorBackend<SC>> {
         let s = &self.log.is_sample;
-        let (trace, _) = transcript_trace(s, &self.log.values, log_rows(s));
-        ProvingContext::new(vec![
-            (0, AirProvingContext::simple(ColMajorMatrix::from_row_major(&trace), vec![])),
-            (1, self.reader().generate_proving_ctx()),
-        ])
+        let ctx = |t: &RowMajorMatrix<BabyBear>| AirProvingContext::simple(ColMajorMatrix::from_row_major(t), vec![]);
+        match self.split {
+            None => {
+                let (trace, _) = transcript_trace(s, &self.log.values, log_rows(s));
+                ProvingContext::new(vec![(0, ctx(&trace)), (1, self.reader().generate_proving_ctx())])
+            }
+            Some((cut, shifted)) => {
+                let (trace, _) = transcript_trace(s, &self.log.values, log_rows(s) + 1);
+                let w = trace.width;
+                let from = if shifted { cut + 1 } else { cut };
+                let head = RowMajorMatrix::new(trace.values[..cut * w].to_vec(), w);
+                let tail = RowMajorMatrix::new(trace.values[from * w..(from + cut) * w].to_vec(), w);
+                ProvingContext::new(vec![(0, ctx(&head)), (1, ctx(&tail)), (2, self.reader().generate_proving_ctx())])
+            }
+        }
     }
 }
 
 #[test]
 fn transcript_air_proves_and_verifies_under_pq_engine() {
     let engine = PqRefEngine::<SC>::new(z0_recursion::circuit_params(pq_app_params(14).unwrap()));
-    let fx = TranscriptFixture { log: native_log(), tamper: None };
+    let fx = TranscriptFixture { log: native_log(), tamper: None, split: None };
     let (vk, proof) = fx.keygen_and_prove(&engine);
     engine.verify(&vk, &proof).expect("transcript AIR proof verifies");
 }
 
+#[test]
+fn transcript_in_two_parts() {
+    let engine = PqRefEngine::<SC>::new(z0_recursion::circuit_params(pq_app_params(14).unwrap()));
+    let log = native_log();
+    let cut = 1usize << (log_rows(&log.is_sample) - 1);
+    let fx = TranscriptFixture { log, tamper: None, split: Some((cut, false)) };
+    let (vk, proof) = fx.keygen_and_prove(&engine);
+    engine.verify(&vk, &proof).expect("both parts verify");
+    let fx = TranscriptFixture { log: native_log(), tamper: None, split: Some((cut, true)) };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (vk, proof) = fx.keygen_and_prove(&engine);
+        engine.verify(&vk, &proof).is_ok()
+    }));
+    assert!(!matches!(result, Ok(true)), "a second part that does not continue the first must not verify");
+    assert_eq!(transcript_split(58_765), None);
+    assert_eq!(transcript_split(34_552), Some((32_768, 2048)));
+}
+
 fn refused(tamper: usize) {
     let engine = PqRefEngine::<SC>::new(z0_recursion::circuit_params(pq_app_params(14).unwrap()));
-    let fx = TranscriptFixture { log: native_log(), tamper: Some(tamper) };
+    let fx = TranscriptFixture { log: native_log(), tamper: Some(tamper), split: None };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (vk, proof) = fx.keygen_and_prove(&engine);
         engine.verify(&vk, &proof).is_ok()

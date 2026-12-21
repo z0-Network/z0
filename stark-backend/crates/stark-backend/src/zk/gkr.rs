@@ -160,6 +160,8 @@ pub enum ZkGkrError {
     FinalCheck(usize),
     #[error("mask opening: {0}")]
     MaskOpening(String),
+    #[error("step {0}: rho is zero")]
+    ZeroChallenge(usize),
 }
 
 /// Columns of one masked sumcheck: values on the hypercube plus, per column, the coefficient `a`
@@ -817,7 +819,7 @@ where
             e_p * (cl[0] * cl[3] + cl[1] * cl[2]) + lambda * e_q * (cl[2] * cl[3])
         };
         let (r, rho) = verify_step::<SC, TS>(ts, step, l, l, LAYER_DEGREE, 4, c, final_value)?;
-        let scale = (rho * SC::EF::from_u64(1u64 << l)).inverse();
+        let scale = (rho * SC::EF::from_u64(1u64 << l)).try_inverse().ok_or(ZkGkrError::ZeroChallenge(l))?;
         functionals.push(LinearClaim {
             weights: functional(num_layers, l, LAYER_DEGREE, &r, Some((l, k_coeffs.map(|x| x * scale)))),
             value: step.mask_eval,

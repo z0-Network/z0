@@ -10,13 +10,16 @@
 //! A node's value travels on the node bus as `(node id, value[10])`, sent with the node's fan-out
 //! and received once per use. An output is a message `(p0, p1, value[10])` on the output bus,
 //! sent or received: receiving the claim of another AIR asserts that the program computed it.
+//! A node can also be asserted to be zero, and an inverse is a node whose product with its
+//! operand is one; programs that use these (or the constant `X`) get three more preprocessed
+//! columns.
 
 use std::collections::HashMap;
 
 use openvm_stark_backend::{
     interaction::{BusIndex, InteractionBuilder},
     p3_air::{Air, BaseAir, BaseAirWithPublicValues, PairBuilder},
-    p3_field::{PrimeCharacteristicRing, PrimeField32},
+    p3_field::{Field, PrimeCharacteristicRing, PrimeField32},
     p3_matrix::{dense::RowMajorMatrix, Matrix},
     PartitionedBaseAir,
 };
@@ -34,8 +37,12 @@ pub enum Gate {
     /// A base-field element of the transcript.
     Base(usize),
     Const(u32),
+    /// The extension generator `X`.
+    X,
     /// `a b + e`.
     MulAdd(Node, Node, Node),
+    /// `a^-1`.
+    Inv(Node),
 }
 
 /// An output of a program: the message `(p0, p1, value)` on the output bus.
@@ -53,6 +60,8 @@ pub struct Output {
 pub struct Program {
     pub gates: Vec<Gate>,
     pub outputs: Vec<Output>,
+    /// Nodes that must be zero.
+    pub zeros: Vec<Node>,
     index: HashMap<Gate, Node>,
 }
 
@@ -80,6 +89,33 @@ impl Program {
 
     pub fn constant(&mut self, c: BabyBear) -> Node {
         self.push(Gate::Const(c.as_canonical_u32()))
+    }
+
+    pub fn x(&mut self) -> Node {
+        self.push(Gate::X)
+    }
+
+    /// `a^-1`; the AIR checks `a a^-1 = 1`, so a zero `a` leaves the program unsatisfiable.
+    pub fn inv(&mut self, a: Node) -> Node {
+        if let Some(c) = self.as_const(a) {
+            assert_ne!(c, BabyBear::ZERO, "inverse of the constant zero");
+            return self.constant(c.inverse());
+        }
+        self.push(Gate::Inv(a))
+    }
+
+    /// Asserts that `a` is zero.
+    pub fn assert_zero(&mut self, a: Node) {
+        if let Some(c) = self.as_const(a) {
+            assert_eq!(c, BabyBear::ZERO, "a nonzero constant asserted to be zero");
+        } else if !self.zeros.contains(&a) {
+            self.zeros.push(a);
+        }
+    }
+
+    /// Whether the program needs the wide preprocessed layout.
+    pub fn is_wide(&self) -> bool {
+        !self.zeros.is_empty() || self.gates.iter().any(|g| matches!(g, Gate::X | Gate::Inv(_)))
     }
 
     pub fn zero(&mut self) -> Node {
@@ -183,6 +219,106 @@ impl Program {
         self.outputs.push(out);
     }
 
+    /// The program with every product that is used once, by an addition, merged into that
+    /// addition: `t = a b` and `c = t + e` become `c = a b + e`. Values, outputs and zero
+    /// assertions are those of `self`; only the gates in between go.
+    pub fn fused(&self) -> Program {
+        let uses = self.fan_out();
+        let mut pinned = vec![false; self.gates.len()];
+        for o in &self.outputs {
+            pinned[o.node] = true;
+        }
+        for &z in &self.zeros {
+            pinned[z] = true;
+        }
+        let is_one = |n: Node| matches!(self.gates[n], Gate::Const(1));
+        let is_zero = |n: Node| matches!(self.gates[n], Gate::Const(0));
+        // A product `a b + 0` that only this addition reads.
+        let product = |n: Node| match self.gates[n] {
+            Gate::MulAdd(a, b, e) if is_zero(e) && uses[n] == 1 && !pinned[n] => Some((a, b)),
+            _ => None,
+        };
+        let mut out = Program::new();
+        let mut map: Vec<Node> = Vec::with_capacity(self.gates.len());
+        for gate in &self.gates {
+            let new = match *gate {
+                Gate::MulAdd(a, b, e) if is_one(a) || is_one(b) => {
+                    let x = if is_one(a) { b } else { a };
+                    match (product(x), product(e)) {
+                        (Some((p, q)), _) => out.push(Gate::MulAdd(map[p].min(map[q]), map[p].max(map[q]), map[e])),
+                        (None, Some((p, q))) => out.push(Gate::MulAdd(map[p].min(map[q]), map[p].max(map[q]), map[x])),
+                        (None, None) => {
+                            let (a, b) = (map[a].min(map[b]), map[a].max(map[b]));
+                            out.push(Gate::MulAdd(a, b, map[e]))
+                        }
+                    }
+                }
+                Gate::MulAdd(a, b, e) => out.push(Gate::MulAdd(map[a].min(map[b]), map[a].max(map[b]), map[e])),
+                Gate::Inv(a) => out.push(Gate::Inv(map[a])),
+                g => out.push(g),
+            };
+            map.push(new);
+        }
+        let mut live = vec![false; out.gates.len()];
+        for o in &self.outputs {
+            live[map[o.node]] = true;
+        }
+        for &z in &self.zeros {
+            live[map[z]] = true;
+        }
+        for n in (0..out.gates.len()).rev() {
+            if !live[n] {
+                continue;
+            }
+            match out.gates[n] {
+                Gate::MulAdd(a, b, e) => {
+                    live[a] = true;
+                    live[b] = true;
+                    live[e] = true;
+                }
+                Gate::Inv(a) => live[a] = true,
+                _ => {}
+            }
+        }
+        let mut compact = Program::new();
+        let mut renum = vec![usize::MAX; out.gates.len()];
+        for (n, gate) in out.gates.iter().enumerate() {
+            if !live[n] {
+                continue;
+            }
+            let g = match *gate {
+                Gate::MulAdd(a, b, e) => Gate::MulAdd(renum[a].min(renum[b]), renum[a].max(renum[b]), renum[e]),
+                Gate::Inv(a) => Gate::Inv(renum[a]),
+                g => g,
+            };
+            renum[n] = compact.push(g);
+        }
+        for o in &self.outputs {
+            compact.output(Output { node: renum[map[o.node]], ..*o });
+        }
+        for &z in &self.zeros {
+            let z = renum[map[z]];
+            if !compact.zeros.contains(&z) {
+                compact.zeros.push(z);
+            }
+        }
+        compact
+    }
+
+    /// Gates by kind: transcript inputs, constants, products and sums, inverses.
+    pub fn kinds(&self) -> [usize; 4] {
+        let mut k = [0usize; 4];
+        for gate in &self.gates {
+            k[match gate {
+                Gate::Ext(_) | Gate::Base(_) => 0,
+                Gate::Const(_) | Gate::X => 1,
+                Gate::MulAdd(..) => 2,
+                Gate::Inv(_) => 3,
+            }] += 1;
+        }
+        k
+    }
+
     /// Adds the program's transcript lookups (per base element).
     pub fn add_lookups(&self, lookups: &mut [u32]) {
         for gate in &self.gates {
@@ -202,7 +338,10 @@ impl Program {
                 Gate::Ext(t) => ef10::from_coeffs(&core::array::from_fn(|k| transcript[t + k])),
                 Gate::Base(t) => Ef10::from(transcript[t]),
                 Gate::Const(c) => Ef10::from(BabyBear::from_u32(c)),
+                Gate::X => ef10::from_coeffs(&core::array::from_fn(|k| BabyBear::from_bool(k == 1))),
                 Gate::MulAdd(a, b, e) => values[a] * values[b] + values[e],
+                // Zero has no inverse; the row is then unsatisfied.
+                Gate::Inv(a) => values[a].try_inverse().unwrap_or(Ef10::ZERO),
             });
         }
         values
@@ -212,10 +351,14 @@ impl Program {
     fn fan_out(&self) -> Vec<u32> {
         let mut uses = vec![0u32; self.gates.len()];
         for gate in &self.gates {
-            if let Gate::MulAdd(a, b, e) = *gate {
-                uses[a] += 1;
-                uses[b] += 1;
-                uses[e] += 1;
+            match *gate {
+                Gate::MulAdd(a, b, e) => {
+                    uses[a] += 1;
+                    uses[b] += 1;
+                    uses[e] += 1;
+                }
+                Gate::Inv(a) => uses[a] += 1,
+                _ => {}
             }
         }
         uses
@@ -248,22 +391,29 @@ const P_OUT: usize = 12;
 const P_OUT_PREFIX: usize = 13;
 /// Preprocessed width of [`ProgramAir`].
 pub const PROGRAM_PREP_WIDTH: usize = 15;
+/// Wide layout only: `c = a^-1`, `c = 0`, `c = X`.
+const P_INV: usize = 15;
+const P_ZERO: usize = 16;
+const P_X: usize = 17;
+pub const PROGRAM_PREP_WIDTH_WIDE: usize = 18;
 
 /// One row per gate of a [`Program`].
 ///
-/// Buses: node bus (`(id, value[10])`: the three operands received, the result sent with its
-/// fan-out); transcript bus (inputs); output bus (`(p0, p1, value[10])`).
+/// Buses: node bus (`(id, value[10])`: the operands received, the result sent with its fan-out);
+/// transcript bus (inputs); output bus (`(p0, p1, value[10])`).
 pub struct ProgramAir {
     transcript_bus: BusIndex,
     node_bus: BusIndex,
     out_bus: BusIndex,
+    wide: bool,
     prep: RowMajorMatrix<BabyBear>,
 }
 
 impl ProgramAir {
     pub fn new(transcript_bus: BusIndex, node_bus: BusIndex, out_bus: BusIndex, program: &Program) -> Self {
         let rows = program.gates.len().max(1).next_power_of_two();
-        let w = PROGRAM_PREP_WIDTH;
+        let wide = program.is_wide();
+        let w = if wide { PROGRAM_PREP_WIDTH_WIDE } else { PROGRAM_PREP_WIDTH };
         let mut prep = vec![BabyBear::ZERO; rows * w];
         let fan_out = program.fan_out();
         for (i, gate) in program.gates.iter().enumerate() {
@@ -292,7 +442,15 @@ impl ProgramAir {
                     p[P_B] = BabyBear::from_usize(b);
                     p[P_E] = BabyBear::from_usize(e);
                 }
+                Gate::X => p[P_X] = BabyBear::ONE,
+                Gate::Inv(a) => {
+                    p[P_INV] = BabyBear::ONE;
+                    p[P_A] = BabyBear::from_usize(a);
+                }
             }
+        }
+        for &z in &program.zeros {
+            prep[z * w + P_ZERO] = BabyBear::ONE;
         }
         for out in &program.outputs {
             let p = &mut prep[out.node * w..(out.node + 1) * w];
@@ -300,7 +458,15 @@ impl ProgramAir {
             p[P_OUT_PREFIX] = BabyBear::from_u32(out.prefix[0]);
             p[P_OUT_PREFIX + 1] = BabyBear::from_u32(out.prefix[1]);
         }
-        Self { transcript_bus, node_bus, out_bus, prep: RowMajorMatrix::new(prep, w) }
+        Self { transcript_bus, node_bus, out_bus, wide, prep: RowMajorMatrix::new(prep, w) }
+    }
+
+    /// The gates `gates` in an AIR of their own (see [`crate::split_point`]): a gate is one row
+    /// and meets its operands on the node bus, so any part of the program is a table. Its main
+    /// trace is [`crate::rows_part`] of the program's.
+    pub fn part(mut self, gates: core::ops::Range<usize>) -> Self {
+        self.prep = crate::rows_part(&self.prep, gates);
+        self
     }
 }
 
@@ -332,8 +498,19 @@ impl<AB: InteractionBuilder<F = BabyBear> + PairBuilder> Air<AB> for ProgramAir 
             builder.assert_zero(p[P_SHORT].clone() * c[k].clone());
         }
 
+        let mut a_uses = p[P_GATE].clone();
+        if self.wide {
+            ef10::assert_eq_when(builder, &p[P_INV], &ef10::mul(&a, &c), &ef10::one());
+            for k in 0..D {
+                builder.assert_zero(p[P_ZERO].clone() * c[k].clone());
+                let x_k = AB::Expr::from_bool(k == 1);
+                builder.assert_zero(p[P_X].clone() * (c[k].clone() - x_k));
+            }
+            a_uses += p[P_INV].clone();
+        }
+
         let message = |id: &AB::Expr, x: &Ext<AB::Expr>| -> Vec<AB::Expr> { core::iter::once(id.clone()).chain(x.iter().cloned()).collect() };
-        builder.push_interaction(self.node_bus, message(&p[P_A], &a), -p[P_GATE].clone(), 1);
+        builder.push_interaction(self.node_bus, message(&p[P_A], &a), -a_uses, 1);
         builder.push_interaction(self.node_bus, message(&p[P_B], &b), -p[P_GATE].clone(), 1);
         builder.push_interaction(self.node_bus, message(&p[P_E], &e), -p[P_GATE].clone(), 1);
         builder.push_interaction(self.node_bus, message(&p[P_ID], &c), p[P_FAN_OUT].clone(), 1);
@@ -354,10 +531,14 @@ pub fn program_trace(program: &Program, transcript: &[BabyBear]) -> (RowMajorMat
     let mut trace = vec![BabyBear::ZERO; rows * PROGRAM_WIDTH];
     for (i, gate) in program.gates.iter().enumerate() {
         let row = &mut trace[i * PROGRAM_WIDTH..(i + 1) * PROGRAM_WIDTH];
-        if let Gate::MulAdd(a, b, e) = *gate {
-            row[PG_A..PG_A + D].copy_from_slice(&coeffs(values[a]));
-            row[PG_B..PG_B + D].copy_from_slice(&coeffs(values[b]));
-            row[PG_E..PG_E + D].copy_from_slice(&coeffs(values[e]));
+        match *gate {
+            Gate::MulAdd(a, b, e) => {
+                row[PG_A..PG_A + D].copy_from_slice(&coeffs(values[a]));
+                row[PG_B..PG_B + D].copy_from_slice(&coeffs(values[b]));
+                row[PG_E..PG_E + D].copy_from_slice(&coeffs(values[e]));
+            }
+            Gate::Inv(a) => row[PG_A..PG_A + D].copy_from_slice(&coeffs(values[a])),
+            _ => {}
         }
         row[PG_C..PG_C + D].copy_from_slice(&coeffs(values[i]));
     }

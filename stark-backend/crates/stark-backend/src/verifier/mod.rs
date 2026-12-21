@@ -184,24 +184,27 @@ where
     SC::EF: p3_field::TwoAdicField,
 {
     let prepared = prepare_verification(config, mvk, proof, transcript)?;
-    {
+    // Plain parameters: the proof has no ZK layer and its ZK section is empty.
+    let mut zk = if mvk.inner.params.plain {
+        None
+    } else {
         let layout = crate::decode::zk_layout_from_preamble(&mvk.inner, &proof.trace_vdata);
-        let mut zk = crate::zk::protocol::ZkVerifier::new(layout, &proof.zk);
-        let r = batch_constraints::verify_zerocheck_and_logup_with::<SC, TS>(
-            transcript,
-            &mvk.inner,
-            &proof.public_values,
-            &proof.gkr_proof,
-            &proof.batch_constraint_proof,
-            &prepared.trace_id_to_air_id,
-            &prepared.n_per_trace,
-            &prepared.omega_skip_pows,
-            Some(&mut zk),
-            prep.as_deref_mut(),
-        )?;
-        let openings = prep.and_then(|p| p.filled.as_ref());
-        verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, Some(&mut zk), queries, fill, openings)
-    }
+        Some(crate::zk::protocol::ZkVerifier::new(layout, &proof.zk))
+    };
+    let r = batch_constraints::verify_zerocheck_and_logup_with::<SC, TS>(
+        transcript,
+        &mvk.inner,
+        &proof.public_values,
+        &proof.gkr_proof,
+        &proof.batch_constraint_proof,
+        &prepared.trace_id_to_air_id,
+        &prepared.n_per_trace,
+        &prepared.omega_skip_pows,
+        zk.as_mut(),
+        prep.as_deref_mut(),
+    )?;
+    let openings = prep.and_then(|p| p.filled.as_ref());
+    verify_pcs_continuation(config, mvk, proof, transcript, &prepared, &r, zk.as_mut(), queries, fill, openings)
 }
 
 /// Shared original verification preamble. Legacy ordering, shape and height checks remain

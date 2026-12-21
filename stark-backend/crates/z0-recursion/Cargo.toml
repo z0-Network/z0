@@ -10,14 +10,26 @@ description = "z0 fork, M5: recursion / aggregation root circuit (SWIRL verifier
 openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["pq128", "parallel"] }
 p3-baby-bear = { workspace = true, features = ["z0-pq-ext"] }
 p3-poseidon2-air = { version = "=0.4.3", default-features = false }
+# the inner and outer configurations and the transcript recorder of the circuits (src/circuit.rs)
+openvm-stark-sdk = { path = "../stark-sdk", default-features = false, features = ["pq128"] }
 
 [dev-dependencies]
 openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["pq128", "parallel", "test-utils"] }
-openvm-stark-sdk = { path = "../stark-sdk", default-features = false, features = ["pq128"] }
 rand.workspace = true
+# reads the verifying key of the payment leaf input (tests/verifier_circuit.rs)
+postcard = { workspace = true, features = ["alloc"] }
 
 [features]
 # One commitment for the preprocessed traces of all AIRs (plan 13.15). It changes keys and proofs
 # of everything built with it: the node circuit and the proofs it verifies.
 shared-preprocessed = ["openvm-stark-backend/shared-preprocessed", "openvm-stark-sdk/shared-preprocessed"]
 compact-proof = ["openvm-stark-backend/compact-proof"]
+# The inner proofs carry the ZK layer (engine feature `zk`) and the circuit checks it. The
+# feature is global: every proof of such a build, the node proofs too, has the layer. Proof
+# bytes use the launch encoding (packed base elements).
+zk-inner = ["openvm-stark-backend/zk", "openvm-stark-sdk/zk", "openvm-stark-sdk/packed-proof"]
+# Inner keys that link AIRs to Keccak-f instances (payment suites 3 and 4): the circuit checks
+# their Keccak GKR.
+keccak-gkr = ["zk-inner", "openvm-stark-backend/keccak-gkr"]
+# Measurements prove with the optimized CPU engine instead of the reference engine.
+cpu-engine = ["openvm-stark-sdk/cpu-backend", "openvm-stark-sdk/parallel"]

@@ -1553,17 +1553,19 @@ impl<'a, SC: StarkProtocolConfig> ZkVerifier<'a, SC> {
     }
 
     /// After `mu`; returns `rho G` (added to the batch sum claim).
-    pub fn begin_batch<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, mu: SC::EF) -> SC::EF {
+    pub fn begin_batch<TS: FiatShamirTranscript<SC>>(&mut self, ts: &mut TS, mu: SC::EF) -> Result<SC::EF, String> {
         self.air = self.layout.air_offset_functionals(&self.k_p, &self.k_q);
         let k = ZkLayout::batch_offset_functional(&self.air, mu);
         let sum = self.data.batch_mask_sum;
         ts.observe_ext(sum);
         let rho: SC::EF = ts.sample_ext();
         let l = &self.layout;
-        let scale = (rho * SC::EF::from_usize(1 << l.l_skip) * SC::EF::from_u64(1u64 << l.n_max)).inverse();
+        let scale = (rho * SC::EF::from_usize(1 << l.l_skip) * SC::EF::from_u64(1u64 << l.n_max))
+            .try_inverse()
+            .ok_or("batch rho is zero")?;
         self.rho = rho;
         self.delta = sparse_scale(&k, scale);
-        rho * sum
+        Ok(rho * sum)
     }
 
     /// After the column openings; returns `rho g*(r_0, r)` (added to the evaluated claim).

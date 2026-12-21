@@ -337,7 +337,10 @@ pub(crate) fn verify_source_batch_at_point<SC: StarkProtocolConfig, TS: FiatSham
     debug!(%mu);
     // z0 fork, feature `zk`: the batch Libra mask sum and `rho` (plan 13.10 item 4).
     #[cfg(feature = "zk")]
-    let zk_rho_mask_sum = zk.as_deref_mut().map(|zk| zk.begin_batch(transcript, mu));
+    let zk_rho_mask_sum = match zk.as_deref_mut() {
+        Some(zk) => Some(zk.begin_batch(transcript, mu).map_err(BatchConstraintError::Zk)?),
+        None => None,
+    };
 
     let mut sum_claim = SC::EF::ZERO;
     let mut cur_mu_pow = SC::EF::ONE;
