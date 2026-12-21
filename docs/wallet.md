@@ -656,6 +656,9 @@ z0d --voter 203.0.113.5:39771                     # prints the pairing code at s
 z0-wallet voter-pair z0v1:203.0.113.5:39771:<fingerprint>
 ```
 
+The voter answers on port 39771 of every interface (open it in the firewall) and only to
+requests signed with the pairing secret; `--voter-listen addr:port` picks another address.
+
 Or the wallet makes the voter key and writes it to a setup file, which z0d takes once and
 removes:
 

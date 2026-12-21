@@ -31,8 +31,9 @@
 //!
 //! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
 //! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
-//! pairing code is printed at start. The voter listens on 127.0.0.1 at that port unless
-//! `--voter-listen` names another address, and stops with z0d. `--voter-setup` first takes a
+//! pairing code is printed at start. The voter listens at that port on all interfaces, or on
+//! 127.0.0.1 when `host` is a loopback address, unless `--voter-listen` names another address;
+//! it answers only requests signed with a pairing secret. It stops with z0d. `--voter-setup` first takes a
 //! voter key the wallet made; once taken, the option is ignored on later starts.
 //!
 //! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
@@ -644,6 +645,14 @@ struct VoterArgs {
     setup: Option<PathBuf>,
 }
 
+/// Where the voter answers by default: on all interfaces when the wallet reaches it at a
+/// public address, on loopback when that address is local.
+fn voter_listen(address: &str, port: &str) -> String {
+    let host = address.rsplit_once(':').map_or(address, |(h, _)| h).trim_matches(|c| c == '[' || c == ']');
+    let local = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if local { format!("127.0.0.1:{port}") } else { format!("0.0.0.0:{port}") }
+}
+
 /// Run z0-voter from this binary's directory against this node, and start it again when it
 /// stops. It exits with z0d.
 fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
@@ -654,7 +663,7 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         return;
     };
     let port = address.rsplit_once(':').map(|(_, p)| p).filter(|p| p.parse::<u16>().is_ok()).unwrap_or_else(|| fail("--voter needs host:port".into()));
-    let listen = args.listen.unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let listen = args.listen.unwrap_or_else(|| voter_listen(&address, port));
     let exe = std::env::current_exe().unwrap_or_else(|e| fail(format!("--voter: {e}")));
     let bin = exe.with_file_name(format!("z0-voter{}", std::env::consts::EXE_SUFFIX));
     if !bin.exists() {
@@ -751,5 +760,14 @@ mod tests {
         assert!(setup_to_import(Some(&f), false).is_err());
         assert_eq!(setup_to_import(None, false), Ok(None));
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_voter_at_a_public_address_answers_on_every_interface() {
+        assert_eq!(voter_listen("203.0.113.5:39771", "39771"), "0.0.0.0:39771");
+        assert_eq!(voter_listen("voter.example.org:39771", "39771"), "0.0.0.0:39771");
+        assert_eq!(voter_listen("127.0.0.1:39771", "39771"), "127.0.0.1:39771");
+        assert_eq!(voter_listen("localhost:39771", "39771"), "127.0.0.1:39771");
+        assert_eq!(voter_listen("[::1]:39771", "39771"), "127.0.0.1:39771");
     }
 }
