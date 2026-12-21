@@ -97,6 +97,12 @@ required-features = ["stake-air", "test-hooks"]
 name = "mainnet_auxlock"
 required-features = ["pqzk", "test-hooks"]
 
+# State digests of a mainnet store copy (Z0_MAINNET_SNAPSHOT), compared between two releases by
+# scripts/mainnet-replay.sh.
+[[test]]
+name = "mainnet_replay"
+required-features = ["pqzk"]
+
 [[test]]
 name = "main_suites"
 required-features = ["pqzk"]
