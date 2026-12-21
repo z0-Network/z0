@@ -534,6 +534,16 @@ impl Chain {
         &self.ledger
     }
 
+    /// See `Ledger::record_epochs`.
+    pub fn record_epochs(&mut self, on: bool) {
+        self.ledger.record_epochs(on);
+    }
+
+    /// See `Ledger::forget_epoch_blocks_below`.
+    pub fn forget_epoch_blocks_below(&mut self, height: u64) {
+        self.ledger.forget_epoch_blocks_below(height);
+    }
+
     /// See `Ledger::set_body_source`.
     pub fn set_body_source(&mut self, source: Box<dyn z0_ledger::BodySource>, keep: u64) {
         self.ledger.set_body_source(source, keep);

@@ -381,6 +381,18 @@ impl ProofWork {
         }
     }
 
+    /// Take the payment proofs `block` leaves out as verified (its epoch root attests them,
+    /// [`Node::root_covers`]) and leave the rest of the work.
+    pub fn assume_payments(mut self, block: &Incoming) -> Self {
+        let (dropped, kept) = std::mem::take(&mut self.payments).into_iter().partition(|(index, _, _)| block.body.payments[*index].proof.is_empty());
+        self.payments = kept;
+        for (index, verifier, context) in dropped {
+            let d = &block.digest.payments[index];
+            verifier.assume(&TxDigests { statement: d.statement, proof: d.proof }, &context);
+        }
+        self
+    }
+
     /// Submit `block` with the stake calls verified by [`ProofWork::run`] taken as verified.
     pub fn submit(&self, node: &mut Node, block: Incoming, now: u64) -> Result<(Submitted, PendingSync), NodeError> {
         if self.stake.is_empty() {
@@ -800,6 +812,8 @@ pub struct Node {
     /// Proofs may also go above the checkpoint, below the finalized height (`--prune-depth`).
     prune_past_checkpoint: bool,
     statements: Arc<crate::statements::StatementsIndex>,
+    /// Epoch roots: the rules of the network and the packages held (`crate::epochs`).
+    epochs: Arc<crate::epochs::EpochRoots>,
 }
 
 pub struct OpenReport {
@@ -1136,6 +1150,10 @@ impl Node {
         let reader = store.reader();
         let statements = Arc::new(crate::statements::StatementsIndex::open(dir).map_err(|e| NodeError::Store(e.into()))?);
         let prune_depth = Some(crate::prune::default_depth(params.emission().block_target_seconds));
+        let epoch_suites: Vec<(u16, Arc<dyn PaymentProofVerifier>)> = suites.iter().map(|s| (s.suite, s.verifier.clone())).collect();
+        let epoch_rules = crate::epochs::rules_for(&params, dir, &epoch_suites).map_err(NodeError::Params)?;
+        let final_depth = if params.is_dev() { crate::epochs::DEV_FINAL_DEPTH } else { crate::epochs::FINAL_DEPTH };
+        let epochs = Arc::new(crate::epochs::EpochRoots::new(epoch_rules, chain.ledger().params().clone(), final_depth, Some(dir)));
         let mut node = Self {
             params,
             chain,
@@ -1177,6 +1195,7 @@ impl Node {
             prune_depth,
             prune_past_checkpoint: false,
             statements,
+            epochs,
         };
         node.update_leaves();
         node.checkpointed = node.height();
@@ -2114,6 +2133,40 @@ impl Node {
         self.chain.ledger().finalized_height()
     }
 
+    /// The epoch roots of this node.
+    pub fn epochs(&self) -> Arc<crate::epochs::EpochRoots> {
+        self.epochs.clone()
+    }
+
+    /// Record what epoch roots attest for every block connected from now on (`--epoch-roots`).
+    pub fn record_epochs(&mut self, on: bool) {
+        self.chain.record_epochs(on);
+    }
+
+    /// The recorded blocks of heights `start..end`, and forget the ones below `start`.
+    pub fn take_epoch_blocks(&mut self, start: u64, end: u64) -> Option<Vec<z0_ledger::epoch::EpochBlock>> {
+        self.chain.forget_epoch_blocks_below(start);
+        self.chain.ledger().epoch_blocks(start, end)
+    }
+
+    /// For a block in digest form on top of the tip: `None` if no root is held for its epoch,
+    /// otherwise whether the root attests exactly the payment proofs it drops, under the
+    /// contexts the ledger will verify them against.
+    pub fn root_covers(&self, block: &Incoming) -> Option<bool> {
+        let claims = self.epochs.claims(block.height(), &block.id())?;
+        let ledger = self.chain.ledger();
+        if block.header.parent != ledger.tip_id() {
+            return Some(false);
+        }
+        let context = |i: usize| {
+            let tx = &block.body.payments[i];
+            let statement = z0_relation::PaymentStatement::from_bytes(&tx.statement).ok()?;
+            ledger.context_at(statement.anchor, tx.reference_height).map(|c| z0_ledger::encode_context(&c))
+        };
+        let dropped = crate::epochs::dropped_payments(&block.body.payments, &block.stake, &block.digest, &context);
+        Some(dropped.is_some_and(|d| crate::epochs::covered(&d, &claims)))
+    }
+
     /// The newest height a payment in the next block may anchor at: the anchor rule's depth
     /// below the tip, or the final checkpoint if that is higher. A note at or below it can be
     /// spent. This is the consensus anchor rule, not finality.
@@ -2313,6 +2366,12 @@ impl Node {
 
     /// The id of the best-chain block at `height` and where it is stored (not genesis). Cheap:
     /// read it with [`Node::block_reader`] after releasing the node lock.
+    /// The best-chain block at `height` as stored, proofs included where it has them.
+    pub fn best_block_whole(&self, height: u64) -> Option<StoredBlock> {
+        let (_, r) = self.best_ref(height)?;
+        self.read(&r)
+    }
+
     pub fn best_ref_at(&self, height: u64) -> Option<(BlockId, BlockRef)> {
         self.best_ref(height)
     }
