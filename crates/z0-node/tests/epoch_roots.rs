@@ -1,0 +1,240 @@
+//! Epoch roots between nodes: a node that makes roots serves them, a new node verifies them and
+//! takes the epochs they cover without their payment proofs, and a root that does not match the
+//! chain only sends the new node back to whole blocks.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sha3::{Digest, Sha3_512};
+use z0_ledger::epoch::EpochRootProver;
+use z0_ledger::{BlockId, PaymentProofVerifier};
+use z0_mining::miner::mine_with;
+use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
+use z0_mining::treasury::TreasuryParams;
+use z0_mining::{Seal, U320};
+use z0_node::epochs::{self, DevRoot, Package, DEV_LENGTH};
+use z0_node::node::set_test_checkpoints;
+use z0_node::p2p::Network;
+use z0_node::{rpc, store, NetworkParams, Node};
+use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
+
+const T0: u64 = 1_900_000_000;
+const PROOF: usize = 100_000;
+
+struct Padded;
+fn proof_for(statement: &[u8], c: &TransportContext) -> Vec<u8> {
+    let mut h = Sha3_512::new();
+    h.update(b"z0.node.test-proof");
+    h.update(statement);
+    h.update(z0_ledger::encode_context(c));
+    let mut p = h.finalize().to_vec();
+    p.resize(PROOF, 0x5A);
+    p
+}
+impl PaymentProofVerifier for Padded {
+    fn verify(&self, s: &[u8], p: &[u8], c: &TransportContext) -> Result<(), String> {
+        (p == proof_for(s, c).as_slice()).then_some(()).ok_or_else(|| "proof not bound to this context".into())
+    }
+}
+
+fn now() -> u64 {
+    T0 + 100_000
+}
+
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("z0node-roots-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn params() -> NetworkParams {
+    let mut p = NetworkParams::dev(T0);
+    p.sha256d_target_bits = 250;
+    p
+}
+
+fn open(d: &Path) -> Arc<Mutex<Node>> {
+    Arc::new(Mutex::new(Node::open_with_verifier(d, params(), Arc::new(Padded)).unwrap().0))
+}
+
+fn pay(node: &Mutex<Node>, n: u8) {
+    static KEY: OnceLock<Vec<u8>> = OnceLock::new();
+    let key = KEY.get_or_init(|| WalletKeys::generate().unwrap().recipient_key().public_key().to_vec());
+    let (c, anchor) = {
+        let n = node.lock().unwrap();
+        (n.chain().ledger().params().clone(), n.chain().ledger().note_root_at(0).unwrap())
+    };
+    let commitment = [0xC0 ^ n; 64];
+    let ctx = output_encryption_context(c.chain_id, c.protocol_version, c.validation_tag, 0, &commitment).unwrap();
+    let statement = PaymentStatement {
+        chain_id: c.chain_id,
+        protocol_version: c.protocol_version,
+        validation_tag: c.validation_tag,
+        anchor,
+        input_nullifiers: vec![[n; 64]],
+        outputs: vec![PaymentOutput { commitment, envelope: z0_crypto::seal(key, &ctx, &[7u8; 410]).unwrap() }],
+        native_fee: z0_core::Amount::from_atomic(1),
+        attachment: None,
+    }
+    .canonical_bytes()
+    .unwrap();
+    let proof = proof_for(&statement, &node.lock().unwrap().chain().ledger().expected_context(anchor));
+    let r = rpc::handle(node, &json!({"method": "submitpayment", "params": {"statement_hex": hex::encode(&statement), "proof_hex": hex::encode(&proof)}}));
+    assert!(r.get("error").is_none(), "{r}");
+}
+
+fn chain(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>) {
+    for h in heights {
+        pay(node, h as u8);
+        let time = T0 + 30 * h;
+        let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
+        let target = U320::from_le_bytes(&t.header.target);
+        let script = TreasuryParams::dev().sha256d_script;
+        let seal = Seal::AuxPow(mine_with(t.commitment, 0x7A30, &target, None, 1, move |root, size, nonce| {
+            build_coinbase(&ECASH, 1, root, size, nonce, &[(100, script.clone())], b"").unwrap()
+        }));
+        node.lock().unwrap().submit(&t.header.to_bytes(), &seal.to_bytes(), &Node::encode_body(&t.body), time).unwrap();
+    }
+}
+
+fn id_at(node: &Mutex<Node>, h: u64) -> BlockId {
+    node.lock().unwrap().best_block_at(h).unwrap().0
+}
+
+fn tip(node: &Mutex<Node>) -> (BlockId, [u8; 64]) {
+    let n = node.lock().unwrap();
+    (n.chain().ledger().tip_id(), n.chain().ledger().state_digest())
+}
+
+fn digest_heights(d: &Path) -> Vec<u64> {
+    let mut out = vec![];
+    store::scan(&d.join("blocks.z0"), |_, _, o| {
+        if o.stripped {
+            out.push(o.header.height);
+        }
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+fn store_bytes(d: &Path) -> u64 {
+    std::fs::metadata(d.join("blocks.z0")).unwrap().len()
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timeout waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A node that makes roots: an archive node recording from genesis, with `blocks` blocks of one
+/// payment each and the roots of every final epoch.
+fn producer(d: &Path, blocks: u64) -> Arc<Mutex<Node>> {
+    let a = open(d);
+    {
+        let mut n = a.lock().unwrap();
+        n.set_prune_depth(None);
+        n.record_epochs(true);
+    }
+    chain(&a, 1..=blocks);
+    let (next, made) = epochs::produce_final(&a, &DevRoot, 0);
+    let made: Vec<u64> = made.into_iter().map(Result::unwrap).collect();
+    let final_epochs = (blocks - epochs::DEV_FINAL_DEPTH + 1) / DEV_LENGTH;
+    assert_eq!(made, (0..final_epochs).map(|e| e * DEV_LENGTH).collect::<Vec<_>>());
+    assert_eq!(next, final_epochs * DEV_LENGTH);
+    a
+}
+
+#[test]
+fn a_new_node_takes_epochs_under_roots_without_their_payment_proofs() {
+    let _serial = serial();
+    let (da, db, dc) = (dir("a"), dir("b"), dir("c"));
+    let a = producer(&da, 50);
+    assert_eq!(a.lock().unwrap().epochs().held(), [0, DEV_LENGTH]);
+    // Below the checkpoint the digest form of earlier releases applies; roots start above it.
+    set_test_checkpoints(vec![id_at(&a, 1)]);
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+
+    let started = Instant::now();
+    let b = open(&db);
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to sync from a", || tip(&b) == tip(&a));
+    let rooted = started.elapsed();
+    assert_eq!(digest_heights(&db), (1..2 * DEV_LENGTH).collect::<Vec<_>>(), "epochs 0 and 20 without their proofs, the rest whole");
+    assert_eq!(b.lock().unwrap().epochs().held(), [0, DEV_LENGTH], "b keeps the roots it verified");
+
+    // The same chain whole, from a node that takes no roots.
+    let started = Instant::now();
+    let c = open(&dc);
+    c.lock().unwrap().set_prune_depth(None);
+    let net_c = Network::new(c.clone(), now);
+    net_c.connect(addr_a).unwrap();
+    wait_for("c to sync from a", || tip(&c) == tip(&a));
+    let whole = started.elapsed();
+    assert!(digest_heights(&dc).is_empty());
+    let root_bytes: usize = [0, DEV_LENGTH].iter().map(|s| a.lock().unwrap().epochs().package(*s).unwrap().len()).sum();
+    eprintln!(
+        "epoch roots: 50 blocks, synced in {:.2} s with {} store bytes under roots ({root_bytes} bytes of root packages), {:.2} s with {} bytes whole",
+        rooted.as_secs_f64(),
+        store_bytes(&db),
+        whole.as_secs_f64(),
+        store_bytes(&dc)
+    );
+    assert!(store_bytes(&db) < store_bytes(&dc) / 3);
+
+    // A new block reaches the rooted node as usual.
+    chain(&a, 51..=51);
+    net_a.relay(&a.lock().unwrap().best_block_at(51).unwrap().1, None);
+    wait_for("block 51 to reach b", || tip(&b) == tip(&a));
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_root_that_does_not_match_the_chain_sends_the_node_back_to_whole_blocks() {
+    let _serial = serial();
+    let (da, db) = (dir("src"), dir("dst"));
+    let a = producer(&da, 50);
+    set_test_checkpoints(vec![id_at(&a, 1)]);
+
+    // A root of epoch 20 that verifies but attests another context for block 21's payment, and
+    // a root of epoch 0 whose proof is broken.
+    let rules = DevRoot::rules(&[z0_ledger::DEFAULT_PROOF_SUITE]);
+    let chain_params = a.lock().unwrap().chain().ledger().params().clone();
+    let mut other = Package::decode(&a.lock().unwrap().epochs().package(DEV_LENGTH).unwrap()).unwrap();
+    other.blocks[1].entries[0].context[40] ^= 1;
+    let (digest, _) = rules.statement_digest(&chain_params, &other.blocks).unwrap();
+    other.root.proof = DevRoot.prove(&digest, &[], &[], &[]).unwrap();
+    let mut broken = Package::decode(&a.lock().unwrap().epochs().package(0).unwrap()).unwrap();
+    broken.root.proof[0] ^= 1;
+    let roots = db.join(epochs::DIR);
+    std::fs::create_dir_all(&roots).unwrap();
+    std::fs::write(roots.join(format!("{DEV_LENGTH}.root")), other.encode()).unwrap();
+    std::fs::write(roots.join("0.root"), broken.encode()).unwrap();
+
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+    let b = open(&db);
+    assert_eq!(b.lock().unwrap().epochs().held(), [DEV_LENGTH], "the broken root is not loaded");
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to sync from a", || tip(&b) == tip(&a));
+    // Epoch 0 under a's root; block 20 under the other root, then whole from block 21 on.
+    assert_eq!(digest_heights(&db), (1..=DEV_LENGTH).collect::<Vec<_>>());
+    let epochs = b.lock().unwrap().epochs();
+    assert_eq!(epochs.held(), [0]);
+    assert!(epochs.failed(DEV_LENGTH));
+    assert!(!roots.join(format!("{DEV_LENGTH}.root")).exists());
+    assert_eq!(net_b.peers().len(), 1, "nobody is blamed");
+    set_test_checkpoints(vec![]);
+}
