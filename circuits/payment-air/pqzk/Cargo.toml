@@ -121,6 +121,10 @@ name = "payment_air"
 path = "../tests/payment_air.rs"
 
 [[test]]
+name = "pinned_proof"
+path = "../tests/pinned_proof.rs"
+
+[[test]]
 name = "proof_format"
 path = "../tests/proof_format.rs"
 
