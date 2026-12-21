@@ -2708,3 +2708,7 @@ msgstr "待機中の支払いが送信されるまで、ウォレットはサイ
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "サインアウトしました。待機中の支払いは次回のサインインまで待機します。"
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "待機中 {0} 件、{1} {2}"

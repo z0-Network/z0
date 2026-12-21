@@ -2708,3 +2708,7 @@ msgstr "Ví vẫn đăng nhập cho đến khi các khoản thanh toán đang ch
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Đã đăng xuất. Các khoản thanh toán đang chờ sẽ đợi lần đăng nhập tới."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} đang chờ, {1} {2}"

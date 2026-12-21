@@ -2709,3 +2709,7 @@ msgstr ""
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr ""
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr ""

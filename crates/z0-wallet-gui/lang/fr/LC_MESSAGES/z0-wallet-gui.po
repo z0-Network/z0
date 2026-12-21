@@ -2710,3 +2710,7 @@ msgstr "Le portefeuille reste connecté jusqu'à l'envoi des paiements en file."
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Déconnecté. Les paiements en file attendent la prochaine connexion."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} en file, {1} {2}"

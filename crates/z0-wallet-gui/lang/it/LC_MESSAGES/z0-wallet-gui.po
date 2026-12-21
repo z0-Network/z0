@@ -2710,3 +2710,7 @@ msgstr "Il portafoglio resta connesso finché i pagamenti in coda non sono invia
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Uscita effettuata. I pagamenti in coda attendono il prossimo accesso."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} in coda, {1} {2}"

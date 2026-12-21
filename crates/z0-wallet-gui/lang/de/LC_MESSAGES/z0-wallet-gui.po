@@ -2710,3 +2710,7 @@ msgstr "Die Wallet bleibt angemeldet, bis die eingereihten Zahlungen gesendet si
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Abgemeldet. Die eingereihten Zahlungen warten auf die nächste Anmeldung."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} eingereiht, {1} {2}"

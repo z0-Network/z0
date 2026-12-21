@@ -2712,3 +2712,7 @@ msgstr "Гаманець залишається в системі, доки пл
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Вихід виконано. Платежі в черзі чекають наступного входу."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "У черзі: {0}, {1} {2}"

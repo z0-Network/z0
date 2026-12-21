@@ -2708,3 +2708,7 @@ msgstr "대기 중인 결제가 전송될 때까지 지갑은 로그인 상태�
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "로그아웃되었습니다. 대기 중인 결제는 다음 로그인까지 기다립니다."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "대기 중 {0}건, {1} {2}"

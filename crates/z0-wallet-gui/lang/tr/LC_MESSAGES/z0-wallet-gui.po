@@ -2710,3 +2710,7 @@ msgstr "Sıradaki ödemeler gönderilene kadar cüzdanın oturumu açık kalır.
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Oturum kapatıldı. Sıradaki ödemeler bir sonraki oturum açmayı bekliyor."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} sırada, {1} {2}"

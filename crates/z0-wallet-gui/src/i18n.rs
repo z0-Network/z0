@@ -356,6 +356,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "The wallet stays signed in until the queued payments are sent.",
             "Signed out. The queued payments wait for the next sign-in.",
             "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup.",
+            "{0} queued, {1} {2}",
         ];
         for (code, po) in CATALOGS {
             let all = entries(po);
@@ -366,6 +367,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
         }
         for (i, (code, _)) in languages().iter().enumerate().skip(1) {
             assert!(catalogs()[i].lookup("Sends at block 24,534").is_some_and(|t| t.contains("24,534")), "{code}");
+            assert!(catalogs()[i].lookup("2 queued, 4.5 Z0").is_some_and(|t| t.contains("2") && t.contains("4.5 Z0")), "{code}");
         }
     }
 

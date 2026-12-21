@@ -2712,3 +2712,7 @@ msgstr "Кошелёк остаётся в системе, пока платеж
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Выход выполнен. Платежи в очереди ждут следующего входа."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "В очереди: {0}, {1} {2}"

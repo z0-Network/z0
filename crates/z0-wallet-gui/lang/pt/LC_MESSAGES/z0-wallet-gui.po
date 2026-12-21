@@ -2710,3 +2710,7 @@ msgstr "A carteira mantém a sessão iniciada até os pagamentos em fila serem e
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Sessão terminada. Os pagamentos em fila aguardam o próximo início de sessão."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} em fila, {1} {2}"

@@ -2712,3 +2712,7 @@ msgstr "Portfel pozostaje zalogowany, dopóki płatności z kolejki nie zostaną
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Wylogowano. Płatności w kolejce czekają na następne logowanie."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} w kolejce, {1} {2}"

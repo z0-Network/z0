@@ -2708,3 +2708,7 @@ msgstr "在排队的付款发送完成前，钱包保持登录。"
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "已退出登录。排队的付款将等待下次登录。"
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "已排队 {0} 笔，{1} {2}"

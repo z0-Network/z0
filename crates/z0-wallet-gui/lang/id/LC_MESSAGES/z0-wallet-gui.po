@@ -2708,3 +2708,7 @@ msgstr "Dompet tetap masuk sampai pembayaran yang mengantre terkirim."
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."
 msgstr "Keluar akun. Pembayaran yang mengantre menunggu sampai Anda masuk lagi."
+
+#: ui/pages/send.slint
+msgid "{0} queued, {1} {2}"
+msgstr "{0} dalam antrean, {1} {2}"
