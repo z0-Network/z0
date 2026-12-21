@@ -1417,6 +1417,10 @@ msgstr "Rohes Hex"
 msgid "Copy raw hex"
 msgstr "Rohes Hex kopieren"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "Vollständige Adresse kopieren"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "Volle Adresse verbergen"

@@ -1417,6 +1417,10 @@ msgstr "Hex grezzo"
 msgid "Copy raw hex"
 msgstr "Copia hex grezzo"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "Copia indirizzo completo"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "Nascondi indirizzo completo"

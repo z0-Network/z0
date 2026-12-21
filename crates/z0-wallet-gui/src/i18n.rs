@@ -334,6 +334,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "Your wallet now helps the network by accepting connections from other wallets. Payments stay private. You can turn this off in Settings.",
             "Confirm your queued payments",
             "They were confirmed more than two days ago. Enter your passphrase to send them, or cancel them.",
+            "Copy full address",
         ];
         for (code, po) in CATALOGS {
             let all = entries(po);

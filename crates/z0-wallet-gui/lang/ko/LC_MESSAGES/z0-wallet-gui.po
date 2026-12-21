@@ -1417,6 +1417,10 @@ msgstr "원시 hex"
 msgid "Copy raw hex"
 msgstr "원시 hex 복사"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "전체 주소 복사"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "전체 주소 숨기기"

@@ -1417,6 +1417,10 @@ msgstr "Сырой hex"
 msgid "Copy raw hex"
 msgstr "Копировать hex"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "Копировать полный адрес"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "Скрыть полный адрес"

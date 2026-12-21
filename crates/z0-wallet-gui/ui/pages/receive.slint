@@ -135,8 +135,14 @@ component AddressCard inherits Card {
     if root.show-long : VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
+            spacing: 12px;
             FieldLabel { text: @tr("FULL ADDRESS"); vertical-alignment: center; horizontal-stretch: 1; }
-            Text { text: @tr("{} characters", WalletState.address-chars); color: Theme.faint; font-size: Theme.size-small; }
+            Text { text: @tr("{} characters", WalletState.address-chars); color: Theme.faint; font-size: Theme.size-small; vertical-alignment: center; }
+            CopyButton {
+                value: WalletState.receive-short ? WalletState.address : WalletState.receive-address;
+                idle-text: root.narrow ? @tr("Copy") : @tr("Copy full address");
+                small: true;
+            }
         }
         Rectangle {
             height: 128px;

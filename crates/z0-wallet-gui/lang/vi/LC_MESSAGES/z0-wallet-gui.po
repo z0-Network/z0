@@ -1417,6 +1417,10 @@ msgstr "Hex thô"
 msgid "Copy raw hex"
 msgstr "Sao chép hex thô"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "Sao chép địa chỉ đầy đủ"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "Ẩn địa chỉ đầy đủ"

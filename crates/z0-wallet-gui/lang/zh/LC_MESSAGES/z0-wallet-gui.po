@@ -1417,6 +1417,10 @@ msgstr "原始 hex"
 msgid "Copy raw hex"
 msgstr "复制原始 hex"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "复制完整地址"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "隐藏完整地址"

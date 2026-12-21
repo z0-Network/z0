@@ -1417,6 +1417,10 @@ msgstr "生の hex"
 msgid "Copy raw hex"
 msgstr "生の hex をコピー"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "完全なアドレスをコピー"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "完全なアドレスを隠す"

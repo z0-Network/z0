@@ -1417,6 +1417,10 @@ msgstr "Hex mentah"
 msgid "Copy raw hex"
 msgstr "Salin hex mentah"
 
+#: ui/pages/receive.slint:143
+msgid "Copy full address"
+msgstr "Salin alamat lengkap"
+
 #: ui/pages/receive.slint:127
 msgid "Hide full address"
 msgstr "Sembunyikan alamat lengkap"
