@@ -51,6 +51,9 @@ const REACH: u8 = 18;
 const RULES: u8 = 19;
 const GET_DIGEST_BLOCKS: u8 = 20;
 const DIGEST_BLOCKS: u8 = 21;
+const GET_EPOCH_ROOT: u8 = 22;
+const EPOCH_ROOT: u8 = 23;
+const GET_ROOT_BLOCKS: u8 = 24;
 
 /// Smallest encodings, for the count check of a list.
 const BLOCK_MIN: usize = 12;
@@ -312,6 +315,21 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.u8(u8::from(*ok));
             w.socket(addr);
         }
+        Msg::GetEpochRoot { start } => {
+            w.u8(GET_EPOCH_ROOT);
+            w.u64(*start);
+        }
+        Msg::EpochRoot { start, package } => {
+            w.u8(EPOCH_ROOT);
+            w.u64(*start);
+            w.bytes(package);
+        }
+        Msg::GetRootBlocks { locator, below } => {
+            w.u8(GET_ROOT_BLOCKS);
+            w.u64(*below);
+            w.count(locator.len());
+            locator.iter().for_each(|k| w.raw(k));
+        }
         Msg::Rules { changes } => {
             w.u8(RULES);
             w.u32(changes.len() as u32);
@@ -378,6 +396,9 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::CheckReach { .. } => 2,
         Msg::Reach { .. } => 1 + 18,
         Msg::Rules { changes } => 4 + 40 * changes.len(),
+        Msg::GetEpochRoot { .. } => 8,
+        Msg::EpochRoot { package, .. } => 8 + 4 + package.len(),
+        Msg::GetRootBlocks { locator, .. } => 8 + 4 + 64 * locator.len(),
     }
 }
 
@@ -441,6 +462,12 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
         CHECK_REACH => Msg::CheckReach { port: r.u16("port")? },
         REACH => Msg::Reach { ok: r.bool("reach")?, addr: r.socket()? },
         RULES => Msg::Rules { changes: r.list(crate::rules::MAX_CHANGES, 40, "rules", |r| Ok((r.u64("rule height")?, r.array("rule")?)))? },
+        GET_EPOCH_ROOT => Msg::GetEpochRoot { start: r.u64("start")? },
+        EPOCH_ROOT => Msg::EpochRoot { start: r.u64("start")?, package: r.bytes(crate::epochs::MAX_PACKAGE_BYTES, "package")? },
+        GET_ROOT_BLOCKS => {
+            let below = r.u64("below")?;
+            Msg::GetRootBlocks { locator: r.list(MAX_LOCATOR, 64, "locator", |r| r.key("locator"))?, below }
+        }
         _ => return Err(UNKNOWN_TAG),
     };
     if !r.0.is_empty() {
@@ -502,6 +529,10 @@ mod tests {
             Msg::CheckReach { port: 9931 },
             Msg::Reach { ok: true, addr: "8.8.8.8:9931".parse().unwrap() },
             Msg::Rules { changes: vec![(10_000, [4; 32]), (20_000, [5; 32])] },
+            Msg::GetEpochRoot { start: 2880 },
+            Msg::EpochRoot { start: 2880, package: vec![8; 300] },
+            Msg::EpochRoot { start: 0, package: vec![] },
+            Msg::GetRootBlocks { locator: vec![[7; 64]], below: 5759 },
         ]
     }
 

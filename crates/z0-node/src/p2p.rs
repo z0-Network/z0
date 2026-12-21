@@ -341,6 +341,20 @@ pub const DIGEST_SIGNAL: BlockKey = {
     k
 };
 
+/// Sent right before [`DIGEST_SIGNAL`]: the sender speaks the epoch root messages
+/// (`GetEpochRoot`, `EpochRoot`, `GetRootBlocks`, `crate::epochs`). Earlier nodes leave it
+/// unanswered, and are never sent them.
+pub const EPOCH_SIGNAL: BlockKey = {
+    let tag = b"z0 epoch roots, version 1";
+    let mut k = [0u8; 64];
+    let mut i = 0;
+    while i < tag.len() {
+        k[i] = tag[i];
+        i += 1;
+    }
+    k
+};
+
 /// [`DIGEST_SIGNAL`] carrying `full_from`.
 pub fn digest_signal(full_from: u64) -> BlockKey {
     let mut k = DIGEST_SIGNAL;
@@ -1029,6 +1043,9 @@ struct PeerTx {
     /// One more than the height from which the peer holds every proof ([`DIGEST_SIGNAL`]);
     /// 0 when it did not say.
     digest: Arc<AtomicU64>,
+    /// The peer sent [`EPOCH_SIGNAL`], and the epochs whose root this node asked it for.
+    epochs: Arc<AtomicBool>,
+    asked_roots: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     dropped: Arc<AtomicBool>,
     /// Messages in the channel not written yet, and the channel's size.
     pending: Arc<AtomicUsize>,
@@ -1272,6 +1289,15 @@ pub enum Msg {
     /// The answer to `GetDigestBlocks`: as `Blocks`, each block marked when its body is in
     /// digest form (`crate::stripped`).
     DigestBlocks { blocks: Vec<(WireBlock, bool)>, more: bool },
+    /// The root package of the epoch starting at `start` (`crate::epochs`). Only sent to a
+    /// peer that sent [`EPOCH_SIGNAL`], as are the two below.
+    GetEpochRoot { start: u64 },
+    /// The answer: the package, empty if the sender holds none.
+    EpochRoot { start: u64, package: Vec<u8> },
+    /// As `GetBlocks`, from a node that holds the root of the epoch up to `below`: blocks up to
+    /// that height come without their payment proofs (`stripped::encode_payments`), answered
+    /// with `DigestBlocks`.
+    GetRootBlocks { locator: Vec<BlockId>, below: u64 },
 }
 
 impl Msg {
@@ -1495,7 +1521,7 @@ impl RelayStats {
             Out::Msg(Msg::NewBlock { .. }) | Out::Block(_) => &mut self.full_blocks,
             Out::Msg(Msg::GetBlockTxs { .. }) => &mut self.tx_requests,
             Out::Msg(Msg::BlockTxs { .. }) | Out::Txs(..) => &mut self.tx_answers,
-            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL && read_digest_signal(block).is_none() => &mut self.block_requests,
+            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL && *block != EPOCH_SIGNAL && read_digest_signal(block).is_none() => &mut self.block_requests,
             _ => return,
         };
         *n += 1;
@@ -3169,13 +3195,42 @@ impl Network {
     /// `hint`: the last block this peer gave us. Our own chain cannot name a place on a deep
     /// side branch, so without it the peer would send the same batch again.
     /// Below the checkpoint, a pruning node asks a peer that speaks them for digest-form blocks.
+    /// Above it, a pruning node asks a peer that speaks them for the root of the next epoch
+    /// first, and while it holds that root for blocks without their payment proofs.
     fn get_blocks_from(&self, tx: &PeerTx, hint: Option<z0_ledger::BlockId>) -> Msg {
-        let locator = hint.into_iter().chain(lock_node(&self.node).locator()).collect();
+        let locator: Vec<BlockId> = hint.into_iter().chain(lock_node(&self.node).locator()).collect();
         if tx.digest.load(Ordering::SeqCst) > 0 && self.wants_digest_form() {
             Msg::GetDigestBlocks { locator, below: crate::node::checkpoint_height() }
+        } else if let Some(m) = self.root_request(tx, &locator) {
+            m
         } else {
             Msg::GetBlocks { locator }
         }
+    }
+
+    /// `GetRootBlocks` while a root of the next block's epoch is held, `GetEpochRoot` once per
+    /// peer for an epoch the peer has whole and this node has no root for.
+    fn root_request(&self, tx: &PeerTx, locator: &[BlockId]) -> Option<Msg> {
+        if !tx.epochs.load(Ordering::SeqCst) || !self.wants_roots() {
+            return None;
+        }
+        let (next, epochs) = {
+            let n = lock_node(&self.node);
+            (n.height() + 1, n.epochs())
+        };
+        let (start, end) = epochs.epoch_of(next)?;
+        if epochs.holds(start) {
+            return Some(Msg::GetRootBlocks { locator: locator.to_vec(), below: end - 1 });
+        }
+        let ask = epochs.wanted(next).is_some() && tx.height() >= end - 1 && tx.asked_roots.lock().unwrap().insert(start);
+        ask.then_some(Msg::GetEpochRoot { start })
+    }
+
+    /// Whether this node takes blocks under epoch roots: it prunes, its network has roots and
+    /// it is past the checkpoint.
+    fn wants_roots(&self) -> bool {
+        let n = lock_node(&self.node);
+        n.prune_depth().is_some() && n.epochs().enabled() && n.height() >= crate::node::checkpoint_height()
     }
 
     /// With its tip off the checkpointed chain a node asks for whole blocks, which it can
@@ -3232,19 +3287,27 @@ impl Network {
         Offered { offer, stored, id: known.then_some(id), refetch }
     }
 
-    /// A block in digest form: taken only on the checkpointed chain, on the tip, and not by an
-    /// archive node. Its proofs are assumed; it is stored as it came and never relayed.
+    /// A block in digest form: taken only on the tip, not by an archive node, and either on the
+    /// checkpointed chain, where its proofs are assumed, or under the held root of its epoch,
+    /// which must attest exactly the payment proofs it drops; its other proofs are verified.
+    /// It is stored as it came and never relayed. A block the root does not attest ends the
+    /// digest form for its epoch: it is asked for again whole, and nobody is blamed.
     fn offer_digest(&self, b: WireBlock) -> Offered {
         let Ok(incoming) = Incoming::digest_form(&b.header, &b.seal, &b.body) else { return Offered::only(Offer::Invalid("block does not decode".into())) };
         let id = incoming.id();
-        if !crate::node::assumed_valid(incoming.height(), &id) {
-            return Offered::only(Offer::Invalid("a block in digest form off the checkpointed chain".into()));
-        }
+        let assumed = crate::node::assumed_valid(incoming.height(), &id);
         let known = Offered { offer: Offer::Known, stored: None, id: Some(id), refetch: None };
         let work = {
             let n = lock_node(&self.node);
             if n.has_block(&id) {
                 return known;
+            }
+            if !assumed && n.epochs().claims(incoming.height(), &id).is_none() {
+                // A root dropped while the answer was on its way: the blocks come again whole.
+                if n.epochs().failed(incoming.height()) {
+                    return Offered { offer: Offer::Later, stored: None, id: None, refetch: Some(n.chain().ledger().tip_id()) };
+                }
+                return Offered::only(Offer::Invalid("a block in digest form off the checkpointed chain".into()));
             }
             if n.prune_depth().is_none() {
                 return Offered::only(Offer::Invalid("a block in digest form for an archive node".into()));
@@ -3252,9 +3315,24 @@ impl Network {
             if *incoming.parent() != n.chain().ledger().tip_id() {
                 return Offered::only(Offer::Orphan);
             }
+            if !assumed && n.root_covers(&incoming) != Some(true) {
+                let epochs = n.epochs();
+                if let Some((start, _)) = epochs.epoch_of(incoming.height()) {
+                    eprintln!("z0d: block {} is not what the root of epoch {start} attests; taking that epoch whole", incoming.height());
+                    epochs.fail(start);
+                }
+                return Offered { offer: Offer::Later, stored: None, id: None, refetch: Some(n.chain().ledger().tip_id()) };
+            }
             n.block_proofs(&incoming)
         };
-        work.assume(&incoming);
+        let work = if assumed {
+            work.assume(&incoming);
+            work
+        } else {
+            let rest = work.assume_payments(&incoming);
+            rest.run(&incoming);
+            rest
+        };
         let submitted = {
             let mut n = lock_node(&self.node);
             if n.has_block(&id) {
@@ -3308,6 +3386,8 @@ impl Network {
             asked_reach: Arc::default(),
             same_rules: Arc::default(),
             digest: Arc::default(),
+            epochs: Arc::default(),
+            asked_roots: Arc::default(),
             dropped: Arc::default(),
             pending: pending.clone(),
             capacity: limits.send_queue_messages.max(1),
@@ -3339,6 +3419,7 @@ impl Network {
             let n = lock_node(&self.node);
             crate::prune::limits(&n).map_or(0, |(main, _)| main + 1)
         };
+        tx.send(Msg::GetBlock { block: EPOCH_SIGNAL });
         tx.send(Msg::GetBlock { block: digest_signal(full_from) });
         let key = self.conduct_key(addr, &identity);
         let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
@@ -3523,14 +3604,22 @@ impl Network {
                 if let Some(full_from) = read_digest_signal(block) {
                     tx.digest.store(full_from.saturating_add(1), Ordering::SeqCst);
                 }
+                if *block == EPOCH_SIGNAL {
+                    tx.epochs.store(true, Ordering::SeqCst);
+                }
+            }
+            if matches!(msg, Msg::GetEpochRoot { .. } | Msg::EpochRoot { .. } | Msg::GetRootBlocks { .. }) && !tx.epochs.load(Ordering::SeqCst) {
+                continue;
             }
             // Digest-form blocks go only to a peer that said it takes them, and never above
             // this node's own checkpoint.
             if matches!(msg, Msg::GetDigestBlocks { .. }) && tx.digest.load(Ordering::SeqCst) == 0 {
                 continue;
             }
+            let root_form = matches!(msg, Msg::GetRootBlocks { .. });
             let (msg, below, digest_form) = match msg {
                 Msg::GetDigestBlocks { locator, below } => (Msg::GetBlocks { locator }, Some(below.min(crate::node::checkpoint_height())), vec![]),
+                Msg::GetRootBlocks { locator, below } => (Msg::GetBlocks { locator }, Some(below), vec![]),
                 Msg::DigestBlocks { blocks, more } => {
                     let (blocks, digest_form) = blocks.into_iter().unzip();
                     (Msg::Blocks { blocks, more }, None, digest_form)
@@ -3541,8 +3630,9 @@ impl Network {
             // a busy peer is never silent long enough for the ping ask: while behind, ask again
             // whenever no request is open or the open one went unanswered.
             // A node that takes digest-form blocks first waits for the signal that follows them.
-            let early = matches!(msg, Msg::Hello { .. }) || signal;
-            if hello_seen && !below_finality && peer_height > lock_node(&self.node).height() && !(early && self.wants_digest_form()) && self.take_sync_lead(id) {
+            let early = matches!(msg, Msg::Hello { .. }) || signal || matches!(&msg, Msg::GetBlock { block } if *block == EPOCH_SIGNAL);
+            let waits = early && (self.wants_digest_form() || self.wants_roots());
+            if hello_seen && !below_finality && peer_height > lock_node(&self.node).height() && !waits && self.take_sync_lead(id) {
                 tx.send(self.get_blocks(tx));
             }
             match msg {
@@ -3556,7 +3646,7 @@ impl Network {
                         return "different network or genesis".into();
                     }
                     tx.note_height(height);
-                    if height > our_height && !self.wants_digest_form() && self.take_sync_lead(id) {
+                    if height > our_height && !self.wants_digest_form() && !self.wants_roots() && self.take_sync_lead(id) {
                         tx.send(self.get_blocks(tx));
                     }
                 }
@@ -3597,7 +3687,7 @@ impl Network {
                         // Below the asked height a whole block of the checkpointed chain goes out in
                         // the digest form its statements index entry holds, without reading and
                         // hashing its proofs. Any other block goes out whole.
-                        let indexed = below.and_then(|b| {
+                        let indexed = below.filter(|_| !root_form).and_then(|b| {
                             let (header, seal, stripped) = reader.read_head(r).ok()?;
                             let height = ChildHeader::from_bytes(&header)?.height;
                             if stripped || height > b || !crate::node::assumed_valid(height, &id) {
@@ -3625,9 +3715,20 @@ impl Network {
                                 more = false;
                                 break;
                             }
+                            // A peer that speaks epoch roots asks for the next part by itself.
+                            if below.is_some() && !wanted && !blocks.is_empty() && tx.epochs.load(Ordering::SeqCst) {
+                                more = true;
+                                break;
+                            }
                             read += loaded.block.header.len() + loaded.block.seal.len() + loaded.block.body.len();
                             let block = WireBlock::from(loaded.block);
-                            if loaded.stripped || !wanted { (block, loaded.stripped) } else { crate::stripped::wire(block) }
+                            if loaded.stripped || !wanted {
+                                (block, loaded.stripped)
+                            } else if root_form {
+                                crate::stripped::wire_payments(block)
+                            } else {
+                                crate::stripped::wire(block)
+                            }
                         };
                         want += block.header.len() + block.seal.len() + block.body.len();
                         if !blocks.is_empty() && want > self.batch_bytes {
@@ -3875,7 +3976,35 @@ impl Network {
                 }
                 Msg::Addr { addrs } => self.learn(conn, addrs, usize::MAX, true),
                 Msg::Full { .. } => unreachable!("handled before the rules"),
-                Msg::GetDigestBlocks { .. } | Msg::DigestBlocks { .. } => unreachable!("read as GetBlocks and Blocks"),
+                Msg::GetDigestBlocks { .. } | Msg::DigestBlocks { .. } | Msg::GetRootBlocks { .. } => unreachable!("read as GetBlocks and Blocks"),
+                Msg::GetEpochRoot { start } => {
+                    let package = lock_node(&self.node).epochs().package(start);
+                    let package = package.map(|p| p.to_vec()).unwrap_or_default();
+                    let wait = serve.take_debt(package.len() as f64);
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    if !tx.send(Msg::EpochRoot { start, package }) {
+                        return "send queue full".into();
+                    }
+                }
+                Msg::EpochRoot { start, package } => {
+                    if !tx.asked_roots.lock().unwrap().contains(&start) {
+                        continue;
+                    }
+                    self.answered_sync_lead(id);
+                    if !package.is_empty() {
+                        let epochs = lock_node(&self.node).epochs();
+                        match epochs.accept(&package) {
+                            Ok(s) if s == start => eprintln!("z0d: epoch root {start} verified: its payment proofs are not fetched"),
+                            Ok(s) => eprintln!("z0d: epoch root {s}, sent for epoch {start}, verified and kept"),
+                            Err(e) => eprintln!("z0d: epoch root {start} from a peer refused: {e}"),
+                        }
+                    }
+                    if !below_finality && peer_height > lock_node(&self.node).height() && self.take_sync_lead(id) {
+                        tx.send(self.get_blocks(tx));
+                    }
+                }
                 Msg::CheckReach { port } => {
                     if !std::mem::replace(&mut dialed_back, true) {
                         self.dial_back(conn, port, tx);
@@ -4204,7 +4333,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -4220,7 +4349,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -4231,7 +4360,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));
