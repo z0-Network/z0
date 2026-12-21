@@ -376,6 +376,11 @@ struct ProveJob {
     prep: bool,
     /// A background merge of small notes ([`crate::tidy`]).
     tidy: bool,
+    /// The queued payment this proves: it goes back to the front of the queue when the wallet
+    /// signs out first ([`Core::requeue_proving`]).
+    queued: Option<z0_wallet::scan::QueuedSend>,
+    /// The wallet signed out meanwhile: the proof is never submitted.
+    discard: bool,
 }
 
 pub struct Core {
@@ -971,6 +976,7 @@ impl Core {
     /// Drop the open wallet (its data key is zeroized with it) and the address book. The
     /// staking daemon is not touched here (the idle auto-lock keeps it running).
     fn sign_out(&mut self, out: &mut Vec<Event>) {
+        self.requeue_proving();
         self.cancel_job();
         if let Some(m) = self.merging.as_mut() {
             m.discard = true;
@@ -992,6 +998,26 @@ impl Core {
         out.push(Event::Wallet(None));
         out.push(Event::Contacts { shown: Vec::new(), all: Vec::new() });
         out.push(Event::Sync(SyncStatus::Idle));
+    }
+
+    /// Put the queued payment being proved back at the front of the queue, saved, and make sure
+    /// its proof is never submitted. One whose inputs this wallet already saw spent or pending
+    /// reached the node and stays sent.
+    fn requeue_proving(&mut self) {
+        let (Some(job), Some(o)) = (self.job.as_mut(), self.open.as_mut()) else { return };
+        let Some(q) = job.queued.take() else { return };
+        job.discard = true;
+        let scan = o.wallet.scan_mut();
+        let sent = job.prepared.inputs.iter().any(|c| {
+            scan.pending.iter().any(|p| p.inputs.contains(c)) || scan.notes.iter().any(|n| &n.commitment == c && n.spent_height.is_some())
+        });
+        if sent {
+            return;
+        }
+        scan.queued_sends.insert(0, q);
+        if let Err(e) = o.wallet.save(&o.path) {
+            crate::log::line(&format!("queued payment not saved at sign-out: {e}"));
+        }
     }
 
     /// Whether the idle lock waits: while a payment is proved (the job needs the open wallet to
@@ -1192,8 +1218,13 @@ impl Core {
         }
         let Ok((req, opts)) = req else { return };
         let inputs = self.settings.prover.several_inputs(crate::model::SEND_INPUTS);
-        if let Err(e) = self.prepare_and_prove_with(&req, inputs, &opts, held.keys, out) {
-            out.push(Event::Send(SendStatus::Failed(e.to_string())));
+        match self.prepare_and_prove_with(&req, inputs, &opts, held.keys, out) {
+            Ok(()) => {
+                if let Some(j) = self.job.as_mut() {
+                    j.queued = Some(q);
+                }
+            }
+            Err(e) => out.push(Event::Send(SendStatus::Failed(e.to_string()))),
         }
     }
 
@@ -1346,7 +1377,7 @@ impl Core {
             }),
         }
         .map_err(WalletError::Io)?;
-        self.job = Some(ProveJob { thread, cancel, progress, prepared, last_report: 0, automatic: false, prep: false, tidy: false });
+        self.job = Some(ProveJob { thread, cancel, progress, prepared, last_report: 0, automatic: false, prep: false, tidy: false, queued: None, discard: false });
         out.push(Event::Send(SendStatus::Proving { elapsed_secs: 0, percent: 0 }));
         Ok(())
     }
@@ -1505,6 +1536,7 @@ impl Core {
         let status = match result {
             Err(_) if cancelled => SendStatus::Cancelled,
             Err(e) => SendStatus::Failed(e.to_string()),
+            Ok(_) if job.discard => SendStatus::Cancelled,
             Ok(proof) => {
                 if !job.prep && !job.tidy {
                     out.push(Event::Send(SendStatus::Submitting));
@@ -1689,6 +1721,7 @@ impl Core {
 
     /// Stop proving, the staking daemon and the built-in node.
     pub fn shutdown(&mut self) {
+        self.requeue_proving();
         self.held = None;
         self.cancel_job();
         self.stop_daemon();
@@ -1897,6 +1930,7 @@ impl Core {
                 out.push(Event::Done { op: Op::SignIn, result: r.map_err(|e| e.to_string()) });
             }
             Command::SignOut => {
+                self.requeue_proving();
                 let queued = self.open.as_ref().is_some_and(|o| !o.wallet.scan().queued_sends.is_empty());
                 self.sign_out(&mut out);
                 if queued {

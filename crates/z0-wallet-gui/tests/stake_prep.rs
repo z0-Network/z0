@@ -7,7 +7,7 @@
 mod wallet_flow;
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -515,6 +515,166 @@ fn the_idle_lock_waits_for_the_queued_payment_then_locks() {
     assert!(w.scan().queued_sends.is_empty());
     assert!(w.scan().pending.iter().any(|p| p.amount == 2 * COIN && p.mined_height.is_none()), "recorded before the lock");
     assert_eq!(mine(&node, "someone-else"), 1, "the queued payment");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Wallet `a` signed in with both 120 Z0 notes spent and 2 Z0 queued on their confirming
+/// change. Proofs are made once `open` is set; with `early` set the prover hands the payment
+/// to the node itself before that, as a payment that reached it already.
+fn queued_on_change(tag: &str, open: &Arc<AtomicBool>, early: &Arc<AtomicBool>) -> (std::path::PathBuf, Arc<Mutex<Node>>, Core) {
+    let (d, node) = setup(tag);
+    let path = d.join("a.json");
+    let pw = std::str::from_utf8(PASS).unwrap();
+    let to = Wallet::open(&d.join("m.json"), PASS).unwrap().capability_hex().to_string();
+    let send = |amount: &str| Command::Send { recipient: to.clone(), amount: amount.into(), fee: String::new(), pass: pass(pw) };
+    let (gate, early, n) = (open.clone(), early.clone(), node.clone());
+    let prove = Arc::new(move |p: &PreparedSend, _: &AtomicBool| -> Result<ProofOutput, WalletError> {
+        let proof = proof_for(&p.statement, &p.context);
+        if early.load(Ordering::Relaxed) {
+            z0_wallet::submit(&mut wallet_flow::InProcess(&n), p, &proof)?;
+        }
+        while !gate.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ProofOutput { proof, elapsed: Duration::ZERO, proof_suite: 1 })
+    });
+    let mut c = core(&node).with_prove_override(prove);
+    sign_in(&mut c, &path);
+    for amount in ["115", "116"] {
+        c.handle(send(amount), Instant::now());
+        let t = Instant::now();
+        while c.is_proving() || !Wallet::open(&path, PASS).unwrap().scan().pending.iter().any(|p| p.amount == z0_wallet::send::parse_amount(amount).unwrap()) {
+            assert!(t.elapsed() < Duration::from_secs(60), "not submitted");
+            c.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert_eq!(mine(&node, "someone-else"), 2);
+    let ev = c.handle(send("2"), Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Queued { .. }))), "{ev:?}");
+    (d, node, c)
+}
+
+fn sign_in(c: &mut Core, path: &Path) {
+    c.start(Instant::now());
+    let ev = c.handle(Command::SignIn { path: path.to_path_buf(), pass: pass(std::str::from_utf8(PASS).unwrap()) }, Instant::now());
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignIn, result: Ok(_) })), "{ev:?}");
+    c.tick(Instant::now());
+}
+
+/// Mine and sync until the queued payment is taken off the queue to be proved.
+fn until_queue_proves(c: &mut Core, node: &Mutex<Node>, path: &Path) {
+    let mut blocks = 0;
+    while !c.is_proving() {
+        assert!(blocks < 60, "the queued payment never started");
+        mine(node, "someone-else");
+        blocks += 1;
+        c.handle(Command::SyncNow, Instant::now());
+        c.tick(Instant::now());
+    }
+    assert!(Wallet::open(path, PASS).unwrap().scan().queued_sends.is_empty(), "taken off the queue to be proved");
+}
+
+/// Tick until the dropped proof is done; nothing is submitted.
+fn until_proof_dropped(c: &mut Core) {
+    let t = Instant::now();
+    while c.is_proving() {
+        assert!(t.elapsed() < Duration::from_secs(30), "the proof never finished");
+        let ev = c.tick(Instant::now());
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. } | SendStatus::Unconfirmed { .. }))), "{ev:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Signed out by hand while the queued payment is proved: it goes back to the front of the
+/// queue in the wallet file, its proof is never submitted, and the next sign-in sends it once.
+#[test]
+fn a_sign_out_while_proving_puts_the_queued_payment_back() {
+    let (open, early) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (d, node, mut c) = queued_on_change("gui-queue-signout", &open, &early);
+    let path = d.join("a.json");
+    let queued = Wallet::open(&path, PASS).unwrap().scan().queued_sends.clone();
+    assert_eq!(queued.len(), 1);
+    open.store(false, Ordering::Relaxed);
+    until_queue_proves(&mut c, &node, &path);
+
+    let ev = c.handle(Command::SignOut, Instant::now());
+    assert!(!c.is_signed_in() && !c.keys_held());
+    let msg = ev.iter().find_map(|e| if let Event::Done { op: Op::SignOut, result: Ok(m) } = e { Some(m.as_str()) } else { None });
+    assert_eq!(msg, Some("Signed out. The queued payments wait for the next sign-in."), "{ev:?}");
+    assert_eq!(Wallet::open(&path, PASS).unwrap().scan().queued_sends, queued);
+
+    // The proof is made after all: it is dropped.
+    open.store(true, Ordering::Relaxed);
+    until_proof_dropped(&mut c);
+    assert_eq!(mine(&node, "someone-else"), 0);
+
+    // The next sign-in sends it, once.
+    sign_in(&mut c, &path);
+    let mut blocks = 0;
+    loop {
+        assert!(blocks < 60, "the queued payment never went out");
+        let ev = c.tick(Instant::now());
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Failed(_)))), "{ev:?}");
+        if ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. }))) {
+            break;
+        }
+        if !c.is_proving() {
+            mine(&node, "someone-else");
+            blocks += 1;
+            c.handle(Command::SyncNow, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(mine(&node, "someone-else"), 1, "the queued payment");
+    for _ in 0..5 {
+        c.handle(Command::SyncNow, Instant::now());
+        c.tick(Instant::now());
+        assert!(!c.is_proving());
+        assert_eq!(mine(&node, "someone-else"), 0);
+    }
+    assert!(Wallet::open(&path, PASS).unwrap().scan().queued_sends.is_empty());
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A queued payment that reached the node while it was proved counts as sent: a sign-out
+/// then does not queue it again, and it is never sent a second time.
+#[test]
+fn a_queued_payment_that_reached_the_node_is_not_queued_again() {
+    let (open, early) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (d, node, mut c) = queued_on_change("gui-queue-reached", &open, &early);
+    let path = d.join("a.json");
+    open.store(false, Ordering::Relaxed);
+    early.store(true, Ordering::Relaxed);
+    until_queue_proves(&mut c, &node, &path);
+
+    // Mined, and the wallet sees its notes spent while the proof is still being made.
+    let t = Instant::now();
+    while mine(&node, "someone-else") == 0 {
+        assert!(t.elapsed() < Duration::from_secs(30), "never reached the node");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.handle(Command::SyncNow, Instant::now());
+    c.tick(Instant::now());
+    assert!(c.is_proving());
+
+    let ev = c.handle(Command::SignOut, Instant::now());
+    assert!(!c.is_signed_in());
+    assert!(!ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignOut, .. })), "{ev:?}");
+    assert!(Wallet::open(&path, PASS).unwrap().scan().queued_sends.is_empty());
+    open.store(true, Ordering::Relaxed);
+    until_proof_dropped(&mut c);
+
+    sign_in(&mut c, &path);
+    for _ in 0..5 {
+        assert_eq!(mine(&node, "someone-else"), 0);
+        c.handle(Command::SyncNow, Instant::now());
+        c.tick(Instant::now());
+        assert!(!c.is_proving());
+    }
+    assert!(Wallet::open(&path, PASS).unwrap().scan().queued_sends.is_empty());
     drop(c);
     let _ = std::fs::remove_dir_all(&d);
 }
