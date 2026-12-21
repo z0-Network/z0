@@ -2673,3 +2673,30 @@ msgstr "发送"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "确定"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "已排队"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "等待您在发送页输入口令"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "付款已排队，{0} {1} 至 {2}，队列中第 {3} 笔，共 {4} 笔"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "队列中第 {0} 笔，共 {1} 笔，至 {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "于区块 {} 发送"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "在前一笔付款之后"

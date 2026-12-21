@@ -2675,3 +2675,30 @@ msgstr "Gönder"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "Tamam"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "Sırada"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Gönder sayfasında parolanızı bekliyor"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Ödeme sıraya alındı, {2} adresine {0} {1}, sırada {3}/{4}"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "Sırada {0}/{1}, alıcı {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "{}. blokta gönderilir"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Önceki ödemeden sonra"

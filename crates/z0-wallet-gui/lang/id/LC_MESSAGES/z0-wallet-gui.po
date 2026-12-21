@@ -2673,3 +2673,30 @@ msgstr "Kirim"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "Antre"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Menunggu frasa sandi Anda di Kirim"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Pembayaran antre, {0} {1} ke {2}, {3} dari {4} dalam antrean"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} dari {1} dalam antrean, ke {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Dikirim di blok {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Setelah pembayaran sebelumnya"

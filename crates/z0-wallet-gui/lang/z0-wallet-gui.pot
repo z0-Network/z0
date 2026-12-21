@@ -2674,3 +2674,30 @@ msgstr ""
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr ""
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr ""
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr ""
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr ""
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr ""
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr ""
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr ""

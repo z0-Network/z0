@@ -2675,3 +2675,30 @@ msgstr "Les envoyer"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "En file"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Attend votre phrase secrète dans Envoyer"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Paiement en file, {0} {1} à {2}, {3} sur {4} dans la file"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} sur {1} dans la file, à {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Envoi au bloc {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Après le paiement précédent"

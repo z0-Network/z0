@@ -2675,3 +2675,30 @@ msgstr "Enviarlos"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "Aceptar"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "En cola"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Espera su frase de contraseña en Enviar"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Pago en cola, {0} {1} a {2}, {3} de {4} en la cola"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} de {1} en la cola, a {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Se envía en el bloque {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Después del pago anterior"

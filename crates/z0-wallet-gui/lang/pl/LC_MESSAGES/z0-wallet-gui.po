@@ -2677,3 +2677,30 @@ msgstr "Wyślij je"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "W kolejce"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Czeka na Twoje hasło w zakładce Wyślij"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Płatność w kolejce, {0} {1} do {2}, {3} z {4} w kolejce"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} z {1} w kolejce, do {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Wyśle w bloku {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Po poprzedniej płatności"

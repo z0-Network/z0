@@ -2673,3 +2673,30 @@ msgstr "보내기"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "확인"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "대기 중"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "보내기에서 암호문 입력을 기다립니다"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "결제 대기 중, {2}에게 {0} {1}, 대기열 {4}건 중 {3}번째"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "대기열 {1}건 중 {0}번째, {2}에게"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "블록 {}에서 전송"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "앞선 결제 다음"

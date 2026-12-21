@@ -346,6 +346,27 @@ msgstr "Node offline: z0d ist nicht erreichbar"
     }
 
     #[test]
+    fn queued_payment_text_is_translated_everywhere() {
+        let ids = [
+            "Queued",
+            "Waits for your passphrase on Send",
+            "Payment queued, {0} {1} to {2}, {3} of {4} in the queue",
+            "{0} of {1} in the queue, to {2}",
+            "After the payment before it",
+        ];
+        for (code, po) in CATALOGS {
+            let all = entries(po);
+            for id in ids {
+                let found = all.iter().find(|(i, _)| i == id);
+                assert!(found.is_some_and(|(_, t)| !t.is_empty() && t != id), "{code}: {id:?} is not translated");
+            }
+        }
+        for (i, (code, _)) in languages().iter().enumerate().skip(1) {
+            assert!(catalogs()[i].lookup("Sends at block 24,534").is_some_and(|t| t.contains("24,534")), "{code}");
+        }
+    }
+
+    #[test]
     fn app_text_reaches_every_catalog() {
         use crate::model::{NodeStatus, SendStatus, SyncStatus};
         let texts = [

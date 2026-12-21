@@ -2677,3 +2677,30 @@ msgstr "Надіслати їх"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "У черзі"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Чекає на ваш пароль на сторінці «Надіслати»"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Платіж у черзі, {0} {1} для {2}, {3} з {4} у черзі"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} з {1} у черзі, для {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Надсилання в блоці {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Після попереднього платежу"

@@ -2677,3 +2677,30 @@ msgstr "Отправить их"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "В очереди"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Ждёт ваш пароль на странице «Отправить»"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Платёж в очереди, {0} {1} для {2}, {3} из {4} в очереди"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} из {1} в очереди, для {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Отправка в блоке {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "После предыдущего платежа"

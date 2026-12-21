@@ -2675,3 +2675,30 @@ msgstr "Inviali"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "In coda"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Attende la sua passphrase in Invia"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Pagamento in coda, {0} {1} a {2}, {3} di {4} in coda"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "{0} di {1} in coda, a {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Invio al blocco {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Dopo il pagamento precedente"

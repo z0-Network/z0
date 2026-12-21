@@ -19,10 +19,12 @@ pub struct NoteRow {
     pub mature: bool,
     pub status: String,
     pub commitment: String,
-    /// 0 miner reward, 1 development reward, 2 staking claim, 3 payment received.
+    /// 0 miner reward, 1 development reward, 2 staking claim, 3 payment received, 6 payment
+    /// sent, 7 change, 8 queued payment (`height` is then its place in the queue and
+    /// `commitment` its recipient).
     pub kind: i32,
     /// Short status for the activity list: `Spendable`, `Maturing`, `Confirming`, `Sending`,
-    /// `Spent`.
+    /// `Spent`, `Queued`.
     pub badge: String,
     /// What is left until spendable (`10,077 blocks, ~7 days`), empty when nothing is.
     pub eta: String,
@@ -223,7 +225,8 @@ impl WalletView {
             });
         rows.extend(heights.into_iter().zip(notes));
         rows.sort_by(|a, b| b.0.cmp(&a.0));
-        let notes: Vec<NoteRow> = rows.into_iter().map(|r| r.1).collect();
+        // Queued payments lead the list, so nobody sends one again unaware.
+        let notes: Vec<NoteRow> = queued_rows(scan, queue_at).into_iter().chain(rows.into_iter().map(|r| r.1)).collect();
         let address = wallet.address();
         let largest_spendable = payable(scan);
         let mergeable = mergeable(scan, wallet.network(), merge_inputs_for(wallet.network()));
@@ -839,6 +842,39 @@ pub fn check_amount_queued(amount: &str, fee: &str, largest: u64, queue: (u64, u
     }
 }
 
+/// The Activity rows of the queued payments, in the order they go out: the first once the
+/// confirming note spendable at `queue_at` is, each later one after the one before it.
+fn queued_rows(scan: &z0_wallet::ScanState, queue_at: u64) -> Vec<NoteRow> {
+    scan.queued_sends
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let to = match q.label.as_str() {
+                "" => hex::decode(&q.to).map(|c| z0_wallet::fingerprint(&c)).unwrap_or_default(),
+                label => label.to_string(),
+            };
+            let eta = match i {
+                0 if queue_at > 0 => format!("Sends at block {}", format::count(queue_at)),
+                0 => String::new(),
+                _ => "After the payment before it".to_string(),
+            };
+            NoteRow {
+                height: (i + 1).to_string(),
+                role: "Payment queued".into(),
+                amount: z0_wallet::send::parse_amount(&q.amount).map_or_else(|_| q.amount.clone(), format::amount),
+                mature: false,
+                status: "Queued".into(),
+                commitment: to,
+                kind: 8,
+                badge: "Queued".into(),
+                eta,
+                progress: 0,
+                id: String::new(),
+            }
+        })
+        .collect()
+}
+
 /// Fee room kept per queued payment: its own fee floor and three inputs.
 pub const QUEUE_MARGIN: u64 = z0_wallet::FEE_FLOOR.0 + 3 * z0_wallet::FEE_FLOOR.1;
 
@@ -1231,6 +1267,29 @@ mod tests {
         let other = parse_request(&link.text, "z0-main");
         assert!(other.is_link && !other.ok && !other.error.is_empty());
         assert!(!parse_request(&w.address(), "z0-dev").is_link);
+    }
+
+    #[test]
+    fn activity_shows_each_queued_payment_first_in_queue_order() {
+        let mut w = Wallet::create("z0-dev", b"view model test", KdfParams::insecure_for_tests()).unwrap();
+        let friend = Wallet::create("z0-dev", b"view model test", KdfParams::insecure_for_tests()).unwrap();
+        let queued = |label: &str, amount: &str| z0_wallet::scan::QueuedSend {
+            to: friend.capability_hex().into(),
+            tag: String::new(),
+            label: label.into(),
+            amount: amount.into(),
+            fee: String::new(),
+            created_unix: 0,
+        };
+        w.scan_mut().queued_sends = vec![queued("Payee", "2"), queued("", "3.5")];
+        let v = WalletView::new(&w, Path::new("w.json"));
+        assert_eq!(v.queued_sends, 2);
+        assert_eq!(v.notes.len(), 2);
+        let row = |n: &NoteRow| (n.kind, n.height.clone(), n.commitment.clone(), n.amount.clone(), n.badge.clone(), n.eta.clone());
+        assert_eq!(row(&v.notes[0]), (8, "1".into(), "Payee".into(), "2.00000000".into(), "Queued".into(), String::new()));
+        assert_eq!(row(&v.notes[1]), (8, "2".into(), friend.fingerprint(), "3.50000000".into(), "Queued".into(), "After the payment before it".into()));
+        assert_eq!(v.notes[0].role, "Payment queued");
+        assert!(queued_rows(w.scan(), 24_534)[0].eta == "Sends at block 24,534");
     }
 
     #[test]

@@ -2673,3 +2673,30 @@ msgstr "Gửi"
 #: ui/pages/balance.slint
 msgid "OK"
 msgstr "OK"
+
+#: ui/pages/balance.slint
+msgid "Queued"
+msgstr "Đang chờ"
+
+#: ui/pages/balance.slint
+msgid "Waits for your passphrase on Send"
+msgstr "Đang chờ cụm mật khẩu của bạn ở trang Gửi"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "Payment queued, {0} {1} to {2}, {3} of {4} in the queue"
+msgstr "Thanh toán đang chờ, {0} {1} đến {2}, thứ {3}/{4} trong hàng đợi"
+
+#: ui/pages/balance.slint
+#, c-format
+msgid "{0} of {1} in the queue, to {2}"
+msgstr "Thứ {0}/{1} trong hàng đợi, đến {2}"
+
+#: src/model.rs
+#, c-format
+msgid "Sends at block {}"
+msgstr "Gửi ở khối {}"
+
+#: src/model.rs
+msgid "After the payment before it"
+msgstr "Sau khoản thanh toán trước"

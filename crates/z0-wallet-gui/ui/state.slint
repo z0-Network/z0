@@ -12,9 +12,10 @@ export struct NoteRow {
     status: string,
     commitment: string,
     // 0 miner reward, 1 development reward, 2 staking claim, 3 payment received, 4 founder
-    // reward, 5 launch reserve (emission v2).
+    // reward, 5 launch reserve (emission v2), 6 payment sent, 7 change, 8 queued payment
+    // (height: its place in the queue, commitment: its recipient).
     kind: int,
-    // Spendable, Maturing, Confirming, Sending or Spent.
+    // Spendable, Maturing, Confirming, Sending, Spent or Queued.
     badge: string,
     // "10,077 blocks, ~7 days" until spendable; empty when nothing is left.
     eta: string,
