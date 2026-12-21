@@ -179,3 +179,31 @@ fn a_branch_commits_to_its_own_states_and_is_learned_on_trial() {
     assert_eq!(l.state_commitment_after(&branch[4]), other.state_commitment_after(&branch[4]));
     assert_eq!(l.history_root(7).unwrap(), l.chain_state(6).unwrap().history_root);
 }
+
+#[test]
+fn a_trial_that_cannot_go_back_stops_the_ledger() {
+    let mut l = ledger();
+    l.set_state_commitments(2).unwrap();
+    let mut tip = l.genesis_id();
+    for h in 1..=6 {
+        tip = l.accept_block(tip, body(h)).unwrap().0;
+    }
+    let mut parent = l.block_at(3).unwrap();
+    let mut branch = vec![];
+    for h in 4..=7 {
+        parent = l.accept_block(parent, block(200 + h, &[[0xE0 + h as u8; 64]], vec![])).unwrap().0;
+        branch.push(parent);
+    }
+    // One failure on the way back is retried.
+    let digest = l.state_digest();
+    l.fail_way_back = 1;
+    l.state_commitment_by_trial(&branch[1]).unwrap();
+    assert_eq!((l.tip_id(), l.state_digest(), l.is_stranded()), (tip, digest, false));
+    // A second one leaves the ledger refusing everything instead of carrying on off its branch.
+    l.fail_way_back = 2;
+    assert!(matches!(l.state_commitment_by_trial(&branch[3]), Err(LedgerError::Internal(_))));
+    assert!(l.is_stranded());
+    assert!(matches!(l.accept_block(l.tip_id(), body(8)), Err(LedgerError::Internal(_))));
+    assert!(matches!(l.reorganize_to(tip), Err(LedgerError::Internal(_))));
+    assert!(matches!(l.finalize(1), Err(LedgerError::Internal(_))));
+}

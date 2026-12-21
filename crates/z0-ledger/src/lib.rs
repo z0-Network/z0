@@ -733,6 +733,11 @@ pub struct Ledger {
     tip_record: Option<commitment::ChainState>,
     /// Commitments of the states after blocks that were connected and are no longer active.
     side_states: HashMap<BlockId, Digest64>,
+    /// A trial connection could not go back to the previous tip: the ledger refuses all work.
+    stranded: bool,
+    /// Failures injected into the way back of a trial connection.
+    #[cfg(test)]
+    fail_way_back: u8,
 }
 
 impl Ledger {
@@ -813,6 +818,9 @@ impl Ledger {
             states: VecDeque::new(),
             tip_record: None,
             side_states: HashMap::new(),
+            stranded: false,
+            #[cfg(test)]
+            fail_way_back: 0,
         }
     }
 
@@ -1822,6 +1830,7 @@ impl Ledger {
     /// (empty) of a block whose proofs need no verification: `digest` then has its digest.
     pub fn accept_block_digested(&mut self, parent: BlockId, body: BlockBody, stake: Vec<StakeTx>, digest: BodyDigest) -> Result<(BlockId, Accepted), LedgerError> {
         debug_assert!(digest.covers(&body, &stake), "a body digest of other bytes");
+        self.check_stranded()?;
         if !stake::within_block_limits(&stake) {
             return Err(LedgerError::BlockLimits);
         }
@@ -1890,6 +1899,7 @@ impl Ledger {
     /// Make `target` (a known block) the tip. Fails without any state change if the fork point
     /// is below the finalized height or any block on the new branch is invalid.
     pub fn reorganize_to(&mut self, target: BlockId) -> Result<(), LedgerError> {
+        self.check_stranded()?;
         if self.invalid.contains(&target) {
             return Err(LedgerError::KnownInvalid);
         }
@@ -1944,6 +1954,7 @@ impl Ledger {
     /// Mark the active block at `height` final. Undo data and competing blocks at or below it are
     /// dropped; nothing at or below it can be disconnected afterwards.
     pub fn finalize(&mut self, height: u64) -> Result<(), LedgerError> {
+        self.check_stranded()?;
         if height < self.finalized || height > self.tip_height() {
             return Err(LedgerError::FinalizeOutOfRange);
         }

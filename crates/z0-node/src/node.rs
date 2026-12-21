@@ -1710,6 +1710,9 @@ impl Node {
         let (id, outcome) = match submitted {
             Ok(v) => v,
             Err(e) => {
+                if self.chain.ledger().is_stranded() {
+                    self.poisoned = true;
+                }
                 if matches!(e, ChainError::Ledger(LedgerError::BelowReorgHorizon)) {
                     self.reorgs.beyond_horizon += 1;
                 }

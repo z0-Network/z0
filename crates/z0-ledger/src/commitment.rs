@@ -15,6 +15,7 @@ use crate::{hash, BlockId, Ledger, LedgerError};
 
 /// Full state records kept for the newest heights (`chain_state`).
 const KEPT_STATES: usize = 1024;
+const STRANDED: &str = "the ledger is not on the branch the chain follows; restart the node";
 
 /// The chain state after one block, as a header above it commits to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +172,8 @@ impl Ledger {
 
     /// As `state_commitment_after`, connecting the branch of a stored block on trial when its
     /// state is not known, and going back to the previous tip. A branch that fails to connect
-    /// is refused as by `reorganize_to`.
+    /// is refused as by `reorganize_to`. If the way back fails twice the ledger is left
+    /// stranded ([`Self::is_stranded`]) and refuses all further work.
     pub fn state_commitment_by_trial(&mut self, id: &BlockId) -> Result<Digest64, LedgerError> {
         if let Some(c) = self.state_commitment_after(id) {
             return Ok(c);
@@ -179,8 +181,36 @@ impl Ledger {
         let old = self.tip_id();
         self.reorganize_to(*id)?;
         let c = self.state_commitment_after(id).ok_or(LedgerError::Internal("no state at the tip"));
-        self.reorganize_to(old).map_err(|_| LedgerError::Internal("previous branch failed to reconnect"))?;
+        if let Err(first) = self.go_back(old) {
+            if let Err(again) = self.go_back(old) {
+                eprintln!("z0 ledger: cannot reconnect the previous tip after a trial ({first}, then {again}); stopping");
+                self.stranded = true;
+                return Err(LedgerError::Internal(STRANDED));
+            }
+        }
         c
+    }
+
+    fn go_back(&mut self, old: BlockId) -> Result<(), LedgerError> {
+        #[cfg(test)]
+        if self.fail_way_back > 0 {
+            self.fail_way_back -= 1;
+            return Err(LedgerError::Internal("injected failure"));
+        }
+        self.reorganize_to(old)
+    }
+
+    /// Whether a trial connection left the ledger off the branch the node follows. It then
+    /// refuses blocks, reorganizations and finality until it is opened again.
+    pub fn is_stranded(&self) -> bool {
+        self.stranded
+    }
+
+    pub(crate) fn check_stranded(&self) -> Result<(), LedgerError> {
+        if self.stranded {
+            return Err(LedgerError::Internal(STRANDED));
+        }
+        Ok(())
     }
 
     fn history_node(&self, pos: u64) -> Option<Digest64> {

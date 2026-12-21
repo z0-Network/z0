@@ -70,7 +70,9 @@ pub fn report(n: &Node, peers: Option<(usize, usize)>, now: u64) -> Value {
             c.slot, c.kind
         ));
     }
-    if n.is_poisoned() {
+    if chain.ledger().is_stranded() {
+        reasons.push("node: the ledger could not go back to its branch after a trial connection and every later block is refused; restart z0d".into());
+    } else if n.is_poisoned() {
         reasons.push("node: a block could not be written to disk and every later block is refused; check the disk, then restart z0d".into());
     }
     match peers {
