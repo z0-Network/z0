@@ -128,8 +128,9 @@ struct Cli {
     /// (counted in blocks of the network's block time), on top of the wait until it is final.
     #[arg(long, env = "Z0_OWN_SPEND_WAIT", default_value_t = 0)]
     own_spend_wait: u64,
-    /// Confirmations after which `get_transfers` marks a transfer `safe` to credit when it is
-    /// not final yet (the chain runs without finality or finality stalled). 0: final only.
+    /// Confirmations after which `get_transfers` marks a transfer `safe` to credit while the
+    /// chain runs without finality or finality stalled (default 40, twenty minutes). While
+    /// finality runs `safe` means final. 0: final only.
     #[arg(long, env = "Z0_CREDIT_DEPTH", default_value_t = z0_wallet::transfers::CREDIT_DEPTH)]
     credit_depth: u64,
     /// Seconds between background syncs with z0d. Reads answer from memory in between; 0

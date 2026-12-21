@@ -6,18 +6,32 @@
 //! height is that of the block that spent the input note.
 //!
 //! Confirmations count the block itself (`tip - height + 1`). `final` is `height <=` the node's
-//! finalized height at the last sync. `safe` is final, or at least the credit depth deep
-//! ([`CREDIT_DEPTH`] unless the caller sets another): what an exchange credits on, also while
-//! the chain has no finality (finalized height 0) or finality has stalled.
+//! finalized height at the last sync. `safe` is what an exchange credits on ([`is_safe`]): while
+//! finality runs, final; while the chain has no finality (finalized height 0) or no checkpoint
+//! was final in the last credit depth of blocks, at least the credit depth deep
+//! ([`CREDIT_DEPTH`] unless the caller sets another).
 
 use serde_json::{json, Value};
 
-use crate::scan::NoteRole;
+use crate::scan::{NoteRole, ScanState};
 use crate::Wallet;
 
-/// Confirmations after which a transfer is safe to credit without finality: 20 blocks, ten
-/// minutes at 30 s a block, the depth of the chain's anchor.
-pub const CREDIT_DEPTH: u64 = 20;
+/// Confirmations after which a transfer is safe to credit without finality: 40 blocks, twenty
+/// minutes at 30 s a block. The chain is merge-mined, so a short private branch costs an attacker
+/// little; raise it for large amounts.
+pub const CREDIT_DEPTH: u64 = 40;
+
+/// Whether a transfer mined at `height` is safe to credit: final; or, while no checkpoint was
+/// final within the last `depth` blocks (finality off or stalled), `depth` confirmations deep.
+/// With `depth` 0 only final transfers are safe.
+pub fn is_safe(scan: &ScanState, height: u64, depth: u64) -> bool {
+    let tip = scan.cursor().map_or(0, |c| c.height);
+    if height <= scan.finalized {
+        return true;
+    }
+    let finality_runs = scan.finalized > 0 && tip.saturating_sub(scan.finalized) < depth;
+    depth > 0 && !finality_runs && height <= tip && tip - height + 1 >= depth
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -92,7 +106,7 @@ pub fn list_at_depth(wallet: &Wallet, incoming: bool, outgoing: bool, min_height
     let s = wallet.scan();
     let tip = s.cursor().map_or(0, |c| c.height);
     let conf = |h: u64| if h <= tip { tip - h + 1 } else { 0 };
-    let safe = |h: u64| h <= s.finalized || (depth > 0 && conf(h) >= depth);
+    let safe = |h: u64| is_safe(s, h, depth);
     let change: std::collections::BTreeSet<&str> = s.sent.iter().flat_map(|p| p.change_outputs.iter().map(String::as_str)).collect();
     let mut out = Vec::new();
     if incoming {
@@ -175,10 +189,26 @@ mod tests {
         w.scan_mut().recent = vec![BlockRef { height: 100, id: String::new() }];
         let safe = |w: &Wallet, depth: u64| list_at_depth(w, true, false, 0, depth).iter().map(|t| (t.confirmations, t.is_final, t.safe)).collect::<Vec<_>>();
         assert_eq!(safe(&w, 20), [(20, false, true), (19, false, false), (1, false, false)]);
-        assert_eq!(list(&w, true, false, 0).iter().map(|t| t.safe).collect::<Vec<_>>(), [true, false, false], "the default depth");
+        assert_eq!(list(&w, true, false, 0).iter().map(|t| t.safe).collect::<Vec<_>>(), [false, false, false], "the default depth");
         assert_eq!(safe(&w, 0), [(20, false, false), (19, false, false), (1, false, false)], "depth 0: final only");
         w.scan_mut().finalized = 82;
         assert_eq!(safe(&w, 0), [(20, true, true), (19, true, true), (1, false, false)]);
         assert_eq!(list(&w, true, false, 0)[0].to_json()["safe"], true);
+    }
+
+    /// While finality runs only final transfers are safe; once it has stalled for the credit
+    /// depth, depth counts again.
+    #[test]
+    fn with_finality_running_safe_means_final() {
+        let mut w = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+        w.scan_mut().recent = vec![BlockRef { height: 1000, id: String::new() }];
+        let safe = |w: &Wallet, height: u64, depth: u64| is_safe(w.scan(), height, depth);
+        assert!(safe(&w, 641, 360) && !safe(&w, 642, 360), "no finality: 360 blocks");
+        w.scan_mut().finalized = 990;
+        assert!(safe(&w, 990, 360) && !safe(&w, 991, 360), "final only");
+        w.scan_mut().finalized = 500;
+        assert!(!safe(&w, 700, 600), "the last final checkpoint is within the depth");
+        assert!(safe(&w, 641, 360) && !safe(&w, 642, 360), "finality stalled for longer than the depth");
+        assert!(safe(&w, 500, 0) && !safe(&w, 501, 0), "depth 0: final only");
     }
 }

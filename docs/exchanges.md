@@ -37,7 +37,7 @@ z0d data/ 127.0.0.1:9930
 z0-wallet-rpc --wallet hot.json --passphrase-file hot.pass \
   --node http://127.0.0.1:9930 --node-token-file data/rpc-token \
   --prover-kind pa2 --pa2-prover /opt/z0/pa2-prover --pa2-keys /opt/z0/payment-suites/pa2-main-d2g \
-  --keep-notes 40 --credit-depth 20
+  --keep-notes 40 --credit-depth 40
 ```
 
 Use your own node. A wallet server on public nodes takes their word for the chain tip, the anchor and the finalized height, and they see when your wallet asks for blocks. Your own node checks every block itself, tells the wallet about spends directly and answers `gettxstatus` for your withdrawals.
@@ -80,7 +80,7 @@ The sender is private. Neither your wallet nor your node learns who paid or from
    | `queued` | accepted, waiting for notes or a free prover | wait |
    | `proving` | the proof is being made or handed to the node | wait |
    | `sent` | the node took the payment (`payment_id`, `commitment`); not yet safe | wait |
-   | `confirmed` | mined, and final or `--credit-depth` blocks deep | done |
+   | `confirmed` | mined and `safe` (section 5) | done |
    | `failed` | nothing was paid, the inputs are free again (`error` says why) | pay again under a new key, or fix the cause |
    | `unknown` | the payment went out and the node's answer was lost | wait: never pay again |
 
@@ -114,7 +114,7 @@ Verification takes about 0.5 s. One prover makes one proof at a time, so an 8-co
 1. `confirmations = tip - height + 1`.
 2. `final` means the block is at or below the node's finalized height: the latest stake checkpoint that two thirds of the bonded stake signed. A final block is never reorganized away by an honest node.
 3. Mainnet runs without finality for now: `getfinality.mode` is `none` until a tenth of the supply is bonded in at least 16 bonds, and the finalized height stays 0, so `final` is false for every transfer. In `none` and `stalled` modes the chain is proof of work alone.
-4. `safe` is what to credit on: final, or at least `--credit-depth` confirmations deep (default 20 blocks, 10 minutes). Once finality runs, deposits become final 6 to 10 blocks after their block and `safe` follows `final`. Raise the depth for large amounts if you like; `--credit-depth 0` makes `safe` wait for finality.
+4. `safe` is what to credit on. While finality runs, `safe` means `final`: deposits become final 6 to 10 blocks after their block. While the chain has no finality, or no checkpoint was final in the last `--credit-depth` blocks, `safe` means at least `--credit-depth` confirmations deep (default 40 blocks, 20 minutes). z0 is merge-mined, so hashrate rented on a parent chain can build a short private branch cheaply: raise the depth for large amounts; `--credit-depth 0` makes `safe` wait for finality.
 5. Watch `getfinality.reorg.deep_count`. If it goes up, a reorganization deeper than 20 blocks happened: stop crediting and look.
 6. Payment notes are spendable once they are at or below the node's `anchor_height` (20 blocks deep, or under a final checkpoint if that comes first). That is the consensus anchor rule, not finality: `unlocked` in `get_balance` follows it.
 
@@ -162,7 +162,7 @@ Both servers take `{"method": "...", "params": {...}}` with `Authorization: Bear
 | `new_address` | `label?`, `require_registered?` | `{index, address, long_address, short_address, usable, warning, label}`. On note version 3 `address` is the tagged short address (69 characters) and `long_address` the wallet's long address, which has no tag. `usable` false: the short address is not usable yet and `warning` says why (else null). With `require_registered` true the call fails instead |
 | `getnewaddress` | `label?`, `require_registered?` | `{index, address, long_address, short_address, usable, warning, label}`, the same as `new_address` |
 | `list_addresses` | | `{addresses: [{index, address, label, balance}]}` |
-| `get_transfers` | `in?`, `out?`, `min_height?`, `subaddress?` | `{transfers: [{type, amount, fee, subaddress, address, label, height, confirmations, final, safe, commitment, id, kind, spent}], height, finalized_height, credit_depth}` (`safe`: final, or at least `credit_depth` confirmations) |
+| `get_transfers` | `in?`, `out?`, `min_height?`, `subaddress?` | `{transfers: [{type, amount, fee, subaddress, address, label, height, confirmations, final, safe, commitment, id, kind, spent}], height, finalized_height, credit_depth}` (`safe`: final, or at least `credit_depth` confirmations while finality is off or stalled) |
 | `transfer` | `address`, `amount`, `fee?`, `max_inputs?`, `consolidate?`, `request_id?`, `idempotency_key?` | `{job, status}`. A repeat of a `request_id` (or `idempotency_key`, the same thing) answers for the first call and adds state, payment_id, commitment, commitments, error and repeated (true) |
 | `transfer_many` | `destinations`, `fee?`, `max_inputs?`, `consolidate?`, `request_id?`, `idempotency_key?` | `{job, status}`, as `transfer`. `destinations` lists 1 to 7 objects, each with address and amount (atoms); the job's `commitments` lists the output of each, in order |
 | `consolidate` | `merge_inputs?`, `many?`, `max_merges?` | `{job, status, merges}` |

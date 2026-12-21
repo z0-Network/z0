@@ -5,7 +5,8 @@
 //! * `queued`: accepted, waiting for notes (merges) or for a free prover.
 //! * `proving`: its proof is being made, or it is being handed to the node.
 //! * `sent`: the node took the payment; not mined, or mined and not yet safe.
-//! * `confirmed`: mined, and final or at least the credit depth deep.
+//! * `confirmed`: mined and safe ([`crate::transfers::is_safe`]): final, or the credit depth deep
+//!   while finality is off or stalled.
 //! * `failed`: nothing was paid; the inputs are free again. Pay again under a new request id.
 //! * `unknown`: the payment went out and the node's answer was lost. The chain decides it
 //!   (mined, or its window passes with the inputs unspent); never pay it again before.
@@ -24,13 +25,13 @@ pub fn confirmations(j: &JobRecord, scan: &ScanState) -> u64 {
     j.mined_height.filter(|h| *h <= tip).map_or(0, |h| tip - h + 1)
 }
 
-/// Where job `j` stands, with `depth` confirmations counting as safe without finality.
+/// Where job `j` stands, with `depth` confirmations counting as safe while finality is off.
 pub fn state(j: &JobRecord, scan: &ScanState, depth: u64) -> &'static str {
     match j.status.as_str() {
         "preparing" | "consolidating" => "queued",
         "proving" | "sending" | "splitting" => "proving",
         "submitted" => {
-            let safe = j.mined_height.is_some_and(|h| h <= scan.finalized || (depth > 0 && confirmations(j, scan) >= depth));
+            let safe = j.mined_height.is_some_and(|h| crate::transfers::is_safe(scan, h, depth));
             if safe {
                 "confirmed"
             } else {

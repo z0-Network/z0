@@ -39,7 +39,8 @@
 //! * `get_transfers {in?: true, out?: true, min_height?: 0, subaddress?}` -> `{transfers: [{type,
 //!   amount, fee, subaddress, address, label, height, confirmations, final, safe, commitment, id,
 //!   kind, spent}], height, finalized_height, credit_depth}`. `safe`: final, or `credit_depth`
-//!   confirmations deep ([`WalletService::with_credit_depth`]); credit deposits when safe.
+//!   confirmations deep while finality is off or stalled ([`crate::transfers::is_safe`],
+//!   [`WalletService::with_credit_depth`]); credit deposits when safe.
 //! * `transfer {address, amount, fee?: 0, max_inputs?: 4, consolidate?: true, request_id?}` ->
 //!   `{job, status}` at once. With `request_id` (1..=64 printable ASCII characters, chosen by the
 //!   caller, one per payout) the call is safe to repeat: a second call with the same id starts
@@ -367,7 +368,7 @@ pub struct WalletService {
     suite_check: Option<SuiteCheck>,
     /// Most inputs of one proof (the prover's memory): larger transfers and merges go in steps.
     input_cap: usize,
-    /// Confirmations after which a transfer is `safe` without finality (0: final only).
+    /// Confirmations after which a transfer is `safe` while finality is off (0: final only).
     credit_depth: u64,
     /// Seconds request ids and finished jobs are kept.
     job_keep: u64,
@@ -1047,8 +1048,8 @@ impl WalletService {
         self
     }
 
-    /// Call a transfer `safe` once it has `depth` confirmations, final or not (0: only when
-    /// final). Default [`transfers::CREDIT_DEPTH`].
+    /// Call a transfer `safe` once it has `depth` confirmations while finality is off or
+    /// stalled (0: only when final). Default [`transfers::CREDIT_DEPTH`].
     pub fn with_credit_depth(mut self, depth: u64) -> Self {
         self.credit_depth = depth;
         self
@@ -2720,7 +2721,7 @@ mod tests {
         }
         wallet.save(&path).unwrap();
         let proofs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let s = service(wallet, &path, proofs);
+        let s = service(wallet, &path, proofs).with_credit_depth(20);
         let list = |p: Value| -> Vec<(u64, String)> {
             let v = s.handle(&json!({"method": "list_jobs", "params": p}));
             v["result"]["jobs"].as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|j| (j["job"].as_u64().unwrap(), j["state"].as_str().unwrap().to_string())).collect()

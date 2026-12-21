@@ -152,7 +152,7 @@ fn without_a_background_sync_every_read_is_current() {
     assert_eq!(call(&s, "get_balance", json!({}))["height"], 1);
     mine(&node, &cap);
     let t = call(&s, "get_transfers", json!({}));
-    assert_eq!((t["height"].as_u64(), t["transfers"].as_array().unwrap().len(), t["credit_depth"].as_u64()), (Some(2), 2, Some(20)));
+    assert_eq!((t["height"].as_u64(), t["transfers"].as_array().unwrap().len(), t["credit_depth"].as_u64()), (Some(2), 2, Some(40)));
     assert_eq!(t["transfers"][0]["safe"], t["transfers"][0]["final"], "two blocks are not the default depth");
     std::fs::remove_dir_all(&d).ok();
 }
