@@ -44,12 +44,13 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 | Evidence validity (`EVIDENCE_EPOCHS`) | 7 epochs |
 | Vote data per block | at most 1 MiB |
 | `bond_forfeit` | off |
-| Weekly keys from (`weekly_from`) | 40,320 (release 1.2.0) |
+| Weekly keys from (`weekly_from`) | 60,480, registered from 40,320 (release 1.2.0) |
 
 K must divide 1,440 and be a multiple of N. The `finality` object in network.json carries
 `version`, `activation_height`, `checkpoint_interval`, `key_period_blocks`, `vote_delay`,
 `vote_window`, `quorum_numerator`, `quorum_denominator`, an optional `deactivation_height` and
-an optional `weekly_from`.
+an optional `weekly_from` (dev networks; main and test have it compiled in, outside the
+validation tag).
 
 ## 3. Terms
 
@@ -93,7 +94,10 @@ an optional `weekly_from`.
 ### Weekly keys
 
 From `weekly_from` (a multiple of 7L, at least two weeks after activation) a bond can also
-register one key for a whole week instead of one per key period.
+vote with one key for a whole week instead of one per key period. The first weekly keys are
+registered in the week before; on main and test that week starts at the 1.2.0 upgrade, so no
+block below it holds weekly data, and the finality digest binds `weekly_from` and the weekly
+keys only from the start of that week.
 
 - **Week** w: heights `[7wL, 7(w+1)L)`, 20,160 blocks on main (56 key periods).
 - **Duty** `week_key_duty_id(w)`. One weekly key per bond and week (its vote nullifier).
@@ -289,11 +293,11 @@ between the period's first registration height and its deadline. The duty releas
 height along the Dandelion stem, resubmits until the key is on chain, and drops it after the
 deadline. A wallet that is online early in an epoch covers all of that epoch's periods.
 
-**Weekly keys.** From `weekly_from` the daemon registers one key per bond for the next week
-(`getfinality.weekly.registration`) at a random height of the current week, and registers
-per-period keys only for a week whose weekly key is missing. When a bond still votes with
-per-period keys in a week that has weekly keys, the wallet says so. A staker opens the wallet at
-least once a week, or pairs a `z0-voter` and lets the wallet register its keys.
+**Weekly keys.** From the week before `weekly_from` the daemon registers one key per bond for
+the next week (`getfinality.weekly.registration`) at a random height of the current week, and
+registers per-period keys only for a week whose weekly key is missing. When a bond still votes
+with per-period keys in a week that has weekly keys, the wallet says so. A staker opens the
+wallet at least once a week, or pairs a `z0-voter` and lets the wallet register its keys.
 
 **z0-voter.** A separate voter that holds voting keys only. It makes the weekly session keys from
 a secret of its own and gives the wallet their public halves; the wallet proves the

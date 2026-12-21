@@ -59,7 +59,7 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
         h.update(serde_json::to_vec(&l).unwrap_or_default());
     }
     let commit = params.state_commit_height().ok().flatten();
-    let weekly = params.finality.as_ref().and_then(|f| f.weekly_from);
+    let weekly = params.finality_params().ok().flatten().and_then(|f| f.weekly_from);
     if commit.is_some() || weekly.is_some() {
         h.update(b"state-commitments-weekly-keys");
         h.update(commit.unwrap_or(0).to_be_bytes());

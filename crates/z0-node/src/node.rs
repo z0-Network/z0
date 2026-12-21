@@ -988,8 +988,8 @@ impl Node {
         if !stake_registry.is_empty() {
             chain.set_stake_suites(stake_registry).map_err(|e| NodeError::Params(format!("stake_suites: {e:?}")))?;
         }
-        if let Some(f) = &params.finality {
-            chain.set_finality(f.params()).map_err(|e| NodeError::Params(format!("finality: {e:?}")))?;
+        if let Some(f) = params.finality_params().map_err(NodeError::Params)? {
+            chain.set_finality(f).map_err(|e| NodeError::Params(format!("finality: {e:?}")))?;
         }
         // Parent anchoring (network.json `anchoring`; absent = off, exact pre-anchoring rules).
         if let Some(a) = &params.anchoring {

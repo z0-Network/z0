@@ -92,9 +92,8 @@ pub struct NetworkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_lock: Option<AuxLockPins>,
     /// First height whose header commits to the chain state after its parent
-    /// (`z0_ledger::ChainState`). Absent = never. Main and test use the 1.2.0 fork height,
-    /// the first height of weekly keys (`profile::rules::WEEKLY_KEYS_FROM`); not part of the
-    /// validation tag.
+    /// (`z0_ledger::ChainState`). Absent = never. Main and test use the 1.2.0 fork height
+    /// (`profile::rules::WEEKLY_KEYS_FROM`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_commitments: Option<u64>,
     /// DEV ONLY, NOT PRIVATE: accept stake transactions verified by running the P1 native
@@ -377,7 +376,8 @@ pub struct FinalityPins {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bond_forfeit: bool,
     /// First height of weekly session keys (the start of a week of 7 staking epochs). Absent =
-    /// per-period keys only.
+    /// per-period keys only. Main and test use the compiled rule (`profile::weekly_from`) and
+    /// leave it out; not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_from: Option<u64>,
 }
@@ -723,6 +723,17 @@ impl NetworkParams {
         })
     }
 
+    /// The finality rules in force: the file's, with the compiled weekly keys on main and test
+    /// (`profile::weekly_from`).
+    pub fn finality_params(&self) -> Result<Option<z0_ledger::finality::FinalityParams>, String> {
+        let Some(f) = &self.finality else { return Ok(None) };
+        let mut p = f.params();
+        if let profile @ (crate::profile::Profile::Main | crate::profile::Profile::Test) = crate::profile::Profile::of(self)? {
+            p.weekly_from = crate::profile::weekly_from(profile, self.emission());
+        }
+        Ok(Some(p))
+    }
+
     /// The first height whose header commits to the chain state: the 1.2.0 fork height on
     /// main and test, else the file's.
     pub fn state_commit_height(&self) -> Result<Option<u64>, String> {
@@ -970,6 +981,9 @@ impl NetworkParams {
             m.remove("aggregation");
             m.remove("aux_lock");
             m.remove("state_commitments");
+            if let Some(serde_json::Value::Object(f)) = m.get_mut("finality") {
+                f.remove("weekly_from");
+            }
         }
         let mut text = String::new();
         canonical_json(&v, &mut text);

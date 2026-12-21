@@ -203,8 +203,9 @@ pub mod rules {
     /// Session-key period without the compressed PQ+ZK stake suite (docs/finality.md
     /// section 2): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
-    /// First height of weekly session keys on main and test (a multiple of a week, 20,160
-    /// blocks): the 1.2.0 network upgrade.
+    /// The 1.2.0 network upgrade on main and test (a multiple of a week, 20,160 blocks): suite
+    /// 4, state commitments, and the first weekly key registrations. Those keys vote from the
+    /// week after ([`super::weekly_from`]); nothing changes below this height.
     pub const WEEKLY_KEYS_FROM: Option<u64> = Some(40_320);
     /// Default initial targets of `z0d genesis` on dev networks (2^bits).
     pub const DEFAULT_TARGET_BITS: u32 = 236;
@@ -600,9 +601,19 @@ pub fn finality(profile: Profile, emission: &EmissionParams) -> FinalityPins {
     if profile != Profile::Dev {
         [p.stake_floor_numerator, p.stake_floor_denominator] = rules::MIN_STAKE_SHARE;
         p.stake_floor_bonds = rules::MIN_STAKE_BONDS;
-        p.weekly_from = rules::WEEKLY_KEYS_FROM;
     }
     FinalityPins::from(p)
+}
+
+/// First height of weekly keys on main and test: one week after [`rules::WEEKLY_KEYS_FROM`],
+/// so that their registrations, mined in the week before, start with the upgrade. A compiled
+/// rule like the payment forks: not in genesis.json and not part of the validation tag.
+pub fn weekly_from(profile: Profile, emission: &EmissionParams) -> Option<u64> {
+    let week = z0_ledger::finality::WEEK_EPOCHS * emission.staking_epoch_blocks;
+    match profile {
+        Profile::Main | Profile::Test => rules::WEEKLY_KEYS_FROM.map(|h| h + week),
+        Profile::Dev => None,
+    }
 }
 
 fn lcm(a: u64, b: u64) -> u64 {
