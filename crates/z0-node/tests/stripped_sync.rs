@@ -13,7 +13,7 @@ use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, U320};
 use z0_node::node::set_test_checkpoints;
-use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL};
+use z0_node::p2p::{digest_signal, Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL};
 use z0_node::transport::Identity;
 use z0_node::{prune, rpc, snapshot, store, NetworkParams, Node};
 use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
@@ -219,14 +219,22 @@ fn an_earlier_node_is_never_sent_a_block_in_digest_form() {
             m => assert!(!matches!(m, Msg::DigestBlocks { .. })),
         }
     }
-    // Asked as a new node, the same node sends the pruned blocks in digest form.
+    // Digest-form blocks are asked for only after the signal.
     old.send(&Msg::GetDigestBlocks { locator: vec![[0; 64], genesis], below: 8 }).unwrap();
+    old.send(&Msg::GetBlock { block: digest_signal(0) }).unwrap();
+    // Asked as a new node, the same node sends the pruned blocks in digest form, never above
+    // its own checkpoint.
+    old.send(&Msg::GetDigestBlocks { locator: vec![[0; 64], genesis], below: u64::MAX }).unwrap();
     loop {
         if let Msg::DigestBlocks { blocks, .. } = old.recv().unwrap() {
             let marks: Vec<bool> = blocks.iter().map(|(_, digest)| *digest).collect();
             assert_eq!(marks, [true, true, true, true, true, true, true, true]);
             break;
         }
+    }
+    old.stream().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    while let Ok(m) = old.recv() {
+        assert!(!matches!(m, Msg::DigestBlocks { .. }), "the request sent before the signal is not answered");
     }
     set_test_checkpoints(vec![]);
 }

@@ -3397,8 +3397,13 @@ impl Network {
                     tx.digest.store(full_from.saturating_add(1), Ordering::SeqCst);
                 }
             }
+            // Digest-form blocks go only to a peer that said it takes them, and never above
+            // this node's own checkpoint.
+            if matches!(msg, Msg::GetDigestBlocks { .. }) && tx.digest.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
             let (msg, below, digest_form) = match msg {
-                Msg::GetDigestBlocks { locator, below } => (Msg::GetBlocks { locator }, Some(below), vec![]),
+                Msg::GetDigestBlocks { locator, below } => (Msg::GetBlocks { locator }, Some(below.min(crate::node::checkpoint_height())), vec![]),
                 Msg::DigestBlocks { blocks, more } => {
                     let (blocks, digest_form) = blocks.into_iter().unzip();
                     (Msg::Blocks { blocks, more }, None, digest_form)
@@ -3455,7 +3460,7 @@ impl Network {
                         let stored = if below.is_some() { self.batch_bytes.saturating_mul(16) } else { self.batch_bytes };
                         (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader())
                     };
-                    let (mut blocks, mut want) = (Vec::with_capacity(refs.len()), 0usize);
+                    let (mut blocks, mut want, mut read) = (Vec::with_capacity(refs.len()), 0usize, 0usize);
                     for r in refs {
                         let loaded = match reader.read_loaded(r) {
                             Ok(l) => l,
@@ -3472,6 +3477,7 @@ impl Network {
                             more = false;
                             break;
                         }
+                        read += loaded.block.header.len() + loaded.block.seal.len() + loaded.block.body.len();
                         let block = WireBlock::from(loaded.block);
                         let (block, digest_form) = if loaded.stripped || !wanted { (block, loaded.stripped) } else { crate::stripped::wire(block) };
                         want += block.header.len() + block.seal.len() + block.body.len();
@@ -3481,12 +3487,14 @@ impl Network {
                         }
                         blocks.push((block, digest_form));
                     }
-                    // Rate per peer: a peer asking faster than `serve_rate` waits.
-                    let wait = serve.take_debt(want as f64);
+                    // Rate per peer: a peer asking faster than `serve_rate` waits. A digest-form
+                    // answer costs the bytes read and hashed, not the few that go out.
+                    let billed = want.max(read);
+                    let wait = serve.take_debt(billed as f64);
                     if !wait.is_zero() {
                         thread::sleep(wait);
                     }
-                    let mut served_bytes = self.reserve_serving(want);
+                    let mut served_bytes = self.reserve_serving(billed);
                     answers.fetch_add(1, Ordering::SeqCst);
                     served_bytes.2 = Some(answers.clone());
                     served = !blocks.is_empty();
