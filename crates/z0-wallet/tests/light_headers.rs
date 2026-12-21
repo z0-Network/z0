@@ -208,6 +208,37 @@ fn a_light_wallet_takes_the_anchor_height_from_the_committed_state() {
 }
 
 #[test]
+fn a_node_whose_tip_moves_between_header_and_state_is_not_called_false() {
+    let mut w = wallet();
+    let node = committing_chain("state-moved", &w, 8);
+    let rules = rules_of(&node);
+    // The first state it gives is of another block at that height, as after a reorganization.
+    let mut asked = 0;
+    let moved_once = |method: &str, v: &mut Value| {
+        if method == "getstateproof" {
+            asked += 1;
+            if asked == 1 {
+                v["id"] = json!(hex::encode([0x5A; 64]));
+            }
+        }
+    };
+    let r = sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, moved_once))]).unwrap();
+    assert_eq!(r.warnings, Vec::<String>::new());
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    // One that keeps answering for another block is not used, and not called false either.
+    let mut fresh = wallet();
+    let moved = |method: &str, v: &mut Value| {
+        if method == "getstateproof" {
+            v["id"] = json!(hex::encode([0x5A; 64]));
+        }
+    };
+    let r = sync_with(&mut fresh, &rules, &mut [("b", &mut hostile(&node, moved))]).unwrap();
+    assert!(!r.warnings.iter().any(|m| m.contains("false chain state")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|m| m.starts_with("b did not prove the chain state")), "{:?}", r.warnings);
+    assert_eq!(fresh.scan().anchor, 0);
+}
+
+#[test]
 fn a_node_that_lies_about_the_chain_state_is_named() {
     let mut w = wallet();
     let node = committing_chain("state-liar", &w, 8);

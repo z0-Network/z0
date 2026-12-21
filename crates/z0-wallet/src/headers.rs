@@ -362,7 +362,9 @@ fn body_root_of(rules: &LightRules, item: &HeaderItem) -> Option<[u8; 64]> {
 
 /// The state after block `height - 1` of the checked chain as `rpc` serves it, held to the
 /// commitment the checked header at `height` binds. `Ok(Err(why))`: the node served a state
-/// that header does not commit to.
+/// that header does not commit to. A state of another block at that height is what a node
+/// gives when its tip moved between the two calls: it is asked once more, then not used, and
+/// the node is not called false.
 fn proven_state(rpc: &mut dyn NodeRpc, chain: &HeaderChain, height: u64) -> Result<Result<ChainState, String>, WalletError> {
     let (_, items) = get_headers(rpc, height, 1)?;
     let item = items.first().ok_or_else(|| node_err(format!("the node returned no header at height {height}")))?;
@@ -372,9 +374,19 @@ fn proven_state(rpc: &mut dyn NodeRpc, chain: &HeaderChain, height: u64) -> Resu
     let Some(state) = item.state.filter(|_| body_root_of(chain.rules(), item) == Some(item.header.body_root)) else {
         return Ok(Err(format!("the state it gives with block {height} is not the one the block commits to")));
     };
-    let v = rpc.call("getstateproof", json!({"height": height - 1}))?;
-    let s = z0_node::state_rpc::parse_chain_state(&v).map_err(|e| WalletError::Format(format!("getstateproof: {e}")))?;
-    if s.height != height - 1 || Some(s.id) != chain.id_at(height - 1) || s.commitment(&chain.rules().chain_id) != state {
+    let mut ask = || -> Result<ChainState, WalletError> {
+        let v = rpc.call("getstateproof", json!({"height": height - 1}))?;
+        z0_node::state_rpc::parse_chain_state(&v).map_err(|e| WalletError::Format(format!("getstateproof: {e}")))
+    };
+    let ours = |s: &ChainState| s.height == height - 1 && Some(s.id) == chain.id_at(height - 1);
+    let mut s = ask()?;
+    if !ours(&s) {
+        s = ask()?;
+        if !ours(&s) {
+            return Err(node_err(format!("its chain state at height {} is of another block (its chain moved)", height - 1)));
+        }
+    }
+    if s.commitment(&chain.rules().chain_id) != state {
         return Ok(Err(format!("its chain state after height {} is not the one block {height} commits to", height - 1)));
     }
     Ok(Ok(s))
