@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +68,9 @@ enum Cmd {
         /// Stop when this process ends (set by z0d).
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
+        /// Stop when standard input closes (set by z0d, which holds the other end).
+        #[arg(long, hide = true)]
+        parent_stdin: bool,
     },
 }
 
@@ -100,8 +103,16 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let a = v.answer(&req, None)?;
             std::fs::write(out, serde_json::to_vec_pretty(&a).expect("answer serializes"))?;
         }
-        Cmd::Run { node, token_file, listen, poll, parent_pid } => {
-            let alive = || parent_pid.is_none_or(parent_alive);
+        Cmd::Run { node, token_file, listen, poll, parent_pid, parent_stdin } => {
+            let parent_gone = Arc::new(AtomicBool::new(false));
+            if *parent_stdin {
+                let gone = parent_gone.clone();
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                    gone.store(true, Ordering::SeqCst);
+                });
+            }
+            let alive = || !parent_gone.load(Ordering::SeqCst) && parent_pid.is_none_or(parent_alive);
             let (mut rpc, info) = loop {
                 let token = std::fs::read_to_string(token_file).unwrap_or_default();
                 let mut rpc = HttpNode::new(node, token.trim());

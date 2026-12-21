@@ -32,8 +32,8 @@
 //! `--voter host:port` also runs z0-voter (installed next to z0d) in `<data_dir>/voter`: it votes
 //! with the weekly keys a paired wallet registers, and the wallet reaches it at `host:port`. The
 //! pairing code is printed at start. The voter listens on 127.0.0.1 at that port unless
-//! `--voter-listen` names another address. `--voter-setup` first takes a voter key the wallet
-//! made.
+//! `--voter-listen` names another address, and stops with z0d. `--voter-setup` first takes a
+//! voter key the wallet made; once taken, the option is ignored on later starts.
 //!
 //! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
 //! that are under the compiled checkpoint; ids, statements and rewards stay, and every block a
@@ -668,9 +668,14 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         }
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
-    if let Some(f) = &args.setup {
-        voter(&["import", &f.display().to_string()]);
-    } else if !vdir.join("voter.key").exists() {
+    match setup_to_import(args.setup.as_deref(), vdir.join("voter.key").exists()) {
+        Ok(Some(f)) => {
+            voter(&["import", &f.display().to_string()]);
+        }
+        Ok(None) => {}
+        Err(e) => fail(e),
+    }
+    if !vdir.join("voter.key").exists() {
         voter(&["init", "--address", &address]);
     }
     let code = voter(&["code", "--address", &address]);
@@ -684,12 +689,18 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         .name("voter".into())
         .spawn(move || loop {
             let started = std::time::Instant::now();
+            // The child watches its standard input: the pipe closes when z0d ends, on every OS.
             let run = std::process::Command::new(&bin)
                 .arg("--dir")
                 .arg(&vdir)
-                .args(["run", "--node", &node, "--listen", &listen, "--parent-pid", &pid, "--token-file"])
+                .args(["run", "--node", &node, "--listen", &listen, "--parent-pid", &pid, "--parent-stdin", "--token-file"])
                 .arg(&token)
-                .status();
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    let _pipe = child.stdin.take();
+                    child.wait()
+                });
             match run {
                 Ok(s) => eprintln!("z0d: voter stopped ({s})"),
                 Err(e) => eprintln!("z0d: voter: {e}"),
@@ -700,6 +711,20 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         .unwrap_or_else(|e| fail(format!("--voter: {e}")));
 }
 
+/// The `--voter-setup` file to import on this start. `z0-voter import` removes the file, so on a
+/// later start with the same options a voter that holds a key just keeps it.
+fn setup_to_import(setup: Option<&Path>, has_key: bool) -> Result<Option<&Path>, String> {
+    match setup {
+        Some(f) if f.exists() => Ok(Some(f)),
+        Some(f) if has_key => {
+            eprintln!("z0d: --voter-setup {}: already taken, the voter keeps its key", f.display());
+            Ok(None)
+        }
+        Some(f) => Err(format!("--voter-setup: {} not found", f.display())),
+        None => Ok(None),
+    }
+}
+
 /// `--public-rpc` options (`z0_node::public_rpc`).
 #[derive(Default)]
 struct PublicArgs {
@@ -707,4 +732,24 @@ struct PublicArgs {
     trust_proxy: bool,
     max_request_mib: Option<u64>,
     rate: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setup_file_already_taken_does_not_stop_a_restart() {
+        let d = std::env::temp_dir().join(format!("z0d-voter-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("setup.json");
+        std::fs::write(&f, b"{}").unwrap();
+        assert_eq!(setup_to_import(Some(&f), false), Ok(Some(f.as_path())));
+        assert_eq!(setup_to_import(Some(&f), true), Ok(Some(f.as_path())));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(setup_to_import(Some(&f), true), Ok(None));
+        assert!(setup_to_import(Some(&f), false).is_err());
+        assert_eq!(setup_to_import(None, false), Ok(None));
+        std::fs::remove_dir_all(&d).ok();
+    }
 }
