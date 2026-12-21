@@ -44,7 +44,7 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 | Evidence validity (`EVIDENCE_EPOCHS`) | 7 epochs |
 | Vote data per block | at most 1 MiB |
 | `bond_forfeit` | off |
-| Weekly keys from (`weekly_from`) | not set (a later fork height) |
+| Weekly keys from (`weekly_from`) | 40,320 (release 1.2.0) |
 
 K must divide 1,440 and be a multiple of N. The `finality` object in network.json carries
 `version`, `activation_height`, `checkpoint_interval`, `key_period_blocks`, `vote_delay`,

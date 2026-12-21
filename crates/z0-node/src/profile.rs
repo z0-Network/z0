@@ -204,8 +204,8 @@ pub mod rules {
     /// section 2): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
     /// First height of weekly session keys on main and test (a multiple of a week, 20,160
-    /// blocks). None until the height is set for a release.
-    pub const WEEKLY_KEYS_FROM: Option<u64> = None;
+    /// blocks): the 1.2.0 network upgrade.
+    pub const WEEKLY_KEYS_FROM: Option<u64> = Some(40_320);
     /// Default initial targets of `z0d genesis` on dev networks (2^bits).
     pub const DEFAULT_TARGET_BITS: u32 = 236;
     /// Launch hashrate per family in H/s (sha256d, qpow, scrypt): four times the rate measured on
