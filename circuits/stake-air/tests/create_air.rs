@@ -115,7 +115,14 @@ fn spec(n: usize) -> Spec {
     let amounts = if n == 1 { vec![d + FEE] } else { vec![600 * COIN, d - 600 * COIN + FEE] };
     // Stake statement v3 (note version 3): open-ended bonds, term 0 (the bond's unlock u64::MAX).
     let term = if open_bonds() { z0_stake::OPEN_TERM_EPOCHS } else { 30 };
-    Spec { amounts, reward_height: 100, asset: NATIVE_ASSET_ID, bond: BondBytes::standard(&k_bytes(0x13), 0x40), term, denomination: DENOMINATIONS[0], fee: FEE }
+    // The bond activates the delay of this run's parameters after its creation epoch (one epoch
+    // on main, two on the dev).
+    let mut bond = BondBytes::standard(&k_bytes(0x13), 0x40);
+    bond.activation = CREATION_EPOCH + stake_params().activation_delay_epochs();
+    if !open_bonds() {
+        bond.unlock = bond.activation + term;
+    }
+    Spec { amounts, reward_height: 100, asset: NATIVE_ASSET_ID, bond, term, denomination: DENOMINATIONS[0], fee: FEE }
 }
 
 fn make(s: &Spec) -> Create {
@@ -304,7 +311,7 @@ fn bond_create_differential() {
     // A fixed 90-epoch term: valid on a fixed-term chain, refused on an open-bonds chain (v3).
     let mut s = spec(2);
     s.term = 90;
-    s.bond.unlock = ACTIVATION + 90;
+    s.bond.unlock = s.bond.activation + 90;
     h.case(if open_bonds() { "2 inputs: 90-epoch term on an open-bonds chain" } else { "2 inputs: valid 90-epoch term" }, &make(&s));
     // A 100 Z0 bond: in the v3 menu only.
     let mut s = spec(2);
@@ -380,11 +387,11 @@ fn bond_create_differential() {
     }));
     push("input 0 capability of another owner (transport)", edit(&base, |c| c.f.inputs[0].capability = capability(&auth(0x29), &kem(0x30), &nf(0x38)).to_bytes()));
     push("bond denomination 10k, statement 1k", with_bond(2, |b| b.denomination = DENOMINATIONS[1]));
-    push("bond activation 23 (not creation + 2)", with_bond(2, |b| {
-        b.activation = 23;
-        b.unlock = 53
+    push("bond activation one epoch after creation + delay", with_bond(2, |b| {
+        b.activation += 1;
+        b.unlock = b.activation + 30
     }));
-    push("bond unlock 53 (not activation + term)", with_bond(2, |b| b.unlock = 53));
+    push("bond unlock one epoch after activation + term", with_bond(2, |b| b.unlock = b.activation + 31));
     push("bond creation version 0", with_bond(2, |b| b.creation_version = 0));
     push("bond voting key = owner key", with_bond(2, |b| b.voting_binding = b.owner_binding));
     push("bond with another chain", with_bond(2, |b| b.chain = [0x5b; 32]));
