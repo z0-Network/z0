@@ -115,6 +115,15 @@ required-features = ["pqzk"]
 name = "main_suites"
 required-features = ["pqzk"]
 
+# Needs Z0_MAINNET_SNAPSHOT (a copy of a main block store); skipped without it.
+[[test]]
+name = "epoch_root_mainnet"
+required-features = ["pqzk"]
+
+[[example]]
+name = "epoch_root_keys"
+required-features = ["pqzk"]
+
 [[test]]
 name = "mainnet_keys_e2e"
 required-features = ["pqzk"]
