@@ -128,6 +128,34 @@ pub trait EpochRootVerifier: Send + Sync {
     fn verify(&self, digest: &Digest64, entries: &[&EpochEntry], statement: &dyn Fn(usize) -> Option<Vec<u8>>, proof: &[u8]) -> Result<(), String>;
 }
 
+/// Proves a root over `entries`, in order: `statements[i]` and `proofs[i]` are the canonical
+/// statement and the proof of `entries[i]`. `digest` is the statement digest the root is for.
+pub trait EpochRootProver: Send + Sync {
+    fn prove(&self, digest: &Digest64, entries: &[&EpochEntry], statements: &[Vec<u8>], proofs: &[Vec<u8>]) -> Result<Vec<u8>, String>;
+}
+
+/// Inverse of [`crate::encode_context`]; `None` for any other length.
+pub fn decode_context(bytes: &[u8]) -> Option<z0_relation::TransportContext> {
+    if bytes.len() != 32 + 4 + 32 + 64 + 8 + 64 + 8 {
+        return None;
+    }
+    let (chain_id, rest) = bytes.split_at(32);
+    let (pv, rest) = rest.split_at(4);
+    let (tag, rest) = rest.split_at(32);
+    let (anchor, rest) = rest.split_at(64);
+    let (count, rest) = rest.split_at(8);
+    let (root, parent) = rest.split_at(64);
+    Some(z0_relation::TransportContext {
+        chain_id: chain_id.try_into().ok()?,
+        protocol_version: u32::from_be_bytes(pv.try_into().ok()?),
+        validation_tag: tag.try_into().ok()?,
+        anchor: anchor.try_into().ok()?,
+        origin_count: u64::from_be_bytes(count.try_into().ok()?),
+        origin_root: root.try_into().ok()?,
+        parent_height: u64::from_be_bytes(parent.try_into().ok()?),
+    })
+}
+
 /// The epoch root rules of a release.
 pub struct EpochRules {
     pub root_suite: u16,
@@ -266,6 +294,22 @@ mod tests {
         h.field(b"ab");
         h.field(b"");
         assert_eq!(h.finish(), crate::hash(b"d", &[b"ab", b""]));
+    }
+
+    #[test]
+    fn a_context_decodes_to_what_was_encoded() {
+        let c = z0_relation::TransportContext {
+            chain_id: [1; 32],
+            protocol_version: 2,
+            validation_tag: [3; 32],
+            anchor: [4; 64],
+            origin_count: 5,
+            origin_root: [6; 64],
+            parent_height: 7,
+        };
+        let bytes = crate::encode_context(&c);
+        assert_eq!(decode_context(&bytes), Some(c));
+        assert_eq!(decode_context(&bytes[1..]), None);
     }
 
     #[test]
