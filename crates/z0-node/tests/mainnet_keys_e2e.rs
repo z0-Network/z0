@@ -805,7 +805,8 @@ fn pinned_mainnet_keys_prove_and_verify_every_statement() {
     let tx = sa2.prove("bond creation, 1 input", &b, &checks.report).unwrap();
     checks.stake(&node, "bond creation, 1 input", &b, &tx, &other);
     let bond = call(&node, "getbond", json!({"commitment": hex::encode(bond1.commitment(&c))})).unwrap();
-    assert_eq!(bond["activation_epoch"].as_u64(), Some(2), "{bond}");
+    assert_eq!(bond["activation_epoch"].as_u64(), Some(bond1.activation()), "{bond}");
+    assert_eq!(bond1.activation(), bond1.creation_epoch + 1, "main bonds activate one epoch after creation");
 
     // The wallet's own bond creation: a note of the d2 binding, proven by sa2-prover.
     let big = w.scan().notes.iter().filter(|n| n.role == NoteRole::Payment && w.scan().is_spendable(n)).max_by_key(|n| n.amount).cloned().unwrap();

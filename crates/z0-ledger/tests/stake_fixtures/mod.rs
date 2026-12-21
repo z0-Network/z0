@@ -138,8 +138,10 @@ pub struct Bond {
 }
 
 impl Bond {
+    /// The creation epoch plus the activation delay of this thread's epoch length (one epoch
+    /// on main, two on the dev).
     pub fn activation(&self) -> u64 {
-        self.creation_epoch + 2
+        self.creation_epoch + z0_stake::activation_delay_for(epoch_blocks())
     }
 
     /// `activation + term`; an open-ended bond (term 0, stake statement v3): `u64::MAX`.
