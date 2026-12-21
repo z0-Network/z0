@@ -31,14 +31,33 @@ pub fn has_droppable_proofs(body: &BlockBody, stake: &[StakeTx]) -> bool {
 /// The digest form of `body` and `stake`. `digest` must be the block's body digest; for a body
 /// already in digest form (proofs empty) it supplies the digests of the missing proofs.
 pub fn encode(body: &BlockBody, stake: &[StakeTx], digest: &BodyDigest) -> Vec<u8> {
+    encode_with(body, stake, digest, true)
+}
+
+/// The digest form of `body` with only its payment proofs left out (the form a block takes
+/// under an epoch root, whose stake proofs are verified as usual).
+pub fn encode_payments(body: &BlockBody, stake: &[StakeTx], digest: &BodyDigest) -> Vec<u8> {
+    encode_with(body, stake, digest, false)
+}
+
+fn encode_with(body: &BlockBody, stake: &[StakeTx], digest: &BodyDigest, drop_stake: bool) -> Vec<u8> {
     let empty = empty_digest();
     let mut out = Vec::new();
     let payments: Vec<(u32, Digest64)> = digest.payments.iter().enumerate().filter(|(_, d)| d.proof != empty).map(|(i, d)| (i as u32, d.proof)).collect();
     list(&mut out, &payments);
-    let stake_proofs: Vec<(u32, Digest64)> =
-        digest.stake.iter().zip(stake).enumerate().filter(|(_, (d, t))| drops_stake_proof(t.kind) && d.proof != empty).map(|(i, (d, _))| (i as u32, d.proof)).collect();
+    let stake_proofs: Vec<(u32, Digest64)> = digest
+        .stake
+        .iter()
+        .zip(stake)
+        .enumerate()
+        .filter(|(_, (d, t))| d.proof != empty && drops_stake_proof(t.kind) && (drop_stake || t.proof.is_empty()))
+        .map(|(i, (d, _))| (i as u32, d.proof))
+        .collect();
     list(&mut out, &stake_proofs);
-    let (lean, lean_stake) = lean(body, stake);
+    let (lean, mut lean_stake) = lean(body, stake);
+    if !drop_stake {
+        lean_stake = stake.to_vec();
+    }
     out.extend_from_slice(&encode_block_body(&lean, &lean_stake));
     out
 }
@@ -48,6 +67,17 @@ pub fn wire(b: WireBlock) -> (WireBlock, bool) {
     match decode_block_body(&b.body) {
         Some((body, stake)) if has_droppable_proofs(&body, &stake) => {
             let body = encode(&body, &stake, &BodyDigest::of(&body, &stake));
+            (WireBlock { body, ..b }, true)
+        }
+        _ => (b, false),
+    }
+}
+
+/// `b` with its payment proofs left out ([`encode_payments`]), and whether it is so.
+pub fn wire_payments(b: WireBlock) -> (WireBlock, bool) {
+    match decode_block_body(&b.body) {
+        Some((body, stake)) if body.payments.iter().any(|t| !t.proof.is_empty()) => {
+            let body = encode_payments(&body, &stake, &BodyDigest::of(&body, &stake));
             (WireBlock { body, ..b }, true)
         }
         _ => (b, false),
@@ -180,6 +210,21 @@ mod tests {
         assert_eq!(split(&lean[..6]), None);
         assert!(has_droppable_proofs(&b, &s));
         assert!(!has_droppable_proofs(&body(&[0]), &[]));
+    }
+
+    #[test]
+    fn the_payment_digest_form_keeps_the_stake_proofs() {
+        let (b, s) = (body(&[5000, 70]), stake());
+        let digest = BodyDigest::of(&b, &s);
+        let (db, ds, dd) = decode(&encode_payments(&b, &s, &digest)).unwrap();
+        assert_eq!(dd, digest);
+        assert!(db.payments.iter().all(|t| t.proof.is_empty()));
+        assert_eq!(ds, s, "every stake proof stays");
+        // From the full digest form only what it still carries stays.
+        let full = decode(&encode(&b, &s, &digest)).unwrap();
+        let (_, ds, dd) = decode(&encode_payments(&full.0, &full.1, &full.2)).unwrap();
+        assert_eq!(dd, digest);
+        assert_eq!(ds[0].proof.len(), 0);
     }
 
     #[test]
