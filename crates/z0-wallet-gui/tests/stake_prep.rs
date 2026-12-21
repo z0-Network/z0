@@ -263,7 +263,7 @@ fn tidy_line(ev: &[Event]) -> Option<String> {
 }
 
 /// A miner's wallet of 22 notes left open and idle merges its smallest notes in the
-/// background, one proof at a time, says so on the Balance page, and stops when turned off.
+/// background, says so on the Balance page, and stops when turned off.
 #[test]
 fn an_idle_wallet_combines_small_payments_in_the_background() {
     let (d, node) = setup_with("gui-tidy", 20);
@@ -284,7 +284,7 @@ fn an_idle_wallet_combines_small_payments_in_the_background() {
     }
 
     // Idle: the next sync starts a merge of the smallest notes. Turned off, it stops at once.
-    let now = t0 + Duration::from_secs(180);
+    let now = t0 + Duration::from_secs(40);
     let ev = c.tick(now);
     assert!(c.is_proving(), "{ev:?}");
     assert_eq!(tidy_line(&ev).as_deref(), Some("Combining 4 small payments into one larger note in the background."), "{ev:?}");
@@ -294,13 +294,13 @@ fn an_idle_wallet_combines_small_payments_in_the_background() {
     c.tick(now + Duration::from_secs(600));
     assert!(!c.is_proving(), "off");
 
-    // On again, and idle: merges of four, one proof at a time, down to six free notes. The
-    // Send page hears nothing of them.
+    // On again, and idle: the first round, five merges of four (22 notes, the dev shapes pin
+    // four inputs at most). The Send page hears nothing of them.
     let on = now + Duration::from_secs(600);
     c.handle(Command::SetTidy(true), on);
     c.tick(on + Duration::from_secs(5));
     assert!(!c.is_proving(), "used a moment ago");
-    let mut now = on + Duration::from_secs(180);
+    let mut now = on + Duration::from_secs(40);
     let (t, mut lines, mut quiet) = (Instant::now(), Vec::new(), 0);
     while quiet < 3 {
         assert!(t.elapsed() < Duration::from_secs(60), "{lines:?}");
@@ -311,15 +311,96 @@ fn an_idle_wallet_combines_small_payments_in_the_background() {
         quiet = if c.is_proving() { 0 } else { quiet + 1 };
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(mine(&node, "someone-else"), 4, "four merges: {lines:?}");
+    assert_eq!(mine(&node, "someone-else"), 5, "five merges: {lines:?}");
     let w = Wallet::open(&path, PASS).unwrap();
     let merges: Vec<_> = w.scan().pending.iter().filter(|p| p.to == z0_wallet::consolidate::MERGE_LABEL).cloned().collect();
-    assert_eq!(merges.len(), 4);
+    assert_eq!(merges.len(), 5);
     assert!(merges.iter().all(|m| m.inputs.len() == 4 && m.change == 0 && m.fee == merges[0].fee), "{merges:?}");
     drop(w);
     let ev = c.tick(now + Duration::from_secs(5));
     assert!(!c.is_proving(), "{ev:?}");
     assert!(tidy_line(&ev).is_some_and(|t| t.ends_with("of combined payments is confirming.")), "{ev:?}");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Free spendable notes and merges not final yet, as the wallet file has them.
+fn notes_and_merges(path: &Path) -> (Vec<u64>, usize) {
+    let w = Wallet::open(path, PASS).unwrap();
+    let s = w.scan();
+    let free = s.notes.iter().filter(|n| s.is_spendable(n) && n.amount > z0_wallet_gui::tidy::DUST).map(|n| n.amount).collect();
+    (free, z0_wallet::consolidate::unsettled_merges(s).count())
+}
+
+/// 26 received notes, merged in the background round after round while new blocks come, end
+/// as a count one payment spends: Send then pays all of them at once, one proof and no merge
+/// first.
+#[test]
+fn after_the_background_merges_everything_goes_in_one_payment() {
+    let (d, node) = setup_with("gui-tidy-all", 24);
+    let path = d.join("a.json");
+    let (b, _) = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
+    let pw = std::str::from_utf8(PASS).unwrap();
+    let proofs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = proofs.clone();
+    let prove = Arc::new(move |p: &PreparedSend, _: &AtomicBool| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(ProofOutput { proof: proof_for(&p.statement, &p.context), elapsed: Duration::ZERO, proof_suite: 1 })
+    });
+    let mut c = core(&node).with_prove_override(prove);
+    let t0 = Instant::now();
+    c.start(t0);
+    let ev = c.handle(Command::SignIn { path: path.clone(), pass: pass(pw) }, t0);
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignIn, result: Ok(_) })), "{ev:?}");
+    for i in 1.. {
+        assert!(i < 30, "never synced");
+        let ev = c.tick(t0 + Duration::from_secs(i));
+        if ev.iter().any(|e| matches!(e, Event::Sync(s) if format!("{s:?}").starts_with("Synced"))) {
+            break;
+        }
+    }
+    let (free, _) = notes_and_merges(&path);
+    assert_eq!(free.len(), 26);
+    let total: u64 = free.iter().sum();
+
+    let (mut now, t, mut merges) = (t0 + Duration::from_secs(40), Instant::now(), 0);
+    loop {
+        assert!(t.elapsed() < Duration::from_secs(240), "{merges} merges, not done");
+        now += Duration::from_secs(1);
+        let ev = c.tick(now);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(_))), "{ev:?}");
+        if !c.is_proving() {
+            merges += mine(&node, "someone-else");
+            let (free, confirming) = notes_and_merges(&path);
+            if confirming == 0 && z0_wallet::consolidate::payable_at_once(free.len(), 4) && merges > 0 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // 26 -> 8 in six merges of four, then 8 -> 2 in two.
+    assert_eq!((merges, proofs.load(Ordering::SeqCst)), (8, 8));
+    let (free, _) = notes_and_merges(&path);
+    assert_eq!(free.len(), 2);
+    let floor = z0_wallet::FEE_FLOOR.0 + 4 * z0_wallet::FEE_FLOOR.1;
+    assert_eq!(free.iter().sum::<u64>(), total - 8 * (z0_wallet::FEE_FLOOR.0 + 6 * z0_wallet::FEE_FLOOR.1), "the merges cost their fee floor only");
+
+    // Everything less the payment's fee floor, at once.
+    let amount = z0_wallet::format_amount(free.iter().sum::<u64>() - floor).replace(',', "");
+    let ev = c.handle(Command::Send { recipient: b.address(), amount, fee: "0".into(), pass: pass(pw) }, now);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Consolidating(_)) | Event::Send(SendStatus::Failed(_)))), "{ev:?}");
+    let t = Instant::now();
+    loop {
+        assert!(t.elapsed() < Duration::from_secs(30), "not submitted");
+        let ev = c.tick(Instant::now());
+        assert!(!ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Consolidating(_)) | Event::Send(SendStatus::Failed(_)))), "{ev:?}");
+        if ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Submitted { .. }))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(proofs.load(Ordering::SeqCst), 9, "one proof for the payment");
+    assert_eq!(mine(&node, "someone-else"), 1);
     drop(c);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -439,9 +520,13 @@ fn stake_and_send_merge_mixed_amounts() {
         mine(&node, "someone-else");
     }
     c.handle(Command::SyncNow, Instant::now());
-    c.tick(Instant::now());
+    let ev = c.tick(Instant::now());
+    // More than one payment of four notes spends now: the small payouts are merged first.
+    let v = ev.iter().rev().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).expect("a wallet view");
+    assert!(v.mergeable > v.largest_spendable, "{} {}", v.mergeable, v.largest_spendable);
+    let amount = z0_wallet_gui::format::plain_amount(v.largest_spendable + (v.mergeable - v.largest_spendable) / 2);
 
-    let ev = c.handle(Command::Send { recipient: to, amount: "21.75".into(), fee: "0".into(), pass: pass(pw) }, Instant::now());
+    let ev = c.handle(Command::Send { recipient: to, amount, fee: "0".into(), pass: pass(pw) }, Instant::now());
     assert!(ev.iter().any(|e| matches!(e, Event::Send(SendStatus::Consolidating(_)))), "merges first: {ev:?}");
     let started = Instant::now();
     loop {

@@ -12,6 +12,8 @@
 //!   (the merged notes are merged again in the next round).
 //! * [`plan_tidy`]: when the wallet holds more than `many` spendable notes, merges of the
 //!   smallest ones (the wallet-rpc's background consolidation, `z0-wallet consolidate`).
+//! * [`plan_payable_skipping`]: the fewest merges of the smallest notes that keep all the
+//!   wallet holds payable in one payment (the desktop wallet's background merges).
 //! * [`run_merges`]: prepare (under the prover slot), prove, submit and record each merge.
 //! * [`consolidate_for_payment`]: rounds of merges, waiting for each round to become final,
 //!   until the payment fits (`z0-wallet send` and the wallet-rpc `transfer` do this
@@ -294,6 +296,72 @@ pub fn plan_tidy_skipping(scan: &ScanState, many: usize, merge_inputs: usize, ma
         count -= take - 1;
     }
     groups
+}
+
+/// Whether `count` notes can all be spent by one payment of at most `max_inputs` inputs: a
+/// pinned input count within the limit (5 and 7 have no shape).
+pub fn payable_at_once(count: usize, max_inputs: usize) -> bool {
+    count == 0 || (count <= max_inputs && INPUT_SHAPES.contains(&count))
+}
+
+/// The merge sizes of one round that keep `count` notes payable in one payment of at most
+/// `max_inputs` inputs, when `free` of them can be merged now (the others are merges still
+/// confirming). Nothing up to `max_inputs` notes: a count without a shape (5, 7) waits for
+/// the next payment received rather than costing a merge of its own. Above that, the fewest
+/// merges that make the notes fit in this round, leaving as few as possible; when no round
+/// can, only full merges of `merge_inputs`, the same ones a payment of everything would need.
+pub fn round_sizes(free: usize, count: usize, max_inputs: usize, merge_inputs: usize) -> Vec<usize> {
+    let Some(m) = shape_at_most(merge_inputs.min(MAX_MULTI_INPUTS)) else { return vec![] };
+    if count <= max_inputs {
+        return vec![];
+    }
+    // Notes each merge size removes, and the sums g merges can remove.
+    let cuts: Vec<usize> = INPUT_SHAPES.iter().filter(|s| (2..=m).contains(*s)).map(|s| s - 1).collect();
+    let mut reach = vec![vec![true]];
+    // g merges leave at least `count - free + g` notes: past `max_inputs` merges nothing fits.
+    for g in 1..=(free / 2).min(max_inputs) {
+        let prev = &reach[g - 1];
+        let mut next = vec![false; prev.len() + m - 1];
+        for r in (0..prev.len()).filter(|&r| prev[r]) {
+            for c in &cuts {
+                next[r + c] = true;
+            }
+        }
+        let best = (0..next.len()).rev().find(|&r| next[r] && r + g <= free && r < count && payable_at_once(count - r, max_inputs));
+        reach.push(next);
+        if let Some(mut r) = best {
+            let mut sizes = Vec::with_capacity(g);
+            for left in (0..g).rev() {
+                let c = *cuts.iter().rev().find(|&&c| c <= r && reach[left].get(r - c).copied().unwrap_or(false)).expect("a reachable sum splits");
+                sizes.push(c + 1);
+                r -= c;
+            }
+            return sizes;
+        }
+    }
+    vec![m; free / m]
+}
+
+/// The merges of this round that keep the spendable notes `skip` does not hold back (the
+/// exact note of a bond, dust) payable in one payment of at most `max_inputs` inputs:
+/// [`round_sizes`] over the smallest notes first. `to_come`: merged notes not spendable yet.
+pub fn plan_payable_skipping(scan: &ScanState, max_inputs: usize, merge_inputs: usize, to_come: usize, skip: &dyn Fn(&Note) -> bool) -> Vec<Vec<Note>> {
+    let mut notes = spendable_desc(scan);
+    notes.retain(|n| !skip(n));
+    notes.reverse();
+    let mut used = 0;
+    round_sizes(notes.len(), notes.len() + to_come, max_inputs, merge_inputs)
+        .into_iter()
+        .map(|k| {
+            used += k;
+            notes[used - k..used].to_vec()
+        })
+        .collect()
+}
+
+/// This wallet's merges that are not final yet.
+pub fn unsettled_merges(scan: &ScanState) -> impl Iterator<Item = &PendingSpend> {
+    scan.pending.iter().filter(move |p| p.to == MERGE_LABEL && unsettled(scan, p))
 }
 
 /// The payment of a merge: the group's total minus `fee` and the chain's fee `floor` for the
@@ -865,5 +933,127 @@ mod tests {
         assert_eq!(plan_tidy(&scan(&[1; 5]), 1, 8, 10).iter().map(|g| g.len()).collect::<Vec<_>>(), vec![4]);
         assert_eq!(shape_at_most(7), Some(6));
         assert_eq!(shape_at_most(1), None);
+    }
+
+    /// Merge rounds until nothing is left to merge, each round final before the next: (rounds,
+    /// merges, merge sizes, what is left).
+    fn combine(s: &ScanState, max_inputs: usize, merge_inputs: usize, skip: &dyn Fn(&Note) -> bool) -> (usize, usize, Vec<usize>, ScanState) {
+        let (mut t, mut serial, mut rounds, mut sizes) = (s.clone(), 1000, 0, Vec::new());
+        loop {
+            let groups = plan_payable_skipping(&t, max_inputs, merge_inputs, 0, skip);
+            if groups.is_empty() {
+                return (rounds, sizes.len(), sizes, t);
+            }
+            rounds += 1;
+            assert!(rounds <= 10);
+            for g in &groups {
+                sizes.push(g.len());
+                settle(&mut t, g, 0, &mut serial);
+            }
+        }
+    }
+
+    fn free_count(s: &ScanState, skip: &dyn Fn(&Note) -> bool) -> usize {
+        s.notes.iter().filter(|n| s.is_spendable(n) && n.amount > 0 && !skip(n)).count()
+    }
+
+    #[test]
+    fn nothing_is_merged_while_one_payment_spends_everything() {
+        for count in 0..=8 {
+            assert!(round_sizes(count, count, 8, 8).is_empty(), "{count} notes");
+        }
+        assert!(payable_at_once(0, 8) && payable_at_once(6, 8) && payable_at_once(8, 8));
+        assert!(!payable_at_once(5, 8) && !payable_at_once(7, 8) && !payable_at_once(8, 4) && !payable_at_once(9, 8));
+        assert!(plan_payable_skipping(&scan(&[COIN; 8]), 8, 8, 0, &|_| false).is_empty());
+        assert!(plan_payable_skipping(&scan(&[COIN; 4]), 4, 4, 0, &|_| false).is_empty(), "dev pins 4");
+    }
+
+    #[test]
+    fn the_fewest_merges_of_the_smallest_notes_leave_a_payable_count() {
+        // One note too many: the eight smallest become one, two notes are left.
+        assert_eq!(round_sizes(9, 9, 8, 8), vec![8]);
+        assert_eq!(round_sizes(15, 15, 8, 8), vec![8]);
+        // One merge would leave 5 (no shape): two, and two notes left.
+        assert_eq!(round_sizes(12, 12, 8, 8), vec![8, 4]);
+        assert_eq!(round_sizes(16, 16, 8, 8), vec![8, 8]);
+        assert_eq!(round_sizes(22, 22, 8, 8), vec![8, 8]);
+        assert_eq!(round_sizes(9, 9, 4, 4), vec![4, 4]);
+        for count in 9..=64 {
+            let sizes = round_sizes(count, count, 8, 8);
+            let left = count - sizes.iter().map(|s| s - 1).sum::<usize>();
+            assert!(sizes.iter().all(|s| INPUT_SHAPES.contains(s) && *s >= 2) && sizes.iter().sum::<usize>() <= count);
+            if payable_at_once(left, 8) {
+                assert!(sizes.len() >= (count - 8).div_ceil(7) && sizes.len() <= (count - 8).div_ceil(7) + 1, "{count} -> {sizes:?}");
+            } else {
+                assert_eq!(sizes, vec![8; count / 8], "no round makes {count} fit: full merges");
+            }
+        }
+        let mut amounts: Vec<u64> = (1..=11).map(|i| i * COIN).collect();
+        amounts.push(500 * COIN);
+        let s = scan(&amounts);
+        let groups = plan_payable_skipping(&s, 8, 8, 0, &|_| false);
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), vec![8, 4]);
+        assert_eq!(groups[0].iter().map(|n| n.amount / COIN).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
+        let (_, merges, _, t) = combine(&scan(&[COIN; 9]), 8, 8, &|_| false);
+        assert_eq!((merges, free_count(&t, &|_| false)), (1, 2));
+        // A payment of everything then needs one proof.
+        let all = total(&t) - crate::send::FEE_FLOOR.0 - crate::send::FEE_FLOOR.1 * 4;
+        assert_eq!(select_inputs(&t, all, 8).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merges_still_confirming_count_as_the_notes_they_become() {
+        // Seven merges confirming and two new payments: the two make eight.
+        assert_eq!(round_sizes(2, 9, 8, 8), vec![2]);
+        // Too few free notes to help: wait for the merges.
+        assert!(round_sizes(1, 9, 8, 8).is_empty());
+        assert!(round_sizes(4, 12, 8, 8).is_empty());
+        assert!(round_sizes(5, 7, 8, 8).is_empty());
+        let s = scan(&[COIN; 6]);
+        assert!(plan_payable_skipping(&s, 8, 8, 2, &|_| false).is_empty());
+        assert_eq!(plan_payable_skipping(&s, 8, 8, 3, &|_| false).iter().map(Vec::len).collect::<Vec<_>>(), vec![6]);
+    }
+
+    /// Hundreds of pool payouts: rounds of full merges, as many as a payment of everything
+    /// would need, then a count one payment spends.
+    #[test]
+    fn many_payouts_merge_in_rounds_of_full_merges() {
+        for (count, rounds_max) in [(100usize, 2), (300, 3), (1000, 4)] {
+            let amounts: Vec<u64> = (0..count).map(|i| COIN / 10 + i as u64).collect();
+            let (rounds, merges, sizes, t) = combine(&scan(&amounts), 8, 8, &|_| false);
+            let left = free_count(&t, &|_| false);
+            assert!(payable_at_once(left, 8), "{count}: {left} left");
+            assert!(rounds <= rounds_max, "{count}: {rounds} rounds");
+            assert!(merges <= (count - 8).div_ceil(7) + rounds, "{count}: {merges} merges {sizes:?}");
+            assert!(sizes.iter().filter(|s| **s < 8).count() <= rounds, "{count}: {sizes:?}");
+            assert_eq!(total(&t), amounts.iter().sum::<u64>());
+        }
+        let (_, merges, _, _) = combine(&scan(&[COIN; 100]), 8, 8, &|_| false);
+        assert_eq!(merges, 14, "92 notes too many, seven per merge");
+        // Four notes per merge where the key package pins no more.
+        let (_, _, sizes, t) = combine(&scan(&[COIN; 40]), 4, 4, &|_| false);
+        assert!(sizes.iter().all(|s| *s <= 4) && payable_at_once(free_count(&t, &|_| false), 4), "{sizes:?}");
+    }
+
+    #[test]
+    fn dust_and_bond_notes_are_left_out() {
+        let bond = 1_000 * COIN + 400_000;
+        let dust = 3 * crate::send::FEE_FLOOR.1;
+        let skip = |n: &Note| n.amount == bond || n.amount <= dust;
+        let mut amounts = vec![bond; 6];
+        amounts.extend([dust; 6]);
+        amounts.extend([COIN; 8]);
+        let s = scan(&amounts);
+        assert!(plan_payable_skipping(&s, 8, 8, 0, &skip).is_empty(), "eight free notes fit");
+        amounts.extend([2 * COIN; 4]);
+        let s = scan(&amounts);
+        let groups = plan_payable_skipping(&s, 8, 8, 0, &skip);
+        assert!(!groups.is_empty());
+        assert!(groups.iter().flatten().all(|n| !skip(n)));
+        assert!(groups[0].iter().all(|n| n.amount == COIN), "the smallest free notes first");
+        let (_, _, _, t) = combine(&s, 8, 8, &skip);
+        assert!(payable_at_once(free_count(&t, &skip), 8));
+        assert_eq!(t.notes.iter().filter(|n| n.amount == bond && n.spent_height.is_none()).count(), 6);
+        assert_eq!(t.notes.iter().filter(|n| n.amount == dust && n.spent_height.is_none()).count(), 6);
     }
 }

@@ -34,9 +34,9 @@
 //! is empty. `CancelStake` stops it and drops what is left. A queue left by a restart or a
 //! sign-out is resumed by a Stake without an amount.
 //!
-//! Received funds: while the wallet is signed in and idle, many small notes are merged into a
-//! few larger ones in the background ([`crate::tidy`]), one merge at a time like a stake
-//! preparation; anything the user starts stops it first.
+//! Received funds: while the wallet is signed in and idle, small notes are merged in the
+//! background as soon as one payment could no longer spend them all ([`crate::tidy`]), like a
+//! stake preparation; anything the user starts stops it first.
 //!
 //! Staking: with auto-attest on, the worker runs the wallet's staking daemon
 //! ([`z0_wallet::stake_daemon`]) in its tick, holding only the staking keystore key `K_s` (hot
@@ -428,8 +428,6 @@ pub struct Core {
     prep: Option<u64>,
     /// A Stake pressed while its note was being prepared: it starts once that is sent.
     stake_after: Option<(Vec<u64>, Arc<z0_wallet::WalletKeys>)>,
-    /// A run of background merges is going on (down to `TidySettings::down_to` notes).
-    tidy_active: bool,
     /// No background merge starts before this (after one failed).
     tidy_pause: Option<Instant>,
 }
@@ -613,7 +611,6 @@ impl Core {
             queue_held: false,
             prep: None,
             stake_after: None,
-            tidy_active: false,
             tidy_pause: None,
         }
     }
@@ -992,7 +989,6 @@ impl Core {
         }
         self.prep = None;
         self.stake_after = None;
-        self.tidy_active = false;
         self.query.clear();
         out.push(Event::Tidy(String::new()));
         out.push(Event::Wallet(None));
@@ -1088,7 +1084,7 @@ impl Core {
             self.confirm(pass)?;
             return self.queue_send(&req, &opts, amount, fee, out);
         }
-        let inputs = self.settings.prover.several_inputs(crate::model::SEND_INPUTS);
+        let inputs = self.send_inputs();
         if let Some(need) = self.merge_need(&req, inputs)? {
             let connector = self.provider.connector(&self.settings.node)?;
             return self.start_merges(req, need, inputs, opts, connector, pass, out);
@@ -1115,7 +1111,12 @@ impl Core {
     /// Notes per merge: 8 on main and test when the prover has the memory, else 4 (dev pins 4);
     /// at least 2 ([`ProverConfig::several_inputs`]).
     fn merge_inputs(&self) -> usize {
-        self.settings.prover.several_inputs(crate::model::merge_inputs_for(&self.network)).max(2)
+        self.send_inputs().max(2)
+    }
+
+    /// Notes one payment may spend before small notes are merged for it: as many as a merge.
+    fn send_inputs(&self) -> usize {
+        self.settings.prover.several_inputs(crate::model::merge_inputs_for(&self.network))
     }
 
     /// The open wallet's views with what Send can send in merges of this machine's size (the
@@ -1127,9 +1128,11 @@ impl Core {
             return;
         }
         let amount = crate::model::mergeable(o.wallet.scan(), o.wallet.network(), m);
+        let largest = crate::model::payable(o.wallet.scan(), self.send_inputs());
         for e in out.iter_mut() {
             if let Event::Wallet(Some(v)) = e {
                 v.mergeable = amount;
+                v.largest_spendable = largest;
             }
         }
     }
@@ -1217,7 +1220,7 @@ impl Core {
             return;
         }
         let Ok((req, opts)) = req else { return };
-        let inputs = self.settings.prover.several_inputs(crate::model::SEND_INPUTS);
+        let inputs = self.send_inputs();
         match self.prepare_and_prove_with(&req, inputs, &opts, held.keys, out) {
             Ok(()) => {
                 if let Some(j) = self.job.as_mut() {
@@ -1634,7 +1637,7 @@ impl Core {
     /// the prover slot is free.
     fn try_tidy(&mut self, now: Instant, out: &mut Vec<Event>) {
         let s = self.settings.tidy.clone();
-        let idle = Duration::from_secs(u64::from(s.idle_minutes) * 60);
+        let idle = Duration::from_secs(u64::from(s.idle_secs));
         let (Some(o), Some(held)) = (self.open.as_ref(), self.held.clone()) else { return };
         if !s.enabled || self.is_proving() || self.prep.is_some() || self.tidy_pause.is_some_and(|t| now < t) {
             return;
@@ -1647,10 +1650,7 @@ impl Core {
         }
         // The exact note of any bond size stays as it is.
         let reserved: Vec<u64> = stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect();
-        let Some(group) = crate::tidy::next_merge(o.wallet.scan(), &reserved, &s, self.merge_inputs(), self.tidy_active) else {
-            self.tidy_active = false;
-            return;
-        };
+        let Some(group) = crate::tidy::next_merges(o.wallet.scan(), &reserved, self.merge_inputs(), &[]).into_iter().next() else { return };
         let Ok(Some(slot)) = ProverSlot::from_env().try_acquire() else { return };
         let Ok(mut rpc) = self.provider.connect(&self.settings.node) else { return };
         let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
@@ -1667,7 +1667,6 @@ impl Core {
             (Ok(()), Some(j)) => {
                 j.automatic = true;
                 j.tidy = true;
-                self.tidy_active = true;
                 out.push(Event::Tidy(self.tidy_text()));
             }
             (r, _) => {
@@ -1967,7 +1966,6 @@ impl Core {
                 self.settings.tidy.enabled = on;
                 if !on {
                     self.yield_tidy();
-                    self.tidy_active = false;
                     out.push(Event::Tidy(self.tidy_text()));
                 }
                 let r = self.persist().map(|()| "Settings saved.".to_string());

@@ -110,8 +110,8 @@ pub struct WalletView {
     pub notes: Vec<NoteRow>,
     /// Whether the wallet has a 24-word recovery phrase (Settings can show it).
     pub has_phrase: bool,
-    /// The most one payment can spend in atoms: the largest spendable note, or the two largest
-    /// less the fee of the second input (the Send page's "Max" and its check).
+    /// The most one payment can spend in atoms: the largest spendable note, or the largest notes
+    /// together less the fee of each further input (the Send page's "Max" and its check).
     pub largest_spendable: u64,
     /// The spendable balance in atoms (Stake: Max and the quick amounts).
     pub spendable_atoms: u64,
@@ -228,7 +228,7 @@ impl WalletView {
         // Queued payments lead the list, so nobody sends one again unaware.
         let notes: Vec<NoteRow> = queued_rows(scan, queue_at).into_iter().chain(rows.into_iter().map(|r| r.1)).collect();
         let address = wallet.address();
-        let largest_spendable = payable(scan);
+        let largest_spendable = payable(scan, merge_inputs_for(wallet.network()));
         let mergeable = mergeable(scan, wallet.network(), merge_inputs_for(wallet.network()));
         let mut addresses = vec![AddressRow { index: 0, label: "Primary address".into(), address: address.clone(), fingerprint: wallet.fingerprint() }];
         for a in wallet.addresses() {
@@ -886,28 +886,27 @@ pub fn queued_total(scan: &z0_wallet::ScanState) -> u64 {
         .fold(0u64, u64::saturating_add)
 }
 
-/// The most one payment of up to [`SEND_INPUTS`] notes can spend: the largest note alone, or
-/// the largest notes together less the fee of each further input.
-pub fn payable(scan: &z0_wallet::ScanState) -> u64 {
+/// The most one payment of up to `inputs` notes can spend: the largest note alone, or the
+/// largest notes at the largest pinned input count less the fee of each further input.
+pub fn payable(scan: &z0_wallet::ScanState, inputs: usize) -> u64 {
     let mut notes: Vec<u64> = scan.notes.iter().filter(|n| scan.is_spendable(n)).map(|n| n.amount).collect();
     notes.sort_unstable_by(|a, b| b.cmp(a));
     let one = notes.first().copied().unwrap_or(0);
-    let more = notes.iter().take(SEND_INPUTS).sum::<u64>().saturating_sub((notes.len().min(SEND_INPUTS) as u64).saturating_sub(1) * z0_wallet::FEE_FLOOR.1);
+    let k = z0_wallet::send::INPUT_SHAPES.iter().rev().copied().find(|&s| s <= inputs.max(1) && s <= notes.len()).unwrap_or(0);
+    let more = notes[..k].iter().sum::<u64>().saturating_sub((k as u64).saturating_sub(1) * z0_wallet::FEE_FLOOR.1);
     one.max(more)
 }
 
-/// Notes one payment from the Send page may spend: two when no single note covers it.
-pub const SEND_INPUTS: usize = 2;
-
 /// What one payment from the Send page can send once small notes are merged first, in merges
-/// of `merge_inputs` notes: the spendable notes less the fee floor of every merge and of the
-/// payment ([`z0_wallet::consolidate::sendable_after_merges`]).
+/// of `merge_inputs` notes and a payment of as many: the spendable notes less the fee floor of
+/// every merge and of the payment ([`z0_wallet::consolidate::sendable_after_merges`]).
 pub fn mergeable(scan: &z0_wallet::ScanState, network: &str, merge_inputs: usize) -> u64 {
     let floor = z0_wallet::send::profile_fee_floor(network).unwrap_or(z0_wallet::FEE_FLOOR);
-    z0_wallet::consolidate::sendable_after_merges(scan, SEND_INPUTS, merge_inputs, floor)
+    z0_wallet::consolidate::sendable_after_merges(scan, merge_inputs, merge_inputs, floor)
 }
 
-/// Notes per merge on `network` when the prover has the memory: 8 on main and test, 4 on dev.
+/// Notes per payment and per merge on `network` when the prover has the memory: 8 on main and
+/// test, 4 on dev. A payment spends up to this many notes before it needs merges.
 pub fn merge_inputs_for(network: &str) -> usize {
     if network == "z0-dev" {
         crate::worker::EXACT_MERGE_INPUTS
