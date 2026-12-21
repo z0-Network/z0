@@ -248,14 +248,15 @@ impl ProverConfig {
 }
 
 /// Peak memory in bytes of the CPU payment-air prover (`pa2-prover`, mainnet suite) for a
-/// payment of n inputs (n -> 2): the measured peak plus about a tenth.
+/// payment of n inputs (n -> 2): the largest peak measured at 4, 8 and 16 threads (key load,
+/// proof and self-check) plus about a tenth.
 pub const PA2_PEAK_BYTES: [(usize, u64); 6] = [
-    (1, 2_000 << 20),
-    (2, 2_850 << 20),
-    (3, 2_950 << 20),
-    (4, 3_350 << 20),
-    (6, 3_800 << 20),
-    (8, 6_050 << 20),
+    (1, 800 << 20),
+    (2, 1_250 << 20),
+    (3, 1_300 << 20),
+    (4, 1_350 << 20),
+    (6, 2_250 << 20),
+    (8, 2_400 << 20),
 ];
 
 /// The largest input count whose proof fits in `limit` bytes; 1 when none does (a payment
@@ -1353,12 +1354,12 @@ mod tests {
         let peak = |n: usize| PA2_PEAK_BYTES.iter().find(|(k, _)| *k == n).unwrap().1;
         assert!(peak(TIGHT_INPUTS) - peak(2) < peak(2) / 10, "the tight shape costs about as much as 2 inputs");
         let mut cfg = pa2_config();
-        // A configured limit of 2.5 GB holds every proof at one input, and says why.
-        cfg.memory_limit = Some(2_500 << 20);
+        // A configured limit of 1 GB holds every proof at one input, and says why.
+        cfg.memory_limit = Some(1_000 << 20);
         assert_eq!(cfg.max_inputs(), 1);
         assert_eq!(cfg.several_inputs(8), 1);
         let why = cfg.merge_blocked().unwrap();
-        assert!(why.contains("2.4 GB") && why.contains("2.8 GB") && why.contains("--prover-memory-gib"), "{why}");
+        assert!(why.contains("1.0 GB") && why.contains("1.2 GB") && why.contains("--prover-memory-gib"), "{why}");
         assert!(cfg.memory_warning(1).is_none());
         // Enough for two inputs: merges of two, no warning for them, a warning for eight.
         cfg.memory_limit = Some(peak(2));
@@ -1366,7 +1367,7 @@ mod tests {
         assert!(cfg.merge_blocked().is_none());
         assert!(cfg.memory_warning(2).is_none());
         let w = cfg.memory_warning(8).unwrap();
-        assert!(w.contains("5.9 GB") && w.contains("swap"), "{w}");
+        assert!(w.contains("2.3 GB") && w.contains("swap"), "{w}");
         // A memory failure is explained only when memory was short for that shape.
         let e = cfg.explain_failure(WalletError::Format("pa2-prover exited with signal 9".into()), 8).to_string();
         assert!(e.contains("ran out of memory") && e.contains("signal 9"), "{e}");
@@ -1390,10 +1391,11 @@ mod tests {
         let gb = 1u64 << 20;
         // 4 GB installed, a browser holds most of it: half the memory counts, 2 GB.
         assert_eq!(memory_from_meminfo(&info(4 * gb, gb / 2)), Some(2 * gb * 1024));
-        assert_eq!(inputs_within(memory_from_meminfo(&info(4 * gb, gb / 2)).unwrap()), 1);
+        assert_eq!(inputs_within(memory_from_meminfo(&info(4 * gb, gb / 2)).unwrap()), 4);
+        assert_eq!(inputs_within(memory_from_meminfo(&info(2 * gb, gb / 4)).unwrap()), 1);
         // 8 GB installed and mostly free: what is available.
         assert_eq!(memory_from_meminfo(&info(8 * gb, 7 * gb)), Some(7 * gb * 1024));
-        assert_eq!(inputs_within(memory_from_meminfo(&info(8 * gb, gb)).unwrap()), 6);
+        assert_eq!(inputs_within(memory_from_meminfo(&info(8 * gb, gb)).unwrap()), 8);
         assert_eq!(memory_from_meminfo("MemTotal: 2048 kB\n"), Some(1024 * 1024));
         assert_eq!(memory_from_meminfo("MemAvailable: 1024 kB\n"), Some(1024 * 1024));
         assert_eq!(memory_from_meminfo("nothing here"), None);

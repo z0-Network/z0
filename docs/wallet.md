@@ -20,9 +20,9 @@ the computer, so it needs more than a light client.
 | Graphics card | not needed | NVIDIA with 6 GB or more makes a payment of up to four inputs take seconds |
 
 * Memory: the node and the wallet idle well below the proving peak. A payment is
-  proved in a separate process whose peak is the rest: about 1.1 to 1.2 GB for one input and two
-  outputs, 3.5 to 3.9 GB for eight inputs on the fork suite (1.7 and 5.4 GB on the launch suite).
-  With 8 GB the wallet proves every shape; with less, keep payments to few inputs.
+  proved in a separate process whose peak is the rest: about 0.7 GB for one input and two
+  outputs, 1.1 GB for two inputs and 2.2 GB for eight, whatever the number of cores. With 8 GB
+  the wallet proves every shape next to the node; with less it puts fewer notes in each proof.
 * Disk: the node keeps every block, and a payment adds 1.4 to 2.8 MB of proof to the chain, so
   the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
 * Processor: a one-input payment takes about 20 s on eight cores with the fork suite; fewer cores take longer. The
