@@ -58,6 +58,13 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
         h.update(b"aux-lock");
         h.update(serde_json::to_vec(&l).unwrap_or_default());
     }
+    let commit = params.state_commit_height().ok().flatten();
+    let weekly = params.finality.as_ref().and_then(|f| f.weekly_from);
+    if commit.is_some() || weekly.is_some() {
+        h.update(b"state-commitments-weekly-keys");
+        h.update(commit.unwrap_or(0).to_be_bytes());
+        h.update(weekly.unwrap_or(0).to_be_bytes());
+    }
     h.finalize().into()
 }
 
@@ -109,4 +116,25 @@ pub fn read(dir: &Path, binding: &Digest64) -> Result<Option<NodeParts>, String>
 
 pub fn remove(dir: &Path) {
     let _ = std::fs::remove_file(path(dir));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_binding_follows_the_state_commitment_and_weekly_key_heights() {
+        let plain = NetworkParams::dev(1_900_000_000);
+        let mut commits = plain.clone();
+        commits.state_commitments = Some(5_040);
+        let mut weekly = plain.clone();
+        weekly.finality = Some(crate::params::FinalityPins::dev(14_400));
+        let mut both = weekly.clone();
+        both.finality.as_mut().unwrap().weekly_from = Some(30_240);
+        let all = [binding(&plain), binding(&commits), binding(&weekly), binding(&both)];
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| b != a), "binding {i} repeats");
+        }
+        assert_eq!(binding(&plain), binding(&plain.clone()));
+    }
 }
