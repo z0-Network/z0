@@ -5,6 +5,7 @@
 //!            [--seed host:port ...] [--no-discovery] [--outbound N]
 //!            [--advertise auto|off|host:port] [--upnp] [--archive | --prune-depth N]
 //!            [--voter host:port [--voter-listen addr:port] [--voter-setup FILE]]
+//!            [--epoch-roots [--epoch-threads N]]
 //!            [data_dir] [rpc_addr] [p2p_listen_addr] [peer ...]
 //!        z0d status [--network main|test|dev] [--json] [data_dir] [rpc_addr]
 //!        z0d genesis --network main|test --premine X --founder1 X --founder2 X --development X
@@ -42,6 +43,12 @@
 //! whole, as seeds do. `--prune-depth N` also drops the proofs of blocks N blocks deep under
 //! the finalized height (N at least the reorg horizon): such a node no longer serves those
 //! blocks to nodes that sync.
+//!
+//! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
+//! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
+//! the epochs that become final while it runs, on `--epoch-threads` low-priority threads
+//! (default 2), and serves them; it needs the proofs, so it suits an archive node that syncs
+//! with it on.
 //!
 //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
 //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
@@ -280,6 +287,30 @@ fn return_freed_memory() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn return_freed_memory() {}
 
+/// The root prover of this network for `--epoch-roots`, or `None` (with the reason printed).
+fn epoch_prover(node: &z0_node::node::Node, threads: usize) -> Option<Box<dyn z0_ledger::epoch::EpochRootProver>> {
+    if !node.epochs().enabled() {
+        eprintln!("z0d: --epoch-roots: this network has no epoch roots in this build; none are made");
+        return None;
+    }
+    if node.params().is_dev() {
+        eprintln!("z0d: making epoch roots (dev kind)");
+        return Some(Box::new(z0_node::epochs::DevRoot));
+    }
+    eprintln!("z0d: --epoch-roots: this build cannot make the roots of this network ({threads} threads asked); none are made");
+    None
+}
+
+/// Run the calling thread at the lowest priority, so proving never slows the node.
+#[cfg(target_os = "linux")]
+fn lower_priority() {
+    // SAFETY: changes the nice value of the calling thread only.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_priority() {}
+
 fn main() {
     return_freed_memory();
     let mut proxy_arg: Option<String> = None;
@@ -335,6 +366,11 @@ fn main() {
         } else if a == "--prune-depth" || a.starts_with("--prune-depth=") {
             let v = a.strip_prefix("--prune-depth=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
             net_args.prune_depth = Some(v.parse().unwrap_or_else(|_| fail("--prune-depth needs a number of blocks".into())));
+        } else if a == "--epoch-roots" {
+            net_args.epoch_roots = true;
+        } else if a == "--epoch-threads" || a.starts_with("--epoch-threads=") {
+            let v = a.strip_prefix("--epoch-threads=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            net_args.epoch_threads = Some(v.parse().ok().filter(|n| (1..=64).contains(n)).unwrap_or_else(|| fail("--epoch-threads needs 1..=64".into())));
         } else if a == "--no-discovery" {
             net_args.no_discovery = true;
         } else if a == "--upnp" {
@@ -461,6 +497,10 @@ fn main() {
             );
         }
     }
+    let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, net_args.epoch_threads.unwrap_or(2))).flatten();
+    if epoch_prover.is_some() {
+        node.record_epochs(true);
+    }
     let pool = *node.mempool().limits();
     eprintln!(
         "z0d: mempool up to {} MiB, {} payments, minimum relay fee {} atoms per MiB",
@@ -490,6 +530,27 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(600));
             }
         });
+    }
+    if let Some(prover) = epoch_prover {
+        let node = node.clone();
+        std::thread::Builder::new()
+            .name("epoch-roots".into())
+            .spawn(move || {
+                lower_priority();
+                let mut next = 0;
+                loop {
+                    let (n, made) = z0_node::epochs::produce_final(&node, prover.as_ref(), next);
+                    next = n;
+                    for m in made {
+                        match m {
+                            Ok(start) => eprintln!("z0d: epoch root {start} made"),
+                            Err(e) => eprintln!("z0d: epoch root not made: {e}"),
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                }
+            })
+            .unwrap_or_else(|e| fail(format!("epoch roots: {e}")));
     }
     let net = Network::with_identity(node.clone(), rpc::now, identity);
     net.set_dandelion(dandelion);
@@ -656,6 +717,8 @@ struct NetArgs {
     advertise: Option<String>,
     archive: bool,
     prune_depth: Option<u64>,
+    epoch_roots: bool,
+    epoch_threads: Option<usize>,
 }
 
 /// `--voter` options.

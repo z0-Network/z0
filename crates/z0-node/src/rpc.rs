@@ -1338,6 +1338,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("submitevidence") => submit_stake(node, StakeKind::Evidence, &params, net),
         Some("getfinality") => Ok(finality_json(&lock_node(&node))),
         Some("getcheckpoint") => checkpoint_json(&lock_node(&node), &params),
+        Some("getepochroot") => epoch_root_json(&lock_node(&node), &params),
         Some("getvotekeys") => vote_keys_json(&lock_node(&node), &params),
         Some("getvotetarget") => {
             let n = lock_node(&node);
@@ -1678,6 +1679,17 @@ fn weekly_json(l: &z0_ledger::Ledger, p: &z0_ledger::finality::FinalityParams, p
         "stake_floor_met": l.weekly_stake_floor_met(period),
         "registration": window,
     })
+}
+
+/// The epoch roots this node holds; with `height`, the package of that height's epoch in hex.
+fn epoch_root_json(n: &Node, p: &Value) -> Result<Value, String> {
+    let epochs = n.epochs();
+    let Some(height) = height_param(p, "height")? else {
+        return Ok(json!({ "enabled": epochs.enabled(), "length": epochs.length(), "held": epochs.held() }));
+    };
+    let (start, end) = epochs.epoch_of(height).ok_or("this network has no epoch roots")?;
+    let package = epochs.package(start).ok_or("no root held for that epoch")?;
+    Ok(json!({ "start": start, "end": end, "bytes": package.len(), "package": hex::encode(package.as_slice()) }))
 }
 
 fn checkpoint_json(n: &Node, p: &Value) -> Result<Value, String> {

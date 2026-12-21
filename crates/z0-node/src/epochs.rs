@@ -25,6 +25,8 @@ use z0_ledger::epoch::{EpochBlock, EpochEntry, EpochLeafKey, EpochRoot, EpochRoo
 use z0_ledger::{BlockId, ChainParams};
 use z0_relation::Digest64;
 
+use crate::node::lock_node;
+
 /// Directory of the held packages, under the node directory: one `<start>.root` per epoch.
 pub const DIR: &str = "epochs";
 
@@ -309,7 +311,7 @@ impl EpochRoots {
 /// node connected some of them before it recorded) or whose proofs are gone is skipped.
 /// Returns the next epoch start to look at, and what was made or skipped.
 pub fn produce_final(node: &Mutex<crate::node::Node>, prover: &dyn EpochRootProver, mut next: u64) -> (u64, Vec<Result<u64, String>>) {
-    let epochs = node.lock().unwrap().epochs();
+    let epochs = lock_node(node).epochs();
     let length = epochs.length();
     let mut out = Vec::new();
     if length == 0 {
@@ -318,7 +320,7 @@ pub fn produce_final(node: &Mutex<crate::node::Node>, prover: &dyn EpochRootProv
     loop {
         let (start, end) = (next, next + length);
         let blocks = {
-            let mut n = node.lock().unwrap();
+            let mut n = lock_node(node);
             if end - 1 > epochs.final_height(n.height(), n.finalized_height()) {
                 break;
             }
@@ -329,7 +331,7 @@ pub fn produce_final(node: &Mutex<crate::node::Node>, prover: &dyn EpochRootProv
         let heights: BTreeSet<u64> = blocks.iter().filter(|b| b.entries.iter().any(|e| e.kind == PAYMENT)).map(|b| b.height).collect();
         let mut txs: HashMap<(u64, Digest64), (Vec<u8>, Vec<u8>)> = HashMap::new();
         for h in heights {
-            let stored = node.lock().unwrap().best_block_whole(h);
+            let stored = lock_node(node).best_block_whole(h);
             for tx in stored.and_then(|b| z0_ledger::decode_block_body(&b.body)).map(|(body, _)| body.payments).unwrap_or_default() {
                 txs.insert((h, Sha3_512::digest(&tx.statement).into()), (tx.statement, tx.proof));
             }
