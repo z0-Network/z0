@@ -15,7 +15,7 @@ use openvm_stark_backend::{
     p3_matrix::{dense::RowMajorMatrix, Matrix},
     proof::Proof,
     soundness::pq::{PqEstimate, PqTarget},
-    test_utils::{FibFixture, InteractionsFixture11, TestFixture},
+    test_utils::{FibFixture, InteractionsFixture11, PreprocessedFibFixture, TestFixture},
     AirRef, MerkleLeaf, StarkEngine, SystemParams,
 };
 use openvm_stark_sdk::config::pq::{
@@ -26,6 +26,7 @@ use p3_baby_bear::BabyBear;
 use z0_recursion::{
     circuit::{Circuit, Node, Options, UniformNode, VerifierCircuit, SC},
     digest::{digest_trace, leaf_digest, level_digests, node_digest, root_statement, root_values, top_digest, tree_depth, domain, LEAF_TAG, NODE_TAG},
+    mixed::{verify_mixed_root, MixedError},
     preamble::{preamble_layout, preamble_trace},
     root::{verify_root, RootError, RootKeys},
     stacked::stack_traces,
@@ -473,14 +474,11 @@ fn verifier_circuit_root_johnson_measure() {
 #[test]
 #[ignore]
 fn payment_leaf_measure() {
-    use openvm_stark_backend::codec::Decode;
     let Ok(dir) = std::env::var("Z0_PAYMENT_LEAF") else {
         eprintln!("Z0_PAYMENT_LEAF not set: skipped");
         return;
     };
-    let dir = std::path::PathBuf::from(dir);
-    let vk: MultiStarkVerifyingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("vk.postcard")).unwrap()).expect("payment verifying key");
-    let proof = Proof::<SC>::decode_from_bytes(&std::fs::read(dir.join("proof.bin")).unwrap()).expect("payment proof");
+    let (vk, proof) = leaf_input(&std::path::PathBuf::from(dir));
     let levels = env_usize("Z0_NODE_LEVELS", 0);
     let log_height = env_usize("Z0_NODE_LOG_HEIGHT", 20);
     let k_whir = env_usize("Z0_K_WHIR", 3);
@@ -527,6 +525,17 @@ fn payment_leaf_measure() {
         (vk, proof) = prove_node(&format!("payment node, level {level} (2 children, {cells} cells)"), &params, node);
     }
     root_wrap(&params, &vk, proof, 1 << levels);
+}
+
+/// The verifying key and proof of a leaf input directory, the proof decoded with the key's
+/// Keccak links.
+fn leaf_input(dir: &std::path::Path) -> (MultiStarkVerifyingKey<SC>, Proof<SC>) {
+    let vk: MultiStarkVerifyingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("vk.postcard")).unwrap()).expect("payment verifying key");
+    let bytes = std::fs::read(dir.join("proof.bin")).unwrap();
+    let mut reader = &bytes[..];
+    let proof = Proof::<SC>::decode_with_links(&mut reader, Some(&vk.inner)).expect("payment proof");
+    assert!(reader.is_empty(), "trailing bytes after the payment proof");
+    (vk, proof)
 }
 
 /// The block root: one node over the last proof, at the rate and regime of `Z0_ROOT_LOG_BLOWUP`
@@ -879,6 +888,69 @@ fn uneven_tree_pads_with_the_last_proof() {
     assert_eq!(top.public_values.concat(), level_digests(&level1, 2)[0]);
 }
 
+/// A tree over two shapes (Fibonacci proofs of two AIRs) through `tree`: a subtree per shape at
+/// depth 1 (the second shape's single proof lifted by a node over copies), a joining node, the
+/// root. The root key equals the one `mixed_root_keys` builds from the dummies alone, and the
+/// native verifier accepts the proofs' statements in block order and refuses another order
+/// within a shape, another statement, an entry under the wrong shape and a missing entry.
+#[cfg(feature = "shared-preprocessed")]
+#[test]
+#[ignore]
+fn mixed_tree_agrees_with_the_native_statement() {
+    use z0_recursion::tree::{mixed_root_keys, prove_mixed_tree, NativeMixedKeys, Shape, TreeParams};
+    let (params, vk_a, a) = fib_proofs(3);
+    let engine = PqRefEngine::<SC>::new(params);
+    let (vk_b, b) = PreprocessedFibFixture::new(3, 5, vec![true, false, true, true, false, true, true, true]).keygen_and_prove(&engine);
+    assert_ne!(vk_a.pre_hash, vk_b.pre_hash, "two shapes");
+    let pa: Vec<Vec<BabyBear>> = a.iter().map(|p| p.public_values.concat()).collect();
+    let pb = b.public_values.concat();
+    let tp = TreeParams { fan_in: 2, ..TreeParams::EPOCH };
+    let shapes = [Shape { vk: &vk_a, dummy: &a[2] }, Shape { vk: &vk_b, dummy: &b }];
+    let root = prove_mixed_tree::<NodeEngine>(&tp, &shapes, vec![(0, a[0].clone()), (1, b.clone()), (0, a[1].clone())]);
+    assert_eq!((root.depth, root.count), (1, 3));
+    let keys = mixed_root_keys::<NodeEngine>(&tp, &shapes, 1);
+    assert_eq!(keys[1].1.pre_hash, root.root.vk.pre_hash, "one root key per depth");
+    let keys = NativeMixedKeys { fan_in: 2, leaf_lens: vec![pa[0].len(), pb.len()], dummies: vec![pa[2].clone(), pb.clone()], keys };
+    let bytes = root.root.bytes();
+
+    let leaves = vec![(0, pa[0].clone()), (1, pb.clone()), (0, pa[1].clone())];
+    assert_eq!(verify_mixed_root(&keys, &leaves, &bytes), Ok(()));
+    let shape_order = vec![(1, pb.clone()), (0, pa[0].clone()), (0, pa[1].clone())];
+    assert_eq!(verify_mixed_root(&keys, &shape_order, &bytes), Ok(()), "only the order within a shape counts");
+    let swapped = vec![(0, pa[1].clone()), (1, pb.clone()), (0, pa[0].clone())];
+    assert_eq!(verify_mixed_root(&keys, &swapped, &bytes), Err(MixedError::Statement), "another order within a shape");
+    let wrong_shape = vec![(0, pa[0].clone()), (0, pb.clone()), (1, pa[1].clone())];
+    assert!(verify_mixed_root(&keys, &wrong_shape, &bytes).is_err(), "entries under the wrong shape");
+    let mut other = leaves.clone();
+    other[1].1[2] += BabyBear::ONE;
+    assert_eq!(verify_mixed_root(&keys, &other, &bytes), Err(MixedError::Statement), "another statement");
+    assert!(matches!(verify_mixed_root(&keys, &leaves[..2], &bytes), Err(MixedError::Proof(_))), "a missing entry");
+}
+
+/// `tree::prove_tree` and `tree::root_keys`: a tree of three proofs at fan-in 2 has depth 2, its
+/// root verifies under the key `root_keys` builds from one sample, and the native verifier takes
+/// the statements in order and nothing else.
+#[cfg(feature = "shared-preprocessed")]
+#[test]
+#[ignore]
+fn library_tree_agrees_with_the_native_statement() {
+    use z0_recursion::tree::{prove_tree, root_keys, NativeRootKeys, TreeParams};
+    let (_, vk, proofs) = fib_proofs(3);
+    let public: Vec<Vec<BabyBear>> = proofs.iter().map(|p| p.public_values.concat()).collect();
+    let tp = TreeParams { fan_in: 2, ..TreeParams::EPOCH };
+    let root = prove_tree::<NodeEngine>(&tp, &vk, proofs.clone());
+    assert_eq!(root.depth, 2);
+    let keys = root_keys::<NodeEngine>(&tp, &vk, proofs[0].clone(), 2);
+    assert_eq!(keys[2].1.pre_hash, root.root.vk.pre_hash, "one root key per depth");
+    let keys = NativeRootKeys { fan_in: 2, leaf_len: public[0].len(), keys };
+    let bytes = root.root.bytes();
+    assert_eq!(verify_root(&keys, &public, &bytes), Ok(()));
+    let mut order = public.clone();
+    order.swap(1, 2);
+    assert_eq!(verify_root(&keys, &order, &bytes), Err(RootError::Statement));
+    assert!(matches!(verify_root(&keys, &public[..2], &bytes), Err(RootError::Proof(_))));
+}
+
 /// The lanes of the final Horner evaluation agree with one point per row: the honest proof is
 /// accepted with one point per row, with the chosen lanes and with lanes that leave some lanes
 /// of the last block without a point. A wrong `p(x)` in a lane is refused, also in a lane
@@ -910,14 +982,11 @@ fn lane_horner_agrees_with_row_horner() {
 #[test]
 #[ignore]
 fn uniform_tree_measure() {
-    use openvm_stark_backend::codec::Decode;
     let Ok(dir) = std::env::var("Z0_PAYMENT_LEAF") else {
         eprintln!("Z0_PAYMENT_LEAF not set: skipped");
         return;
     };
-    let dir = std::path::PathBuf::from(dir);
-    let vk: MultiStarkVerifyingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("vk.postcard")).unwrap()).expect("payment verifying key");
-    let proof = Proof::<SC>::decode_from_bytes(&std::fs::read(dir.join("proof.bin")).unwrap()).expect("payment proof");
+    let (vk, proof) = leaf_input(&std::path::PathBuf::from(dir));
     let levels = env_usize("Z0_NODE_LEVELS", 1);
     let log_height = env_usize("Z0_NODE_LOG_HEIGHT", 22);
     let k_whir = env_usize("Z0_K_WHIR", 3);

@@ -37,6 +37,8 @@
 //! * [`circuit`]: leaf, node and root circuits, their witnesses and proving contexts.
 //! * [`digest`]: the public values of a verifier circuit as one Poseidon2 digest.
 //! * [`root`]: the native verifier of a root proof against the payments of a block.
+//! * [`mixed`]: trees over proofs of several shapes, one subtree per shape, and their verifier.
+//! * [`tree`]: node and root parameters, the provers of whole trees, root keys per depth.
 //!
 //! * [`zk`]: the ZK layer of the inner proof (ZK-GKR, masked sumchecks, blinded claims, mask
 //!   and `R` columns), with the feature `zk-inner`, for inner proofs whose parameters are not
@@ -57,6 +59,7 @@ pub mod ef10;
 pub mod gkr;
 pub mod keccak;
 pub mod merkle;
+pub mod mixed;
 pub mod poseidon2_24;
 pub mod preamble;
 pub mod program;
@@ -65,6 +68,7 @@ pub mod stack;
 pub mod stack_final;
 pub mod stacked;
 pub mod transcript;
+pub mod tree;
 pub mod whir;
 pub mod whir_final;
 pub mod whir_hash;

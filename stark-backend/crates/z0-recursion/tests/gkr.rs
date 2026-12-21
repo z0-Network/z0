@@ -34,10 +34,12 @@ struct Native {
     values: Vec<BabyBear>,
 }
 
+/// A plain proof in every build: these AIRs are the plain GKR verifier, which ZK-GKR replaces for
+/// inner proofs with the ZK layer (`src/zk.rs`).
 fn native() -> &'static Native {
     static NATIVE: OnceLock<Native> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let engine = PqRefEngine::<SC>::new(z0_recursion::inner_params(pq_app_params(16).unwrap()));
+        let engine = PqRefEngine::<SC>::new(pq_app_params(16).unwrap().with_plain());
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
         verify(engine.config(), &vk, &proof, &mut recorder).expect("native verification");

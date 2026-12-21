@@ -50,21 +50,29 @@ struct Native {
     values: Vec<BabyBear>,
 }
 
-fn native() -> &'static Native {
-    static NATIVE: OnceLock<Native> = OnceLock::new();
-    NATIVE.get_or_init(|| {
-        let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
-        let engine = PqRefEngine::<SC>::new(params.clone());
-        let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
-        let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
-        verify(engine.config(), &vk, &proof, &mut recorder).expect("native verification");
-        let log = recorder.into_log();
-        Native { params, vk, proof, is_sample: log.samples().to_vec(), values: log.values().to_vec() }
-    })
+fn prove_native(params: SystemParams) -> Native {
+    let engine = PqRefEngine::<SC>::new(params.clone());
+    let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
+    let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
+    verify(engine.config(), &vk, &proof, &mut recorder).expect("native verification");
+    let log = recorder.into_log();
+    Native { params, vk, proof, is_sample: log.samples().to_vec(), values: log.values().to_vec() }
 }
 
-fn shape() -> BatchShape {
-    let native = native();
+/// The fixture proof as this build checks inner proofs.
+fn native() -> &'static Native {
+    static NATIVE: OnceLock<Native> = OnceLock::new();
+    NATIVE.get_or_init(|| prove_native(z0_recursion::inner_params(pq_app_params(16).unwrap())))
+}
+
+/// The fixture proof without the ZK layer: the circuit below proves plain GKR, which ZK-GKR
+/// replaces for inner proofs with the layer (`src/zk.rs`).
+fn plain_native() -> &'static Native {
+    static NATIVE: OnceLock<Native> = OnceLock::new();
+    NATIVE.get_or_init(|| prove_native(pq_app_params(16).unwrap().with_plain()))
+}
+
+fn shape(native: &Native) -> BatchShape {
     let heights: Vec<Option<usize>> = native.proof.trace_vdata.iter().map(|v| v.as_ref().map(|v| v.log_height)).collect();
     BatchShape::new(&native.vk.inner, &heights)
 }
@@ -95,7 +103,7 @@ fn newton_form_equals_lagrange_interpolation() {
 #[test]
 fn layout_and_replay_match_the_native_verifier() {
     let native = native();
-    let shape = shape();
+    let shape = shape(native);
     let layout = BatchLayout::new(&shape);
     // The layout covers the transcript exactly up to the stacked reduction.
     let whir_start = native.values.len() - WhirLayout::new(&native.params).len();
@@ -142,7 +150,7 @@ fn layout_and_replay_match_the_native_verifier() {
 #[test]
 fn program_computes_the_native_final_evaluation() {
     let native = native();
-    let shape = shape();
+    let shape = shape(native);
     let layout = BatchLayout::new(&shape);
     let w = batch_witness(&shape, &layout, &native.values).unwrap();
     let program = batch_final_program(&native.vk.inner, &shape, &layout);
@@ -185,8 +193,8 @@ struct BatchFixture {
 
 impl BatchFixture {
     fn new(tamper: Tamper) -> Self {
-        let native = native();
-        let shape = shape();
+        let native = plain_native();
+        let shape = shape(native);
         let layout = BatchLayout::new(&shape);
         let mut w = batch_witness(&shape, &layout, &native.values).unwrap();
         if tamper == Tamper::Term {

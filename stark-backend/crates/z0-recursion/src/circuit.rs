@@ -28,6 +28,7 @@ use crate::{
     ef10::{coeffs, from_coeffs, Ef10, D},
     gkr::{gkr_layer_trace, gkr_sumcheck_trace, GkrLayerAir, GkrSumcheckAir},
     merkle::{merkle_rows, merkle_trace, Digest, MerklePath, MerklePathAir},
+    mixed::MIX_TAG,
     preamble::{add_lookups, preamble_layout, preamble_trace, Bound, PreambleAir},
     program::{program_trace, Program, ProgramAir},
     stack::{stack_claim_trace, stack_replay, stack_uni_trace, uni_trace, StackClaimAir, StackLayout, StackUniAir, StackWitness},
@@ -946,6 +947,17 @@ impl<RC: PqConfig> Node<RC> {
             children.push(child);
         }
         Self { children }
+    }
+
+    /// A joining node of a tree over several shapes (`mixed`): each child's public values
+    /// enter the node's as their digest under `mixed::MIX_TAG`.
+    pub fn joining(proofs: Vec<(&MultiStarkVerifyingKey<SC>, Proof<SC>)>, opts: &Options) -> Self {
+        let mut node = Self::new(proofs, opts);
+        for c in &mut node.children {
+            assert!(c.digest_on(), "a joined child exposes a digest");
+            c.digest_tag = MIX_TAG;
+        }
+        node
     }
 
     /// Leaf shapes and Merkle path depths of all children, in order.

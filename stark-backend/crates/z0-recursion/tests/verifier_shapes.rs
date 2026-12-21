@@ -50,8 +50,10 @@ struct Native {
     values: Vec<BabyBear>,
 }
 
+/// A plain proof in every build: the circuit here is the plain verifier, without the ZK layer
+/// (`src/zk.rs`), and one of its shapes has no interactions, so no ZK-GKR.
 fn prove_native(fixture: &dyn Fn(&PqRefEngine<SC>) -> (MultiStarkVerifyingKey<SC>, Proof<SC>)) -> Native {
-    let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
+    let params = pq_app_params(16).unwrap().with_plain();
     let engine = PqRefEngine::<SC>::new(params.clone());
     let (vk, proof) = fixture(&engine);
     let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());

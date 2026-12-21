@@ -36,10 +36,12 @@ struct Native {
     values: Vec<BabyBear>,
 }
 
+/// A plain proof in every build: the claim chain here has no mask or `R` columns, which the ZK
+/// layer adds (`src/zk.rs`).
 fn native() -> &'static Native {
     static NATIVE: OnceLock<Native> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
+        let params = pq_app_params(16).unwrap().with_plain();
         let engine = PqRefEngine::<SC>::new(params.clone());
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());

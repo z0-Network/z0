@@ -9,7 +9,7 @@ use openvm_stark_backend::{
     hasher::MerkleHasher,
     hasher_p24::p24_merkle_hasher,
     p3_field::{PrimeCharacteristicRing, PrimeField32},
-    proof::Proof,
+    proof::{Proof, WhirProof},
     prover::{AirProvingContext, ColMajorMatrix, CpuColMajorBackend, ProvingContext},
     test_utils::{
         dummy_airs::interaction::dummy_interaction_air::{DummyInteractionChip, DummyInteractionData},
@@ -73,10 +73,12 @@ struct Native {
     values: Vec<BabyBear>,
 }
 
+/// A plain proof in every build, as node proofs are. A build that hides Merkle leaves salts them in
+/// plain proofs too; the openings below carry the proof's salts.
 fn native() -> &'static Native {
     static NATIVE: OnceLock<Native> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let params = z0_recursion::inner_params(pq_app_params(16).unwrap());
+        let params = pq_app_params(16).unwrap().with_plain();
         let engine = PqRefEngine::<SC>::new(params.clone());
         let (vk, proof) = InteractionsFixture11.keygen_and_prove(&engine);
         let mut recorder = P24DuplexSpongeRecorder::from(p24_perm());
@@ -84,6 +86,28 @@ fn native() -> &'static Native {
         let log = recorder.into_log();
         Native { params, proof, is_sample: log.samples().to_vec(), values: log.values().to_vec() }
     })
+}
+
+/// The salt of query `q` of commitment `tree`: the proof's in a build that hides Merkle leaves.
+#[cfg(feature = "zk-inner")]
+fn initial_salt(wp: &WhirProof<SC>, tree: usize, q: usize) -> Vec<BabyBear> {
+    wp.initial_round_salts.get(tree).and_then(|s| s.get(q)).cloned().unwrap_or_default()
+}
+
+#[cfg(not(feature = "zk-inner"))]
+fn initial_salt(_: &WhirProof<SC>, _: usize, _: usize) -> Vec<BabyBear> {
+    Vec::new()
+}
+
+/// The salt of query `q` of the codeword of WHIR round `round + 1`.
+#[cfg(feature = "zk-inner")]
+fn codeword_salt(wp: &WhirProof<SC>, round: usize, q: usize) -> Vec<BabyBear> {
+    wp.codeword_salts.get(round).and_then(|s| s.get(q)).map_or_else(Vec::new, |s| s.iter().flat_map(|&x| coeffs(x)).collect())
+}
+
+#[cfg(not(feature = "zk-inner"))]
+fn codeword_salt(_: &WhirProof<SC>, _: usize, _: usize) -> Vec<BabyBear> {
+    Vec::new()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -160,7 +184,7 @@ impl HashFixture {
                             tree,
                             commit: tree,
                             leaves: wp.initial_round_opened_rows[tree][q].clone(),
-                            salt: Vec::new(),
+                            salt: initial_salt(wp, tree, q),
                             index,
                             siblings: wp.initial_round_merkle_proofs[tree][q].clone(),
                         });
@@ -172,7 +196,7 @@ impl HashFixture {
                         tree: 0,
                         commit: initial + r - 1,
                         leaves: wp.codeword_opened_values[r - 1][q].iter().map(|v| coeffs(*v).to_vec()).collect(),
-                        salt: Vec::new(),
+                        salt: codeword_salt(wp, r - 1, q),
                         index,
                         siblings: wp.codeword_merkle_proofs[r - 1][q].clone(),
                     });
