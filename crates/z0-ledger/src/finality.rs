@@ -187,10 +187,11 @@ pub struct FinalityParams {
     /// surround vote then forfeits that bond. The cost: the registrations of one bond carry the
     /// same tag and are linkable to each other and to its unbond request and exit.
     pub bond_forfeit: bool,
-    /// First height of weekly session keys: from here a registration may also be for a whole
+    /// First height of weekly session keys: from here a key may also vote for a whole
     /// week ([`WEEK_EPOCHS`] staking epochs). Weekly keys vote in a tally of their own; a link
     /// is justified when either tally reaches the quorum, never their sum, since a bond may hold
-    /// a key of each kind. The start of a week, at or above the activation and two weeks.
+    /// a key of each kind. The start of a week, at or above the activation and two weeks. Its
+    /// keys are registered in the week before ([`Self::weekly_start`]).
     pub weekly_from: Option<u64>,
 }
 
@@ -360,6 +361,17 @@ impl FinalityParams {
         (self.weekly_week(week, epoch_blocks) && height >= open && z0_stake::week_key_duty_id(week) == *duty).then_some(week)
     }
 
+    /// First height whose blocks may hold weekly data: the start of the week before the first
+    /// week with weekly keys, the week their registrations open in.
+    pub fn weekly_start(&self, epoch_blocks: u64) -> Option<u64> {
+        self.weekly_from.map(|w| w.saturating_sub(WEEK_EPOCHS * epoch_blocks))
+    }
+
+    /// Whether a chain whose tip is at `height` has reached [`Self::weekly_start`].
+    pub fn weekly_started(&self, height: u64, epoch_blocks: u64) -> bool {
+        self.weekly_start(epoch_blocks).is_some_and(|s| height >= s)
+    }
+
     /// Whether blocks at `height` may carry votes and evidence.
     pub fn active_at(&self, height: u64) -> bool {
         self.activation_height <= height && self.deactivation_height.is_none_or(|d| height < d)
@@ -398,7 +410,15 @@ impl FinalityParams {
             out.extend_from_slice(b"floor-bonds");
             out.extend_from_slice(&self.stake_floor_bonds.to_be_bytes());
         }
-        if let Some(w) = self.weekly_from {
+        out
+    }
+
+    /// [`Self::encode`] for the finality digest of a tip at `height`: the weekly start is bound
+    /// from [`Self::weekly_start`] on, so a chain below it hashes the rules it had before
+    /// weekly keys existed.
+    fn encode_at(&self, height: u64, epoch_blocks: u64) -> Vec<u8> {
+        let mut out = self.encode();
+        if let Some(w) = self.weekly_from.filter(|_| self.weekly_started(height, epoch_blocks)) {
             out.extend_from_slice(b"weekly");
             out.extend_from_slice(&w.to_be_bytes());
         }
@@ -1311,13 +1331,16 @@ impl crate::Ledger {
         if self.tip_height() < p.activation_height {
             return None;
         }
-        let period = p.period_of(self.tip_height());
+        let tip = self.tip_height();
+        let period = p.period_of(tip);
         let l = self.stake_epoch_blocks();
-        // The weeks of the periods hashed above plus the next one, while weekly keys exist.
+        // The weeks of the periods hashed above plus the next one, once weekly registrations
+        // may exist: before that the digest is the one of a chain without weekly keys.
         let (first, last) = (p.week_of_period(period.saturating_sub(1), l), p.week_of_period(period + p.registration_lead(), l) + 1);
-        let from = if p.weekly_week(last, l) { first.max(p.week_of(p.weekly_from.unwrap_or(0), l)) } else { last + 1 };
+        let weekly = p.weekly_started(tip, l) && p.weekly_week(last, l);
+        let from = if weekly { first.max(p.week_of(p.weekly_from.unwrap_or(0), l)) } else { last + 1 };
         let weeks = from..=last;
-        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode(), &self.fin.digest(period, p.registration_lead(), weeks)]))
+        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode_at(tip, l), &self.fin.digest(period, p.registration_lead(), weeks)]))
     }
 
     fn sig_verified(&self, key: &Registration, link: &VoteLink, signature: &[u8]) -> bool {
