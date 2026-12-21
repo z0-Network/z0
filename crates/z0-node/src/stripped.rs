@@ -20,7 +20,7 @@ use z0_relation::Digest64;
 
 /// Whether the digest form leaves out proofs of this stake kind.
 pub fn drops_stake_proof(kind: StakeKind) -> bool {
-    !matches!(kind, StakeKind::Evidence | StakeKind::VoteEvidence)
+    z0_ledger::epoch::attested(kind)
 }
 
 /// Whether the digest form of this body is any different from the body.

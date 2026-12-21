@@ -62,6 +62,7 @@ pub mod archive;
 mod archived;
 mod checkpoint;
 pub mod commitment;
+pub mod epoch;
 pub mod finality;
 pub mod governance;
 pub mod history;
@@ -87,7 +88,7 @@ pub use stake::{
 #[cfg(feature = "dev-stake-native")]
 pub use stake::{NativeStakeVerifier, NativeStakeVerifierFor};
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use sha3::{Digest, Sha3_512};
@@ -718,6 +719,10 @@ pub struct Ledger {
     /// Body source and how many active blocks below the tip keep their body
     /// (`set_body_source`); `None`: every body stays in memory.
     bodies: Option<(Box<dyn BodySource>, u64)>,
+    /// Entries of the block being connected (`record_epochs`); `None`: not recording.
+    epoch_trace: std::sync::Mutex<Option<Vec<epoch::EpochEntry>>>,
+    /// Entries of the connected blocks by height, kept until `forget_epoch_blocks_below`.
+    epoch_log: BTreeMap<u64, epoch::EpochBlock>,
     /// Blocks off the active chain that may hold a body (side blocks, branches left by a
     /// reorganization); dropped with the active ones at the same height.
     loose: Vec<BlockId>,
@@ -811,6 +816,8 @@ impl Ledger {
             governance: None,
             gov: governance::GovernanceState::default(),
             bodies: None,
+            epoch_trace: std::sync::Mutex::new(None),
+            epoch_log: BTreeMap::new(),
             loose: Vec::new(),
             commit_from: None,
             history: history::History::new(&id),
@@ -831,6 +838,37 @@ impl Ledger {
     pub fn set_body_source(&mut self, source: Box<dyn BodySource>, keep: u64) {
         self.bodies = Some((source, keep));
         self.drop_bodies_below(self.tip_height().saturating_sub(keep));
+    }
+
+    /// Record the entries epoch roots attest (`epoch::EpochBlock`) for every block connected
+    /// from now on, or stop and forget them.
+    pub fn record_epochs(&mut self, on: bool) {
+        *self.epoch_trace.get_mut().unwrap_or_else(|e| e.into_inner()) = on.then(Vec::new);
+        if !on {
+            self.epoch_log.clear();
+        }
+    }
+
+    /// The recorded blocks of heights `start..end` on the active branch (genesis has no
+    /// entries), or `None` if any of them was not recorded.
+    pub fn epoch_blocks(&self, start: u64, end: u64) -> Option<Vec<epoch::EpochBlock>> {
+        (start..end)
+            .map(|h| match h {
+                0 => Some(epoch::EpochBlock { height: 0, id: self.genesis_id(), entries: vec![] }),
+                _ => self.epoch_log.get(&h).filter(|b| self.block_at(h) == Some(b.id)).cloned(),
+            })
+            .collect()
+    }
+
+    /// Forget the recorded blocks below `height`.
+    pub fn forget_epoch_blocks_below(&mut self, height: u64) {
+        self.epoch_log = self.epoch_log.split_off(&height);
+    }
+
+    fn trace_epoch_entry(&self, entry: impl FnOnce() -> epoch::EpochEntry) {
+        if let Some(trace) = self.epoch_trace.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            trace.push(entry());
+        }
     }
 
     /// Drop the bodies of active blocks at heights `1..=height` that still hold one.
@@ -2076,7 +2114,9 @@ impl Ledger {
         self.gov.revert(undo.governance);
         self.accounts.revert(self.tip_height(), undo.accounts);
         if let Some(e) = self.chain.pop_back() {
-            self.side.insert((self.base + self.chain.len() as u64, e.id));
+            let height = self.base + self.chain.len() as u64;
+            self.epoch_log.remove(&height);
+            self.side.insert((height, e.id));
         }
         self.state_left(leaving);
         Ok(())
@@ -2089,9 +2129,16 @@ impl Ledger {
         }
         self.restore_body(&id)?;
         let block = self.blocks.remove(&id).ok_or(LedgerError::UnknownBlock)?;
+        if let Some(trace) = self.epoch_trace.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            trace.clear();
+        }
         let result = self.connect_body(id, &block);
+        let height = block.height;
         self.blocks.insert(id, block);
         if result.is_ok() {
+            if let Some(trace) = self.epoch_trace.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                self.epoch_log.insert(height, epoch::EpochBlock { height, id, entries: std::mem::take(trace) });
+            }
             if let Some((_, keep)) = self.bodies {
                 self.drop_bodies_below(self.tip_height().saturating_sub(keep));
             }
@@ -2230,6 +2277,7 @@ impl Ledger {
                 let leaf_key = *self.aggregation.as_ref().and_then(|r| r.leaf_key(leaf)).ok_or(LedgerError::Internal("leaf suite checked without rules"))?;
                 aggregated.push(aggregate::Entry { leaf_suite: leaf, leaf_key, statement: digests.statement, context });
             } else {
+                self.trace_epoch_entry(|| epoch::EpochEntry { kind: epoch::PAYMENT, suite: tx.proof_suite, statement: digests.statement, context: encode_context(&context) });
                 let fact = proof_fact_suite(&digests.statement, &digests.proof, &context, tx.proof_suite);
                 let known = self.proof_facts.contains(&fact);
                 let verifier = self

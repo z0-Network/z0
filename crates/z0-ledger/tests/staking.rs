@@ -566,3 +566,24 @@ fn template_selection_keeps_valid_stake_transactions_only() {
     h.block(&[], picked).unwrap();
     assert_eq!(h.l.tally(9).count, 2);
 }
+
+#[test]
+fn a_recording_ledger_keeps_the_bond_creations_epoch_roots_attest() {
+    use sha3::{Digest, Sha3_512};
+    use z0_ledger::epoch::EpochEntry;
+    let mut h = H::new();
+    h.l.record_epochs(true);
+    let (ca, cb) = (coin_a(), coin_b());
+    h.block(&[&ca, &cb], vec![]).unwrap();
+    h.mine_to(10_080);
+    let (ta, tb) = (h.create(&bond_a(), &ca, 10_080), h.create(&bond_b(), &cb, 10_080));
+    h.block(&[], vec![ta.clone(), tb.clone()]).unwrap();
+    let blocks = h.l.epoch_blocks(10_080, 10_082).unwrap();
+    assert!(blocks[0].entries.is_empty());
+    let entries = &blocks[1].entries;
+    let digest = |t: &StakeTx| -> Digest64 { Sha3_512::digest(&t.statement).into() };
+    let shape = |e: &EpochEntry| (e.kind, e.suite, e.statement);
+    assert_eq!(entries.iter().map(shape).collect::<Vec<_>>(), vec![(StakeKind::BondCreate as u8, 1, digest(&ta)), (StakeKind::BondCreate as u8, 1, digest(&tb))]);
+    assert!(!entries[0].context.is_empty());
+    assert_eq!(entries[0].context, entries[1].context, "same anchor and reference height");
+}

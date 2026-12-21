@@ -1388,6 +1388,9 @@ impl crate::Ledger {
             Some(d) => (d.statement, d.proof),
             None => (Sha3_512::digest(statement).into(), Sha3_512::digest(proof).into()),
         };
+        if digests.is_some() && crate::epoch::attested(kind) {
+            self.trace_epoch_entry(|| crate::epoch::EpochEntry { kind: kind as u8, suite, statement: s, context: context.to_vec() });
+        }
         // suite 1 facts keep their pre-suite key; another suite is part of the fact (the same
         // bytes verified by one suite say nothing about another)
         let (k, sb) = ([kind as u8], suite.to_be_bytes());
