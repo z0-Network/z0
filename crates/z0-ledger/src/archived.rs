@@ -37,23 +37,35 @@ pub(crate) struct Archived {
     pub(crate) commits: Column,
     /// Set after a failed write: nothing more is moved to disk.
     pub(crate) failed: Option<String>,
+    /// Leaves and nullifiers the ledger counts as archived. A batch that failed part way is
+    /// cut off the columns and never counted, so the nullifier count stays the one every node
+    /// computes.
+    kept: (u64, u64),
+    /// Writes of `archive_undo` left before it fails.
+    #[cfg(test)]
+    pub(crate) fail_after: Option<usize>,
 }
 
 impl Archived {
     fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        Ok(Self {
+        let mut a = Self {
             heights: Keyed::open(dir, "heights", b"z0.archive.height.v1", HEIGHT_BYTES)?,
             leaves: Keyed::open(dir, "leaves", b"z0.archive.leaf.v1", LEAF_BYTES)?,
             nullifiers: Keyed::open(dir, "nullifiers", b"z0.archive.nullifier.v1", 64)?,
             history: Column::open(&dir.join("history.col"), b"z0.archive.history.v1", 64)?,
             commits: Column::open(&dir.join("commits.col"), b"z0.archive.commit.v1", 64)?,
             failed: None,
-        })
+            kept: (0, 0),
+            #[cfg(test)]
+            fail_after: None,
+        };
+        a.kept = (a.leaves.len(), a.nullifiers.len());
+        Ok(a)
     }
 
     pub(crate) fn counts(&self) -> ArchiveCounts {
-        ArchiveCounts { heights: self.heights.len(), leaves: self.leaves.len(), nullifiers: self.nullifiers.len() }
+        ArchiveCounts { heights: self.heights.len(), leaves: self.kept.0, nullifiers: self.kept.1 }
     }
 
     fn truncate(&mut self, to: ArchiveCounts) -> io::Result<()> {
@@ -63,7 +75,26 @@ impl Archived {
         }
         self.heights.truncate(to.heights)?;
         self.leaves.truncate(to.leaves)?;
-        self.nullifiers.truncate(to.nullifiers)
+        self.nullifiers.truncate(to.nullifiers)?;
+        self.kept = (to.leaves, to.nullifiers);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn injected_fault(&mut self) -> io::Result<()> {
+        match self.fail_after.as_mut() {
+            Some(0) => Err(io::Error::other("injected write failure")),
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn injected_fault(&mut self) -> io::Result<()> {
+        Ok(())
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
@@ -215,12 +246,13 @@ impl Ledger {
 
     /// Note-tree leaves in the archive (every leaf of the blocks at or below `reorg_base`).
     pub fn archived_leaves(&self) -> u64 {
-        self.archive.as_ref().map_or(0, |a| a.leaves.len())
+        self.archive.as_ref().map_or(0, |a| a.kept.0)
     }
 
     /// Archived leaf `index`: (commitment, height, creation protocol version, origin kind).
     pub fn archived_leaf(&self, index: u64) -> Option<(Digest64, u64, u32, OriginKindClaim)> {
-        let b = self.archive.as_ref()?.leaves.get(index).ok()?;
+        let a = self.archive.as_ref().filter(|a| index < a.kept.0)?;
+        let b = a.leaves.get(index).ok()?;
         let at = &mut 0;
         let c = digest(&b, at);
         let height = word(&b, at);
@@ -231,7 +263,8 @@ impl Ledger {
 
     /// Leaf index of an archived commitment.
     pub fn find_archived_commitment(&self, c: &Digest64) -> Option<u64> {
-        self.archive.as_ref()?.leaves.find(c).ok().flatten()
+        let a = self.archive.as_ref()?;
+        a.leaves.find(c).ok().flatten().filter(|i| *i < a.kept.0)
     }
 
     /// Whether `c` is a leaf of the active branch; an archive that cannot be read is an error.
@@ -256,7 +289,7 @@ impl Ledger {
     }
 
     pub(crate) fn nullifier_count(&self) -> u64 {
-        self.nullifiers.len() as u64 + self.archive.as_ref().map_or(0, |a| a.nullifiers.len())
+        self.nullifiers.len() as u64 + self.archive.as_ref().map_or(0, |a| a.kept.1)
     }
 
     /// Move the leaves and nullifiers of undo records that are being dropped (oldest first,
@@ -267,9 +300,11 @@ impl Ledger {
         let moved = (|| -> io::Result<()> {
             for (i, u) in records.iter().enumerate() {
                 for leaf in &u.created {
+                    a.injected_fault()?;
                     a.push_leaf(leaf, height + i as u64)?;
                 }
                 for n in &u.nullifiers {
+                    a.injected_fault()?;
                     a.nullifiers.push(n)?;
                 }
             }
@@ -278,8 +313,13 @@ impl Ledger {
         if let Err(e) = moved {
             eprintln!("z0 ledger: archive write failed, keeping recent data in memory: {e}");
             a.failed = Some(e.to_string());
+            let (leaves, nullifiers) = a.kept;
+            if let Err(e) = a.leaves.truncate(leaves).and_then(|_| a.nullifiers.truncate(nullifiers)) {
+                eprintln!("z0 ledger: archive not cut back after the failed write: {e}");
+            }
             return false;
         }
+        a.kept = (a.leaves.len(), a.nullifiers.len());
         for u in records {
             for (c, _, _) in &u.created {
                 self.commitments.remove(c);

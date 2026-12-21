@@ -225,3 +225,40 @@ fn side_bodies_are_dropped_as_the_chain_grows() {
     l.reorganize_to(main[40]).unwrap();
     assert_eq!(l.state_digest(), digest);
 }
+
+#[test]
+fn a_failed_archive_write_leaves_the_committed_state_as_a_clean_node_computes_it() {
+    let d = dir("fault");
+    let mut a = ledger();
+    a.set_state_commitments(2).unwrap();
+    a.set_archive(&d).unwrap();
+    let mut plain = ledger();
+    plain.set_state_commitments(2).unwrap();
+    let (mut bodies, mut digests) = (vec![], vec![]);
+    grow(&mut plain, &mut a, 200, &mut bodies, &mut digests);
+    let counted = a.archive_counts().unwrap();
+    // Ten blocks are dropped from the undo data in one batch, which fails after six writes:
+    // some of its leaves and at least one nullifier reached the columns.
+    a.archive.as_mut().unwrap().fail_after = Some(6);
+    for h in 201..=210 {
+        let body = next_body(&plain, h);
+        plain.accept_block(plain.tip_id(), body.clone()).unwrap();
+        a.accept_block(a.tip_id(), body).unwrap();
+    }
+    plain.finalize(205).unwrap();
+    a.finalize(205).unwrap();
+    assert!(a.archive.as_ref().unwrap().failed.is_some());
+    let after = a.archive_counts().unwrap();
+    assert_eq!((after.leaves, after.nullifiers), (counted.leaves, counted.nullifiers), "the failed batch is not counted");
+    assert_eq!(a.state_digest(), plain.state_digest());
+    grow(&mut plain, &mut a, 260, &mut bodies, &mut digests);
+    for h in 200..=261 {
+        assert_eq!(a.commit_at(h), plain.commit_at(h), "height {h}");
+    }
+    assert_eq!(a.tip_state(), plain.tip_state());
+    for h in 1..=260 {
+        assert_eq!(a.is_spent(&tagged(0xA1, h)), plain.is_spent(&tagged(0xA1, h)), "height {h}");
+        assert_eq!(a.has_commitment(&tagged(0xA3, h)), plain.has_commitment(&tagged(0xA3, h)), "height {h}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
