@@ -355,15 +355,40 @@ pub fn owner_binding(exe: &Path, kind: &str, public_key: &[u8]) -> Result<[u8; 6
 }
 
 /// The payment-air prover of this machine: `Z0_PA2_PROVER`, else `pa2-prover` beside the
-/// running executable (the release layout), else on `PATH`.
+/// running executable (the release layout), else in a directory of `PATH`. Relative and empty
+/// `PATH` entries and the working directory are skipped: they point wherever the wallet was
+/// started, such as a download folder, and the prover is handed the wallet's secrets.
 pub fn find_pa2_prover() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("Z0_PA2_PROVER") {
         return Some(PathBuf::from(p));
     }
     let name = format!("pa2-prover{}", std::env::consts::EXE_SUFFIX);
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&name)));
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join(&name)).collect()).unwrap_or_default();
-    beside.into_iter().chain(on_path).find(|p| p.is_file())
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
+    beside.into_iter().chain(path_candidates(&path, cwd.as_deref(), &name)).find(|p| p.is_file())
+}
+
+fn path_candidates(path: &std::ffi::OsStr, cwd: Option<&Path>, name: &str) -> Vec<PathBuf> {
+    let real = |d: &Path| d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+    let cwd = cwd.map(real);
+    std::env::split_paths(path).filter(|d| d.is_absolute() && cwd.as_ref() != Some(&real(d))).map(|d| d.join(name)).collect()
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn the_prover_is_never_taken_from_the_working_directory_or_a_relative_path_entry() {
+        let cwd = std::env::temp_dir().join(format!("z0-prover-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let bin = std::env::temp_dir().join("z0-prover-lookup-bin");
+        let path = std::env::join_paths([Path::new("."), Path::new(""), Path::new("downloads"), cwd.as_path(), bin.as_path()]).unwrap();
+        assert_eq!(path_candidates(&path, Some(&cwd), "pa2-prover"), [bin.join("pa2-prover")]);
+        assert_eq!(path_candidates(&path, None, "pa2-prover"), [cwd.join("pa2-prover"), bin.join("pa2-prover")]);
+        std::fs::remove_dir_all(&cwd).ok();
+    }
 }
 
 /// The payment shapes (inputs, outputs) the key package in `keys` pins: one manifest line per
