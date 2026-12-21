@@ -349,6 +349,23 @@ impl<FP: FieldParameters> PrimeCharacteristicRing for MontyField31<FP> {
                 let sum = head_sum.min(head_sum_corr) + tail_sum.min(tail_sum_corr);
                 Self::new_monty(large_monty_reduce::<FP>(sum))
             }
+            // z0 fork: up to 16 terms (the BabyBear^10 product) the sum stays in a u64. Each group
+            // of four products is below 4P^2; one conditional subtraction of P << 32 brings it,
+            // and the running sum after each addition, below P << 32. No u128 remainder.
+            _ if N <= 16 => {
+                let m = (FP::PRIME as u64) << FP::MONTY_BITS;
+                let mut acc = 0u64;
+                for (l, r) in lhs.chunks(4).zip(rhs.chunks(4)) {
+                    let s = l
+                        .iter()
+                        .zip(r)
+                        .map(|(l, r)| (l.value as u64) * (r.value as u64))
+                        .sum::<u64>();
+                    let t = acc + s.min(s.wrapping_sub(m));
+                    acc = t.min(t.wrapping_sub(m));
+                }
+                Self::new_monty(monty_reduce::<FP>(acc))
+            }
             _ => {
                 // For large enough N, we accumulate into a u128. This helps the compiler as it lets
                 // it do a lot of computation in parallel as it knows that summing u128's is associative.
