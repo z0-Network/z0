@@ -34,7 +34,7 @@ use crate::{
     program::{build, evaluate, frame_len, ObjId, Program, Seg, Witness},
     programs::{MERKLE_LEAF_DOMAIN, MERKLE_NODE_DOMAIN, ORIGIN_NODE_DOMAIN},
     sponge::{RATE_SHA3_512, SHA3_DOMAIN},
-    verifier::{ExpectedStatement, ShapeVerifier, VerifyError},
+    verifier::{expected_public_values, ExpectedStatement, ShapeVerifier, VerifyError},
     Engine, F, SC,
 };
 
@@ -862,6 +862,30 @@ impl PaymentVerifier {
         };
         let what = format!("payment {}x{}", self.ids.shape.n_in, self.ids.shape.n_out);
         rebuild.verify(&self.inner, &what, |prep| self.inner.verify_bytes_with(proof, &expected, prep))
+    }
+
+    /// The public values of a proof of this statement against `ctx`, flattened in key order:
+    /// the values the verifier rebuilds and compares before it checks the proof.
+    pub fn public_values(&self, statement_bytes: &[u8], ctx: &TransportContext) -> Result<Vec<F>, VerifyError> {
+        let expected = self.expected(statement_bytes, ctx)?;
+        Ok(expected_public_values(&self.inner.program, &self.inner.names, self.inner.extra_airs, &expected)?.concat())
+    }
+
+    /// The proof of wire bytes `proof` with every opening filled in, once it verifies against the
+    /// statement and `ctx`: the input of a circuit that verifies it.
+    pub fn full_proof(&self, proof: &[u8], statement_bytes: &[u8], ctx: &TransportContext) -> Result<Proof<SC>, VerifyError> {
+        let expected = self.expected(statement_bytes, ctx)?;
+        let Some(rebuild) = &self.rebuild else {
+            return self.inner.full_proof_with(proof, &expected, self.inner.prep.as_ref());
+        };
+        let what = format!("payment {}x{}", self.ids.shape.n_in, self.ids.shape.n_out);
+        let full = std::sync::Mutex::new(None);
+        rebuild.verify(&self.inner, &what, |prep| {
+            let p = self.inner.full_proof_with(proof, &expected, prep)?;
+            *full.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            Ok(())
+        })?;
+        full.into_inner().unwrap_or_else(|e| e.into_inner()).ok_or_else(|| VerifyError::Proof("no proof".into()))
     }
 
     /// Whether the tree read from the cache file was rebuilt.

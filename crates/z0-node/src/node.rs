@@ -227,6 +227,10 @@ impl PaymentProofVerifier for Remembering {
         land.3 = Some(out.clone());
         out
     }
+
+    fn public_values(&self, statement: &[u8], context: &TransportContext) -> Result<Vec<u32>, String> {
+        self.inner.public_values(statement, context)
+    }
 }
 
 /// Header commitments of the most recently stored blocks (oldest forgotten first): lets the
@@ -420,6 +424,10 @@ macro_rules! payment_air_suite {
         impl PaymentProofVerifier for $name {
             fn verify(&self, statement: &[u8], proof: &[u8], context: &TransportContext) -> Result<(), String> {
                 self.0.verify(statement, proof, context)
+            }
+
+            fn public_values(&self, statement: &[u8], context: &TransportContext) -> Result<Vec<u32>, String> {
+                self.0.public_values(statement, context)
             }
         }
 

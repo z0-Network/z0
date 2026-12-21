@@ -20,7 +20,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use openvm_stark_backend::{keygen::types::MultiStarkVerifyingKey, AirRef};
+use openvm_stark_backend::{keygen::types::MultiStarkVerifyingKey, p3_field::PrimeField32, proof::Proof, AirRef};
 use sha3::{Digest, Sha3_512};
 use z0_relation::{TransportContext, PaymentStatement};
 
@@ -346,6 +346,29 @@ impl SuiteVerifier {
         let mut shapes = self.shapes();
         shapes.sort_by_key(|s| (s.n_in, s.n_out));
         shapes.into_iter().try_for_each(|s| self.shape(s).map(|_| ()))
+    }
+
+    /// The shape of a payment statement.
+    pub fn shape_of(statement: &[u8]) -> Result<Shape, String> {
+        let st = PaymentStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?;
+        Shape::new(st.input_nullifiers.len(), st.outputs.len()).ok_or_else(|| "unsupported shape".into())
+    }
+
+    /// The public values of a proof of `statement` against `ctx`
+    /// ([`PaymentVerifier::public_values`]) as canonical field values.
+    pub fn public_values(&self, statement: &[u8], ctx: &TransportContext) -> Result<Vec<u32>, String> {
+        let v = self.shape(Self::shape_of(statement)?)?;
+        let values = v.public_values(statement, ctx).map_err(|e| format!("{e:?}"))?;
+        Ok(values.iter().map(|x| x.as_canonical_u32()).collect())
+    }
+
+    /// The whole proof of wire bytes `proof` and the key it verifies under, once it verifies
+    /// against `statement` and `ctx` ([`PaymentVerifier::full_proof`]).
+    pub fn full_proof(&self, statement: &[u8], proof: &[u8], ctx: &TransportContext) -> Result<(Shape, &MultiStarkVerifyingKey<SC>, Proof<SC>), String> {
+        let shape = Self::shape_of(statement)?;
+        let v = self.shape(shape)?;
+        let full = v.full_proof(proof, statement, ctx).map_err(|e| format!("{e:?}"))?;
+        Ok((shape, &v.inner.vk, full))
     }
 
     /// Verify a payment: the statement's shape selects the pinned key; the proof bytes decode as

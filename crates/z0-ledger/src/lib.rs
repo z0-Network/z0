@@ -293,6 +293,13 @@ pub trait PaymentProofVerifier: Send + Sync {
         let _ = digests;
         self.verify(statement, proof, context)
     }
+
+    /// The public values a proof of `statement` carries against `context`, flattened in key
+    /// order as canonical field values: the leaf input of a proof that verifies payment proofs.
+    fn public_values(&self, statement: &[u8], context: &TransportContext) -> Result<Vec<u32>, String> {
+        let _ = (statement, context);
+        Err("this payment verifier has no public values".into())
+    }
 }
 
 /// Decides whether a block may create reward notes. `issuance::SplitIssuance` is the 60/30/10 rule.

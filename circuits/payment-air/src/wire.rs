@@ -19,7 +19,7 @@ pub struct WireProof {
     openings: openvm_stark_backend::pruned_paths::Openings<SC>,
 }
 
-pub use imp::{decode, encode, prep_tree, prep_tree_cached, verify, Prep};
+pub use imp::{decode, encode, expand, prep_tree, prep_tree_cached, verify, Prep};
 
 /// Largest proof the pruned decoder takes: the node limit of a payment proof
 /// (`PAYMENT_PROOF_BYTES`). A dense proof must expand to no more than this.
@@ -50,7 +50,7 @@ mod imp {
     use openvm_stark_backend::{
         dense_wire::{self, Layout},
         keygen::types::MultiStarkVerifyingKey,
-        proof::Proof,
+        proof::{Proof, WhirProof},
         pruned_paths,
         verifier::{batch_constraints::PrepFill, verify_filled, verify_filled_prep, verify_queries},
         AirRef, StarkEngine, StarkProtocolConfig,
@@ -141,6 +141,38 @@ mod imp {
         let mut columns = PrepFill { fill: &mut columns, filled: None };
         verify_filled_prep(engine.config(), vk, &wire.proof, &mut ts, &mut fill, &mut columns).map_err(|e| e.to_string())
     }
+
+    /// [`verify`], returning the proof with the openings filled in: the rows and paths of every
+    /// WHIR query and the column openings of the preprocessed traces.
+    pub fn expand(
+        engine: &Engine,
+        vk: &MultiStarkVerifyingKey<SC>,
+        wire: &WireProof,
+        prep: Option<&Prep>,
+    ) -> Result<Proof<SC>, String> {
+        let hasher = engine.config().hasher();
+        let mut proof = wire.proof.clone();
+        let mut whir = None;
+        let mut fill = |round: usize, indices: &[u64], w: &mut WhirProof<SC>| {
+            wire.openings.fill(hasher, prep, round, indices, w)?;
+            whir = Some(w.clone());
+            Ok(())
+        };
+        let mut ts = engine.initial_transcript();
+        match prep {
+            None => verify_filled(engine.config(), vk, &wire.proof, &mut ts, &mut fill).map_err(|e| e.to_string())?,
+            Some(prep) => {
+                let l_skip = vk.inner.params.l_skip;
+                let mut columns =
+                    |rs: &[crate::EF], airs: &[usize], _: &[isize], o: &mut [Vec<Vec<crate::EF>>]| prep.fill_openings(l_skip, rs, airs, o);
+                let mut columns = PrepFill { fill: &mut columns, filled: None };
+                verify_filled_prep(engine.config(), vk, &wire.proof, &mut ts, &mut fill, &mut columns).map_err(|e| e.to_string())?;
+                proof.batch_constraint_proof.column_openings = columns.filled.ok_or("no column openings")?;
+            }
+        }
+        proof.whir_proof = whir.ok_or("no WHIR openings")?;
+        Ok(proof)
+    }
 }
 
 #[cfg(not(feature = "pqzk"))]
@@ -201,5 +233,16 @@ mod imp {
         _prep: Option<&Prep>,
     ) -> Result<(), String> {
         engine.verify(vk, &wire.proof).map_err(|e| e.to_string())
+    }
+
+    /// The upstream proof is whole on the wire.
+    pub fn expand(
+        engine: &Engine,
+        vk: &MultiStarkVerifyingKey<SC>,
+        wire: &WireProof,
+        prep: Option<&Prep>,
+    ) -> Result<Proof<SC>, String> {
+        verify(engine, vk, wire, prep)?;
+        Ok(wire.proof.clone())
     }
 }

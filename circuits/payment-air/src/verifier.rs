@@ -183,6 +183,23 @@ impl ShapeVerifier {
         crate::wire::verify(&self.engine, &self.vk, &wire, prep).map_err(VerifyError::Proof)
     }
 
+    /// [`Self::verify_bytes_with`], returning the proof with every opening the bytes leave out
+    /// filled in: the proof as the plain verifier of the key takes it.
+    pub fn full_proof_with(
+        &self,
+        bytes: &[u8],
+        statement: &ExpectedStatement,
+        prep: Option<&crate::wire::Prep>,
+    ) -> Result<Proof<SC>, VerifyError> {
+        let public_values = expected_public_values(&self.program, &self.names, self.extra_airs, statement)?;
+        let wire = crate::wire::decode(&self.engine, &self.vk, bytes, public_values, prep, self.encoding)
+            .map_err(|e| VerifyError::Proof(format!("proof decode: {e}")))?;
+        self.check_statement(&wire.proof, statement)?;
+        let proof = crate::wire::expand(&self.engine, &self.vk, &wire, prep).map_err(VerifyError::Proof)?;
+        self.engine.verify(&self.vk, &proof).map_err(|e| VerifyError::Proof(e.to_string()))?;
+        Ok(proof)
+    }
+
     /// Wire bytes of a proof that verifies under this key.
     pub fn encode(&self, proof: &Proof<SC>) -> Result<Vec<u8>, String> {
         crate::wire::encode(&self.engine, &self.vk, proof, self.prep.as_ref(), self.encoding)
