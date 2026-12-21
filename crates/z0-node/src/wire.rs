@@ -601,7 +601,7 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[22]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[25]), Err(UNKNOWN_TAG));
         assert_eq!(decode(&[[DIGEST_BLOCKS, 0, 0, 0, 0, 1, 2].as_slice(), &[0; 12]].concat()), Err(Malformed("digest form")));
         let many = Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:1".parse().unwrap(), seen: 0 }; MAX_ADDRS + 1] };
         assert_eq!(decode(&encode(&many)), Err(Malformed("addresses")));

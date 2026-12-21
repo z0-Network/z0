@@ -15,7 +15,7 @@ use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, U320};
 use z0_node::compact::{short_id, Compact, RelayBlock};
 use z0_node::node::{synced, Incoming};
-use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL, DIGEST_SIGNAL};
+use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL, DIGEST_SIGNAL, EPOCH_SIGNAL};
 use z0_node::store::StoredBlock;
 use z0_node::transport::Identity;
 use z0_node::{submit_payment, NetworkParams, Node};
@@ -178,7 +178,7 @@ fn next(c: &mut PeerConn) -> Option<Msg> {
     loop {
         match c.recv() {
             Ok(Msg::Hello { .. }) => continue,
-            Ok(Msg::GetBlock { block }) if block == ADDR_SIGNAL => continue,
+            Ok(Msg::GetBlock { block }) if block == ADDR_SIGNAL || block == EPOCH_SIGNAL => continue,
             Ok(Msg::GetBlock { block }) if block[..56] == DIGEST_SIGNAL[..56] => continue,
             Ok(m) => return Some(m),
             Err(e) => {

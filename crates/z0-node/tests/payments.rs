@@ -766,7 +766,7 @@ fn a_peer_sending_invalid_payment_proofs_is_dropped_and_banned() {
         loop {
             match c.recv() {
                 Ok(Msg::Hello { .. }) => continue,
-                Ok(Msg::GetBlock { block }) if block == z0_node::p2p::ADDR_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
+                Ok(Msg::GetBlock { block }) if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
                 Ok(m) => panic!("unexpected {m:?}"),
                 Err(e) => return !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
             }
