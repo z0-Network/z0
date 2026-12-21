@@ -245,7 +245,6 @@ fn show_receive(s: &WalletState, index: u32) {
     s.set_receive_index(row.index as i32);
     s.set_receive_label(i18n::t(row.label.as_str()).into());
     s.set_receive_address(row.address.as_str().into());
-    s.set_receive_chunked(format::chunk(&row.address, 5).into());
     s.set_receive_fingerprint(format::chunk_fingerprint(&row.fingerprint).into());
     s.set_address_qr(qr.as_ref().map(qr_image).unwrap_or_default());
     s.set_address_qr_info(qr.as_ref().map(QrMatrix::describe).unwrap_or_default().into());
@@ -298,7 +297,6 @@ fn show_wallet(ui: &AppWindow, v: Option<WalletView>) {
         s.set_receive_index(0);
         s.set_receive_label(SharedString::new());
         s.set_receive_address(SharedString::new());
-        s.set_receive_chunked(SharedString::new());
         s.set_receive_fingerprint(SharedString::new());
         LOCAL.with(|l| {
             let mut l = l.borrow_mut();
@@ -328,7 +326,6 @@ fn show_wallet(ui: &AppWindow, v: Option<WalletView>) {
     if new_wallet {
         s.set_address(v.address.as_str().into());
         s.set_address_chars(v.address.len() as i32);
-        s.set_primary_chunked(format::chunk(&v.address, 5).into());
     }
     s.set_addresses(ModelRc::new(VecModel::from(
         v.addresses.iter().map(|a| AddressRow { index: a.index as i32, label: i18n::t(a.label.as_str()).into(), fingerprint: a.fingerprint.as_str().into() }).collect::<Vec<_>>(),

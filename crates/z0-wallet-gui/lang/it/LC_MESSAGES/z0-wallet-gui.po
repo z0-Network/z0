@@ -1443,8 +1443,8 @@ msgid "Full z0 address"
 msgstr "Indirizzo z0 completo"
 
 #: ui/pages/receive.slint:162
-msgid "Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain. Grouped in fives for reading. Copy gives it without spaces."
-msgstr "Lungo per scelta: contiene la sua chiave pubblica post-quantistica (ML-KEM-1024), e nulla che colleghi i pagamenti a lei è pubblicato sulla catena. Raggruppato a cinque per la lettura. Copia lo dà senza spazi."
+msgid "Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain."
+msgstr "Lungo per scelta: contiene la sua chiave pubblica post-quantistica (ML-KEM-1024), e nulla che colleghi i pagamenti a lei è pubblicato sulla catena."
 
 #: ui/pages/receive.slint:180
 msgid "Request a payment"

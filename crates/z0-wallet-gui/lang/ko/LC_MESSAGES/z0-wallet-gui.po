@@ -1443,8 +1443,8 @@ msgid "Full z0 address"
 msgstr "전체 z0 주소"
 
 #: ui/pages/receive.slint:162
-msgid "Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain. Grouped in fives for reading. Copy gives it without spaces."
-msgstr "설계상 깁니다. 양자내성 (ML-KEM-1024) 공개 키를 담고 있고, 결제를 나와 연결하는 정보는 체인에 게시되지 않습니다. 읽기 쉽게 5자씩 묶었습니다. 복사하면 공백이 없습니다."
+msgid "Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain."
+msgstr "설계상 깁니다. 양자내성 (ML-KEM-1024) 공개 키를 담고 있고, 결제를 나와 연결하는 정보는 체인에 게시되지 않습니다."
 
 #: ui/pages/receive.slint:180
 msgid "Request a payment"

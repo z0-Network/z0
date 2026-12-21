@@ -155,10 +155,10 @@ component AddressCard inherits Card {
                     x: 14px;
                     y: 12px;
                     width: sv.visible-width - 28px;
-                    text: WalletState.receive-short ? WalletState.primary-chunked : WalletState.receive-chunked;
+                    text: WalletState.receive-short ? WalletState.address : WalletState.receive-address;
                     read-only: true;
                     single-line: false;
-                    wrap: word-wrap;
+                    wrap: char-wrap;
                     font-family: Theme.mono;
                     font-size: 11.5px;
                     color: Theme.muted;
@@ -169,7 +169,7 @@ component AddressCard inherits Card {
             }
         }
         Caption {
-            text: @tr("Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain. Grouped in fives for reading. Copy gives it without spaces.");
+            text: @tr("Long by design: it carries your post-quantum (ML-KEM-1024) public key, and nothing that links payments to you is published on chain.");
             color: Theme.faint;
         }
     }

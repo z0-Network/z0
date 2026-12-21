@@ -128,17 +128,14 @@ export global WalletState {
     in property <string> address;
     in property <int> address-chars;
     // The address shown on Receive (the primary one or a subaddress): its label, address,
-    // grouped address, fingerprint and QR code (alphanumeric mode, upper case).
+    // fingerprint and QR code (alphanumeric mode, upper case).
     in property <[AddressRow]> addresses;
     in property <int> receive-index;
     in property <string> receive-label;
     in property <string> receive-address;
-    in property <string> receive-chunked;
     in property <string> receive-fingerprint;
     // Receive shows a short address (the primary once registered, or a tagged subaddress).
     in property <bool> receive-short;
-    // The primary (long) address in groups of five, for Advanced.
-    in property <string> primary-chunked;
     // Short address registry (note version 3 chains): supported, 0 not registered,
     // 1 confirming, 2 final; the burn it costs.
     in property <bool> reg-supported;
