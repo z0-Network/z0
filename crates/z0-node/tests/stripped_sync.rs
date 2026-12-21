@@ -206,6 +206,19 @@ fn an_earlier_node_is_never_sent_a_block_in_digest_form() {
             m => assert!(!matches!(m, Msg::DigestBlocks { .. })),
         }
     }
+    // Every block it still holds whole goes to it whole.
+    let held = ids(&a, 8)[5];
+    old.send(&Msg::GetBlocks { locator: vec![held, genesis] }).unwrap();
+    loop {
+        match old.recv().unwrap() {
+            Msg::Blocks { blocks, .. } => {
+                assert_eq!(blocks.len(), 2, "blocks 7 and 8");
+                assert!(blocks.iter().all(|b| b.body.len() > PROOF), "whole blocks");
+                break;
+            }
+            m => assert!(!matches!(m, Msg::DigestBlocks { .. })),
+        }
+    }
     // Asked as a new node, the same node sends the pruned blocks in digest form.
     old.send(&Msg::GetDigestBlocks { locator: vec![[0; 64], genesis], below: 8 }).unwrap();
     loop {

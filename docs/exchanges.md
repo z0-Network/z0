@@ -44,6 +44,8 @@ Use your own node. A wallet server on public nodes takes their word for the chai
 
 Keep both RPC ports on localhost. The wallet server prints a warning when told to listen elsewhere.
 
+z0d keeps every block whole above the checkpoint compiled into its release and drops older proofs. That is enough for the wallet server. Run it with `--archive` if it also serves other nodes as a seed or feeds an explorer (docs/deployment.md, section 2).
+
 The wallet server syncs with z0d in the background, every `--sync-every` seconds (default 10) and at once on `refresh`. Reads (`get_balance`, `get_transfers`, `get_height`, `list_jobs`) answer from memory without waiting for the node, so poll as often as you like. `get_height.synced_unix` is the last sync that succeeded and `sync_error` says why the last one failed. The wallet file is written only when something in it changed. `--sync-every 0` syncs before every read instead.
 
 ## 2. Wallet setup

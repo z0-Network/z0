@@ -2,11 +2,13 @@
 //! (`crate::stripped`), which keeps their ids, body roots and statements and drops their
 //! payment and stake proofs.
 //!
-//! A best-chain block is pruned once it is both at or below the assume-valid checkpoint or the
-//! finalized height, and [`Node::prune_depth`] blocks below the tip; a side-branch block once
-//! it is that deep. Either way it must be at or below the ledger's reorg base, so no
-//! reorganization this node can still make needs it whole. A node started with `--archive`
-//! prunes nothing.
+//! By default a block is pruned once it is at or below the assume-valid checkpoint, the height
+//! up to which a new node takes blocks in digest form, so every node can still serve each block
+//! a syncing peer needs whole. With [`Node::prunes_past_checkpoint`] (`--prune-depth`) a
+//! best-chain block also goes once it is at or below the finalized height, and a side-branch
+//! block once it is deep enough. Either way it is [`Node::prune_depth`] blocks below the tip
+//! and at or below the ledger's reorg base, so no reorganization this node can still make needs
+//! it whole. A node started with `--archive` prunes nothing.
 //!
 //! The store is walked in file order from a cursor. Each batch of rewrites is first written to
 //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
@@ -81,11 +83,21 @@ pub fn limits(node: &Node) -> Option<(u64, u64)> {
         Some(id) if checkpoint > 0 && assumed_valid(checkpoint, &id) => checkpoint,
         _ => 0,
     };
-    let (base, settled) = (ledger.reorg_base(), ledger.finalized_height().max(assumed));
+    let (base, finalized) = (ledger.reorg_base(), ledger.finalized_height());
     #[cfg(feature = "test-hooks")]
-    let (base, settled) = FLOOR.with(std::cell::Cell::get).map_or((base, settled), |f| (f, f));
+    let (base, finalized, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, finalized, assumed), |f| (f, f, f));
+    Some(bounds(tip, depth, base, finalized, assumed, node.prunes_past_checkpoint()))
+}
+
+/// [`limits`] from the heights: the tip, the depth, the reorg base, the finalized height and
+/// the assume-valid checkpoint (0 if the chain does not hold it).
+fn bounds(tip: u64, depth: u64, base: u64, finalized: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
     let deep = tip.saturating_sub(depth).min(base);
-    Some((deep.min(settled), deep))
+    if past_checkpoint {
+        (deep.min(finalized.max(assumed)), deep)
+    } else {
+        (deep.min(assumed), deep.min(assumed))
+    }
 }
 
 fn encode(cursor: u64, rewrites: &[Rewrite]) -> Vec<u8> {
@@ -278,6 +290,17 @@ mod tests {
         assert_eq!(blocks[1], block(2, 10));
         assert_eq!(read_journal(&path).unwrap(), (777, vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn by_default_only_blocks_under_the_checkpoint_lose_their_proofs() {
+        // Tip 100 000, depth 1 000, reorg base 99 000, finalized 98 000, checkpoint 50 000.
+        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, false), (50_000, 50_000));
+        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, true), (98_000, 99_000));
+        // A chain still below its checkpoint, or one without it.
+        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 0, false), (0, 0));
+        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 25_000, false), (25_000, 25_000));
+        assert_eq!(bounds(30_000, 1_000, 28_000, 29_000, 25_000, true), (28_000, 28_000));
     }
 
     #[test]

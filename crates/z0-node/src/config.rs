@@ -24,7 +24,7 @@
 //!   `advertise` (`auto`, `off` or `host:port`) and `upnp` (default false) as the z0d options
 //!   of the same names.
 //! * `archive` (default false) and `prune_depth`: as `--archive` and `--prune-depth`
-//!   (`crate::prune`).
+//!   (`crate::prune`); `prune_depth` also prunes under the finalized height.
 
 use std::path::Path;
 use std::time::Duration;

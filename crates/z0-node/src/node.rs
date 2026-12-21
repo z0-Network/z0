@@ -785,6 +785,8 @@ pub struct Node {
     stale_relays: std::collections::BTreeSet<u8>,
     /// Blocks below the tip before proofs may be dropped (`crate::prune`); `None`: keep all.
     prune_depth: Option<u64>,
+    /// Proofs may also go above the checkpoint, below the finalized height (`--prune-depth`).
+    prune_past_checkpoint: bool,
     statements: Arc<crate::statements::StatementsIndex>,
 }
 
@@ -1158,6 +1160,7 @@ impl Node {
             folded_back: vec![],
             stale_relays: Default::default(),
             prune_depth,
+            prune_past_checkpoint: false,
             statements,
         };
         node.update_leaves();
@@ -2252,6 +2255,15 @@ impl Node {
 
     pub fn set_prune_depth(&mut self, depth: Option<u64>) {
         self.prune_depth = depth;
+    }
+
+    /// Whether proofs go below the finalized height too, not only below the checkpoint.
+    pub fn prunes_past_checkpoint(&self) -> bool {
+        self.prune_past_checkpoint
+    }
+
+    pub fn set_prune_past_checkpoint(&mut self, on: bool) {
+        self.prune_past_checkpoint = on;
     }
 
     pub fn statements_index(&self) -> Arc<crate::statements::StatementsIndex> {

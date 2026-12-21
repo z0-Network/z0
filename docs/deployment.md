@@ -69,6 +69,7 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
 5. Keep the host on NTP. A header time may run at most 5 minutes ahead of a node's clock, and a node whose clock is behind defers new blocks until it catches up.
 6. A public node listens on a public address (`0.0.0.0:9931`) and advertises it once a peer has dialed it back (`--advertise auto`, the default for a public listen address; `--advertise host:port` names the address). Seeds are given as `--seed`; the node leaves them once it has other peers.
 7. Restarting z0d is safe at any time: it replays its stored blocks.
+8. Disk: by default z0d drops the proofs of blocks that are two weeks deep and under the checkpoint compiled into the release. It keeps ids, statements and rewards, and still serves every block a new node needs. Seeds, snapshot hosts and explorers run with `--archive`, which keeps every block whole. `--prune-depth N` also drops proofs under the finalized height. Such a node saves more space but no longer serves those blocks to nodes that are syncing.
 
 Release archives, the systemd unit and the Windows notes are in `packaging/release/QUICKSTART.md`.
 

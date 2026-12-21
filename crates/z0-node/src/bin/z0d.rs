@@ -34,9 +34,11 @@
 //! pairing code is printed at start. `--voter-setup` first takes a voter key the wallet made.
 //!
 //! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
-//! that are under the checkpoint or the finalized height; ids, statements and rewards stay.
-//! `--archive` (z0d.json `archive`) keeps every block whole, as seeds should; `--prune-depth N`
-//! sets the depth in blocks (at least the reorg horizon).
+//! that are under the compiled checkpoint; ids, statements and rewards stay, and every block a
+//! new node needs whole is still served. `--archive` (z0d.json `archive`) keeps every block
+//! whole, as seeds do. `--prune-depth N` also drops the proofs of blocks N blocks deep under
+//! the finalized height (N at least the reorg horizon): such a node no longer serves those
+//! blocks to nodes that sync.
 //!
 //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
 //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
@@ -443,11 +445,14 @@ fn main() {
                 fail(format!("--prune-depth must be at least {} blocks (the reorg horizon)", z0_node::votes::REORG_HORIZON));
             }
             node.set_prune_depth(Some(depth));
+            node.set_prune_past_checkpoint(true);
+            eprintln!("z0d: proofs of blocks {depth} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)");
+        } else {
+            eprintln!(
+                "z0d: proofs of blocks {} below the tip and under the checkpoint are dropped (--archive keeps them)",
+                node.prune_depth().unwrap_or_default()
+            );
         }
-        eprintln!(
-            "z0d: proofs of blocks {} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)",
-            node.prune_depth().unwrap_or_default()
-        );
     }
     let pool = *node.mempool().limits();
     eprintln!(
