@@ -2029,9 +2029,9 @@ msgstr "Безопасность"
 msgid "Auto-lock"
 msgstr "Автоблокировка"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "Кошелёк закрывается сам через 15 минут без использования (но не во время доказательства платежа). Пароль запрашивается при каждом платеже, стейке и резервной копии."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Кошелёк закрывается сам через это время без использования, даже когда работает в трее (но не во время доказательства платежа и не пока платежи из очереди ждут отправки). Пароль запрашивается при каждом платеже, стейке и резервной копии."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"

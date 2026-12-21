@@ -2028,8 +2028,8 @@ msgstr ""
 msgid "Auto-lock"
 msgstr ""
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
 msgstr ""
 
 #: ui/pages/settings.slint:153

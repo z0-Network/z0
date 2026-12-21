@@ -2029,9 +2029,9 @@ msgstr "보안"
 msgid "Auto-lock"
 msgstr "자동 잠금"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "15분간 사용하지 않으면 지갑이 자동 로그아웃됩니다(결제 증명 중에는 제외). 결제, 스테이킹, 백업마다 암호문을 묻습니다."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "이 시간 동안 사용하지 않으면 트레이에서 실행 중일 때도 지갑이 자동 로그아웃됩니다(결제 증명 중이거나 대기 중인 결제가 전송을 기다리는 동안은 제외). 결제, 스테이킹, 백업마다 암호문을 묻습니다."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"

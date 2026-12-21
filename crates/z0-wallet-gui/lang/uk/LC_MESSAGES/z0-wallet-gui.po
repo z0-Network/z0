@@ -2029,9 +2029,9 @@ msgstr "Безпека"
 msgid "Auto-lock"
 msgstr "Автоблокування"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "Гаманець виходить сам через 15 хвилин без використання (але не під час доказу платежу). Пароль запитується при кожному платежі, стейку та резервній копії."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Гаманець виходить сам через цей час без використання, навіть коли працює в треї (але не під час доказу платежу і не поки платежі з черги чекають на надсилання). Пароль запитується при кожному платежі, стейку та резервній копії."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"

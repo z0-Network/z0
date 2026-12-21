@@ -355,6 +355,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "After the payment before it",
             "The wallet stays signed in until the queued payments are sent.",
             "Signed out. The queued payments wait for the next sign-in.",
+            "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup.",
         ];
         for (code, po) in CATALOGS {
             let all = entries(po);

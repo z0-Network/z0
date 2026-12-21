@@ -2029,9 +2029,9 @@ msgstr "Bảo mật"
 msgid "Auto-lock"
 msgstr "Tự khóa"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "Ví tự đăng xuất sau 15 phút không dùng (không bao giờ khi đang chứng minh thanh toán). Cụm mật khẩu được hỏi cho mỗi thanh toán, stake và sao lưu."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Ví tự đăng xuất sau khoảng thời gian này không dùng, kể cả khi chạy trong khay hệ thống (không bao giờ khi đang chứng minh thanh toán hoặc khi các khoản thanh toán đang chờ chưa được gửi). Cụm mật khẩu được hỏi cho mỗi thanh toán, stake và sao lưu."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"

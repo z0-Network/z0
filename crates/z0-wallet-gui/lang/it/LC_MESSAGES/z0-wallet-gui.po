@@ -2029,9 +2029,9 @@ msgstr "Sicurezza"
 msgid "Auto-lock"
 msgstr "Blocco automatico"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "Il portafoglio esce da solo dopo 15 minuti di inattività (mai mentre si prova un pagamento). La passphrase è richiesta a ogni pagamento, stake e backup."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Il portafoglio esce da solo dopo questo tempo di inattività, anche mentre è nell'area di notifica (mai mentre si prova un pagamento o ci sono pagamenti in coda da inviare). La passphrase è richiesta a ogni pagamento, stake e backup."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"

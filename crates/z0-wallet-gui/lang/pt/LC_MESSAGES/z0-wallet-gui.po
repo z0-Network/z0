@@ -2029,9 +2029,9 @@ msgstr "Segurança"
 msgid "Auto-lock"
 msgstr "Bloqueio automático"
 
-#: ui/pages/settings.slint:152
-msgid "The wallet signs itself out after 15 minutes without use (never while a payment is being proved). The passphrase is asked for each payment, stake and backup."
-msgstr "A carteira termina a sessão após 15 minutos sem uso (nunca durante a prova de um pagamento). A frase-senha é pedida a cada pagamento, stake e backup."
+#: ui/pages/settings.slint
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "A carteira termina a sessão após este tempo sem uso, também quando corre na bandeja do sistema (nunca durante a prova de um pagamento nem enquanto há pagamentos em fila por enviar). A frase-senha é pedida a cada pagamento, stake e backup."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
