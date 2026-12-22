@@ -323,6 +323,23 @@ fn top_up_claim_keys(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, 
     Ok(())
 }
 
+/// Take in the bonds these keys made from another wallet file (another computer): their claims
+/// are found by a rescan, and the next bond never reuses their index.
+fn find_bonds_elsewhere(cli: &Cli, w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut z0_wallet::NodeClient) -> Result<(), WalletError> {
+    let added = stake::recover_bonds(w, keys, rpc, &cli.wallet)?;
+    if added == 0 {
+        return Ok(());
+    }
+    stake::rebuild_keystore(w, keys, &cli.wallet)?;
+    w.scan_mut().reset();
+    print_sync(&sync(w, rpc)?);
+    receive(w, keys, rpc)?;
+    stake::refresh_bonds(w, rpc, &cli.wallet)?;
+    w.save(&cli.wallet)?;
+    eprintln!("{added} bond(s) made with these keys elsewhere found in the registry");
+    Ok(())
+}
+
 fn stake_amount(
     cli: &Cli,
     w: &mut Wallet,
@@ -1473,6 +1490,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             print_sync(&sync(&mut w, &mut rpc)?);
             receive(&mut w, &keys, &mut rpc)?;
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
+            find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             w.save(&cli.wallet)?;
             let Some(denomination) = denomination else {
@@ -1649,6 +1667,9 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;
             println!("{added} bond(s) recovered; {} in this wallet", w.staking().bonds.len());
+            for i in stake::reused_indices(&w, &keys, &mut rpc)? {
+                println!("bond #{i}: two bonds were made on this index; they share one vote per epoch and one end tag, and only one of them can be withdrawn");
+            }
         }
         Command::StakingDaemon { node, prover, poll, window_fraction, once } => {
             println!("note: {PROOF_NOTICE}");
@@ -1663,6 +1684,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             // (the daemon itself holds no key that derives more).
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
+            find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             drop(keys);
             let key = stake::keystore_key(&mut w)?;

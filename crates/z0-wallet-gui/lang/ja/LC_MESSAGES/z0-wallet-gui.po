@@ -2722,3 +2722,8 @@ msgstr "{} 件の支払いを {} 個のノートに統合中 (約 {} 分)"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "{} 件の支払いを 1 つのノートに統合中 (約 {} 分)"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "別のコンピューターもボンド {} を証明しています。自動証明は1台のコンピューターだけでオンにしてください。"

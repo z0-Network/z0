@@ -2724,3 +2724,8 @@ msgstr "{} ödeme {} nota birleştiriliyor (yaklaşık {} dk)"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "{} ödeme tek nota birleştiriliyor (yaklaşık {} dk)"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "Başka bir bilgisayar da bond {} için tasdik yapıyor. Otomatik tasdiki yalnızca bir bilgisayarda açık tutun."

@@ -2722,3 +2722,8 @@ msgstr "{}건의 결제를 {}개의 노트로 병합 중 (약 {}분)"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "{}건의 결제를 하나의 노트로 병합 중 (약 {}분)"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "다른 컴퓨터도 본드 {}을(를) 증명하고 있습니다. 자동 증명은 한 컴퓨터에서만 켜 두세요."

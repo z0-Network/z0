@@ -26,6 +26,9 @@
 //!   is enough: [`recover_bonds`] derives bond `0, 1, 2, ...` and matches them against the public
 //!   bond registry (`getbonds`), then a rescan finds every claim. A backup made before a bond
 //!   existed still recovers it. Up to [`RECOVERY_GAP`] unused indices are tried past the last hit.
+//! * **One phrase, several computers.** Each wallet file matches the registry entries added
+//!   since it last looked ([`recover_bonds_from`]), and a creation takes [`next_unused_index`]:
+//!   never an index already on chain, whichever file made it.
 //! * The wallet file additionally keeps (encrypted, in the v2 payload) each bond's index, terms,
 //!   commitment and transactions ([`StakingState`]), and the keystore key.
 //!
@@ -973,7 +976,7 @@ pub fn create_bond_timed(
         Some(b) if z0_relation::key_binding(&signer_pk).map_err(keys_err)? != input_cap.owner_key_binding() => b.binding(&signer_pk)?,
         _ => z0_relation::key_binding(&signer_pk).map_err(keys_err)?,
     };
-    let index = wallet.staking().next_index;
+    let index = next_unused_index(wallet, keys, rpc)?;
     let root = StakeRoot::from_keys(keys);
     let secrets = root.bond(&chain, index)?;
     let owner_pk = keys.authorization_key().public_key();
@@ -2058,53 +2061,49 @@ fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
 /// entry. Stops [`RECOVERY_GAP`] indices after the last match. Returns the number of bonds
 /// added. The caller then rescans (a `reset` of the scan state) to find the claims, and saves.
 pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, path: &Path) -> Result<usize, WalletError> {
+    recover_bonds_from(wallet, keys, rpc, path, 0)
+}
+
+/// As [`recover_bonds`], matching only the registry entries from position `from` on (those
+/// registered since an earlier search): bonds the same keys made on another computer.
+pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, path: &Path, from: usize) -> Result<usize, WalletError> {
     let chain = wallet.chain_id();
-    let protocol = wallet.protocol_version();
     let registry = get_registry(rpc)?;
     let lag = staking_info(rpc)?.unlock_lag_epochs;
     let root = StakeRoot::from_keys(keys);
-    let owner_pk = keys.authorization_key().public_key();
-    let known: Vec<String> = wallet.staking().bonds.iter().map(|b| b.commitment.clone()).collect();
+    let list = &registry.list[from.min(registry.list.len())..];
+    let (hits, last_hit) = match_registry(wallet, keys, &root, list)?;
     let mut added = 0;
-    let mut index = 0u32;
-    let mut last_hit: Option<u32> = None;
-    while index <= last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index) + RECOVERY_GAP {
-        let secrets = root.bond(&chain, index)?;
-        for (c, d, term, creation, activation, unlock, height) in &registry.list {
-            let note = secrets.note(chain, protocol, &owner_pk, *d, *activation, *unlock)?;
-            if hex::encode(note.commitment()) != *c {
-                continue;
-            }
-            last_hit = Some(index);
-            if known.contains(c) {
-                break;
-            }
-            let entry = BondEntry {
-                index,
-                denomination: *d,
-                term_epochs: *term,
-                creation_epoch: *creation,
-                activation_epoch: *activation,
-                unlock_epoch: *unlock,
-                commitment: c.clone(),
-                exit_tag: hex::encode(secrets.stake.exit_tag(&chain)),
-                creation: None,
-                registered_height: Some(*height),
-                exit: None,
-                exited_height: None,
-                slashed: registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
-                ejected: !registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain)))
-                    && registry.slashed.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
-                unlock_lag_epochs: lag,
-            };
-            wallet.staking_mut().bonds.push(entry.clone());
-            let form = ClaimForm::of_wallet(wallet, keys)?;
-            watch_claims(wallet, &root, &entry, form)?;
-            write_keystore_bond(wallet, path, &root, keys, &entry, false)?;
-            added += 1;
-            break;
+    for (index, at) in hits {
+        let (c, d, term, creation, activation, unlock, height) = &list[at];
+        // A second bond on an index already held (made by a wallet that reused it) is left out.
+        if wallet.staking().bonds.iter().any(|b| b.commitment == *c || b.index == index) {
+            continue;
         }
-        index += 1;
+        let secrets = root.bond(&chain, index)?;
+        let entry = BondEntry {
+            index,
+            denomination: *d,
+            term_epochs: *term,
+            creation_epoch: *creation,
+            activation_epoch: *activation,
+            unlock_epoch: *unlock,
+            commitment: c.clone(),
+            exit_tag: hex::encode(secrets.stake.exit_tag(&chain)),
+            creation: None,
+            registered_height: Some(*height),
+            exit: None,
+            exited_height: None,
+            slashed: registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
+            ejected: !registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain)))
+                && registry.slashed.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
+            unlock_lag_epochs: lag,
+        };
+        wallet.staking_mut().bonds.push(entry.clone());
+        let form = ClaimForm::of_wallet(wallet, keys)?;
+        watch_claims(wallet, &root, &entry, form)?;
+        write_keystore_bond(wallet, path, &root, keys, &entry, false)?;
+        added += 1;
     }
     let next = last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index);
     wallet.staking_mut().next_index = next;
@@ -2114,6 +2113,57 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
         refresh_bonds(wallet, rpc, path)?;
     }
     Ok(added)
+}
+
+/// The number of bonds in the node's registry (`getbonds` total): a change means bonds to
+/// look through with [`recover_bonds_from`].
+pub fn registry_size(rpc: &mut dyn NodeRpc) -> Result<usize, WalletError> {
+    let v = rpc.call("getbonds", json!({"from": 0, "count": 1}))?;
+    usize::try_from(u(&v, "total")?).map_err(|_| err("bonds total"))
+}
+
+/// The bond index the next creation uses: past the wallet's own and past every bond of these
+/// keys in the registry, also those made from another wallet file. An index used twice gives
+/// two bonds one stake secret: one vote per epoch between them, and one end tag, so only one of
+/// them can ever leave.
+pub fn next_unused_index(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc) -> Result<u32, WalletError> {
+    let registry = get_registry(rpc)?;
+    let (_, last_hit) = match_registry(wallet, keys, &StakeRoot::from_keys(keys), &registry.list)?;
+    Ok(last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index))
+}
+
+/// Indices of these keys with more than one bond in the registry (made by wallet files that did
+/// not see each other's bonds). Such bonds share one vote per epoch and one end tag.
+pub fn reused_indices(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc) -> Result<Vec<u32>, WalletError> {
+    let registry = get_registry(rpc)?;
+    let (hits, _) = match_registry(wallet, keys, &StakeRoot::from_keys(keys), &registry.list)?;
+    let mut twice: Vec<u32> = hits.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[0].0).collect();
+    twice.dedup();
+    Ok(twice)
+}
+
+/// Bond indices `0..` of these keys matched against `list`: every `(index, position)` hit in
+/// index order, and the last index hit. Stops [`RECOVERY_GAP`] indices past the last hit and
+/// the wallet's `next_index`.
+#[allow(clippy::type_complexity)]
+fn match_registry(wallet: &Wallet, keys: &WalletKeys, root: &StakeRoot, list: &[(String, u64, u64, u64, u64, u64, u64)]) -> Result<(Vec<(u32, usize)>, Option<u32>), WalletError> {
+    let chain = wallet.chain_id();
+    let protocol = wallet.protocol_version();
+    let owner_pk = keys.authorization_key().public_key();
+    let mut hits = Vec::new();
+    let mut last_hit: Option<u32> = None;
+    let mut index = 0u32;
+    while !list.is_empty() && index <= last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index) + RECOVERY_GAP {
+        let secrets = root.bond(&chain, index)?;
+        for (at, (c, d, _, _, activation, unlock, _)) in list.iter().enumerate() {
+            if hex::encode(secrets.note(chain, protocol, &owner_pk, *d, *activation, *unlock)?.commitment()) == *c {
+                hits.push((index, at));
+                last_hit = Some(index);
+            }
+        }
+        index += 1;
+    }
+    Ok((hits, last_hit))
 }
 
 // ---------------------------------------------------------------------------------------------

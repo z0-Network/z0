@@ -407,6 +407,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "Address #3".into(),
             "Epoch 16".into(),
             "Bond #0".into(),
+            "Another computer also attests bond #0, #2. Keep auto attest on one computer only.".into(),
             "8 claims, 179.57352016 Z0".into(),
             "Earns from epoch 19".into(),
             "Low".into(),

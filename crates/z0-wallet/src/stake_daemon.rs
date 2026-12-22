@@ -47,8 +47,11 @@
 //!   the best chain means E is done.
 //! * **Not covered:** the same staking keys running on TWO machines at once. Each has its own
 //!   journal; if their nodes see different checkpoints for one epoch, both sign and the bond is
-//!   slashed. The wallet warns about this on the staking screen. (Finality votes are covered:
-//!   see [`crate::vote_duty`], one registered key per bond and period.)
+//!   slashed. While their nodes agree, both build the same statement and the second is only a
+//!   repeat. A vote on chain that this journal never reserved means another machine: the step
+//!   reports it ([`StepReport::elsewhere`]) and the bond attests only late in the window for
+//!   [`ELSEWHERE_EPOCHS`] epochs, after the other machine. (Finality votes are covered: see
+//!   [`crate::vote_duty`], one registered key per bond and period.)
 //!
 //! # Finality (S2a)
 //!
@@ -96,6 +99,9 @@ use crate::WalletError;
 const SESSION_DOMAIN: &[u8] = b"z0.wallet.stake-attestation.v1";
 /// Events kept in the daemon log.
 pub const MAX_EVENTS: usize = 4096;
+
+/// The step message when another installation of the same keys attested a bond.
+pub const ATTESTED_ELSEWHERE: &str = "attested from another computer with these keys; run auto attest on one computer only";
 
 /// Daemon policy (not consensus).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,7 +209,15 @@ pub struct StepReport {
     /// `(bond, target height)` still waiting for their random target.
     pub waiting: Vec<(u32, u64)>,
     pub messages: Vec<String>,
+    /// Bonds whose vote another installation of these keys put on chain in this or the last
+    /// [`ELSEWHERE_EPOCHS`] epochs.
+    pub elsewhere: Vec<u32>,
 }
+
+/// After a vote of another installation, a bond attests only in the part of the window after
+/// the random targets ([`DaemonConfig::window_fraction`]) for this many epochs: the other
+/// computer, if it still runs, has attested by then and this one leaves the epoch to it.
+pub const ELSEWHERE_EPOCHS: u64 = 2;
 
 /// The running daemon: holds the keystore key and the journal (file-locked: one daemon per
 /// wallet).
@@ -238,6 +252,8 @@ pub struct StakingDaemon {
     registered: (u64, BTreeSet<String>),
     /// A paired voter that holds the weekly keys (`<wallet>.voter`).
     pairing: Option<crate::voter::Pairing>,
+    /// Bond -> the last epoch another installation attested it.
+    elsewhere: BTreeMap<u32, u64>,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -370,7 +386,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new() };
         d.save_log()?;
         Ok((d, report))
     }
@@ -585,6 +601,7 @@ impl StakingDaemon {
             let active: Vec<&HotBond> = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch).collect();
             self.registrations(rpc, &info, &active, &voters, &mut rep, cancel)?;
         }
+        rep.elsewhere = self.elsewhere.iter().filter(|(_, e)| **e + ELSEWHERE_EPOCHS >= epoch).map(|(b, _)| *b).collect();
         let tip = self.signer.history().tip();
         let tip = Some((tip.entries, hex::encode(tip.digest)));
         if tip != self.log.journal_tip {
@@ -916,10 +933,18 @@ impl StakingDaemon {
         let stake_bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
         let secret = StakeSecret::from_backup(Zeroizing::new(stake_bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
         let vote_nullifier = secret.vote_nullifier(&self.chain, epoch, duty);
+        let commitment = hex64(&hb.commitment, "bond commitment")?;
+        let key = ReservationKey { chain_id: self.chain, duty_id: *duty, epoch, bond_commitment: commitment };
 
         // Already on the best chain?
         let vote = rpc.call("getvote", json!({"vote_nullifier": hex::encode(vote_nullifier)}))?;
         if !vote.is_null() {
+            // Never reserved in this journal, and past its restore barrier: these keys run on
+            // another computer too.
+            if self.signer.history().reservation(&key).is_none() && self.barrier().is_none_or(|b| epoch > b) && self.elsewhere.get(&hb.index) != Some(&epoch) {
+                self.elsewhere.insert(hb.index, epoch);
+                rep.messages.push(format!("bond #{} epoch {epoch}: {ATTESTED_ELSEWHERE}", hb.index));
+            }
             if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "included") {
                 self.log.push(AttestEvent {
                     epoch,
@@ -936,8 +961,6 @@ impl StakingDaemon {
             return Ok(false);
         }
         let Some(ctx) = info.context.clone() else { return Ok(false) };
-        let commitment = hex64(&hb.commitment, "bond commitment")?;
-        let key = ReservationKey { chain_id: self.chain, duty_id: *duty, epoch, bond_commitment: commitment };
 
         // The journal already holds a DIFFERENT checkpoint for this epoch: never sign again.
         if let Some(r) = self.signer.history().reservation(&key) {
@@ -961,8 +984,9 @@ impl StakingDaemon {
         // Random target inside the window (drawn once per bond and epoch).
         let (first, last) = (info.window_first, info.window_last);
         let span = ((last - first) as f64 * self.cfg.window_fraction.clamp(0.0, 1.0)) as u64;
+        let (low, span) = if self.elsewhere.get(&hb.index).is_some_and(|e| e + ELSEWHERE_EPOCHS >= epoch) { (first + span, last - first - span) } else { (first, span) };
         let r = self.rand;
-        let target = *self.targets.entry((hb.index, epoch)).or_insert_with(|| first + ((r() * (span + 1) as f64) as u64).min(span));
+        let target = *self.targets.entry((hb.index, epoch)).or_insert_with(|| low + ((r() * (span + 1) as f64) as u64).min(span));
         self.targets.retain(|(_, e), _| *e >= epoch);
         let next = info.height + 1;
         if next < target {

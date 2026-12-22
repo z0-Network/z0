@@ -426,8 +426,10 @@ pub struct Core {
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
     held: Option<Held>,
-    /// The open wallet was matched against the bond registry this session.
+    /// The keystore of the open wallet was checked this session.
     bonds_searched: bool,
+    /// The registry size when the open wallet was last matched against it.
+    registry_seen: Option<usize>,
     /// The queued payments wait for the passphrase again (old when the wallet was signed in).
     queue_held: bool,
     /// The amount on the Stake page whose bond notes are prepared ahead.
@@ -626,6 +628,7 @@ impl Core {
             reg_ready: None,
             held: None,
             bonds_searched: false,
+            registry_seen: None,
             queue_held: false,
             prep: None,
             stake_after: None,
@@ -767,12 +770,15 @@ impl Core {
             Ok(info) => self.stake_info = Some(info),
             Err(_) => self.stake_info = None,
         }
-        // A wallet restored while the registry could not be read holds no bonds: look again,
-        // once a session, when the wallet's own node serves it and the keys are at hand.
-        if !self.bonds_searched && !public && o.wallet.staking().bonds.is_empty() {
+        // Bonds this phrase made elsewhere (another computer, an older restore): matched against
+        // the whole registry once a session, then against what is new whenever it grows. Only the
+        // public list is read and matched here, so a public node learns nothing it would not
+        // from any wallet.
+        if let Some(size) = stake::registry_size(rpc).ok().filter(|s| Some(*s) != self.registry_seen) {
             if let Some(keys) = self.held.as_ref().map(|h| h.keys.clone()) {
-                if let Ok(n) = stake::recover_bonds(&mut o.wallet, &keys, rpc, &o.path) {
-                    self.bonds_searched = true;
+                let from = self.registry_seen.filter(|s| *s <= size).unwrap_or(0);
+                if let Ok(n) = stake::recover_bonds_from(&mut o.wallet, &keys, rpc, &o.path, from) {
+                    self.registry_seen = Some(size);
                     if n > 0 {
                         let _ = stake::rebuild_keystore(&mut o.wallet, &keys, &o.path);
                         o.wallet.scan_mut().reset();
@@ -1951,6 +1957,7 @@ impl Core {
         self.held = None;
         self.prep = None;
         self.bonds_searched = false;
+        self.registry_seen = None;
         let book = AddressBook::load_or_new(&path, &wallet)?;
         let notices: Vec<String> = wallet.migration_notice().into_iter().map(str::to_string).collect();
         out.push(Event::Wallet(Some(WalletView::new(&wallet, &path))));

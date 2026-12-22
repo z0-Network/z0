@@ -2722,3 +2722,8 @@ msgstr "正在将 {} 笔付款合并为 {} 张票据(约 {} 分钟)"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "正在将 {} 笔付款合并为一张票据(约 {} 分钟)"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "另一台计算机也在为质押单 {} 见证。请只在一台计算机上开启自动见证。"

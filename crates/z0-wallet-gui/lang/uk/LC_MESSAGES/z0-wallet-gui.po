@@ -2726,3 +2726,8 @@ msgstr "Об'єднання платежів ({}) у ноти ({}), прибли
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "Об'єднання платежів ({}) в одну ноту, приблизно {} хв"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "Інший комп'ютер також атестує бонд {}. Залиште автоатестацію ввімкненою лише на одному комп'ютері."

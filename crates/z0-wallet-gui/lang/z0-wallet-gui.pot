@@ -2723,3 +2723,8 @@ msgstr ""
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr ""
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr ""

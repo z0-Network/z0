@@ -33,7 +33,7 @@ use z0_node::node::TemplateInfo;
 use z0_node::{rpc, NetworkParams, Node};
 use z0_wallet::node::unwrap_response;
 use z0_wallet::stake::{self, BondStatus};
-use z0_wallet::stake_daemon::{read_daemon_log, DaemonConfig, StakingDaemon};
+use z0_wallet::stake_daemon::{read_daemon_log, DaemonConfig, StakingDaemon, ATTESTED_ELSEWHERE};
 use z0_wallet::{receive, sync, CapabilityForm, KdfParams, NodeRpc, NoteRole, Wallet, WalletError};
 
 const T0: u64 = 1_900_000_000;
@@ -100,19 +100,21 @@ fn mine_to(node: &Mutex<Node>, height: u64) {
 
 /// The node's RPC handler in-process, with test taps: fail the next attestation submission
 /// (a crash after signing), rewrite the checkpoint the node reports (another branch's view),
-/// hide accepted votes, or lose bond creations on the way (accepted, never mined).
+/// hide accepted votes, lose bond creations on the way (accepted, never mined), or show an
+/// empty bond registry (what a wallet that never looked there knew).
 struct Tap<'a> {
     node: &'a Mutex<Node>,
     fail_next_submit: bool,
     fake_checkpoint: Option<[u8; 64]>,
     hide_votes: bool,
     lose_bonds: bool,
+    hide_registry: bool,
     submitted: Vec<Value>,
 }
 
 impl<'a> Tap<'a> {
     fn new(node: &'a Mutex<Node>) -> Self {
-        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, lose_bonds: false, submitted: Vec::new() }
+        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, lose_bonds: false, hide_registry: false, submitted: Vec::new() }
     }
 }
 
@@ -129,6 +131,9 @@ impl NodeRpc for Tap<'_> {
         }
         if method == "submitbond" && self.lose_bonds {
             return Ok(json!({"id": "cd".repeat(32)}));
+        }
+        if method == "getbonds" && self.hide_registry {
+            return Ok(json!({"total": 0, "from": 0, "bonds": [], "slashed": [], "forfeited": []}));
         }
         let mut v = unwrap_response(rpc::handle(self.node, &json!({"method": method, "params": params})))?;
         if let (Some(cp), "getstakinginfo") = (self.fake_checkpoint, method) {
@@ -155,6 +160,32 @@ fn open_wallet(path: &Path) -> (Wallet, z0_relation::WalletKeys) {
 fn statuses(w: &Wallet, rpc: &mut dyn NodeRpc) -> Vec<BondStatus> {
     let info = stake::staking_info(rpc).unwrap();
     stake::bond_views(w, &info).iter().map(|v| v.status).collect()
+}
+
+/// Two wallet files restored from one phrase (two computers), funded with `notes` notes of
+/// exactly 1000 Z0, synced at height 10,152 (epoch 7) of a note version 3 chain.
+fn two_files(d: &Path, node: &Mutex<Node>, notes: u8) -> (PathBuf, PathBuf) {
+    let (apath, bpath) = (d.join("a.json"), d.join("b.json"));
+    let (a, phrase) = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
+    a.save_new(&apath).unwrap();
+    let b = Wallet::restore_from_phrase_as("z0-dev", &phrase, PASS, KdfParams::insecure_for_tests(), 0, CapabilityForm::V3(None)).unwrap();
+    assert_eq!(a.capability(), b.capability());
+    b.save_new(&bpath).unwrap();
+    let note = |s: u8| RewardOpening { role: RewardRole::Miner, capability: a.capability().to_vec(), amount: D1000, serial: [s; 32], blinding: [s ^ 0x5A; 32] };
+    mine(node, &(0..notes).map(|i| note(0x40 + i)).collect::<Vec<_>>());
+    mine_to(node, 10_080 + 2 + 70);
+    (apath, bpath)
+}
+
+fn synced(path: &Path, rpc: &mut dyn NodeRpc) -> (Wallet, z0_relation::WalletKeys) {
+    let (mut w, keys) = open_wallet(path);
+    sync(&mut w, rpc).unwrap();
+    receive(&mut w, &keys, rpc).unwrap();
+    (w, keys)
+}
+
+fn indices(w: &Wallet) -> Vec<u32> {
+    w.staking().bonds.iter().map(|b| b.index).collect()
 }
 
 fn claim_epochs(w: &Wallet) -> Vec<u64> {
@@ -457,6 +488,148 @@ fn a_note_version_3_wallet_stakes_claims_and_unstakes() {
     let opening = z0_wallet::send::rebuild_opening(&w, &keys, &principal).unwrap();
     assert_eq!((hex::encode(opening.commitment()), opening.encoding_version()), (principal.commitment.clone(), 3));
     drop((w, keys));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// One phrase on two computers: each wallet file finds the other's bonds when the registry
+/// grows, without a restore, and a bond made from a file that has not looked yet still takes
+/// the next unused index.
+#[test]
+fn two_wallet_files_on_one_phrase_find_each_others_bonds() {
+    let d = dir("twofiles");
+    let node = Mutex::new(open_node_with(&d, params_v3()));
+    let (apath, bpath) = two_files(&d, &node, 3);
+    let mut rpc = Tap::new(&node);
+    let (mut a, akeys) = synced(&apath, &mut rpc);
+    let (mut b, bkeys) = synced(&bpath, &mut rpc);
+    let seen = stake::registry_size(&mut rpc).unwrap();
+
+    assert_eq!(stake::create_bond(&mut a, &akeys, &mut rpc, &apath, D1000, 30, 0).unwrap().index, 0);
+    a.save(&apath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    assert_eq!(stake::registry_size(&mut rpc).unwrap(), seen + 1);
+    assert_eq!(stake::recover_bonds_from(&mut b, &bkeys, &mut rpc, &bpath, seen).unwrap(), 1);
+    assert_eq!((indices(&b), b.staking().next_index), (vec![0], 1));
+    assert_eq!(b.staking().bonds[0].commitment, a.staking().bonds[0].commitment);
+
+    sync(&mut b, &mut rpc).unwrap();
+    receive(&mut b, &bkeys, &mut rpc).unwrap();
+    assert_eq!(stake::create_bond(&mut b, &bkeys, &mut rpc, &bpath, D1000, 30, 0).unwrap().index, 1);
+    b.save(&bpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+
+    // A has not looked since: its file still says index 1 is free, the registry says otherwise.
+    sync(&mut a, &mut rpc).unwrap();
+    receive(&mut a, &akeys, &mut rpc).unwrap();
+    assert_eq!(a.staking().next_index, 1);
+    assert_eq!(stake::next_unused_index(&a, &akeys, &mut rpc).unwrap(), 2);
+    assert_eq!(stake::create_bond(&mut a, &akeys, &mut rpc, &apath, D1000, 30, 0).unwrap().index, 2);
+    a.save(&apath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+
+    assert_eq!(stake::recover_bonds_from(&mut a, &akeys, &mut rpc, &apath, seen + 1).unwrap(), 1);
+    assert_eq!(stake::recover_bonds_from(&mut b, &bkeys, &mut rpc, &bpath, seen + 2).unwrap(), 1);
+    assert_eq!(stake::recover_bonds_from(&mut b, &bkeys, &mut rpc, &bpath, 0).unwrap(), 0, "nothing twice");
+    let commitments = |w: &Wallet| w.staking().bonds.iter().map(|b| b.commitment.clone()).collect::<Vec<_>>();
+    assert_eq!((indices(&a), indices(&b)), (vec![0, 1, 2], vec![0, 1, 2]));
+    assert_eq!(commitments(&a), commitments(&b));
+    assert!(stake::reused_indices(&a, &akeys, &mut rpc).unwrap().is_empty());
+    let chain = a.chain_id();
+    for (w, path) in [(&mut a, &apath), (&mut b, &bpath)] {
+        let key = stake::keystore_key(w).unwrap();
+        let ks = stake::read_keystore(path, &key, &chain).unwrap();
+        assert_eq!(ks.bonds.iter().map(|b| b.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(w.staking().next_index, 3);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a bond index used twice does (a wallet file that never looked in the registry): in the
+/// same epoch the second creation is the same bond and is refused; one epoch later it is a new
+/// bond with the same stake secret. The two share one vote per epoch and one end tag: the
+/// second daemon finds the vote already taken (and says another computer runs these keys), an
+/// unstake of one ends both, and after one is withdrawn the other can never leave.
+#[test]
+fn a_bond_index_used_twice_shares_one_vote_and_one_end_tag() {
+    let d = dir("reuse");
+    let node = Mutex::new(open_node_with(&d, params_v3()));
+    let (apath, bpath) = two_files(&d, &node, 2);
+    let mut rpc = Tap::new(&node);
+    let (mut a, akeys) = synced(&apath, &mut rpc);
+    let chain = a.chain_id();
+    let first = stake::create_bond(&mut a, &akeys, &mut rpc, &apath, D1000, 30, 0).unwrap();
+    a.save(&apath).unwrap();
+    assert_eq!((first.index, first.activation_epoch), (0, 9));
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+
+    let (mut b, bkeys) = synced(&bpath, &mut rpc);
+    rpc.hide_registry = true;
+    let same = stake::create_bond(&mut b, &bkeys, &mut rpc, &bpath, D1000, 30, 0).unwrap_err().to_string();
+    assert!(same.contains("DuplicateBond"), "{same}");
+    mine_to(&node, 8 * L + 10);
+    sync(&mut b, &mut rpc).unwrap();
+    let second = stake::create_bond(&mut b, &bkeys, &mut rpc, &bpath, D1000, 30, 0).unwrap();
+    rpc.hide_registry = false;
+    b.save(&bpath).unwrap();
+    assert_eq!((second.index, second.activation_epoch), (0, 10));
+    assert_eq!(mine(&node, &[]).stake.len(), 1, "the node takes the second bond");
+    stake::refresh_bonds(&mut a, &mut rpc, &apath).unwrap();
+    stake::refresh_bonds(&mut b, &mut rpc, &bpath).unwrap();
+    let (ab, bb) = (a.staking().bonds[0].clone(), b.staking().bonds[0].clone());
+    assert_ne!(ab.commitment, bb.commitment);
+    assert_eq!(ab.exit_tag, bb.exit_tag);
+    assert!(ab.registered_height.is_some() && bb.registered_height.is_some());
+    assert_eq!(stake::reused_indices(&a, &akeys, &mut rpc).unwrap(), vec![0]);
+
+    let (akey, bkey) = (stake::keystore_key(&mut a).unwrap(), stake::keystore_key(&mut b).unwrap());
+    a.save(&apath).unwrap();
+    b.save(&bpath).unwrap();
+    let (mut da, _) = StakingDaemon::start_with_rng(&apath, akey, chain, &mut rpc, cfg(), instant).unwrap();
+    let late = DaemonConfig { window_fraction: 0.5, ..cfg() };
+    let (mut db, _) = StakingDaemon::start_with_rng(&bpath, bkey, chain, &mut rpc, late, instant).unwrap();
+
+    // Epoch 10: both bonds weigh in W_elig, one vote is accepted for the two.
+    mine_to(&node, 10 * L + 59);
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert_eq!(info.eligible_weight, 2 * D1000);
+    let r = da.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.len(), 1, "{r:?}");
+    assert_eq!(u128::from(r.submitted[0].2), u128::from(D1000) * u128::from(info.reward_budget) / u128::from(2 * D1000), "half the epoch's share");
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    let r = db.step(&mut rpc).unwrap();
+    assert!(r.submitted.is_empty(), "{r:?}");
+    assert_eq!(r.elsewhere, vec![0]);
+    assert!(r.messages.iter().any(|m| m.ends_with(ATTESTED_ELSEWHERE)), "{r:?}");
+    assert!(da.step(&mut rpc).unwrap().elsewhere.is_empty(), "the first daemon signed it itself");
+
+    // Epoch 11: the second daemon now waits for the late part of the window.
+    mine_to(&node, 11 * L + 59);
+    let r = db.step(&mut rpc).unwrap();
+    assert!(r.submitted.is_empty(), "{r:?}");
+    assert_eq!(r.waiting, vec![(0, r.window.0 + (r.window.1 - r.window.0) / 2)], "{r:?}");
+    assert_eq!(da.step(&mut rpc).unwrap().submitted.len(), 1);
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    drop((da, db));
+
+    // A unstakes its bond; B's ends with it, and once A withdraws, B's principal is stuck.
+    sync(&mut a, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut a, &mut rpc, &apath).unwrap();
+    let req = stake::request_unstake(&mut a, &akeys, &mut rpc, &apath, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
+    assert_eq!((req.len(), req[0].exit_epoch), (1, 19));
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut b, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut b, &mut rpc, &bpath).unwrap();
+    assert_eq!(b.staking().bonds[0].unlock_epoch, 12, "B never asked to unstake");
+    assert!(stake::unstakeable(&b).is_empty());
+    mine_to(&node, 19 * L - 1);
+    stake::refresh_bonds(&mut a, &mut rpc, &apath).unwrap();
+    stake::exit_bond(&mut a, &akeys, &mut rpc, 0, 0).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    sync(&mut b, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut b, &mut rpc, &bpath).unwrap();
+    assert_eq!(statuses(&b, &mut rpc), vec![BondStatus::Exitable]);
+    let stuck = stake::exit_bond(&mut b, &bkeys, &mut rpc, 0, 0).unwrap_err().to_string();
+    assert!(stuck.contains("AlreadyExited"), "{stuck}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

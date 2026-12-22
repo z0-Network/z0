@@ -327,6 +327,8 @@ impl DaemonStatus {
                     // `pending`: the node already holds this epoch's vote of the bond.
                     if m.ends_with(" vote: voted") || m.ends_with(" vote: pending") {
                         voted += 1;
+                    } else if m.ends_with(z0_wallet::stake_daemon::ATTESTED_ELSEWHERE) {
+                        continue;
                     } else if m.contains("per-period keys") {
                         short_keys = true;
                     } else {
@@ -353,13 +355,17 @@ impl DaemonStatus {
                 if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
                     parts.push(format!("Epoch {b} is skipped after a restore."));
                 }
+                if !s.elsewhere.is_empty() {
+                    let bonds = s.elsewhere.iter().map(|b| format!("#{b}")).collect::<Vec<_>>().join(", ");
+                    parts.push(format!("Another computer also attests bond {bonds}. Keep auto attest on one computer only."));
+                }
                 if let Some(first) = issues.first() {
                     crate::log::line(&format!("auto attest: {}", issues.join("; ")));
                     let more = if issues.len() > 1 { format!(" (and {} more)", issues.len() - 1) } else { String::new() };
                     parts.push(format!("Warning: {first}{more}."));
                 }
                 let text = parts.iter().map(|p| crate::i18n::t(p)).collect::<Vec<_>>().join(" ");
-                Self { running: true, text, problem: !issues.is_empty() }
+                Self { running: true, text, problem: !issues.is_empty() || !s.elsewhere.is_empty() }
             }
         }
     }
@@ -1574,6 +1580,17 @@ mod tests {
             "Auto attest on. Next attestation around height 12,268. 1 of 1 bonds voted this epoch. Voting with 3-hour keys until next week's key."
         );
         assert!(!fallback.problem);
+        let twice = StepReport {
+            elsewhere: vec![18],
+            messages: vec![format!("bond #18 epoch 9: {}", z0_wallet::stake_daemon::ATTESTED_ELSEWHERE), "bond #18 vote: voted".into()],
+            ..votes(&[])
+        };
+        let twice = DaemonStatus::from_step(&Ok(twice), None);
+        assert_eq!(
+            twice.text,
+            "Auto attest on. Next attestation around height 12,268. 1 of 1 bonds voted this epoch. Another computer also attests bond #18. Keep auto attest on one computer only."
+        );
+        assert!(twice.problem);
         let off = DaemonStatus::from_step(&Err(WalletError::Node("cannot reach x".into())), None);
         assert!(off.problem && off.text.contains("offline"), "{}", off.text);
         assert_eq!(blocks_duration(30, 60), "~30 min");

@@ -2726,3 +2726,8 @@ msgstr "Scalanie płatności ({}) w notatki ({}), około {} min"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "Scalanie płatności ({}) w jedną notatkę, około {} min"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "Inny komputer również atestuje bond {}. Pozostaw auto-atestację włączoną tylko na jednym komputerze."

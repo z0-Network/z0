@@ -2722,3 +2722,8 @@ msgstr "Menggabungkan {} pembayaran menjadi {} catatan (sekitar {} mnt)"
 #, c-format
 msgid "Combining {} payments into one note (about {} min)"
 msgstr "Menggabungkan {} pembayaran menjadi satu catatan (sekitar {} mnt)"
+
+#: src/model.rs
+#, c-format
+msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
+msgstr "Komputer lain juga mengatestasi bond {}. Aktifkan atestasi otomatis di satu komputer saja."
