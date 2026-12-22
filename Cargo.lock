@@ -7836,6 +7836,8 @@ dependencies = [
  "openvm-stark-sdk 2.1.0",
  "p3-baby-bear",
  "p3-poseidon2-air",
+ "postcard",
+ "sha3 0.10.9",
 ]
 
 [[package]]

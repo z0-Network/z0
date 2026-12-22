@@ -12,12 +12,13 @@ p3-baby-bear = { workspace = true, features = ["z0-pq-ext"] }
 p3-poseidon2-air = { version = "=0.4.3", default-features = false }
 # the inner and outer configurations and the transcript recorder of the circuits (src/circuit.rs)
 openvm-stark-sdk = { path = "../stark-sdk", default-features = false, features = ["pq128"] }
+# key files of trees and the epoch key package (src/tree.rs, src/epoch.rs)
+postcard = { workspace = true, features = ["alloc"] }
+sha3.workspace = true
 
 [dev-dependencies]
 openvm-stark-backend = { path = "../stark-backend", default-features = false, features = ["pq128", "parallel", "test-utils"] }
 rand.workspace = true
-# reads the verifying key of the payment leaf input (tests/verifier_circuit.rs)
-postcard = { workspace = true, features = ["alloc"] }
 
 [features]
 # One commitment for the preprocessed traces of all AIRs (plan 13.15). It changes keys and proofs

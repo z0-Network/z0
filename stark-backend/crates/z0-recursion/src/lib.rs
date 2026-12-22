@@ -55,6 +55,7 @@ pub mod batch;
 pub mod batch_final;
 pub mod circuit;
 pub mod digest;
+pub mod epoch;
 pub mod ef10;
 pub mod gkr;
 pub mod keccak;

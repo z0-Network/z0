@@ -41,7 +41,7 @@ payment-air = { path = "../../circuits/payment-air", optional = true }
 # z0-relation, z0-crypto and z0-core by the same paths.
 stake-air = { path = "../../circuits/stake-air", optional = true }
 # Zero-knowledge suite verifiers (feature `pqzk`): payment-air and stake-air built against the
-# z0 fork (sibling ../zk-backend-m5; zk + shared-preprocessed + compact-proof), as separate
+# z0 fork in stark-backend/ (zk + shared-preprocessed + compact-proof), as separate
 # packages so they link next to the upstream builds above.
 payment-air-zk = { path = "../../circuits/payment-air/zk", optional = true }
 stake-air-zk = { path = "../../circuits/stake-air/zk", optional = true }

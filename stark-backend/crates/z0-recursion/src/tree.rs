@@ -7,7 +7,7 @@
 
 use openvm_stark_backend::{
     codec::{Decode, Encode},
-    keygen::types::MultiStarkVerifyingKey,
+    keygen::types::{MultiStarkProvingKey, MultiStarkVerifyingKey},
     p3_matrix::Matrix,
     proof::Proof,
     soundness::pq::PqTarget,
@@ -111,6 +111,25 @@ impl Proven {
     pub fn bytes(&self) -> Vec<u8> {
         self.proof.encode_to_vec().expect("a proof encodes")
     }
+
+    /// The key and the proof as one file: the key's length (u32, little endian), the key
+    /// (postcard), the proof. The parameters are the key's.
+    pub fn to_file(&self) -> Vec<u8> {
+        let vk = postcard::to_allocvec(&self.vk).expect("a key encodes");
+        let mut out = (vk.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&vk);
+        out.extend_from_slice(&self.bytes());
+        out
+    }
+
+    /// Inverse of [`to_file`](Self::to_file).
+    pub fn from_file(bytes: &[u8]) -> Option<Self> {
+        let (len, rest) = bytes.split_first_chunk::<4>()?;
+        let (vk, proof) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        let vk: Vk = postcard::from_bytes(vk).ok()?;
+        let proof = Proof::<SC>::decode_from_bytes(proof).ok()?;
+        Some(Self { params: vk.inner.params.clone(), vk, proof })
+    }
 }
 
 /// A root proof and the depth of the tree under it.
@@ -130,31 +149,69 @@ fn leaf_cells(c: &VerifierCircuit<SC>) -> usize {
 }
 
 fn prove_with<E: StarkEngine<SC = SC>>(fx: &impl Circuit<SC>, params: SystemParams) -> Proven {
-    let engine = E::new(params.clone());
-    let (vk, proof) = fx.keygen_and_prove(&engine);
-    Proven { params, vk, proof }
+    Keys::default().prove::<E>(fx, params)
 }
 
-/// The leaf circuit over `proof` under `vk`, proved as a node.
-pub fn prove_leaf<E: StarkEngine<SC = SC>>(tp: &TreeParams, vk: &Vk, proof: Proof<SC>) -> Proven {
+/// The proving key of the last circuit proved, kept for the next one: the leaves of one shape
+/// share a key, and so do the nodes of one level above them.
+#[derive(Default)]
+struct Keys(Option<(SystemParams, MultiStarkProvingKey<SC>, Vk)>);
+
+impl Keys {
+    fn prove<E: StarkEngine<SC = SC>>(&mut self, fx: &impl Circuit<SC>, params: SystemParams) -> Proven {
+        let engine = E::new(params.clone());
+        if let Some((p, pk, vk)) = &self.0 {
+            if *p == params {
+                let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fx.prove(&engine, pk)));
+                if let Ok(proof) = proof {
+                    if engine.verify(vk, &proof).is_ok() {
+                        return Proven { params, vk: vk.clone(), proof };
+                    }
+                }
+            }
+        }
+        let (pk, vk) = fx.keygen(&engine);
+        let proof = fx.prove(&engine, &pk);
+        self.0 = Some((params.clone(), pk, vk.clone()));
+        Proven { params, vk, proof }
+    }
+}
+
+fn leaf_with<E: StarkEngine<SC = SC>>(keys: &mut Keys, tp: &TreeParams, vk: &Vk, proof: Proof<SC>) -> Proven {
     let fx = VerifierCircuit::<SC>::from_proof(vk, proof, &tp.opts);
     let params = tp.node_params(leaf_cells(&fx));
-    prove_with::<E>(&fx, params)
+    keys.prove::<E>(&fx, params)
 }
 
-/// A uniform node over `children` (proofs of one key), padded to the fan-in with the last.
-pub fn prove_node<E: StarkEngine<SC = SC>>(tp: &TreeParams, children: &[&Proven]) -> Proven {
+fn node_with<E: StarkEngine<SC = SC>>(keys: &mut Keys, tp: &TreeParams, children: &[&Proven]) -> Proven {
     let last = children[children.len() - 1];
     let list: Vec<(&Vk, Proof<SC>)> = (0..tp.fan_in).map(|i| children.get(i).copied().unwrap_or(last)).map(|c| (&c.vk, c.proof.clone())).collect();
     let fx = UniformNode::<SC>::new(list, &tp.opts);
     let cells = leaf_cells(&fx.children[0]) * fx.children.len();
-    prove_with::<E>(&fx, tp.node_params(cells))
+    keys.prove::<E>(&fx, tp.node_params(cells))
+}
+
+/// The leaf circuit over `proof` under `vk`, proved as a node.
+pub fn prove_leaf<E: StarkEngine<SC = SC>>(tp: &TreeParams, vk: &Vk, proof: Proof<SC>) -> Proven {
+    leaf_with::<E>(&mut Keys::default(), tp, vk, proof)
+}
+
+/// A uniform node over `children` (proofs of one key), padded to the fan-in with the last.
+pub fn prove_node<E: StarkEngine<SC = SC>>(tp: &TreeParams, children: &[&Proven]) -> Proven {
+    node_with::<E>(&mut Keys::default(), tp, children)
+}
+
+/// The leaves over `proofs`, all under `vk`, with one key.
+fn prove_leaves<E: StarkEngine<SC = SC>>(tp: &TreeParams, vk: &Vk, proofs: Vec<Proof<SC>>) -> Vec<Proven> {
+    let mut keys = Keys::default();
+    proofs.into_iter().map(|p| leaf_with::<E>(&mut keys, tp, vk, p)).collect()
 }
 
 /// Levels of uniform nodes over `level` until one proof is left.
 fn prove_levels<E: StarkEngine<SC = SC>>(tp: &TreeParams, mut level: Vec<Proven>) -> Proven {
     while level.len() > 1 {
-        level = level.chunks(tp.fan_in).map(|g| prove_node::<E>(tp, &g.iter().collect::<Vec<_>>())).collect();
+        let mut keys = Keys::default();
+        level = level.chunks(tp.fan_in).map(|g| node_with::<E>(&mut keys, tp, &g.iter().collect::<Vec<_>>())).collect();
     }
     level.pop().expect("a tree of at least one proof")
 }
@@ -179,8 +236,7 @@ pub fn prove_root<E: StarkEngine<SC = SC>>(tp: &TreeParams, top: &Proven, count:
 pub fn prove_tree<E: StarkEngine<SC = SC>>(tp: &TreeParams, vk: &Vk, proofs: Vec<Proof<SC>>) -> RootProof {
     let count = proofs.len();
     let depth = tree_depth(count, tp.fan_in);
-    let leaves: Vec<Proven> = proofs.into_iter().map(|p| prove_leaf::<E>(tp, vk, p)).collect();
-    let top = prove_levels::<E>(tp, leaves);
+    let top = prove_levels::<E>(tp, prove_leaves::<E>(tp, vk, proofs));
     RootProof { depth, count, root: prove_root::<E>(tp, &top, count) }
 }
 
@@ -194,6 +250,34 @@ pub struct Shape<'a> {
 /// The root over proofs of several shapes, `(shape, proof)` in block order (`mixed`). Its
 /// public values are `mixed::mixed_statement` of the proofs'.
 pub fn prove_mixed_tree<E: StarkEngine<SC = SC>>(tp: &TreeParams, shapes: &[Shape], proofs: Vec<(usize, Proof<SC>)>) -> RootProof {
+    prove_mixed_tree_cached::<E>(tp, shapes, &|_, _| None, proofs)
+}
+
+/// As [`prove_mixed_tree`]; `cached(shape, depth)` is the dummy top of a shape without proofs
+/// at the tree's depth when the caller has it ([`dummy_tops`]), so it is not proved again.
+pub fn prove_mixed_tree_cached<E: StarkEngine<SC = SC>>(
+    tp: &TreeParams,
+    shapes: &[Shape],
+    cached: &dyn Fn(usize, usize) -> Option<Proven>,
+    proofs: Vec<(usize, Proof<SC>)>,
+) -> RootProof {
+    prove_mixed_root::<E>(tp, mixed_tops::<E>(tp, shapes, cached, proofs))
+}
+
+/// The subtree tops of a mixed tree, one per shape in shape order, all at the tree's depth.
+pub struct MixedTops {
+    pub depth: usize,
+    pub count: usize,
+    pub tops: Vec<Proven>,
+}
+
+/// The first half of [`prove_mixed_tree_cached`]: the subtrees of every shape.
+pub fn mixed_tops<E: StarkEngine<SC = SC>>(
+    tp: &TreeParams,
+    shapes: &[Shape],
+    cached: &dyn Fn(usize, usize) -> Option<Proven>,
+    proofs: Vec<(usize, Proof<SC>)>,
+) -> MixedTops {
     assert!(shapes.len() > 1, "a mixed tree has two shapes or more");
     let count = proofs.len();
     let mut groups: Vec<Vec<Proof<SC>>> = vec![Vec::new(); shapes.len()];
@@ -201,31 +285,47 @@ pub fn prove_mixed_tree<E: StarkEngine<SC = SC>>(tp: &TreeParams, shapes: &[Shap
         groups[s].push(p);
     }
     let depth = groups.iter().filter(|g| !g.is_empty()).map(|g| tree_depth(g.len(), tp.fan_in)).max().expect("a tree of at least one proof");
-    let tops: Vec<Proven> = groups
+    let tops = groups
         .into_iter()
         .zip(shapes)
-        .map(|(g, s)| {
-            let g = if g.is_empty() { vec![s.dummy.clone()] } else { g };
-            let natural = tree_depth(g.len(), tp.fan_in);
-            let leaves = g.into_iter().map(|p| prove_leaf::<E>(tp, s.vk, p)).collect();
-            lift::<E>(tp, prove_levels::<E>(tp, leaves), depth - natural)
+        .enumerate()
+        .map(|(i, (g, s))| {
+            if g.is_empty() {
+                if let Some(top) = cached(i, depth) {
+                    return top;
+                }
+            }
+            subtree_top::<E>(tp, s, g, depth)
         })
         .collect();
-    let top = prove_joining::<E>(tp, tops);
-    RootProof { depth, count, root: prove_root::<E>(tp, &top, count) }
+    MixedTops { depth, count, tops }
+}
+
+/// The subtree of one shape over `proofs` (its dummy when none), lifted to `depth`.
+pub fn subtree_top<E: StarkEngine<SC = SC>>(tp: &TreeParams, s: &Shape, proofs: Vec<Proof<SC>>, depth: usize) -> Proven {
+    let proofs = if proofs.is_empty() { vec![s.dummy.clone()] } else { proofs };
+    let natural = tree_depth(proofs.len(), tp.fan_in);
+    assert!(natural <= depth, "a subtree deeper than its tree");
+    lift::<E>(tp, prove_levels::<E>(tp, prove_leaves::<E>(tp, s.vk, proofs)), depth - natural)
+}
+
+/// The second half: the joining levels over the tops and the root.
+pub fn prove_mixed_root<E: StarkEngine<SC = SC>>(tp: &TreeParams, t: MixedTops) -> RootProof {
+    let top = prove_joining::<E>(tp, t.tops);
+    RootProof { depth: t.depth, count: t.count, root: prove_root::<E>(tp, &top, t.count) }
+}
+
+/// One joining node over `children` (up to the fan-in, in shape order).
+pub fn prove_join<E: StarkEngine<SC = SC>>(tp: &TreeParams, children: &[Proven]) -> Proven {
+    let fx = Node::<SC>::joining(children.iter().map(|c| (&c.vk, c.proof.clone())).collect(), &tp.opts);
+    let cells = fx.children.iter().map(leaf_cells).sum::<usize>() + circuit_cells(&fx.hash_traces());
+    prove_with::<E>(&fx, tp.node_params(cells))
 }
 
 /// Levels of joining nodes over the subtree tops, in shape order.
 fn prove_joining<E: StarkEngine<SC = SC>>(tp: &TreeParams, mut level: Vec<Proven>) -> Proven {
     loop {
-        level = level
-            .chunks(tp.fan_in)
-            .map(|g| {
-                let fx = Node::<SC>::joining(g.iter().map(|c| (&c.vk, c.proof.clone())).collect(), &tp.opts);
-                let cells = fx.children.iter().map(leaf_cells).sum::<usize>() + circuit_cells(&fx.hash_traces());
-                prove_with::<E>(&fx, tp.node_params(cells))
-            })
-            .collect();
+        level = level.chunks(tp.fan_in).map(|g| prove_join::<E>(tp, g)).collect();
         if level.len() == 1 {
             return level.pop().unwrap();
         }
@@ -249,19 +349,32 @@ pub fn root_keys<E: StarkEngine<SC = SC>>(tp: &TreeParams, vk: &Vk, sample: Proo
 /// The root keys of depths `0..=max_depth` of a mixed tree over `shapes`, built from their
 /// dummies.
 pub fn mixed_root_keys<E: StarkEngine<SC = SC>>(tp: &TreeParams, shapes: &[Shape], max_depth: usize) -> Vec<(SystemParams, Vk)> {
+    dummy_tops::<E>(tp, shapes, max_depth).into_iter().map(|tops| joined_root_key::<E>(tp, tops)).collect()
+}
+
+/// The dummy of every shape lifted to the depths `0..=max_depth`: `tops[d][s]` stands in for
+/// shape `s` in a tree of depth `d` without proofs of it. They depend on the release only, so a
+/// producer builds them once.
+pub fn dummy_tops<E: StarkEngine<SC = SC>>(tp: &TreeParams, shapes: &[Shape], max_depth: usize) -> Vec<Vec<Proven>> {
     let mut tops: Vec<Proven> = shapes.iter().map(|s| prove_leaf::<E>(tp, s.vk, s.dummy.clone())).collect();
-    let mut keys = Vec::with_capacity(max_depth + 1);
+    let mut out = Vec::with_capacity(max_depth + 1);
     for depth in 0..=max_depth {
         if depth > 0 {
             tops = tops.iter().map(|t| prove_node::<E>(tp, &[t])).collect();
         }
-        keys.push(root_key(tp, &prove_joining::<E>(tp, tops.clone())));
+        out.push(tops.clone());
     }
-    keys
+    out
+}
+
+/// The root key of a mixed tree whose subtree tops, in shape order, are `tops` (all of one
+/// depth): the joining levels are proved, the root is keygen only.
+pub fn joined_root_key<E: StarkEngine<SC = SC>>(tp: &TreeParams, tops: Vec<Proven>) -> (SystemParams, Vk) {
+    root_key(tp, &prove_joining::<E>(tp, tops))
 }
 
 /// The root key over `top`'s key (keygen only).
-fn root_key(tp: &TreeParams, top: &Proven) -> (SystemParams, Vk) {
+pub fn root_key(tp: &TreeParams, top: &Proven) -> (SystemParams, Vk) {
     let fx = VerifierCircuit::<SC>::from_proof(&top.vk, top.proof.clone(), &tp.opts).as_root(1);
     let params = tp.root_params(leaf_cells(&fx));
     let (_, vk) = fx.keygen(&PqRefEngine::<SC>::new(params.clone()));

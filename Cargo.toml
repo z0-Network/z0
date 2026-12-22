@@ -68,7 +68,7 @@ repository = "https://github.com/z0-Network/z0"
 # BabyBear^6 / BabyBear^10 extensions behind their `z0-pq-ext` feature (off for every upstream
 # user, so the upstream payment-air / stake-air builds are unchanged). Needed by z0-node's `pqzk`
 # feature (the zero-knowledge suites); cargo resolves patches for every build, so the fork
-# snapshot must be present at ../zk-backend-m5 (sibling layout, like ../payment-air).
+# copy in stark-backend/vendor must be present.
 [patch.crates-io]
 p3-baby-bear = { path = "stark-backend/vendor/p3-baby-bear" }
 p3-monty-31 = { path = "stark-backend/vendor/p3-monty-31" }

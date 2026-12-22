@@ -26,7 +26,7 @@ default, so a build without them behaves like the base.
 | `compact-proof` | de-duplicating wire encoding of Merkle paths |
 | `shared-preprocessed` | one preprocessed commitment shared by all AIRs |
 | `crates/cuda-backend` | GPU prover for the PQ and zero-knowledge configurations |
-| `crates/z0-recursion` | AIRs for verifying a proof inside a proof (work in progress, not used by z0 releases) |
+| `crates/z0-recursion` | AIRs for verifying a proof inside a proof: the epoch root circuits, their trees and the epoch key package (z0d verifies roots under the pinned main package) |
 | `vendor/p3-baby-bear`, `vendor/p3-monty-31` | Plonky3 0.4.3 with the BabyBear^6 and BabyBear^10 extensions behind the feature `z0-pq-ext` (MIT or Apache-2.0, as upstream) |
 | `bench/` | benchmark harnesses and recorded results |
 
