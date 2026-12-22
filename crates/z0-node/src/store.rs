@@ -539,6 +539,20 @@ pub(crate) fn read_raw(file: &File, at: u64, size: u64) -> Option<([u8; 8], [u8;
     Some((len_bytes, check, payload))
 }
 
+/// Whether the record whose length field is at `at` is the block a rewrite into `slot` with the
+/// digest-form `payload` was made for: the same length, header and seal, in full or already in
+/// digest form (a rewrite cut short leaves either).
+pub(crate) fn is_rewrite_of(file: &File, at: u64, slot: u64, payload: &[u8]) -> bool {
+    let Some((KIND_STRIPPED, _, seal, _, _)) = split(payload) else { return false };
+    let Some(head_at) = at.checked_add(8) else { return false };
+    let (mut len, mut head) = ([0u8; 8], vec![0u8; HEAD + seal.len()]);
+    read_at(file, &mut len, at).is_ok()
+        && u64::from_be_bytes(len) == slot
+        && read_at(file, &mut head, head_at).is_ok()
+        && (head[0] == KIND_BLOCK || head[0] == KIND_STRIPPED)
+        && head[1..] == payload[1..head.len()]
+}
+
 /// Whole length of a record (length field, payload and check) from its length field.
 fn whole(len: &[u8; 8]) -> u64 {
     8 + u64::from_be_bytes(*len) + 64

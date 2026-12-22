@@ -13,7 +13,8 @@
 //! The store is walked in file order from a cursor. Each batch of rewrites is first written to
 //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
 //! it all) and synced, then applied to the store and synced, then the journal is emptied. On
-//! open a complete journal is applied again ([`recover`]); a torn one never reached the store.
+//! open a complete journal is applied again ([`recover`]); a torn one never reached the store,
+//! and one whose records are not in the store (a store replaced since) is dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -154,11 +155,32 @@ fn read_journal(path: &Path) -> io::Result<(u64, Vec<Rewrite>)> {
 }
 
 fn write_journal(path: &Path, cursor: u64, rewrites: &[Rewrite]) -> io::Result<()> {
-    let mut f = OpenOptions::new().write(true).create(true).truncate(false).open(journal_path(path))?;
+    let journal = journal_path(path);
+    let (mut f, created) = match OpenOptions::new().write(true).create_new(true).open(&journal) {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (OpenOptions::new().write(true).open(&journal)?, false),
+        Err(e) => return Err(e),
+    };
     let bytes = encode(cursor, rewrites);
     f.write_all(&bytes)?;
     f.set_len(bytes.len() as u64)?;
-    f.sync_data()
+    f.sync_data()?;
+    // A new journal survives a crash only with its directory entry.
+    if created {
+        sync_dir(&journal)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(file: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 fn apply(store: &File, rewrites: &[Rewrite]) -> io::Result<()> {
@@ -168,14 +190,19 @@ fn apply(store: &File, rewrites: &[Rewrite]) -> io::Result<()> {
     store.sync_data()
 }
 
-/// Finish the rewrites of an interrupted pass on the store at `path`. Opening the store calls
-/// it first.
+/// Finish the rewrites of an interrupted pass on the store at `path`, if every record they
+/// name is still there; otherwise the journal belongs to a store since replaced and is dropped.
+/// Opening the store calls it first.
 pub fn recover(path: &Path) -> io::Result<()> {
     let (cursor, rewrites) = read_journal(path)?;
     if rewrites.is_empty() {
         return Ok(());
     }
-    let store = OpenOptions::new().write(true).open(path)?;
+    let store = OpenOptions::new().read(true).write(true).open(path)?;
+    if !rewrites.iter().all(|r| store::is_rewrite_of(&store, r.at, r.slot, &r.payload)) {
+        eprintln!("z0d: prune journal does not match the block store; dropped");
+        return write_journal(path, 0, &[]);
+    }
     apply(&store, &rewrites)?;
     write_journal(path, cursor, &[])
 }
@@ -289,6 +316,36 @@ mod tests {
         assert!(store.reader().read_loaded(ra).unwrap().stripped);
         assert_eq!(blocks[1], block(2, 10));
         assert_eq!(read_journal(&path).unwrap(), (777, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_journal_left_next_to_another_store_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("z0prune-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.z0");
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let ra = store.append(&block(1, 100_000)).unwrap();
+        drop(store);
+        let file = File::open(&path).unwrap();
+        let (slot, payload, check) = store::strip_record(&file, ra.offset - 8, file.metadata().unwrap().len()).unwrap();
+        write_journal(&path, 777, &[Rewrite { at: ra.offset - 8, slot, payload, check }]).unwrap();
+        // Another store in its place, its first record of the same length at the same offset.
+        let journal = journal_path(&path);
+        std::fs::rename(&journal, dir.join("held")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (mut other, _, _) = BlockStore::open(&path).unwrap();
+        let rb = other.append(&block(5, 100_000)).unwrap();
+        other.append(&block(6, 10)).unwrap();
+        drop(other);
+        std::fs::rename(dir.join("held"), &journal).unwrap();
+        assert_eq!(rb, ra);
+        let (store, blocks, truncated) = BlockStore::open(&path).unwrap();
+        assert!(!truncated);
+        assert_eq!(blocks, vec![block(5, 100_000), block(6, 10)]);
+        assert!(!store.reader().read_loaded(rb).unwrap().stripped);
+        assert_eq!(read_journal(&path).unwrap(), (0, vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
