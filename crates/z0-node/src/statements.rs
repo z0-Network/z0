@@ -5,8 +5,10 @@
 //! Entries are appended as blocks are stored; [`fill`] adds those of best-chain blocks stored
 //! before, and a read that finds none adds it. The file is a cache: an entry that fails its
 //! check, or names another block than the one stored at its offset, is not used, and a torn
-//! tail is cut when the file is opened. A file that does not start with [`MAGIC`] was written
-//! by a release that kept whole bodies with their proofs: it is emptied and filled again.
+//! tail is cut when the file is opened. Opening reads the fixed part of each entry and only the
+//! last entry in full; the others are checked when they are read. A file that does not start
+//! with [`MAGIC`] was written by a release that kept whole bodies with their proofs: it is
+//! emptied and filled again.
 //!
 //! File: `MAGIC | entry ...`.
 //! Entry: `offset u64 | id [64] | len u32 | header and body [len] | SHA3-256 of the rest`.
@@ -55,26 +57,14 @@ impl StatementsIndex {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(MAGIC)?;
         }
-        let mut bytes = MAGIC.to_vec();
-        file.read_to_end(&mut bytes)?;
-        let size = bytes.len() as u64;
-        let (mut at, mut pos) = (HashMap::new(), MAGIC.len());
-        while let Some(fixed) = bytes.get(pos..pos + FIXED) {
-            let len = u32::from_be_bytes(fixed[72..76].try_into().expect("four bytes"));
-            let end = pos + FIXED + len as usize;
-            let (Some(data), Some(c)) = (bytes.get(pos + FIXED..end), bytes.get(end..end + CHECK)) else { break };
-            if len > MAX_ENTRY || c != check(fixed, data) {
-                break;
-            }
-            at.insert(u64::from_be_bytes(fixed[..8].try_into().expect("eight bytes")), (pos as u64, len));
-            pos = end + CHECK;
+        let size = file.metadata()?.len();
+        let (at, end) = scan(&file, size)?;
+        if end != size {
+            file.set_len(end)?;
         }
-        if pos as u64 != size {
-            file.set_len(pos as u64)?;
-        }
-        file.seek(SeekFrom::Start(pos as u64))?;
+        file.seek(SeekFrom::Start(end))?;
         let read = File::open(&path)?;
-        Ok(Self { file: Mutex::new((file, pos as u64)), read, at: RwLock::new(at) })
+        Ok(Self { file: Mutex::new((file, end)), read, at: RwLock::new(at) })
     }
 
     /// Bytes of the entry for the record at `offset`, if there is one.
@@ -119,6 +109,38 @@ impl StatementsIndex {
         self.at.write().unwrap().insert(offset, (pos, len as u32));
         Ok(())
     }
+}
+
+/// Where each entry starts and its length, by record offset, and where the entries end. Appends
+/// are cut short only at the end, so only the last entry is checked here.
+fn scan(file: &File, size: u64) -> io::Result<(HashMap<u64, (u64, u32)>, u64)> {
+    let (mut at, mut pos, mut last) = (HashMap::new(), MAGIC.len() as u64, None);
+    let mut fixed = [0u8; FIXED];
+    while pos + FIXED as u64 <= size {
+        crate::store::read_at(file, &mut fixed, pos)?;
+        let len = u32::from_be_bytes(fixed[72..76].try_into().expect("four bytes"));
+        let end = pos + (FIXED + len as usize + CHECK) as u64;
+        if len > MAX_ENTRY || end > size {
+            break;
+        }
+        let offset = u64::from_be_bytes(fixed[..8].try_into().expect("eight bytes"));
+        last = Some((pos, offset, len, at.insert(offset, (pos, len))));
+        pos = end;
+    }
+    if let Some((start, offset, len, before)) = last {
+        let mut entry = vec![0u8; FIXED + len as usize + CHECK];
+        crate::store::read_at(file, &mut entry, start)?;
+        let (fixed, rest) = entry.split_at(FIXED);
+        let (data, c) = rest.split_at(len as usize);
+        if c != check(fixed, data) {
+            match before {
+                Some(b) => at.insert(offset, b),
+                None => at.remove(&offset),
+            };
+            pos = start;
+        }
+    }
+    Ok((at, pos))
 }
 
 /// Add the missing entries of the best chain's blocks, reading the blocks without the node lock.
