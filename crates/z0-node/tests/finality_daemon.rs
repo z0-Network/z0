@@ -758,3 +758,73 @@ fn an_unstaked_bond_votes_with_its_weekly_key_until_the_week_ends() {
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 800, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// A node that never shows a daemon the weekly registration window: its bonds vote with
+/// per-period keys only, as on a computer that was off for the whole window.
+struct NoWeekly<'a>(&'a Mutex<Node>);
+
+impl NodeRpc for NoWeekly<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        let mut v = Local(self.0).call(method, params)?;
+        if method == "getfinality" && v["weekly"].is_object() {
+            v["weekly"]["registration"] = Value::Null;
+        }
+        Ok(v)
+    }
+}
+
+/// Week 3 with half the stake on a weekly key and half on per-period keys: neither tally is a
+/// quorum alone and the two are never added. While the week's weekly keys are short of a
+/// quorum the bond with the weekly key registers per-period keys as well, so the per-period
+/// tally holds all the stake and checkpoints keep finalizing through the week.
+#[test]
+fn a_week_whose_weekly_keys_are_short_of_a_quorum_still_finalizes() {
+    let d = dir("split");
+    let mut p = params();
+    p.note_version = Some(3);
+    let mut p = p.with_dev_development();
+    p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
+    let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
+    let node = Mutex::new(Node::open_test_fixture(&d.join("node"), p.clone(), p.chain(), rewards).unwrap().0);
+    let paths = [d.join("weekly.json"), d.join("periods.json")];
+    let wallets: Vec<Wallet> = paths
+        .iter()
+        .map(|path| {
+            let w = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0;
+            w.save_new(path).unwrap();
+            w
+        })
+        .collect();
+    let chain = wallets[0].chain_id();
+    let note = |i: u8| RewardOpening { role: RewardRole::Miner, capability: wallets[usize::from(i)].capability().to_vec(), amount: D1000, serial: [0x30 + i; 32], blinding: [0x6A + i; 32] };
+    mine(&node, &[note(0), note(1)]);
+    mine_to(&node, 10_080 + 2 + 70);
+    for path in &paths {
+        bond_from(&node, path);
+    }
+    let mut rpc = Local(&node);
+    let (mut weekly, _) = auto_attest(&node, &paths[0], chain);
+    let (mut periods, _) = auto_attest(&node, &paths[1], chain);
+    let mut hidden = NoWeekly(&node);
+
+    while node.lock().unwrap().height() < WEEK3 + 1440 + 300 {
+        let h = node.lock().unwrap().height();
+        if h % 10 == 0 {
+            weekly.step(&mut rpc).unwrap();
+        }
+        if h % 10 == 5 {
+            periods.step(&mut hidden).unwrap();
+        }
+        mine(&node, &[]);
+    }
+    // The last whole period: the node keeps the per-period keys of recent periods only.
+    let q = node.lock().unwrap().height() / K - 1;
+    let k = rpc.call("getvotekeys", json!({"period": q})).unwrap();
+    let keys = k["keys"].as_array().unwrap();
+    assert_eq!((k["week"].as_u64(), k["weekly_denominator"].as_u64()), (Some(3), Some(2 * D1000)), "{k}");
+    assert_eq!(keys.iter().filter(|k| k["weekly"] == json!(true)).count(), 1, "one weekly key: {k}");
+    assert_eq!(keys.iter().filter(|k| k["weekly"] == json!(false)).count(), 2, "both bonds hold a key of the period: {k}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 1440, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}

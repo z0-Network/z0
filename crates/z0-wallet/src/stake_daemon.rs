@@ -708,13 +708,22 @@ impl StakingDaemon {
         for (q, first, deadline) in periods {
             let keys = rpc.call("getvotekeys", json!({"period": q}))?;
             let week = keys.get("week").and_then(Value::as_u64);
+            // The weekly and the per-period tallies never add up: while the week's weekly keys
+            // (with this wallet's own still queued) are short of a quorum alone, a bond with a
+            // weekly key registers per period too.
+            let queued: u64 = match (week, self.votes.as_ref().and_then(|d| d.queue())) {
+                (Some(w), Some(qu)) => active.iter().filter(|hb| qu.contains_week(hb.index, w)).map(|hb| hb.denomination).sum(),
+                _ => 0,
+            };
+            let weekly_quorum = weekly_quorum(&fin, &keys, queued);
             for (hb, vb) in active.iter().zip(voters) {
                 let duty = self.votes.as_ref().expect("checked");
                 if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) || has_key(&keys, &duty.session_public_key(vb, q)) {
                     continue;
                 }
                 // A week with weekly keys needs per-period keys only when its weekly key is
-                // missing, or was ejected for a double or surround vote.
+                // missing, was ejected for a double or surround vote, or the weekly keys of the
+                // week fall short of a quorum.
                 if let Some(w) = week {
                     let weekly = [Some(duty.term_public_key(vb, KeyTerm::Week(w))), self.pairing.as_ref().and_then(|p| p.key(w, hb.index))];
                     let ejected = weekly.iter().flatten().any(|pk| key_ejected(&keys, pk));
@@ -722,7 +731,7 @@ impl StakingDaemon {
                         if noticed.insert(hb.index) {
                             rep.messages.push(format!("bond #{}: its weekly key for week {w} was ejected; it votes with per-period keys until the week ends, and with a new weekly key from week {}", hb.index, w + 1));
                         }
-                    } else if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || weekly.iter().flatten().any(|pk| has_key(&keys, pk)) {
+                    } else if weekly_quorum && (duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || weekly.iter().flatten().any(|pk| has_key(&keys, pk))) {
                         continue;
                     }
                 }
@@ -1268,6 +1277,25 @@ fn key_ejected(keys: &Value, public_key: &[u8]) -> bool {
     keys.get("keys")
         .and_then(Value::as_array)
         .is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str()) && k.get("ejected").and_then(Value::as_bool) == Some(true)))
+}
+
+/// Whether the weekly keys of a `getvotekeys` answer, not ejected, and `queued` more weight
+/// reach the quorum of the `getfinality` parameters against their week's denominator. A node
+/// that does not say counts as a quorum, as before.
+fn weekly_quorum(fin: &Value, keys: &Value, queued: u64) -> bool {
+    let param = |k: &str| fin.get("params").and_then(|p| p.get(k)).and_then(Value::as_u64);
+    let (Some(num), Some(den), Some(total)) = (param("quorum_numerator"), param("quorum_denominator"), keys.get("weekly_denominator").and_then(Value::as_u64)) else {
+        return true;
+    };
+    let weight: u64 = keys
+        .get("keys")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|k| k.get("weekly").and_then(Value::as_bool) == Some(true) && k.get("ejected").and_then(Value::as_bool) != Some(true))
+        .filter_map(|k| k.get("denomination").and_then(Value::as_u64))
+        .fold(queued, u64::saturating_add);
+    total > 0 && u128::from(den) * u128::from(weight) >= u128::from(num) * u128::from(total)
 }
 
 /// Whether `getfinality` says registrations name their bond.

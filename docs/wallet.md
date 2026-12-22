@@ -647,7 +647,9 @@ the journal, check it against the relation locally and `submitattestation`. z0d 
 the Dandelion stem, so the submitting node's IP is not trivially linked to the bond.
 
 On networks with weekly keys the daemon registers one voting key per bond for the next week and
-falls back to per-period keys only for a week it missed. Open the wallet at least once a week,
+falls back to per-period keys for a week it missed. While the weekly keys of a week fall short
+of a quorum on their own it registers per-period keys as well, since the two tallies are never
+added. Open the wallet at least once a week,
 or pair a voter on an always-on machine and let the wallet register its keys. A node operator
 adds one option to z0d, which runs `z0-voter` beside it and prints the pairing code when it
 makes the voter key; later starts print the voter's fingerprint, and `z0-voter --dir
