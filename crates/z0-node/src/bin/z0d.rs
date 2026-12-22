@@ -501,6 +501,7 @@ fn main() {
         let public_conns = if public.addr.is_some() { public_rpc::PublicRpcConfig::for_node(&lock_node(&node)).max_connections } else { 0 };
         let outbound = net_args.outbound.or(config.outbound).unwrap_or(Discovery::default().target_outbound).clamp(1, 32) + peers.len();
         let reserve = z0_node::fds::reserve_for(public_conns, outbound);
+        z0_node::fds::set_reserve(public_conns, outbound);
         let fit = z0_node::fds::inbound_fit(open, reserve, limits.max_handshaking + z0_node::p2p::REDIRECT_PARALLEL);
         if fit < limits.max_inbound {
             eprintln!(

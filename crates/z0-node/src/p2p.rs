@@ -1880,6 +1880,13 @@ impl Network {
                 if net.handshaking.load(Ordering::SeqCst) >= limits.max_handshaking {
                     continue;
                 }
+                // Descriptors kept for the RPC and outbound peers are not given to inbound ones.
+                if !fds::room_for_inbound() {
+                    if let Some(held) = INBOUND_SHORT.due() {
+                        eprintln!("z0d: open files near the limit ({}); new inbound peers are closed{}", limit_text(), held_text(held));
+                    }
+                    continue;
+                }
                 let ip = peer.map(|p| p.ip());
                 // An address at its own cap is closed; near the limit a peer makes way when one
                 // may, so that newcomers find a slot; at the limit with none to go, a redirect.
@@ -2118,6 +2125,9 @@ impl Network {
     }
 
     fn connect_kind(&self, t: &PeerTarget, kind: PeerKind) -> std::io::Result<Fingerprint> {
+        if !fds::room_for_outbound() {
+            return Err(std::io::Error::other("open files near the limit: descriptors kept for the RPC"));
+        }
         let stream = match self.proxy() {
             Some(proxy) => crate::socks::connect(&proxy, &t.addr, PROXY_CONNECT_TIMEOUT)?,
             None => {
@@ -2302,7 +2312,7 @@ impl Network {
             (used, has)
         };
 
-        if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING {
+        if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING && fds::room_for_outbound() {
             let pick = {
                 let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
                 let anchor = (!st.anchors_done).then(|| book.anchors.iter().copied().find(|a| !skip(a) && !used.contains(&book.group(a)))).flatten();
@@ -3946,6 +3956,7 @@ impl PeerConn {
 }
 
 static OUT_OF_FDS: Every = Every::new(Duration::from_secs(60));
+static INBOUND_SHORT: Every = Every::new(Duration::from_secs(60));
 static NO_THREAD: Every = Every::new(Duration::from_secs(60));
 
 fn limit_text() -> String {

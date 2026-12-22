@@ -186,3 +186,42 @@ fn the_inbound_cap_follows_from_the_open_file_limit() {
     let log = z.log();
     assert!(!log.contains("WARNING") && log.contains("256 inbound peers ("), "{log}");
 }
+
+#[test]
+fn with_inbound_peers_at_the_limit_the_rpc_answers_in_normal_time() {
+    // SAFETY: getrlimit and setrlimit on a local struct; this process holds the test's sockets.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut r), 0);
+        r.rlim_cur = r.rlim_max.min(8192);
+        libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+    }
+    let (z, rpc, p2p) = z0d_limited("rpc-first", 400, &["--max-inbound", "256"]);
+    let token = std::fs::read_to_string(z.dir.join("rpc-token")).unwrap().trim().to_string();
+    let fit = z0_node::fds::inbound_fit(400, z0_node::fds::reserve_for(0, 8), 64 + z0_node::p2p::REDIRECT_PARALLEL) as u64;
+    let mut peers = Vec::new();
+    for _ in 0..fit + 20 {
+        if let Ok(c) = PeerConn::dial(p2p, &Identity::generate().unwrap(), None) {
+            peers.push(c);
+        }
+    }
+    let waiting: Vec<TcpStream> = (0..150).filter_map(|_| TcpStream::connect(p2p).ok()).collect();
+    for _ in 0..3 {
+        for (method, params) in [("getinfo", serde_json::json!({})), ("getblocks", serde_json::json!({"from": 0, "count": 10})), ("getpeerinfo", serde_json::json!({}))] {
+            let asked = Instant::now();
+            let answer = call(&rpc, &token, method, params, Duration::from_secs(10));
+            assert!(answer.is_ok(), "{method}: {answer:?}\n{}", z.log());
+            assert!(asked.elapsed() < Duration::from_secs(2), "{method} took {:?}", asked.elapsed());
+            if method == "getpeerinfo" {
+                let inbound = answer.unwrap()["inbound"].as_u64().unwrap();
+                assert!(inbound <= fit, "{inbound} inbound peers, {fit} fit");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let mut z = z;
+    assert!(z.child.try_wait().unwrap().is_none(), "z0d still runs: {}", z.log());
+    let log = z.log();
+    assert!(!log.contains("panicked") && !log.contains("PoisonError"), "{log}");
+    drop((peers, waiting));
+}

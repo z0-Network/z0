@@ -1,13 +1,14 @@
 //! Open files. z0d raises its soft limit on open files to the hard limit at start and keeps
 //! a reserve for the RPC listeners, the store and its indexes, child processes and the
-//! outbound peers; inbound peers are capped to what fits beside it.
+//! outbound peers; inbound peers are capped to what fits beside it. When descriptors run short
+//! all the same, new inbound peers are refused first, outbound dials next, the RPC never.
 //!
-//! Running out all the same: accepts that fail back off and are logged once a minute; the
+//! Out of descriptors anyway, accepts that fail back off and are logged once a minute; the
 //! listeners the node cannot run without hold a [`Vital`] guard: if one ends while the node
 //! is not stopping, the process exits with an error and the service manager starts it again,
 //! instead of a node that runs on without it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ pub const FILE_FDS: usize = 96;
 pub const EXTRA_OUTBOUND: usize = 8;
 
 static LIMIT: AtomicU64 = AtomicU64::new(0);
+static RPC_RESERVE: AtomicUsize = AtomicUsize::new(RPC_FDS);
+static OUTBOUND_RESERVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Raise the soft limit on open files to the hard limit and return the limit now in force.
 /// `None` where the system has no such limit (Windows).
@@ -71,6 +74,12 @@ pub fn reserve_for(public: usize, outbound: usize) -> usize {
     RPC_FDS + public + FILE_FDS + (outbound + EXTRA_OUTBOUND) * PEER_FDS
 }
 
+/// Keep the reserve of [`reserve_for`].
+pub fn set_reserve(public: usize, outbound: usize) {
+    RPC_RESERVE.store(RPC_FDS + public, Ordering::SeqCst);
+    OUTBOUND_RESERVE.store((outbound + EXTRA_OUTBOUND) * PEER_FDS, Ordering::SeqCst);
+}
+
 /// Inbound peers that fit `limit` open files beside `reserve` and `handshaking` connections
 /// that hold one descriptor each before they become peers.
 pub fn inbound_fit(limit: u64, reserve: usize, handshaking: usize) -> usize {
@@ -93,6 +102,21 @@ pub fn open_count() -> Option<usize> {
         Err(e) if exhausted(&e) => limit().map(|l| l as usize),
         Err(_) => None,
     }
+}
+
+fn room(reserved: usize) -> bool {
+    let (Some(limit), Some(open)) = (limit(), open_count()) else { return true };
+    (open + reserved + PEER_FDS) as u64 <= limit
+}
+
+/// Whether one more inbound peer leaves the reserve whole.
+pub fn room_for_inbound() -> bool {
+    room(RPC_RESERVE.load(Ordering::SeqCst) + FILE_FDS + OUTBOUND_RESERVE.load(Ordering::SeqCst))
+}
+
+/// Whether one more outbound peer leaves the RPC and file reserve whole.
+pub fn room_for_outbound() -> bool {
+    room(RPC_RESERVE.load(Ordering::SeqCst) + FILE_FDS)
 }
 
 /// Whether `e` says the process or the system is out of file descriptors.
