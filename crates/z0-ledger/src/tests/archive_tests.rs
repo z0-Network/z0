@@ -262,3 +262,31 @@ fn a_failed_archive_write_leaves_the_committed_state_as_a_clean_node_computes_it
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+fn with_genesis_notes() -> (Ledger, usize) {
+    use super::split_coinbase::rule;
+    let mut l = Ledger::new(params(), [0; 64], Box::new(ContextBoundTestVerifier), Box::new(rule()));
+    l.set_finality_depth(Some(0)).unwrap();
+    l.set_note_version(3).unwrap();
+    let (outs, opens) = rule().genesis_rewards(&[0; 64]).unwrap();
+    let opens = l.compact_reward_openings(opens);
+    l.set_genesis_emission(z0_core::EmissionParams::main(), outs.clone(), opens).unwrap();
+    (l, outs.len())
+}
+
+#[test]
+fn a_new_archive_counts_the_genesis_notes_and_restores_at_the_genesis() {
+    let d = dir("genesis");
+    let (mut a, notes) = with_genesis_notes();
+    assert!(notes > 0);
+    a.set_archive(&d).unwrap();
+    assert_eq!(a.archived_leaves(), notes as u64);
+    a.sync_archive().unwrap();
+    let snap = a.snapshot().unwrap();
+    let digest = a.state_digest();
+    drop(a);
+    let (mut b, _) = with_genesis_notes();
+    b.restore(&snap, &d, |_| true).unwrap();
+    assert_eq!((b.tip_height(), b.state_digest(), b.archived_leaves()), (0, digest, notes as u64));
+    let _ = std::fs::remove_dir_all(d);
+}

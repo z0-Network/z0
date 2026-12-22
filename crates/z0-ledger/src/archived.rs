@@ -195,6 +195,7 @@ impl Ledger {
         for c in &self.genesis_body().reward_outputs {
             a.push_leaf(&(*c, version, OriginKindClaim::Ordinary), 0).map_err(io)?;
         }
+        a.kept = (a.leaves.len(), a.nullifiers.len());
         self.archive = Some(Box::new(a));
         Ok(())
     }
