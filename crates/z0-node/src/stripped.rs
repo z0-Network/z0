@@ -94,6 +94,18 @@ pub fn decode(bytes: &[u8]) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)> {
     Some((body, stake, digest))
 }
 
+/// The body part of a digest form: what [`statements_body`] gives for the same block, and
+/// whether any proof was dropped.
+pub fn split(bytes: &[u8]) -> Option<(&[u8], bool)> {
+    let skip = |b: &[u8]| -> Option<(usize, usize)> {
+        let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        Some((n, n.checked_mul(68)?.checked_add(4)?))
+    };
+    let (payments, a) = skip(bytes)?;
+    let (stake, b) = skip(bytes.get(a..)?)?;
+    Some((bytes.get(a + b..)?, payments + stake > 0))
+}
+
 /// `body` and `stake` in full encoding with every proof the digest form drops left empty:
 /// what readers of statements and rewards get for a block whose proofs are gone.
 pub fn statements_body(body: &BlockBody, stake: &[StakeTx]) -> Vec<u8> {
@@ -162,6 +174,10 @@ mod tests {
         // A body already in digest form encodes to the same bytes.
         assert_eq!(encode(&db, &ds, &dd), lean);
         assert_eq!(decode_block_body(&statements_body(&b, &s)).unwrap(), (db, ds));
+        assert_eq!(split(&lean), Some((&statements_body(&b, &s)[..], true)));
+        let plain = body(&[0]);
+        assert_eq!(split(&encode(&plain, &[], &BodyDigest::of(&plain, &[]))), Some((&encode_block_body(&plain, &[])[..], false)));
+        assert_eq!(split(&lean[..6]), None);
         assert!(has_droppable_proofs(&b, &s));
         assert!(!has_droppable_proofs(&body(&[0]), &[]));
     }

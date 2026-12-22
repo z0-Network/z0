@@ -332,6 +332,25 @@ impl BlockReader {
         Ok(loaded.block)
     }
 
+    /// The header and seal of the record `r`, and whether it is in digest form, without the
+    /// body and unchecked: for a body taken from elsewhere (`crate::statements`).
+    pub fn read_head(&self, r: BlockRef) -> io::Result<(Vec<u8>, Vec<u8>, bool)> {
+        let bad = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+        if r.len < HEAD as u64 || r.len > MAX_RECORD {
+            return Err(bad("bad block record length"));
+        }
+        let _read = self.gate.read().unwrap_or_else(|e| e.into_inner());
+        let mut head = vec![0u8; HEAD];
+        read_at(&self.file, &mut head, r.offset)?;
+        let seal_len = u32::from_be_bytes(head[HEAD - 4..].try_into().expect("4 bytes")) as u64;
+        if !(head[0] == KIND_BLOCK || head[0] == KIND_STRIPPED) || HEAD as u64 + seal_len > r.len {
+            return Err(bad("stored block record does not decode"));
+        }
+        let mut seal = vec![0u8; seal_len as usize];
+        read_at(&self.file, &mut seal, r.offset + HEAD as u64)?;
+        Ok((head[1..1 + HEADER_BYTES].to_vec(), seal, head[0] == KIND_STRIPPED))
+    }
+
     /// The block whose record payload `r` points at, as stored.
     pub fn read_loaded(&self, r: BlockRef) -> io::Result<Loaded> {
         let (len, payload, check) = self.fetch(r)?;

@@ -3560,35 +3560,55 @@ impl Network {
                     }
                     last_asked = Some(locator.clone());
                     // Only the positions under the lock; the blocks are read after it.
-                    let ((refs, mut more), reader) = {
+                    let ((refs, mut more), reader, index) = {
                         let n = lock_node(&self.node);
                         if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
                             tx.note_height(h);
                         }
-                        // A pruned record keeps its place in the store: the bound is on what goes out.
-                        let stored = if below.is_some() { self.batch_bytes.saturating_mul(16) } else { self.batch_bytes };
-                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader())
+                        // A pruned record keeps its place in the store, and a digest-form answer
+                        // is mostly read from the statements index: the bound is on what is read.
+                        let stored = if below.is_some() { usize::MAX } else { self.batch_bytes };
+                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader(), n.statements_index())
                     };
                     let (mut blocks, mut want, mut read) = (Vec::with_capacity(refs.len()), 0usize, 0usize);
-                    for r in refs {
-                        let loaded = match reader.read_loaded(r) {
-                            Ok(l) => l,
-                            Err(e) => {
-                                eprintln!("z0d: block store read failed: {e}");
-                                break;
-                            }
-                        };
-                        // A pruned block goes only to a peer that takes it, and below the
-                        // height it asked for: the answer ends before any other.
-                        let height = ChildHeader::from_bytes(&loaded.block.header).map_or(u64::MAX, |h| h.height);
-                        let wanted = below.is_some_and(|b| height <= b);
-                        if loaded.stripped && !wanted {
-                            more = false;
+                    for (id, r) in refs {
+                        if below.is_some() && read >= self.batch_bytes.saturating_mul(16) {
+                            more = true;
                             break;
                         }
-                        read += loaded.block.header.len() + loaded.block.seal.len() + loaded.block.body.len();
-                        let block = WireBlock::from(loaded.block);
-                        let (block, digest_form) = if loaded.stripped || !wanted { (block, loaded.stripped) } else { crate::stripped::wire(block) };
+                        // Below the asked height a whole block goes out in the digest form its
+                        // statements index entry holds, without reading and hashing its proofs.
+                        let indexed = below.and_then(|b| {
+                            let (header, seal, stripped) = reader.read_head(r).ok()?;
+                            if stripped || ChildHeader::from_bytes(&header)?.height > b {
+                                return None;
+                            }
+                            let (_, body) = index.digest_form(r.offset, &id)?;
+                            crate::stripped::split(&body)?.1.then_some(WireBlock { header, seal, body })
+                        });
+                        let (block, digest_form) = if let Some(block) = indexed {
+                            read += block.header.len() + block.seal.len() + block.body.len();
+                            (block, true)
+                        } else {
+                            let loaded = match reader.read_loaded(r) {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    eprintln!("z0d: block store read failed: {e}");
+                                    break;
+                                }
+                            };
+                            // A pruned block goes only to a peer that takes it, and below the
+                            // height it asked for: the answer ends before any other.
+                            let height = ChildHeader::from_bytes(&loaded.block.header).map_or(u64::MAX, |h| h.height);
+                            let wanted = below.is_some_and(|b| height <= b);
+                            if loaded.stripped && !wanted {
+                                more = false;
+                                break;
+                            }
+                            read += loaded.block.header.len() + loaded.block.seal.len() + loaded.block.body.len();
+                            let block = WireBlock::from(loaded.block);
+                            if loaded.stripped || !wanted { (block, loaded.stripped) } else { crate::stripped::wire(block) }
+                        };
                         want += block.header.len() + block.seal.len() + block.body.len();
                         if !blocks.is_empty() && want > self.batch_bytes {
                             more = true;

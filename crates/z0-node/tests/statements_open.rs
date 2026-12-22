@@ -42,7 +42,8 @@ fn opening_a_large_index_reads_only_the_entry_heads() {
         let index = StatementsIndex::open(&dir).unwrap();
         assert_eq!(index.len_of((ENTRIES - 1) * 1000), None);
         assert_eq!(index.len_of(0), Some(LEN as usize));
-        index.put(7, &[9; 64], &header, b"last").unwrap();
+        // A body in digest form with no proof dropped: two empty lists, then the body.
+        index.put(7, &[9; 64], &header, &[&[0u8; 8][..], b"last"].concat()).unwrap();
     }
     let before = peak_rss_kib();
     let started = Instant::now();

@@ -465,13 +465,11 @@ fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::
     if let Some(entry) = index.get(r.offset, id) {
         return Some(entry);
     }
-    let b = reader.read_statements(r).ok()?;
-    let (body, stake) = decode_block_body(&b.body)?;
-    let body = crate::stripped::statements_body(&body, &stake);
-    if let Err(e) = index.put(r.offset, id, &b.header, &body) {
+    let (header, body) = crate::statements::entry(reader, r).ok()?;
+    if let Err(e) = index.put(r.offset, id, &header, &body) {
         eprintln!("z0d: statements index write failed: {e}");
     }
-    Some((b.header, body))
+    Some((header, crate::stripped::split(&body)?.0.to_vec()))
 }
 
 /// Most blocks one `getstatements` answer covers.

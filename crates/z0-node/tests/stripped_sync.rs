@@ -242,6 +242,52 @@ fn an_earlier_node_is_never_sent_a_block_in_digest_form() {
     set_test_checkpoints(vec![]);
 }
 
+/// The blocks in digest form that `node` sends a new node asking from the genesis.
+fn served_digest_form(node: &Arc<Mutex<Node>>) -> Vec<(WireBlock, bool)> {
+    let genesis = node.lock().unwrap().chain().ledger().genesis_id();
+    let net = Network::new(node.clone(), now);
+    let addr = net.listen("127.0.0.1:0").unwrap();
+    let mut peer = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    peer.send(&Msg::Hello { network: "z0-dev".into(), genesis, height: 0 }).unwrap();
+    peer.send(&Msg::GetBlock { block: digest_signal(0) }).unwrap();
+    peer.send(&Msg::GetDigestBlocks { locator: vec![genesis], below: u64::MAX }).unwrap();
+    peer.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let blocks = loop {
+        if let Msg::DigestBlocks { blocks, .. } = peer.recv().unwrap() {
+            break blocks;
+        }
+    };
+    net.shutdown();
+    blocks
+}
+
+#[test]
+fn an_archive_node_serves_the_digest_form_from_its_statements_index_byte_for_byte() {
+    let _serial = serial();
+    let d = dir("served");
+    let a = open(&d);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=12);
+    set_test_checkpoints(ids(&a, 12));
+    // What the node sent before it kept the digest form: each block stripped as it is read.
+    let expected: Vec<(WireBlock, bool)> = {
+        let n = a.lock().unwrap();
+        (1..=12).map(|h| z0_node::stripped::wire(WireBlock::from(n.best_block_at(h).unwrap().1))).collect()
+    };
+    assert!(expected.iter().all(|(b, digest)| *digest && b.body.len() < PROOF));
+    // Entries written as the blocks were accepted.
+    assert_eq!(served_digest_form(&a), expected);
+    drop(a);
+    // Entries added by the fill after the index was lost, and none at all.
+    std::fs::remove_file(d.join(z0_node::statements::INDEX_FILE)).unwrap();
+    let a = open(&d);
+    a.lock().unwrap().set_prune_depth(None);
+    assert_eq!(served_digest_form(&a), expected);
+    assert_eq!(z0_node::statements::fill(&a).unwrap(), 12);
+    assert_eq!(served_digest_form(&a), expected);
+    set_test_checkpoints(vec![]);
+}
+
 #[test]
 fn a_block_in_digest_form_off_the_checkpointed_chain_is_refused() {
     let _serial = serial();

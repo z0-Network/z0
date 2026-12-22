@@ -1705,7 +1705,7 @@ impl Node {
         let Incoming { header: h, seal: s, body: b, stake, digest, record, .. } = block;
         let votes: Vec<StakeTx> = stake.iter().filter(|t| t.kind == z0_ledger::StakeKind::VoteBatch).cloned().collect();
         let old_tip = self.chain.ledger().tip_id();
-        let statements = crate::stripped::statements_body(&b, &stake);
+        let statements = crate::stripped::encode(&b, &stake, &digest);
         let submitted = self.chain.submit_block_digested(&h, &s, b, stake, digest, now);
         if !votes.is_empty() && self.chain.ledger().finality_params().is_some() {
             self.watch.watch_votes(self.chain.ledger(), &votes);
@@ -2186,23 +2186,23 @@ impl Node {
     /// none) are stored, stopping before `max_bytes` stored bytes (always at least one block).
     /// The flag is true when the byte bound cut the answer short. Cheap (no block is read):
     /// read them with [`Node::block_reader`] after releasing the node lock.
-    pub fn refs_after(&self, locator: &[BlockId], max: usize, max_bytes: usize) -> (Vec<BlockRef>, bool) {
+    pub fn refs_after(&self, locator: &[BlockId], max: usize, max_bytes: usize) -> (Vec<(BlockId, BlockRef)>, bool) {
         let start = locator.iter().find_map(|id| self.best_height(id)).unwrap_or(0);
         self.best_refs(start + 1, max, max_bytes)
     }
 
     /// Where the best-chain blocks `from..` (at most `max`, clipped at the tip; genesis has no
     /// record and is skipped) are stored, bounded by `max_bytes` as [`Node::refs_after`].
-    pub fn best_refs(&self, from: u64, max: usize, max_bytes: usize) -> (Vec<BlockRef>, bool) {
+    pub fn best_refs(&self, from: u64, max: usize, max_bytes: usize) -> (Vec<(BlockId, BlockRef)>, bool) {
         let mut out = Vec::new();
         let mut bytes = 0u64;
         for h in (from.max(1)..=self.height()).take(max) {
-            let Some((_, r)) = self.best_ref(h) else { continue };
+            let Some((id, r)) = self.best_ref(h) else { continue };
             if !out.is_empty() && bytes + r.len > max_bytes as u64 {
                 return (out, true);
             }
             bytes += r.len;
-            out.push(r);
+            out.push((id, r));
         }
         (out, false)
     }
@@ -2225,7 +2225,7 @@ impl Node {
     /// As [`Node::refs_after`], reading the blocks (under the caller's lock: tests and tools).
     pub fn blocks_after_bounded(&self, locator: &[BlockId], max: usize, max_bytes: usize) -> (Vec<StoredBlock>, bool) {
         let (refs, more) = self.refs_after(locator, max, max_bytes);
-        (refs.iter().filter_map(|r| self.read(r)).collect(), more)
+        (refs.iter().filter_map(|(_, r)| self.read(r)).collect(), more)
     }
 
     /// Up to `max` best-chain blocks after the first `locator` entry we share (genesis if none).
