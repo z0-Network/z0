@@ -556,6 +556,9 @@ mod tests {
         assert_eq!(roots.final_height(100, 90), 90);
         assert_eq!(roots.final_height(2, 0), 0);
         assert_eq!(roots.epoch_of(DEV_LENGTH * 3 + 4), Some((DEV_LENGTH * 3, DEV_LENGTH * 4)));
+        let top = u64::MAX - u64::MAX % DEV_LENGTH;
+        assert_eq!(roots.epoch_of(u64::MAX), Some((top, u64::MAX)), "a height a peer names at the top of the range");
+        assert_eq!(roots.claims(u64::MAX, &[0; 64]), None);
     }
 
     #[test]

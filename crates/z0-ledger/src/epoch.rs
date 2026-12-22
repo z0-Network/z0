@@ -185,7 +185,7 @@ impl EpochRules {
     /// The epoch of `height`: its first height and the first height after it.
     pub fn epoch_of(&self, height: u64) -> (u64, u64) {
         let start = height - height % self.length.max(1);
-        (start, start + self.length.max(1))
+        (start, start.saturating_add(self.length.max(1)))
     }
 
     pub fn leaf_key(&self, kind: u8, suite: u16) -> Option<&Digest64> {
