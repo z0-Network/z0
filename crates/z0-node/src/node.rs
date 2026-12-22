@@ -2366,14 +2366,14 @@ impl Node {
         self.store.end()
     }
 
-    /// The id of the best-chain block at `height` and where it is stored (not genesis). Cheap:
-    /// read it with [`Node::block_reader`] after releasing the node lock.
     /// The best-chain block at `height` as stored, proofs included where it has them.
     pub fn best_block_whole(&self, height: u64) -> Option<StoredBlock> {
         let (_, r) = self.best_ref(height)?;
         self.read(&r)
     }
 
+    /// The id of the best-chain block at `height` and where it is stored (not genesis). Cheap:
+    /// read it with [`Node::block_reader`] after releasing the node lock.
     pub fn best_ref_at(&self, height: u64) -> Option<(BlockId, BlockRef)> {
         self.best_ref(height)
     }
