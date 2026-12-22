@@ -289,8 +289,8 @@ fn unix_now() -> u64 {
 /// How long the background merges wait after one could not be made.
 const TIDY_RETRY: Duration = Duration::from_secs(600);
 
-/// Seconds per block on main and test (three families, 60 s each).
-const BLOCK_SECS: u64 = 20;
+/// Seconds per block on main and test: the chain's block target.
+const BLOCK_SECS: u64 = 30;
 
 /// The bonds the Stake page's amount makes, as Stake would queue them.
 fn prep_bonds(amount: u64) -> Option<Vec<u64>> {
