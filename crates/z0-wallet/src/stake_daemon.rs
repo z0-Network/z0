@@ -1234,7 +1234,6 @@ pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
     barrier.min(first.saturating_sub(1))
 }
 
-/// Whether `getfinality` says registrations name their bond.
 /// The next week's weekly key registration (`getfinality.weekly.registration`).
 struct WeeklyWindow {
     week: u64,
@@ -1271,6 +1270,7 @@ fn key_ejected(keys: &Value, public_key: &[u8]) -> bool {
         .is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str()) && k.get("ejected").and_then(Value::as_bool) == Some(true)))
 }
 
+/// Whether `getfinality` says registrations name their bond.
 fn names_bond(fin: &Value) -> bool {
     fin.get("params").and_then(|p| p.get("bond_forfeit")).and_then(Value::as_bool).unwrap_or(false)
 }
