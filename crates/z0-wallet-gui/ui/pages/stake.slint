@@ -352,6 +352,10 @@ export component StakePage inherits Rectangle {
                     note: WalletState.bonds.length;
                     icon: @image-url("../icons/stake.svg");
                 }
+                if WalletState.stake-reused != "" : Caption {
+                    text: WalletState.stake-reused;
+                    color: Theme.warning;
+                }
                 if WalletState.bonds.length == 0 : EmptyState {
                     icon: @image-url("../icons/layers.svg");
                     title: @tr("No stakes yet");

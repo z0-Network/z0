@@ -145,6 +145,7 @@ fn show_stake(s: &WalletState, v: &StakeView) {
     s.set_daemon_text(i18n::t(v.daemon.text.as_str()).into());
     s.set_daemon_problem(v.daemon.problem);
     s.set_voter_address(v.voter.as_str().into());
+    s.set_stake_reused(i18n::t(v.reused.as_str()).into());
 }
 
 thread_local! {

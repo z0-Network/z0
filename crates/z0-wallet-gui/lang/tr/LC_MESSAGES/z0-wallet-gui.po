@@ -2747,3 +2747,13 @@ msgstr "Ödeme içeren {} blok henüz kontrol edilmedi: gelen ödemeleri görmek
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "{} yüksekliğinde güncel, gelen ödemeler kontrol edilemedi: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Bu cüzdan kanıtlarken aynı kurtarma ifadesine sahip başka bir cüzdan bond #{} numarasını aldı; senkronize edip yeniden stake yapın"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "Bond {} bu kurtarma ifadesinden iki kez oluşturuldu. İkisi tek bir oyu paylaşır ve yalnızca biri çekilebilir."

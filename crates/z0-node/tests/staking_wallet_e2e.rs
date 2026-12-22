@@ -109,12 +109,14 @@ struct Tap<'a> {
     hide_votes: bool,
     lose_bonds: bool,
     hide_registry: bool,
+    /// Hide the registry from this many more `getbonds` calls only.
+    hide_registry_calls: usize,
     submitted: Vec<Value>,
 }
 
 impl<'a> Tap<'a> {
     fn new(node: &'a Mutex<Node>) -> Self {
-        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, lose_bonds: false, hide_registry: false, submitted: Vec::new() }
+        Self { node, fail_next_submit: false, fake_checkpoint: None, hide_votes: false, lose_bonds: false, hide_registry: false, hide_registry_calls: 0, submitted: Vec::new() }
     }
 }
 
@@ -132,7 +134,8 @@ impl NodeRpc for Tap<'_> {
         if method == "submitbond" && self.lose_bonds {
             return Ok(json!({"id": "cd".repeat(32)}));
         }
-        if method == "getbonds" && self.hide_registry {
+        if method == "getbonds" && (self.hide_registry || self.hide_registry_calls > 0) {
+            self.hide_registry_calls = self.hide_registry_calls.saturating_sub(1);
             return Ok(json!({"total": 0, "from": 0, "bonds": [], "slashed": [], "forfeited": []}));
         }
         let mut v = unwrap_response(rpc::handle(self.node, &json!({"method": method, "params": params})))?;
@@ -568,6 +571,12 @@ fn a_bond_index_used_twice_shares_one_vote_and_one_end_tag() {
     assert!(same.contains("DuplicateBond"), "{same}");
     mine_to(&node, 8 * L + 10);
     sync(&mut b, &mut rpc).unwrap();
+    // The registry seen only when the bond is ready to go: the creation stops before submitting.
+    (rpc.hide_registry, rpc.hide_registry_calls) = (false, 1);
+    let taken = stake::create_bond(&mut b, &bkeys, &mut rpc, &bpath, D1000, 30, 0).unwrap_err().to_string();
+    assert!(taken.contains("took bond #0 while this one was proving"), "{taken}");
+    assert_eq!((b.staking().next_index, b.staking().bonds.len()), (0, 0));
+    rpc.hide_registry = true;
     let second = stake::create_bond(&mut b, &bkeys, &mut rpc, &bpath, D1000, 30, 0).unwrap();
     rpc.hide_registry = false;
     b.save(&bpath).unwrap();

@@ -443,6 +443,18 @@ pub struct StakeView {
     pub daemon: DaemonStatus,
     /// The paired voter's address (empty: none).
     pub voter: String,
+    /// Bond numbers this phrase used twice ([`reused_warning`]; empty: none).
+    pub reused: String,
+}
+
+/// The Stake page's warning for bond numbers with two bonds in the registry, made by wallet
+/// files of one phrase that did not see each other's bonds.
+pub fn reused_warning(indices: &[u32]) -> String {
+    if indices.is_empty() {
+        return String::new();
+    }
+    let bonds = indices.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
+    format!("Bond {bonds} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn.")
 }
 
 /// About how long `blocks` take at `block_seconds` per block (60 s dev, 30 s main and test).
@@ -571,6 +583,7 @@ impl StakeView {
             auto_attest: wallet.staking().auto_attest && daemon.running,
             daemon: daemon.clone(),
             voter: String::new(),
+            reused: String::new(),
         }
     }
 }
@@ -1449,6 +1462,13 @@ mod tests {
         assert!(!v.auto_attest);
         let fixed = StakingInfo { open_bonds: false, ..info };
         assert!(!StakeView::new(&w, Some(&fixed), &DaemonStatus::default()).enabled, "fixed term chains are not staked from here");
+    }
+
+    #[test]
+    fn bond_numbers_used_twice_are_named_in_one_warning() {
+        assert_eq!(reused_warning(&[]), "");
+        assert_eq!(reused_warning(&[3]), "Bond #3 was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn.");
+        assert_eq!(reused_warning(&[0, 2]), "Bond #0, #2 was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn.");
     }
 
     #[test]

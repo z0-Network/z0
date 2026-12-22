@@ -2746,3 +2746,13 @@ msgstr ""
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr ""
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr ""
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr ""

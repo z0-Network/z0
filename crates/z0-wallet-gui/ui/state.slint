@@ -232,6 +232,8 @@ export global WalletState {
     in property <bool> auto-attest;
     in property <string> daemon-text;
     in property <bool> daemon-problem;
+    // Bond numbers made twice from this phrase (empty: none).
+    in property <string> stake-reused;
 
     // Contacts (the address book)
     in property <[ContactRow]> contacts;

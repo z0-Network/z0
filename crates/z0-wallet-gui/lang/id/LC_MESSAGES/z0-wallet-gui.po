@@ -2745,3 +2745,13 @@ msgstr "{} blok berisi pembayaran belum diperiksa: masuk untuk melihat pembayara
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "Terbaru di tinggi {}, pembayaran masuk belum diperiksa: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Dompet lain dengan frasa pemulihan ini mengambil bond #{} saat dompet ini sedang membuktikan; sinkronkan lalu stake lagi"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "Bond {} dibuat dua kali dari frasa pemulihan ini. Keduanya berbagi satu suara, dan hanya satu yang dapat ditarik."

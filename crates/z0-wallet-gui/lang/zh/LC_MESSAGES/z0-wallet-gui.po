@@ -2745,3 +2745,13 @@ msgstr "{} 个含付款的区块尚未检查：登录后即可看到收到的付
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "已同步到高度 {}，未能检查收到的付款：{}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "在本钱包证明期间，使用同一恢复短语的另一个钱包占用了质押单 #{}；请同步后重新质押"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "质押单 {} 由此恢复短语创建了两次。两者共享一票，且只有其中一个可以提取。"

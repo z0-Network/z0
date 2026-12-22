@@ -2745,3 +2745,13 @@ msgstr "결제가 있는 블록 {}개를 아직 확인하지 않았습니다: �
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "높이 {}까지 최신, 받은 결제를 확인하지 못했습니다: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "이 지갑이 증명하는 동안 같은 복구 문구의 다른 지갑이 본드 #{}을(를) 사용했습니다. 동기화한 뒤 다시 스테이킹하세요"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "본드 {}이(가) 이 복구 문구로 두 번 만들어졌습니다. 둘은 한 표를 공유하며, 그중 하나만 출금할 수 있습니다."

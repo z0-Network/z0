@@ -2747,3 +2747,13 @@ msgstr "{} blocos com pagamentos ainda não verificados: entre para ver os pagam
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "Atualizado na altura {}, pagamentos recebidos não verificados: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Outra carteira com esta frase de recuperação usou o bond #{} enquanto esta fazia a prova; sincronize e faça stake de novo"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "O bond {} foi criado duas vezes a partir desta frase de recuperação. Ambos partilham um voto e só um deles pode ser sacado."

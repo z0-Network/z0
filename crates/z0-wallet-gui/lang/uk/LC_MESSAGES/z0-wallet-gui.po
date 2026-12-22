@@ -2749,3 +2749,13 @@ msgstr "{} блоків із платежами ще не перевірено: 
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "Актуально на висоті {}, вхідні платежі не перевірено: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Інший гаманець із цією фразою відновлення зайняв бонд #{}, поки цей будував доказ; синхронізуйтеся і застейкайте знову"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "Бонд {} створено двічі з цією фразою відновлення. Обидва ділять один голос, і вивести можна лише один із них."

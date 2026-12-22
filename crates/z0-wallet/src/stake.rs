@@ -1078,6 +1078,11 @@ pub fn create_bond_timed(
         let tip = block_count(rpc)?;
         let why = match check_fresh(context.parent_height, tip, info.payment_window, timing.window_margin, Some((creation_epoch, eb))) {
             Ok(()) => {
+                // Another file of this phrase may have registered a bond on the index while this
+                // one was proving: a second bond there would share its vote and end tag.
+                if index_taken(wallet, keys, rpc, index, &hex::encode(statement.bond_commitment))? {
+                    return Err(WalletError::Refused(format!("another wallet with this recovery phrase took bond #{index} while this one was proving; sync and stake again")));
+                }
                 let statement_bytes = statement.canonical_bytes().map_err(|e| err(format!("{e}")))?;
                 let request = json!({"statement_hex": hex::encode(&statement_bytes), "proof_hex": hex::encode(&proof), "reference_height": context.parent_height});
                 match rpc.call("submitbond", with_suite(request, suite)) {
@@ -2132,6 +2137,13 @@ pub fn next_unused_index(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
     Ok(last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index))
 }
 
+/// Whether the registry holds a bond of these keys on `index` other than `commitment` (hex).
+pub fn index_taken(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, index: u32, commitment: &str) -> Result<bool, WalletError> {
+    let registry = get_registry(rpc)?;
+    let (hits, _) = match_registry(wallet, keys, &StakeRoot::from_keys(keys), &registry.list)?;
+    Ok(hits.iter().any(|(i, at)| *i == index && registry.list[*at].0 != commitment))
+}
+
 /// Indices of these keys with more than one bond in the registry (made by wallet files that did
 /// not see each other's bonds). Such bonds share one vote per epoch and one end tag.
 pub fn reused_indices(wallet: &Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc) -> Result<Vec<u32>, WalletError> {
@@ -2617,7 +2629,7 @@ mod tests {
     }
 
     /// A node whose registry holds `bonds` (commitments).
-    struct Registered(Vec<&'static str>);
+    struct Registered(Vec<String>);
 
     impl NodeRpc for Registered {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
@@ -2629,6 +2641,22 @@ mod tests {
             let bonds: Vec<Value> = self.0.iter().map(|c| json!({"commitment": c, "height": 5, "open": true, "denomination": 1, "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1})).collect();
             Ok(json!({"bonds": bonds, "total": self.0.len(), "slashed": [], "forfeited": []}))
         }
+    }
+
+    #[test]
+    fn a_bond_index_another_wallet_file_registered_meanwhile_is_taken() {
+        let pass = b"correct horse battery";
+        let w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
+        let keys = w.unlock(pass).unwrap();
+        let chain = w.chain_id();
+        let owner = keys.authorization_key().public_key();
+        // As the mock registry lists it: 1 atom, active from epoch 1, open-ended.
+        let theirs = hex::encode(StakeRoot::from_keys(&keys).bond(&chain, 0).unwrap().note(chain, w.protocol_version(), &owner, 1, 1, OPEN_UNLOCK_EPOCH).unwrap().commitment());
+        assert!(!index_taken(&w, &keys, &mut Registered(vec![]), 0, "ours").unwrap());
+        assert!(index_taken(&w, &keys, &mut Registered(vec![theirs.clone()]), 0, "ours").unwrap());
+        assert!(!index_taken(&w, &keys, &mut Registered(vec![theirs.clone()]), 0, &theirs).unwrap(), "the bond itself");
+        assert!(!index_taken(&w, &keys, &mut Registered(vec![theirs.clone()]), 1, "ours").unwrap(), "another index");
+        assert!(!index_taken(&w, &keys, &mut Registered(vec!["0f".repeat(32)]), 0, "ours").unwrap(), "not these keys");
     }
 
     #[test]
@@ -2658,7 +2686,7 @@ mod tests {
         st.stake_queue = vec![10, 10, 10];
         st.unbonds.insert(0, UnbondEntry { id: String::new(), reference_height: 0, request_epoch: 0, created_unix: 0, mined_height: None });
         let nowhere = std::env::temp_dir().join("z0-no-keystore").join("w.json");
-        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept"]), &nowhere).unwrap(), 6);
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept".into()]), &nowhere).unwrap(), 6);
         let st = w.staking();
         assert_eq!(st.bonds.iter().map(|b| b.index).collect::<Vec<_>>(), vec![1, 2]);
         assert!(st.stake_queue.is_empty() && st.unbonds.is_empty());
@@ -2707,7 +2735,7 @@ mod tests {
         assert_eq!(held().len(), 4);
 
         // The first sync on the new genesis.
-        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept"]), &path).unwrap(), 2);
+        assert_eq!(forget_other_chain(&mut w, &mut Registered(vec!["kept".into()]), &path).unwrap(), 2);
         assert_eq!(held(), vec![(1, "kept".to_string()), (2, "new".to_string())]);
 
         // A bond the wallet lost without the keystore hearing of it goes at the next write; one

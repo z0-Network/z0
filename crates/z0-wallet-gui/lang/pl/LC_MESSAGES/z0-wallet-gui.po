@@ -2749,3 +2749,13 @@ msgstr "{} bloków z płatnościami jeszcze nie sprawdzono: zaloguj się, aby zo
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "Aktualne na wysokości {}, płatności przychodzące niesprawdzone: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Inny portfel z tą frazą odzyskiwania zajął bond #{}, gdy ten tworzył dowód; zsynchronizuj i wykonaj stake ponownie"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "Bond {} został utworzony dwa razy z tej frazy odzyskiwania. Oba dzielą jeden głos i tylko jeden z nich można wypłacić."

@@ -2745,3 +2745,13 @@ msgstr "{} khối có thanh toán chưa được kiểm tra: đăng nhập để
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "Đã cập nhật ở độ cao {}, chưa kiểm tra được thanh toán đến: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "Một ví khác dùng cụm khôi phục này đã lấy bond #{} trong khi ví này đang chứng minh; hãy đồng bộ rồi stake lại"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "Bond {} đã được tạo hai lần từ cụm khôi phục này. Cả hai dùng chung một phiếu và chỉ rút được một trong hai."

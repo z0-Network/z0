@@ -441,6 +441,8 @@ pub struct Core {
     bonds_searched: bool,
     /// The registry size when the open wallet was last matched against it.
     registry_seen: Option<usize>,
+    /// Bond indices of the open wallet's phrase with two bonds in the registry.
+    reused: Vec<u32>,
     /// The last error of the search for payments, logged once.
     receive_error: Option<String>,
     /// The queued payments wait for the passphrase again (old when the wallet was signed in).
@@ -642,6 +644,7 @@ impl Core {
             held: None,
             bonds_searched: false,
             registry_seen: None,
+            reused: Vec::new(),
             receive_error: None,
             queue_held: false,
             prep: None,
@@ -713,6 +716,7 @@ impl Core {
         let o = self.open.as_ref()?;
         let mut v = StakeView::new(&o.wallet, self.stake_info.as_ref(), &self.daemon_status);
         v.voter = Pairing::load(&o.path).ok().flatten().map(|p| p.address).unwrap_or_default();
+        v.reused = crate::model::reused_warning(&self.reused);
         Some(Event::Stake(v))
     }
 
@@ -793,6 +797,12 @@ impl Core {
                 let from = self.registry_seen.filter(|s| *s <= size).unwrap_or(0);
                 if let Ok(n) = stake::recover_bonds_from(&mut o.wallet, &keys, rpc, &o.path, from) {
                     self.registry_seen = Some(size);
+                    if let Ok(reused) = stake::reused_indices(&o.wallet, &keys, rpc) {
+                        if !reused.is_empty() && reused != self.reused {
+                            crate::log::line(&format!("staking: bond index used twice: {reused:?}"));
+                        }
+                        self.reused = reused;
+                    }
                     if n > 0 {
                         let _ = stake::rebuild_keystore(&mut o.wallet, &keys, &o.path);
                         o.wallet.scan_mut().reset();
@@ -1996,6 +2006,7 @@ impl Core {
         self.prep = None;
         self.bonds_searched = false;
         self.registry_seen = None;
+        self.reused.clear();
         let book = AddressBook::load_or_new(&path, &wallet)?;
         let notices: Vec<String> = wallet.migration_notice().into_iter().map(str::to_string).collect();
         out.push(Event::Wallet(Some(WalletView::new(&wallet, &path))));

@@ -2745,3 +2745,13 @@ msgstr "支払いを含む {} 個のブロックがまだ確認されていま�
 #, c-format
 msgid "Up to date at height {}, incoming payments not checked: {}"
 msgstr "高さ {} まで最新、受け取った支払いは未確認: {}"
+
+#: src/worker.rs
+#, c-format
+msgid "Another wallet with this recovery phrase took bond #{} while this one was proving; sync and stake again"
+msgstr "このウォレットが証明している間に、同じリカバリーフレーズの別のウォレットがボンド #{} を使用しました。同期してからもう一度ステークしてください"
+
+#: src/model.rs
+#, c-format
+msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
+msgstr "ボンド {} はこのリカバリーフレーズから2回作成されました。両方で1票を共有し、引き出せるのは一方だけです。"
