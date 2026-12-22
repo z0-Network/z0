@@ -22,7 +22,7 @@ use std::sync::Mutex;
 
 use sha3::{Digest, Sha3_512};
 
-use crate::node::{assumed_valid, checkpoint_height, Node};
+use crate::node::{assumed_valid, checkpoint_height, lock_node, Node};
 use crate::store::{self, PRUNE_JOURNAL};
 
 const MAGIC: &[u8; 16] = b"z0.prune.v1\0\0\0\0\0";
@@ -184,7 +184,7 @@ pub fn recover(path: &Path) -> io::Result<()> {
 /// records are read, hashed or written.
 pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
     let (path, reader) = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         if n.prune_depth().is_none() {
             return Ok(Pruned::default());
         }
@@ -194,13 +194,13 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
     let file = File::open(&path)?;
     let store = OpenOptions::new().write(true).open(&path)?;
     // A cursor left behind by a store cut short since is no record start: walk from the top.
-    let size = node.lock().unwrap().store_end();
+    let size = lock_node(&node).store_end();
     if cursor < size && !store::is_record(&file, cursor, size) {
         cursor = 0;
     }
     let mut done = Pruned::default();
     loop {
-        let size = node.lock().unwrap().store_end();
+        let size = lock_node(&node).store_end();
         cursor = cursor.max(store::MAGIC.len() as u64).min(size);
         let mut heads = Vec::new();
         let mut at = cursor;
@@ -213,7 +213,7 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
             return Ok(done);
         }
         let (limits, best): (Option<(u64, u64)>, Vec<Option<u64>>) = {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             (limits(&n), heads.iter().map(|h| n.best_ref_at(h.2).map(|(_, r)| r.offset)).collect())
         };
         let Some((main, side)) = limits else { return Ok(done) };

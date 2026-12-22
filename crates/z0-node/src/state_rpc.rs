@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use z0_ledger::{ChainState, HistoryProof};
 
-use crate::node::Node;
+use crate::node::{lock_node, Node};
 
 fn hex64(v: &Value, k: &str) -> Result<[u8; 64], String> {
     v.get(k).and_then(Value::as_str).and_then(|s| hex::decode(s).ok()).and_then(|b| b.try_into().ok()).ok_or_else(|| format!("{k}: expected 64-byte hex"))
@@ -90,7 +90,7 @@ pub fn parse_chain_state(v: &Value) -> Result<ChainState, String> {
 }
 
 pub fn get_state_proof(node: &Mutex<Node>, params: &Value) -> Result<Value, String> {
-    let n = node.lock().unwrap();
+    let n = lock_node(&node);
     let ledger = n.chain().ledger();
     let from = ledger.state_commitments_from().ok_or("this network has no state commitments")?;
     let tip = ledger.tip_height();
@@ -132,7 +132,7 @@ pub fn parse_history_proof(v: &Value) -> Result<HistoryProof, String> {
 }
 
 pub fn get_history_proof(node: &Mutex<Node>, params: &Value) -> Result<Value, String> {
-    let n = node.lock().unwrap();
+    let n = lock_node(&node);
     let ledger = n.chain().ledger();
     let tip = ledger.tip_height();
     let h = height(params, "height")?.ok_or("missing height")?;

@@ -224,7 +224,7 @@ use z0_mining::header::ChildHeader;
 use z0_mining::parents::ProofFamily;
 use z0_mining::Submitted;
 
-use crate::node::{submit_payment, Node, NodeError};
+use crate::node::{lock_node, submit_payment, Node, NodeError};
 use crate::statements::StatementsIndex;
 use crate::store::{BlockReader, BlockRef};
 use crate::staking::StakeRefusal;
@@ -346,7 +346,7 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
     let count = count.min(limits.max_count.max(1));
     // 1. Under the lock: the tip, genesis (small) and where each block is stored.
     let (tip_height, tip, genesis, families, entries, cut, reader, index) = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         let ledger = n.chain().ledger();
         let tip_height = n.height();
         let end = from.saturating_add(count - 1).min(tip_height);
@@ -426,11 +426,11 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
     }
     // 3. Under the lock, briefly: compact reward openings expanded (registered handles).
     let openings: Vec<Vec<String>> = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         decoded.iter().map(|d| full_reward_openings(n.chain().ledger(), &d.reward_openings)).collect()
     };
     let claims: Vec<usize> = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         decoded.iter().map(|d| n.chain().ledger().reward_claim_count(&d.reward_openings)).collect()
     };
     let mut blocks: Vec<Value> = genesis.into_iter().collect();
@@ -484,7 +484,7 @@ pub fn get_statements_limited(node: &Mutex<Node>, params: &Value, max_bytes: usi
     let from = params.get("from").and_then(Value::as_u64).filter(|h| *h >= 1).ok_or("from must be a height from 1")?;
     let to = params.get("to").and_then(Value::as_u64).filter(|h| *h >= from).ok_or("to must be a height from `from` on")?;
     let (tip_height, tip, entries, index, reader) = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         let end = to.min(n.height()).min(from.saturating_add(MAX_GETSTATEMENTS - 1));
         let entries: Vec<_> = (from..=end).map_while(|h| n.best_ref_at(h).map(|(id, r)| (h, id, r))).collect();
         (n.height(), n.chain().ledger().tip_id(), entries, n.statements_index(), n.block_reader())
@@ -533,7 +533,7 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
     let clipped = count > limits.max_count;
     let count = count.min(limits.max_count.max(1));
     let (tip_height, tip, entries, cut, reader) = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         let tip_height = n.height();
         let end = from.saturating_add(count - 1).min(tip_height);
         let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef, Option<[u8; 64]>)> = Vec::new();
@@ -610,7 +610,7 @@ fn hex64_list(p: &Value, k: &str, max: usize) -> Result<Vec<[u8; 64]>, String> {
 
 /// Whether the node runs a `z0-dev...` network (payout names exist only there).
 fn n_is_dev(node: &Mutex<Node>) -> bool {
-    node.lock().unwrap().params().is_dev()
+    lock_node(&node).params().is_dev()
 }
 
 fn context_json(c: &z0_relation::TransportContext) -> Value {
@@ -1045,7 +1045,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("getinfo") => {
             // Peer counts first: never hold the node lock while taking the peer list.
             let peers = net.map(peer_counts);
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             Ok(json!({
                 "network": n.params().network,
                 "version": version(),
@@ -1095,13 +1095,13 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "finality": finality_json(&n),
             }))
         }
-        Some("getblockcount") => Ok(json!(node.lock().unwrap().height())),
+        Some("getblockcount") => Ok(json!(lock_node(&node).height())),
         Some("reconsiderblock") => (|| {
             let cleared = if params.get("all").and_then(Value::as_bool) == Some(true) {
-                node.lock().unwrap().reconsider(None)
+                lock_node(&node).reconsider(None)
             } else {
                 let id = hex64_value(params.get("block").unwrap_or(&Value::Null), "block")?;
-                node.lock().unwrap().reconsider(Some(&id))
+                lock_node(&node).reconsider(Some(&id))
             };
             Ok(json!({ "cleared": cleared }))
         })(),
@@ -1110,11 +1110,11 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         // Stake proof suites >= 2 (AG-1): which the next block accepts, with their pinned key
         // manifests (a wallet's sa2 prover compares its manifest before proving).
         Some("getstakesuites") => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             Ok(crate::stake_suites::suites_json(n.stake_suites(), n.height() + 1))
         }
         Some("getpaymentsuites") => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             let next = n.height() + 1;
             let pv = n.chain().ledger().params().protocol_version;
             let mut suites = vec![json!({
@@ -1162,12 +1162,12 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("getstateproof") => crate::state_rpc::get_state_proof(node, &params),
         Some("gethistoryproof") => crate::state_rpc::get_history_proof(node, &params),
         Some(m @ ("getanchors" | "getnotepath" | "getoriginpath" | "getpaymentcontext" | "getspendwitness" | "isspent")) => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             witness_method(&n, m, &params).unwrap_or_else(|| Err("unknown method".into()))
         }
         // Reward accounts (z0_ledger::accounts): the unclaimed credits of a registered address.
         Some("getrewardaccount") => (|| {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             let ledger = n.chain().ledger();
             let params_ = ledger.reward_account_params().ok_or("this network has no reward accounts")?;
             let handle = n.registered_handle(address_param(&params)?).map_err(|e| format!("{e:?}"))?;
@@ -1183,7 +1183,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         // Ask this node's templates to claim a reward account: one note of all mature credits
         // to the account's own address, in the next block this node's template wins.
         Some("claimrewards") => (|| {
-            let claimable = node.lock().unwrap().request_claim(address_param(&params)?).map_err(|e| format!("{e:?}"))?;
+            let claimable = lock_node(&node).request_claim(address_param(&params)?).map_err(|e| format!("{e:?}"))?;
             Ok(json!({"requested": true, "claimable": claimable}))
         })(),
         Some("getblocktemplate") => (|| {
@@ -1205,7 +1205,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             let declared = anchors_param(&params)?;
             let (payouts, credits) = payouts_param(&params)?;
             let (t, cochild) = {
-                let mut n = node.lock().unwrap();
+                let mut n = lock_node(&node);
                 let t = n.template_payouts(fam, payout, &payouts, &credits, &declared, now()).map_err(|e| format!("{e:?}"))?;
                 n.note_relay_ages(now());
                 let cochild = n.cochild_readiness(&t);
@@ -1237,12 +1237,12 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 .iter()
                 .map(|h| h.as_str().and_then(|s| hex::decode(s).ok()).ok_or("headers_hex entries must be hex"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (accepted, refused) = node.lock().unwrap().submit_parent_headers(chain, headers);
+            let (accepted, refused) = lock_node(&node).submit_parent_headers(chain, headers);
             Ok(json!({"accepted": accepted, "refused": refused}))
         })(),
-        Some("getanchorstate") => Ok(anchor_state(&node.lock().unwrap())),
-        Some("getmemoryinfo") => Ok(node.lock().unwrap().memory()),
-        Some("getpoolshare") => crate::pool_share::method(&node.lock().unwrap(), &params),
+        Some("getanchorstate") => Ok(anchor_state(&lock_node(&node))),
+        Some("getmemoryinfo") => Ok(lock_node(&node).memory()),
+        Some("getpoolshare") => crate::pool_share::method(&lock_node(&node), &params),
         Some("getstallreport") => {
             // Peer counts first: never hold the node lock while taking the peer list.
             let peers = net.map(|n| {
@@ -1250,10 +1250,10 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 let outbound = peers.iter().filter(|p| p.outbound).count();
                 (peers.len() - outbound, outbound)
             });
-            Ok(crate::stall::report(&node.lock().unwrap(), peers, now()))
+            Ok(crate::stall::report(&lock_node(&node), peers, now()))
         }
         Some("getmininginfo") => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             let c = n.chain();
             let spacing = c.tip_family_spacing();
             let families: Vec<Value> = c
@@ -1314,34 +1314,34 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 // Dandelion: our own payment starts on the stem (docs/privacy.md).
                 net.announce_payment(id, &statement, &proof, r, suite);
             }
-            let window = node.lock().unwrap().chain().ledger().params().payment_window;
+            let window = lock_node(&node).chain().ledger().params().payment_window;
             Ok(json!({
                 "id": hex::encode(id),
                 "reference_height": r,
                 "valid_until_height": r + window + 1,
             }))
         })(),
-        Some("getstakinginfo") => Ok(staking_info(&node.lock().unwrap())),
-        Some("getepochinfo") => epoch_info(&node.lock().unwrap(), &params),
+        Some("getstakinginfo") => Ok(staking_info(&lock_node(&node))),
+        Some("getepochinfo") => epoch_info(&lock_node(&node), &params),
         Some("getpeerinfo") => Ok(peer_info(net)),
         // The server exits after this answer (serve_with), under the node lock.
         Some("stop") => Ok(json!({"stopping": true})),
-        Some("getbond") => bond_json(&node.lock().unwrap(), &params),
-        Some("getbonds") => bonds_json(&node.lock().unwrap(), &params),
-        Some("getvote") => vote_json(&node.lock().unwrap(), &params),
+        Some("getbond") => bond_json(&lock_node(&node), &params),
+        Some("getbonds") => bonds_json(&lock_node(&node), &params),
+        Some("getvote") => vote_json(&lock_node(&node), &params),
         Some("submitbond") => submit_stake(node, StakeKind::BondCreate, &params, net),
         Some("submitexit") => submit_stake(node, StakeKind::BondExit, &params, net),
         Some("submitunbond") => submit_stake(node, StakeKind::Unbond, &params, net),
-        Some("getunbond") => unbond_json(&node.lock().unwrap(), &params),
-        Some("getunbonds") => unbonds_json(&node.lock().unwrap(), &params),
-        Some("getendedset") => ended_set_json(&node.lock().unwrap(), &params),
+        Some("getunbond") => unbond_json(&lock_node(&node), &params),
+        Some("getunbonds") => unbonds_json(&lock_node(&node), &params),
+        Some("getendedset") => ended_set_json(&lock_node(&node), &params),
         Some("submitattestation") => submit_stake(node, StakeKind::Attestation, &params, net),
         Some("submitevidence") => submit_stake(node, StakeKind::Evidence, &params, net),
-        Some("getfinality") => Ok(finality_json(&node.lock().unwrap())),
-        Some("getcheckpoint") => checkpoint_json(&node.lock().unwrap(), &params),
-        Some("getvotekeys") => vote_keys_json(&node.lock().unwrap(), &params),
+        Some("getfinality") => Ok(finality_json(&lock_node(&node))),
+        Some("getcheckpoint") => checkpoint_json(&lock_node(&node), &params),
+        Some("getvotekeys") => vote_keys_json(&lock_node(&node), &params),
         Some("getvotetarget") => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             let chain = n.params().chain().chain_id;
             Ok(n.chain().ledger().vote_target().map(|t| link_json(&t, &chain)).unwrap_or(Value::Null))
         }
@@ -1349,7 +1349,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("submitvoteevidence") => submit_stake(node, StakeKind::VoteEvidence, &params, net),
         Some("submitregistryupdate") => submit_stake(node, StakeKind::RegistryUpdate, &params, net),
         Some("getmempool") => {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             let pool = n.mempool();
             Ok(json!({
                 "count": pool.len(),
@@ -1361,7 +1361,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             }))
         }
         Some(m @ ("getsupply" | "gettxstatus" | "getblockinfo" | "getblocksummary" | "getissuance" | "getdevfund" | "getburns" | "getregistrybucket" | "getregistry" | "resolveaddress")) => {
-            crate::explorer::method(&node.lock().unwrap(), m, &params).unwrap_or_else(|| Err("unknown method".into()))
+            crate::explorer::method(&lock_node(&node), m, &params).unwrap_or_else(|| Err("unknown method".into()))
         }
         _ => Err("unknown method".into()),
     };
@@ -1429,7 +1429,7 @@ pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option
     check_token(&token).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let server = Arc::new(tiny_http::Server::http(addr).map_err(std::io::Error::other)?);
     let expected = Arc::new(format!("Bearer {token}"));
-    let max_request = if node.lock().unwrap().payments_enabled() { MAX_REQUEST_PAYMENTS } else { MAX_REQUEST };
+    let max_request = if lock_node(&node).payments_enabled() { MAX_REQUEST_PAYMENTS } else { MAX_REQUEST };
     for _ in 1..RPC_WORKERS {
         let (server, node, expected, net) = (server.clone(), node.clone(), expected.clone(), net.clone());
         std::thread::Builder::new().name("rpc".into()).spawn(move || serve_requests(&server, &node, &expected, max_request, net.as_ref()))?;
@@ -1694,7 +1694,7 @@ fn submit_vote(node: &Mutex<Node>, p: &Value, net: Option<&Network>) -> Result<V
     for (index, signature) in batch.entries {
         let tx = VoteBatch::single(batch.link, index, signature).to_tx();
         let admitted = {
-            let mut n = node.lock().unwrap();
+            let mut n = lock_node(&node);
             // Idempotent for the voter: a key that already has a valid pooled vote for this
             // link (the same vote again, or a re-signed copy) gets that vote back, not a
             // refusal. It is not relayed again (it was when it was admitted).

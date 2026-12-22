@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha3::{Digest, Sha3_512};
@@ -245,14 +245,14 @@ static TEST_CHECKPOINTS: std::sync::RwLock<Vec<BlockId>> = std::sync::RwLock::ne
 /// Tests: the ids of blocks 1 to n stand for the checkpointed chain (empty: the compiled one).
 #[cfg(feature = "test-hooks")]
 pub fn set_test_checkpoints(ids: Vec<BlockId>) {
-    *TEST_CHECKPOINTS.write().unwrap() = ids;
+    *TEST_CHECKPOINTS.write().unwrap_or_else(|e| e.into_inner()) = ids;
 }
 
 /// Whether the block `id` at `height` is on the checkpointed main chain.
 pub fn assumed_valid(height: u64, id: &BlockId) -> bool {
     #[cfg(feature = "test-hooks")]
     {
-        let t = TEST_CHECKPOINTS.read().unwrap();
+        let t = TEST_CHECKPOINTS.read().unwrap_or_else(|e| e.into_inner());
         if !t.is_empty() {
             return height.checked_sub(1).and_then(|i| t.get(i as usize)) == Some(id);
         }
@@ -265,7 +265,7 @@ pub fn assumed_valid(height: u64, id: &BlockId) -> bool {
 pub fn checkpoint_height() -> u64 {
     #[cfg(feature = "test-hooks")]
     {
-        let t = TEST_CHECKPOINTS.read().unwrap();
+        let t = TEST_CHECKPOINTS.read().unwrap_or_else(|e| e.into_inner());
         if !t.is_empty() {
             return t.len() as u64;
         }
@@ -2337,10 +2337,10 @@ pub fn submit_payment(
     reference_height: Option<u64>,
     proof_suite: u16,
 ) -> Result<(PaymentId, TransportContext), PaymentRefusal> {
-    let (checked, verifier) = node.lock().unwrap().payment_precheck(statement, proof, reference_height, proof_suite)?;
+    let (checked, verifier) = lock_node(&node).payment_precheck(statement, proof, reference_height, proof_suite)?;
     verifier.verify(&checked.tx.statement, &checked.tx.proof, &checked.context).map_err(PaymentRefusal::Proof)?;
     let context = checked.context.clone();
-    let id = node.lock().unwrap().payment_insert(checked)?;
+    let id = lock_node(&node).payment_insert(checked)?;
     Ok((id, context))
 }
 
@@ -2355,7 +2355,7 @@ const STAKE_ADMISSION_ROUNDS: usize = 4;
 pub fn submit_stake(node: &Mutex<Node>, tx: StakeTx) -> Result<(z0_relation::Digest64, z0_ledger::StakeSummary), StakeRefusal> {
     for _ in 0..STAKE_ADMISSION_ROUNDS {
         let (result, jobs) = {
-            let mut n = node.lock().unwrap();
+            let mut n = lock_node(&node);
             crate::stake_gate::collect(|| n.submit_stake(tx.clone()))
         };
         if jobs.is_empty() {
@@ -2428,12 +2428,22 @@ impl Incoming {
     }
 }
 
+/// The node behind `m`. A thread that panicked while holding it may have left the chain state
+/// half updated, so the process ends instead of going on with it: the next start replays the
+/// store, and the service manager starts it again.
+pub fn lock_node(m: &Mutex<Node>) -> MutexGuard<'_, Node> {
+    m.lock().unwrap_or_else(|_| {
+        eprintln!("z0d: a thread failed while holding the node; exiting, the next start replays the store");
+        std::process::exit(70)
+    })
+}
+
 /// Submit a block with the node lock held for validation only: decoding and hashing happen
 /// before it, the fsync after it. The block is synced before this returns, so a caller relays
 /// or reports only durable blocks. Other threads may see the block before its fsync; a crash
 /// in that window loses it as if it had never arrived (the store drops the torn tail on open).
 pub fn submit_block(node: &Mutex<Node>, block: Incoming, now: u64) -> Result<Submitted, NodeError> {
-    let submitted = node.lock().unwrap().submit_incoming(block, now);
+    let submitted = lock_node(&node).submit_incoming(block, now);
     synced(node, submitted)
 }
 
@@ -2441,7 +2451,7 @@ pub fn submit_block(node: &Mutex<Node>, block: Incoming, now: u64) -> Result<Sub
 pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), NodeError>) -> Result<Submitted, NodeError> {
     let (outcome, sync) = submitted?;
     if let Err(e) = sync.run() {
-        return Err(node.lock().unwrap().poison(e));
+        return Err(lock_node(&node).poison(e));
     }
     // A reorganization may also come from a followed branch, whatever this block's outcome.
     return_folded(node);
@@ -2453,7 +2463,7 @@ pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), No
 /// lock). One the new chain no longer allows (spent, expired, anchor gone) is refused like any
 /// other payment.
 pub fn return_folded(node: &Mutex<Node>) -> usize {
-    let back = std::mem::take(&mut node.lock().unwrap().folded_back);
+    let back = std::mem::take(&mut lock_node(&node).folded_back);
     if back.is_empty() {
         return 0;
     }
@@ -2557,7 +2567,7 @@ mod remembering_tests {
             let outs: Vec<_> = std::thread::scope(|s| (0..6).map(|_| s.spawn(|| v.verify(b"s", &proof, &context()))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
             assert!(outs.iter().all(|o| *o == want), "{outs:?}");
             assert_eq!(slow.0.load(Ordering::SeqCst), verified);
-            assert!(v.running.lock().unwrap().is_empty());
+            assert!(v.running.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         }
         // Accepted is remembered; a refusal is verified again.
         assert!(v.verify(b"s", &[1], &context()).is_ok());

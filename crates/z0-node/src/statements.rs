@@ -23,7 +23,7 @@ use sha3::{Digest, Sha3_256};
 use z0_ledger::BlockId;
 use z0_mining::header::HEADER_BYTES;
 
-use crate::node::Node;
+use crate::node::{lock_node, Node};
 
 pub const INDEX_FILE: &str = "blocks.z0.statements";
 pub const MAGIC: &[u8; 16] = b"z0.statements.v2";
@@ -69,12 +69,12 @@ impl StatementsIndex {
 
     /// Bytes of the entry for the record at `offset`, if there is one.
     pub fn len_of(&self, offset: u64) -> Option<usize> {
-        self.at.read().unwrap().get(&offset).map(|(_, len)| *len as usize)
+        self.at.read().unwrap_or_else(|e| e.into_inner()).get(&offset).map(|(_, len)| *len as usize)
     }
 
     /// The header and statements body of block `id`, stored at `offset`.
     pub fn get(&self, offset: u64, id: &BlockId) -> Option<(Vec<u8>, Vec<u8>)> {
-        let (pos, len) = *self.at.read().unwrap().get(&offset)?;
+        let (pos, len) = *self.at.read().unwrap_or_else(|e| e.into_inner()).get(&offset)?;
         let mut buf = vec![0u8; FIXED + len as usize + CHECK];
         crate::store::read_at(&self.read, &mut buf, pos).ok()?;
         let (fixed, rest) = buf.split_at(FIXED);
@@ -98,7 +98,7 @@ impl StatementsIndex {
         entry.extend_from_slice(body);
         let c = check(&entry[..FIXED], &entry[FIXED..]);
         entry.extend_from_slice(&c);
-        let mut f = self.file.lock().unwrap();
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let pos = f.1;
         if let Err(e) = f.0.write_all(&entry) {
             // Whatever part was written is cut when the file is next opened.
@@ -106,7 +106,7 @@ impl StatementsIndex {
             return Err(e);
         }
         f.1 += entry.len() as u64;
-        self.at.write().unwrap().insert(offset, (pos, len as u32));
+        self.at.write().unwrap_or_else(|e| e.into_inner()).insert(offset, (pos, len as u32));
         Ok(())
     }
 }
@@ -147,13 +147,13 @@ fn scan(file: &File, size: u64) -> io::Result<(HashMap<u64, (u64, u32)>, u64)> {
 /// Returns how many were added.
 pub fn fill(node: &Mutex<Node>) -> io::Result<usize> {
     let (index, reader) = {
-        let n = node.lock().unwrap();
+        let n = lock_node(&node);
         (n.statements_index(), n.block_reader())
     };
     let (mut from, mut added) = (1u64, 0usize);
     loop {
         let refs: Vec<_> = {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             (from..=n.height()).take(256).filter_map(|h| n.best_ref_at(h)).collect()
         };
         if refs.is_empty() {

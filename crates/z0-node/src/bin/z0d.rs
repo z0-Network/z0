@@ -96,6 +96,7 @@ use z0_node::config::NodeConfig;
 use z0_node::profile::{GenesisOptions, Profile, GENESIS_FILE, NETWORK_FILE};
 use z0_node::p2p::{Advertise, Discovery, Network, PeerTarget};
 use z0_node::transport::Identity;
+use z0_node::node::lock_node;
 use z0_node::{public_rpc, rpc, Node};
 
 fn fail(msg: String) -> ! {
@@ -475,7 +476,7 @@ fn main() {
             Err(e) => eprintln!("z0d: statements index: {e}"),
         });
     }
-    if node.lock().unwrap().prune_depth().is_some() {
+    if lock_node(&node).prune_depth().is_some() {
         let node = node.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(60));
@@ -599,7 +600,7 @@ fn main() {
         net.maintain_peers(peers, std::time::Duration::from_secs(15));
     }
     if let Some(addr) = &public.addr {
-        let mut cfg = public_rpc::PublicRpcConfig::for_node(&node.lock().unwrap());
+        let mut cfg = public_rpc::PublicRpcConfig::for_node(&lock_node(&node));
         cfg.trust_proxy = public.trust_proxy;
         if let Some(m) = public.max_request_mib {
             cfg.max_request = m << 20;

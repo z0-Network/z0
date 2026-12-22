@@ -313,11 +313,11 @@ impl BlockReader {
     }
 
     fn verify(&self, r: BlockRef, len: &[u8; 8], payload: &[u8], check: &[u8; 64]) -> io::Result<()> {
-        if !self.checked.lock().unwrap().contains(&r.offset) {
+        if !self.checked.lock().unwrap_or_else(|e| e.into_inner()).contains(&r.offset) {
             if open_record(len, payload).is_none_or(|(_, c)| c != *check) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "stored block record fails its checksum"));
             }
-            self.checked.lock().unwrap().insert(r.offset);
+            self.checked.lock().unwrap_or_else(|e| e.into_inner()).insert(r.offset);
         }
         Ok(())
     }
@@ -365,7 +365,7 @@ impl BlockReader {
     pub(crate) fn rewriting<T>(&self, offsets: &[u64], f: impl FnOnce() -> T) -> T {
         let _write = self.gate.write().unwrap_or_else(|e| e.into_inner());
         let out = f();
-        let mut checked = self.checked.lock().unwrap();
+        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
         for o in offsets {
             checked.remove(o);
         }
@@ -937,11 +937,11 @@ mod tests {
         let (a, b) = (block(1, 300), block(2, 40));
         assert_eq!(record(&a).bytes[8..8 + encode(&a).len()], encode(&a)[..]);
         let (ra, first) = store.append_unsynced(&record(&a)).unwrap();
-        assert!(*store.unsynced.lock().unwrap());
+        assert!(*store.unsynced.lock().unwrap_or_else(|e| e.into_inner()));
         let (rb, second) = store.append_unsynced(&record(&b)).unwrap();
         // Either handle syncs what is owed; the other then has nothing to do.
         second.run().unwrap();
-        assert!(!*store.unsynced.lock().unwrap());
+        assert!(!*store.unsynced.lock().unwrap_or_else(|e| e.into_inner()));
         first.run().unwrap();
         drop(store);
         let (_, blocks, truncated) = BlockStore::open(&path).unwrap();

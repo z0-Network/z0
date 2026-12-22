@@ -339,7 +339,7 @@ impl Limiter {
 
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.tables.lock().unwrap().clients.len()
+        self.tables.lock().unwrap_or_else(|e| e.into_inner()).clients.len()
     }
 
     /// Count a connection of `key` in; false at the cap of the client or of its network.
@@ -347,7 +347,7 @@ impl Limiter {
     pub fn connect(&self, key: ClientKey) -> bool {
         let now = Instant::now();
         let cap = self.cfg.max_connections_per_ip;
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         let Tables { clients, nets } = &mut *t;
         let net = match key.net() {
             Some(n) => match entry(nets, n, &self.cfg, NET_CLIENTS as f64, now) {
@@ -367,7 +367,7 @@ impl Limiter {
     }
 
     pub fn disconnect(&self, key: ClientKey) {
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = t.clients.get_mut(&key) {
             c.connections = c.connections.saturating_sub(1);
         }
@@ -381,7 +381,7 @@ impl Limiter {
     pub fn enter(&self, key: ClientKey) -> Result<(), Refusal> {
         let now = Instant::now();
         let cap = self.cfg.max_per_ip;
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         let Tables { clients, nets } = &mut *t;
         let net = match key.net() {
             Some(n) => {
@@ -408,7 +408,7 @@ impl Limiter {
     }
 
     pub fn leave(&self, key: ClientKey) {
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = t.clients.get_mut(&key) {
             c.in_flight = c.in_flight.saturating_sub(1);
         }
@@ -426,7 +426,7 @@ impl Limiter {
     /// Pair with [`Limiter::release_large`].
     pub fn take_large(&self, key: ClientKey) -> bool {
         let now = Instant::now();
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         match entry(&mut t.clients, key, &self.cfg, 1.0, now) {
             Some(c) if c.large == 0 => {
                 c.large = 1;
@@ -437,7 +437,7 @@ impl Limiter {
     }
 
     pub fn release_large(&self, key: ClientKey) {
-        if let Some(c) = self.tables.lock().unwrap().clients.get_mut(&key) {
+        if let Some(c) = self.tables.lock().unwrap_or_else(|e| e.into_inner()).clients.get_mut(&key) {
             c.large = c.large.saturating_sub(1);
         }
     }
@@ -447,7 +447,7 @@ impl Limiter {
     pub fn debit(&self, key: ClientKey, cost: f64) {
         let now = Instant::now();
         {
-            let mut t = self.tables.lock().unwrap();
+            let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
             let (rate, burst) = (self.cfg.rate_per_sec, self.cfg.burst);
             if let Some(c) = t.clients.get_mut(&key) {
                 c.bucket.refill(rate, burst, now);
@@ -459,7 +459,7 @@ impl Limiter {
                 net.bucket.tokens = (net.bucket.tokens - cost).max(-burst * share);
             }
         }
-        let mut g = self.global.lock().unwrap();
+        let mut g = self.global.lock().unwrap_or_else(|e| e.into_inner());
         g.refill(self.cfg.global_rate_per_sec, self.cfg.global_burst, now);
         g.tokens = (g.tokens - cost).max(-self.cfg.global_burst);
     }
@@ -467,7 +467,7 @@ impl Limiter {
     /// Take `cost` tokens from `key`'s bucket, from its network's and from the global one.
     pub fn charge(&self, key: ClientKey, cost: f64) -> Result<(), Refusal> {
         let now = Instant::now();
-        let mut t = self.tables.lock().unwrap();
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
         let Tables { clients, nets } = &mut *t;
         let c = entry(clients, key, &self.cfg, 1.0, now).ok_or(Refusal::RateLimited(1))?;
         // A cost above the bucket size is charged as a full bucket.
@@ -485,7 +485,7 @@ impl Limiter {
             }
             None => None,
         };
-        let mut g = self.global.lock().unwrap();
+        let mut g = self.global.lock().unwrap_or_else(|e| e.into_inner());
         g.refill(self.cfg.global_rate_per_sec, self.cfg.global_burst, now);
         let cost_global = cost.min(self.cfg.global_burst);
         if g.tokens < cost_global {

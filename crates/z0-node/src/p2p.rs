@@ -179,7 +179,7 @@ use crate::addrbook::{AddrBook, Group};
 use crate::compact::{BlockKey, Compact, Partial, RelayBlock, WireTx};
 use crate::dandelion::{Dandelion, DandelionParams, Route};
 use crate::mempool::{payment_id, PaymentId, PaymentRefusal};
-use crate::node::{submit_payment, submit_stake, Incoming, Node, NodeError};
+use crate::node::{lock_node, submit_payment, submit_stake, Incoming, Node, NodeError};
 use crate::public_rpc::ClientKey;
 use crate::staking::{stake_id, StakeRefusal};
 use crate::store::StoredBlock;
@@ -1574,7 +1574,7 @@ impl Network {
 
     pub fn with_identity(node: Arc<Mutex<Node>>, now: fn() -> u64, identity: Identity) -> Self {
         let (max_message, rules) = {
-            let n = node.lock().unwrap();
+            let n = lock_node(&node);
             (message_cap(n.chain().ledger().block_limits().max_block_bytes, n.payments_enabled()), crate::rules::Rules::of(n.params()))
         };
         transport::raise_reassembly_limit(2 * max_message as usize);
@@ -1620,36 +1620,36 @@ impl Network {
 
     /// Replace the discovery settings. A change of `local` rebuilds the address book.
     pub fn set_discovery(&self, d: Discovery) {
-        let mut book = self.book.lock().unwrap();
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         if book.allows_local() != d.local {
             let anchors = book.anchors.clone();
             *book = AddrBook::from_text(&book.to_text(), d.local, unix_now());
             book.anchors = anchors;
         }
         drop(book);
-        *self.discovery.lock().unwrap() = d;
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = d;
     }
 
     pub fn discovery(&self) -> Discovery {
-        *self.discovery.lock().unwrap()
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Keep the address book in `path`: read it now, write it every few minutes and when the
     /// node stops.
     pub fn set_book_path(&self, path: PathBuf) {
         let local = self.discovery().local;
-        *self.book.lock().unwrap() = AddrBook::load(&path, local, unix_now());
-        *self.book_path.lock().unwrap() = Some(path);
+        *self.book.lock().unwrap_or_else(|e| e.into_inner()) = AddrBook::load(&path, local, unix_now());
+        *self.book_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     }
 
     /// Addresses in the book.
     pub fn address_count(&self) -> usize {
-        self.book.lock().unwrap().len()
+        self.book.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Learn an address as if a peer had advertised it (tests, tools).
     pub fn add_address(&self, addr: SocketAddr) -> bool {
-        let mut book = self.book.lock().unwrap();
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         let source = book.group(&addr);
         book.add(addr, unix_now(), source, unix_now())
     }
@@ -1661,14 +1661,14 @@ impl Network {
         if d.advertise == Advertise::Off || self.proxy().is_some() {
             return None;
         }
-        self.reach.lock().unwrap().public.map(|(a, _)| a)
+        self.reach.lock().unwrap_or_else(|e| e.into_inner()).public.map(|(a, _)| a)
     }
 
     fn save_book(&self) {
-        let Some(path) = self.book_path.lock().unwrap().clone() else { return };
+        let Some(path) = self.book_path.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
         let anchors: Vec<SocketAddr> =
-            self.peers.lock().unwrap().iter().filter(|p| p.info.kind == PeerKind::Discovered).filter_map(|p| p.info.addr).take(2).collect();
-        let mut book = self.book.lock().unwrap();
+            self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.info.kind == PeerKind::Discovered).filter_map(|p| p.info.addr).take(2).collect();
+        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
         if !anchors.is_empty() {
             book.anchors = anchors;
         }
@@ -1684,10 +1684,10 @@ impl Network {
             return;
         }
         self.save_book();
-        for p in self.peers.lock().unwrap().iter() {
+        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             p.tx.disconnect();
         }
-        if let Some(a) = *self.listening.lock().unwrap() {
+        if let Some(a) = *self.listening.lock().unwrap_or_else(|e| e.into_inner()) {
             let ip: IpAddr = match a.ip() {
                 IpAddr::V4(v4) if v4.is_unspecified() => [127, 0, 0, 1].into(),
                 IpAddr::V6(v6) if v6.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
@@ -1716,7 +1716,7 @@ impl Network {
 
     /// Block relay messages sent since start.
     pub fn relay_stats(&self) -> RelayStats {
-        *self.stats.lock().unwrap()
+        *self.stats.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn node(&self) -> &Arc<Mutex<Node>> {
@@ -1730,17 +1730,17 @@ impl Network {
 
     /// Replace the connection and rate limits (applies to new connections).
     pub fn set_limits(&self, limits: PeerLimits) {
-        *self.limits.lock().unwrap() = limits;
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
     }
 
     pub fn limits(&self) -> PeerLimits {
-        *self.limits.lock().unwrap()
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Banned addresses and identities (expired bans not counted).
     pub fn banned_count(&self) -> usize {
         let now = Instant::now();
-        self.conduct.lock().unwrap().banned.values().filter(|until| **until > now).count()
+        self.conduct.lock().unwrap_or_else(|e| e.into_inner()).banned.values().filter(|until| **until > now).count()
     }
 
     /// Who a score of the peer at `addr` with `identity` applies to: its address, or the
@@ -1751,7 +1751,7 @@ impl Network {
         let others: HashSet<Fingerprint> = self
             .peers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|p| p.info.identity != *identity && p.info.addr.is_some_and(|a| !a.ip().is_loopback() && ClientKey::of(a.ip()) == k))
             .map(|p| p.info.identity)
@@ -1764,7 +1764,7 @@ impl Network {
     }
 
     fn note_inbound(&self, id: Fingerprint) {
-        let mut ids = self.inbound_ids.lock().unwrap();
+        let mut ids = self.inbound_ids.lock().unwrap_or_else(|e| e.into_inner());
         if ids.len() >= 64 {
             ids.pop_front();
         }
@@ -1773,14 +1773,14 @@ impl Network {
 
     /// Whether inbound connections from `ip` are refused (a ban on its address).
     pub fn is_banned(&self, ip: IpAddr) -> bool {
-        !ip.is_loopback() && self.conduct.lock().unwrap().is_banned(&BanKey::Addr(ClientKey::of(ip)), Instant::now())
+        !ip.is_loopback() && self.conduct.lock().unwrap_or_else(|e| e.into_inner()).is_banned(&BanKey::Addr(ClientKey::of(ip)), Instant::now())
     }
 
     /// Score misbehaviour of the peer behind `key`; true when it is to be disconnected (and its
     /// address or identity is now banned).
     fn misbehaved(&self, id: PeerId, key: BanKey, points: u32, why: &str) -> bool {
         let limits = self.limits();
-        let banned = self.conduct.lock().unwrap().add(key, points, &limits, Instant::now());
+        let banned = self.conduct.lock().unwrap_or_else(|e| e.into_inner()).add(key, points, &limits, Instant::now());
         if banned {
             eprintln!("z0d: peer {id} ({key}) banned for {} h: {why}", limits.ban_duration.as_secs() / 3600);
         }
@@ -1789,7 +1789,7 @@ impl Network {
 
     /// Log an inbound connection refused for a ban, once per key and ban.
     fn note_refused(&self, key: BanKey) {
-        let left = self.conduct.lock().unwrap().refusal(&key, Instant::now());
+        let left = self.conduct.lock().unwrap_or_else(|e| e.into_inner()).refusal(&key, Instant::now());
         if let Some(left) = left {
             let mins = left.as_secs().div_ceil(60);
             eprintln!("z0d: inbound {key} refused: banned until unix time {} ({mins} min left)", (self.now)() + left.as_secs());
@@ -1802,32 +1802,32 @@ impl Network {
 
     /// Route outbound connections to configured peers through this SOCKS5 proxy (`None`: direct).
     pub fn set_proxy(&self, proxy: Option<String>) {
-        *self.proxy.lock().unwrap() = proxy;
+        *self.proxy.lock().unwrap_or_else(|e| e.into_inner()) = proxy;
     }
 
     pub fn proxy(&self) -> Option<String> {
-        self.proxy.lock().unwrap().clone()
+        self.proxy.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_dandelion(&self, params: DandelionParams) {
-        self.dandelion.lock().unwrap().d.set_params(params);
+        self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).d.set_params(params);
     }
 
     pub fn dandelion_params(&self) -> DandelionParams {
-        *self.dandelion.lock().unwrap().d.params()
+        *self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).d.params()
     }
 
     /// Whether this node holds `id` on the stem (embargo timer running).
     pub fn is_embargoed(&self, id: &PaymentId) -> bool {
-        self.dandelion.lock().unwrap().d.is_embargoed(id)
+        self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).d.is_embargoed(id)
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.lock().unwrap().len()
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
-        self.peers.lock().unwrap().iter().map(|p| p.info.clone()).collect()
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.info.clone()).collect()
     }
 
     /// Accept peers on `addr` in a background thread; returns the bound address. Every inbound
@@ -1835,7 +1835,7 @@ impl Network {
     pub fn listen(&self, addr: &str) -> std::io::Result<SocketAddr> {
         let listener = TcpListener::bind(addr)?;
         let local = listener.local_addr()?;
-        *self.listening.lock().unwrap() = Some(local);
+        *self.listening.lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
         let net = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1865,7 +1865,7 @@ impl Network {
                 // An address at its own cap is closed; near the limit a peer makes way when one
                 // may, so that newcomers find a slot; at the limit with none to go, a redirect.
                 let (total, keys) = {
-                    let count = net.inbound.lock().unwrap();
+                    let count = net.inbound.lock().unwrap_or_else(|e| e.into_inner());
                     (count.total, count.keys_for(ip, &limits))
                 };
                 let Some(keys) = keys else { continue };
@@ -1875,7 +1875,7 @@ impl Network {
                     net.redirect(stream);
                     continue;
                 }
-                net.inbound.lock().unwrap().add(keys);
+                net.inbound.lock().unwrap_or_else(|e| e.into_inner()).add(keys);
                 let slot = InboundSlot { count: net.inbound.clone(), keys };
                 let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
@@ -1894,10 +1894,10 @@ impl Network {
     /// Disconnect one inbound peer to make room for a new connection from `joining`
     /// ([`eviction_for`]); false when none may go.
     fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
-        let height = self.node.lock().unwrap().height();
+        let height = lock_node(&self.node).height();
         let now = Instant::now();
-        let mut last = self.last_eviction.lock().unwrap();
-        let mut peers = self.peers.lock().unwrap();
+        let mut last = self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let inbound: Vec<Candidate> = peers
             .iter()
             .filter(|p| !p.info.outbound)
@@ -1925,7 +1925,7 @@ impl Network {
     /// Turn a newcomer away with addresses that recently worked (`Full`), within the redirect
     /// rate and the handshakes allowed at once; beyond, it is just closed.
     fn redirect(&self, stream: TcpStream) {
-        if self.is_stopped() || !self.redirects.lock().unwrap().try_take(1.0) {
+        if self.is_stopped() || !self.redirects.lock().unwrap_or_else(|e| e.into_inner()).try_take(1.0) {
             return;
         }
         if self.redirecting.fetch_add(1, Ordering::SeqCst) >= REDIRECT_PARALLEL {
@@ -1950,7 +1950,7 @@ impl Network {
         let mut session = transport::handshake_responder(&mut timed, &self.identity, self.rekey)?;
         self.note_inbound(session.peer);
         let addr = stream.peer_addr().ok();
-        if self.conduct.lock().unwrap().is_banned(&self.conduct_key(addr, &session.peer), Instant::now()) {
+        if self.conduct.lock().unwrap_or_else(|e| e.into_inner()).is_banned(&self.conduct_key(addr, &session.peer), Instant::now()) {
             return Ok(());
         }
         let mut hello = false;
@@ -1963,7 +1963,7 @@ impl Network {
             }
         }
         let addrs = {
-            let book = self.book.lock().unwrap();
+            let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             let except = addr.map(|a| book.group(&a));
             book.good(REDIRECT_ADDRS, unix_now(), except)
         };
@@ -1981,7 +1981,7 @@ impl Network {
         self.note_inbound(session.peer);
         let addr = stream.peer_addr().ok();
         let key = self.conduct_key(addr, &session.peer);
-        if self.conduct.lock().unwrap().is_banned(&key, Instant::now()) {
+        if self.conduct.lock().unwrap_or_else(|e| e.into_inner()).is_banned(&key, Instant::now()) {
             self.note_refused(key);
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Err(std::io::Error::other("banned"));
@@ -1999,7 +1999,7 @@ impl Network {
 
     /// Trust on first use: log a new identity for `key`, warn when it changes.
     fn note_identity(&self, key: &str, id: &Fingerprint, outbound: bool) {
-        let mut known = self.known.lock().unwrap();
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let dir = if outbound { "outbound" } else { "inbound" };
         // Bounded: beyond the limit new identities are logged, not remembered.
         if known.len() >= MAX_KNOWN_IDENTITIES && !known.contains_key(key) {
@@ -2019,12 +2019,12 @@ impl Network {
 
     /// Whether a peer at `addr` is currently connected.
     pub fn is_connected(&self, addr: &SocketAddr) -> bool {
-        self.peers.lock().unwrap().iter().any(|p| p.info.addr.as_ref() == Some(addr))
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.info.addr.as_ref() == Some(addr))
     }
 
     /// Whether the configured outbound peer `target` (as written) is connected.
     pub fn is_connected_target(&self, target: &str) -> bool {
-        self.peers.lock().unwrap().iter().any(|p| p.info.target.as_deref() == Some(target))
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.info.target.as_deref() == Some(target))
     }
 
     /// Keep `targets` (`host:port` or `host:port#<fingerprint>`) connected: every `every`, redial
@@ -2054,7 +2054,7 @@ impl Network {
             while !net.is_stopped() {
                 let now = Instant::now();
                 for t in &targets {
-                    if net.turned_away.lock().unwrap().remove(&t.addr) {
+                    if net.turned_away.lock().unwrap_or_else(|e| e.into_inner()).remove(&t.addr) {
                         redial.failed(&t.addr, every, now);
                     }
                     if net.is_connected_target(&t.addr) || !redial.due(&t.addr, now) {
@@ -2142,9 +2142,9 @@ impl Network {
         // one that is banned.
         let refuse = if peer == self.identity.fingerprint() {
             Some("this node itself")
-        } else if kind == PeerKind::Discovered && self.conduct.lock().unwrap().is_banned(&self.conduct_key(addr, &peer), Instant::now()) {
+        } else if kind == PeerKind::Discovered && self.conduct.lock().unwrap_or_else(|e| e.into_inner()).is_banned(&self.conduct_key(addr, &peer), Instant::now()) {
             Some("banned")
-        } else if kind != PeerKind::Manual && self.peers.lock().unwrap().iter().any(|p| p.info.identity == peer) {
+        } else if kind != PeerKind::Manual && self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.info.identity == peer) {
             Some("already connected")
         } else if self.is_stopped() {
             Some("stopped")
@@ -2192,7 +2192,7 @@ impl Network {
         let (net, names): (Self, Vec<String>) = (self.clone(), seeds.iter().map(|t| t.addr.clone()).filter(|a| !crate::socks::is_onion(a)).collect());
         let resolve = move || {
             let found: Vec<SocketAddr> = names.iter().filter_map(|n| n.to_socket_addrs().ok()).flatten().collect();
-            let mut known = net.seed_addrs.lock().unwrap();
+            let mut known = net.seed_addrs.lock().unwrap_or_else(|e| e.into_inner());
             if known.len() + found.len() > 64 {
                 known.clear();
             }
@@ -2210,7 +2210,7 @@ impl Network {
     /// block go ([`unstick_victims`]); the caller dials a seed.
     fn check_stuck(&self, d: &Discovery, st: &mut Outbound, now: Instant) -> bool {
         let (height, tip_time) = {
-            let n = self.node.lock().unwrap();
+            let n = lock_node(&self.node);
             (n.height(), n.chain().tip_time())
         };
         if st.tip.is_none_or(|(h, _)| h != height) {
@@ -2221,7 +2221,7 @@ impl Network {
             return false;
         }
         let (quiet, claimed): (Vec<Quiet>, u64) = {
-            let peers = self.peers.lock().unwrap();
+            let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             let quiet = peers.iter().filter(|p| p.info.outbound).map(|p| Quiet { id: p.info.id, kind: p.info.kind, since: p.since, block: p.tx.last_block() }).collect();
             (quiet, peers.iter().map(|p| p.tx.height()).max().unwrap_or(0))
         };
@@ -2235,9 +2235,9 @@ impl Network {
         st.last_unstick = Some(now);
         let victims = unstick_victims(&quiet, now, d.stale_tip, ahead);
         let mut gone = 0;
-        for p in self.peers.lock().unwrap().iter().filter(|p| victims.contains(&p.info.id)) {
+        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| victims.contains(&p.info.id)) {
             if let Some(a) = p.info.addr {
-                self.book.lock().unwrap().failed(&a, unix_now());
+                self.book.lock().unwrap_or_else(|e| e.into_inner()).failed(&a, unix_now());
             }
             p.tx.disconnect();
             gone += 1;
@@ -2250,21 +2250,21 @@ impl Network {
     fn outbound_step(&self, d: &Discovery, seeds: &[PeerTarget], st: &mut Outbound) {
         let now = Instant::now();
         let unow = unix_now();
-        let peers: Vec<(PeerInfo, Instant, Option<Instant>)> = self.peers.lock().unwrap().iter().map(|p| (p.info.clone(), p.since, p.tx.last_useful())).collect();
+        let peers: Vec<(PeerInfo, Instant, Option<Instant>)> = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| (p.info.clone(), p.since, p.tx.last_useful())).collect();
         if st.last_resolve.is_none_or(|t| now.duration_since(t) >= SEED_RESOLVE) {
             st.last_resolve = Some(now);
             self.resolve_seeds(seeds, false);
         }
-        let seed_addrs = self.seed_addrs.lock().unwrap().clone();
+        let seed_addrs = self.seed_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let seeds_up = seed_connections(&peers, &seed_addrs);
         let book_peers = || peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Discovered && !seeds_up.contains(&i.id));
         let discovered = book_peers().count();
         let settled = book_peers().filter(|(_, since, _)| now.duration_since(*since) >= SEED_SETTLE).count();
         let manual = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Manual).count();
         let stuck = self.check_stuck(d, st, now);
-        let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap().iter().copied().collect();
+        let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
-        let me = (self.advertised(), *self.listening.lock().unwrap());
+        let me = (self.advertised(), *self.listening.lock().unwrap_or_else(|e| e.into_inner()));
         let skip = |a: &SocketAddr| connected.contains(a) || seed_addrs.contains(a) || dialing.contains(a) || Some(*a) == me.0 || Some(*a) == me.1 || self.is_banned(a.ip());
         st.sources.retain(|a, _| connected.contains(a) || dialing.contains(a));
         let mut per_source: HashMap<Group, usize> = HashMap::new();
@@ -2273,7 +2273,7 @@ impl Network {
         }
         let crowded: HashSet<Group> = per_source.into_iter().filter(|(_, n)| *n >= MAX_OUTBOUND_PER_SOURCE).map(|(g, _)| g).collect();
         let (used, has_candidate) = {
-            let book = self.book.lock().unwrap();
+            let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             let used: HashSet<Group> = peers.iter().filter(|(i, _, _)| i.outbound).filter_map(|(i, _, _)| i.addr).chain(dialing.iter().copied()).map(|a| book.group(&a)).collect();
             let has = book.has_candidate(unow, &used, &skip);
             (used, has)
@@ -2281,7 +2281,7 @@ impl Network {
 
         if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING {
             let pick = {
-                let book = self.book.lock().unwrap();
+                let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
                 let anchor = (!st.anchors_done).then(|| book.anchors.iter().copied().find(|a| !skip(a) && !used.contains(&book.group(a)))).flatten();
                 if anchor.is_none() {
                     st.anchors_done = true;
@@ -2293,12 +2293,12 @@ impl Network {
                 pick
             };
             if let Some(a) = pick {
-                self.book.lock().unwrap().attempt(&a, unow);
-                st.dialing.lock().unwrap().insert(a);
+                self.book.lock().unwrap_or_else(|e| e.into_inner()).attempt(&a, unow);
+                st.dialing.lock().unwrap_or_else(|e| e.into_inner()).insert(a);
                 let (net, dialing) = (self.clone(), st.dialing.clone());
                 thread::spawn(move || {
                     let r = net.connect_addr(a);
-                    let mut book = net.book.lock().unwrap();
+                    let mut book = net.book.lock().unwrap_or_else(|e| e.into_inner());
                     match r {
                         Ok(_) => book.connected(&a, unix_now()),
                         Err(e) if e.to_string() == "this node itself" => {
@@ -2307,7 +2307,7 @@ impl Network {
                         Err(_) => book.failed(&a, unix_now()),
                     }
                     drop(book);
-                    dialing.lock().unwrap().remove(&a);
+                    dialing.lock().unwrap_or_else(|e| e.into_inner()).remove(&a);
                 });
             }
         }
@@ -2320,7 +2320,7 @@ impl Network {
             st.low_since = Some(now);
         }
         for t in seeds {
-            if self.turned_away.lock().unwrap().remove(&t.addr) {
+            if self.turned_away.lock().unwrap_or_else(|e| e.into_inner()).remove(&t.addr) {
                 st.redial.failed(&t.addr, Duration::from_secs(5), now);
             }
         }
@@ -2336,8 +2336,8 @@ impl Network {
                 thread::spawn(move || {
                     match net.connect_kind(&t, PeerKind::Seed) {
                         Ok(id) => {
-                            if let Some(a) = net.peers.lock().unwrap().iter().find(|p| p.info.identity == id).and_then(|p| p.info.addr) {
-                                let mut known = net.seed_addrs.lock().unwrap();
+                            if let Some(a) = net.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.info.identity == id).and_then(|p| p.info.addr) {
+                                let mut known = net.seed_addrs.lock().unwrap_or_else(|e| e.into_inner());
                                 // Seeds behind changing DNS answers: bounded all the same.
                                 if known.len() >= 64 {
                                     known.clear();
@@ -2352,7 +2352,7 @@ impl Network {
             }
         }
         if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck) {
-            for p in self.peers.lock().unwrap().iter().filter(|p| seeds_up.contains(&p.info.id)) {
+            for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| seeds_up.contains(&p.info.id)) {
                 let name = p.info.target.clone().or_else(|| p.info.addr.map(|a| a.to_string())).unwrap_or_else(|| "?".into());
                 eprintln!("z0d: {discovered} other peers connected: seed {name} released");
                 p.tx.disconnect();
@@ -2370,7 +2370,7 @@ impl Network {
                     .min_by_key(|(_, since, u)| (*u, *since))
                     .map(|(i, _, _)| i.id);
                 if let Some(id) = victim {
-                    if let Some(p) = self.peers.lock().unwrap().iter().find(|p| p.info.id == id) {
+                    if let Some(p) = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.info.id == id) {
                         eprintln!("z0d: peer {id} gave nothing new for {} min: replaced", d.stall.as_secs() / 60);
                         p.tx.disconnect();
                     }
@@ -2383,7 +2383,7 @@ impl Network {
             let asked = self
                 .peers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .find(|p| p.info.outbound && p.addr_ok.load(Ordering::SeqCst) && !p.tx.asked_reach.load(Ordering::SeqCst))
                 .map(|p| p.tx.clone());
@@ -2396,7 +2396,7 @@ impl Network {
         let every = if st.saved_once { BOOK_SAVE } else { Duration::from_secs(30) };
         if st.last_save.is_none_or(|t| now.duration_since(t) >= every) {
             st.last_save = Some(now);
-            if self.book.lock().unwrap().changed() {
+            if self.book.lock().unwrap_or_else(|e| e.into_inner()).changed() {
                 st.saved_once = true;
                 self.save_book();
             }
@@ -2407,7 +2407,7 @@ impl Network {
     fn public_port(&self, d: &Discovery) -> Option<u16> {
         match d.advertise {
             Advertise::Fixed(a) => Some(a.port()),
-            _ => d.external_port.or_else(|| self.listening.lock().unwrap().map(|a| a.port())),
+            _ => d.external_port.or_else(|| self.listening.lock().unwrap_or_else(|e| e.into_inner()).map(|a| a.port())),
         }
     }
 
@@ -2416,11 +2416,11 @@ impl Network {
         if d.advertise == Advertise::Off || self.proxy().is_some() || self.is_stopped() {
             return false;
         }
-        let Some(listen) = *self.listening.lock().unwrap() else { return false };
+        let Some(listen) = *self.listening.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
         if listen.ip().is_loopback() && !d.local {
             return false;
         }
-        let r = self.reach.lock().unwrap();
+        let r = self.reach.lock().unwrap_or_else(|e| e.into_inner());
         let every = if r.public.is_some() { d.reach_every } else { (d.reach_every / 30).max(Duration::from_secs(5)) };
         r.last_ask.is_none_or(|t| t.elapsed() >= every)
     }
@@ -2431,7 +2431,7 @@ impl Network {
         if tx.asked_reach.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.reach.lock().unwrap().last_ask = Some(Instant::now());
+        self.reach.lock().unwrap_or_else(|e| e.into_inner()).last_ask = Some(Instant::now());
         tx.send(Msg::CheckReach { port });
     }
 
@@ -2442,8 +2442,8 @@ impl Network {
         let net = self.clone();
         let (helper, from) = (conn.identity, conn.addr);
         thread::spawn(move || {
-            let asked = net.reach.lock().unwrap().last_ask;
-            let seen = |net: &Network| asked.is_some_and(|at| net.inbound_ids.lock().unwrap().iter().any(|(id, t)| *id == helper && *t >= at));
+            let asked = net.reach.lock().unwrap_or_else(|e| e.into_inner()).last_ask;
+            let seen = |net: &Network| asked.is_some_and(|at| net.inbound_ids.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(id, t)| *id == helper && *t >= at));
             let until = Instant::now() + Duration::from_secs(3);
             let mut came = seen(&net);
             while ok && !came && Instant::now() < until {
@@ -2458,7 +2458,7 @@ impl Network {
     fn reach_checked(&self, ok: bool, dialed: SocketAddr, helper: Option<SocketAddr>) {
         let d = self.discovery();
         let (book_ok, group) = {
-            let book = self.book.lock().unwrap();
+            let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             (book.acceptable(&dialed), helper.map(|h| book.group(&h)))
         };
         let agreed = |r: &mut Reach| {
@@ -2472,7 +2472,7 @@ impl Network {
             d.local || d.external_ip == Some(dialed.ip()) || groups.len() >= 2
         };
         let became = {
-            let mut r = self.reach.lock().unwrap();
+            let mut r = self.reach.lock().unwrap_or_else(|e| e.into_inner());
             let ok = ok && book_ok && Some(dialed.port()) == self.public_port(&d);
             if ok && (matches!(d.advertise, Advertise::Fixed(_)) || agreed(&mut r)) {
                 let addr = match d.advertise {
@@ -2498,7 +2498,7 @@ impl Network {
             if self.advertised().is_some() {
                 eprintln!("z0d: reachable from other nodes; advertising {a}");
                 let msg = Msg::Addr { addrs: vec![PeerAddr { addr: a, seen: unix_now() }] };
-                for p in self.peers.lock().unwrap().iter().filter(|p| p.addr_ok.load(Ordering::SeqCst)) {
+                for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.addr_ok.load(Ordering::SeqCst)) {
                     p.tx.send(msg.clone());
                 }
             }
@@ -2509,7 +2509,7 @@ impl Network {
     fn dial_back(&self, conn: &Conn, port: u16, tx: &PeerTx) {
         let Some(from) = conn.addr else { return };
         let target = SocketAddr::new(from.ip(), port);
-        let allowed = self.proxy().is_none() && port != 0 && self.book.lock().unwrap().acceptable(&target) && self.dialbacks.lock().unwrap().try_take(1.0);
+        let allowed = self.proxy().is_none() && port != 0 && self.book.lock().unwrap_or_else(|e| e.into_inner()).acceptable(&target) && self.dialbacks.lock().unwrap_or_else(|e| e.into_inner()).try_take(1.0);
         if !allowed {
             return;
         }
@@ -2531,10 +2531,10 @@ impl Network {
     fn learn(&self, conn: &Conn, addrs: Vec<PeerAddr>, most: usize, pass_on: bool) {
         let unow = unix_now();
         let short = pass_on && addrs.len() <= ADDR_RELAY_MAX;
-        let me = (self.advertised(), *self.listening.lock().unwrap());
+        let me = (self.advertised(), *self.listening.lock().unwrap_or_else(|e| e.into_inner()));
         let mut relay = Vec::new();
         let budget_key = ban_key(conn.addr, &conn.identity);
-        let mut budgets = self.addr_budgets.lock().unwrap();
+        let mut budgets = self.addr_budgets.lock().unwrap_or_else(|e| e.into_inner());
         if budgets.len() >= MAX_ADDR_BUDGETS && !budgets.contains_key(&budget_key) {
             budgets.retain(|_, r| {
                 r.refill();
@@ -2549,7 +2549,7 @@ impl Network {
         // this node's group is what its peers said of themselves.
         let own = |a: &SocketAddr| conn.addr.is_some_and(|c| crate::addrbook::normalize(c).ip() == crate::addrbook::normalize(*a).ip());
         {
-            let mut book = self.book.lock().unwrap();
+            let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             let source = conn.addr.map_or_else(|| book.group(&SocketAddr::from(([127, 0, 0, 1], 0))), |a| book.group(&a));
             for a in addrs.into_iter().take(most) {
                 if !rate.try_take(1.0) {
@@ -2569,7 +2569,7 @@ impl Network {
             return;
         }
         let others: Vec<PeerTx> =
-            self.peers.lock().unwrap().iter().filter(|p| p.info.id != conn.id && p.addr_ok.load(Ordering::SeqCst)).map(|p| p.tx.clone()).collect();
+            self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.info.id != conn.id && p.addr_ok.load(Ordering::SeqCst)).map(|p| p.tx.clone()).collect();
         let mut picked: Vec<usize> = Vec::new();
         while picked.len() < ADDR_RELAY_PEERS.min(others.len()) {
             let i = ((crate::dandelion::unit_random() * others.len() as f64) as usize).min(others.len() - 1);
@@ -2592,11 +2592,11 @@ impl Network {
             match conn.kind {
                 PeerKind::Discovered => {
                     if let Ok(a) = t.parse::<SocketAddr>() {
-                        self.book.lock().unwrap().failed(&a, unix_now());
+                        self.book.lock().unwrap_or_else(|e| e.into_inner()).failed(&a, unix_now());
                     }
                 }
                 PeerKind::Manual | PeerKind::Seed => {
-                    self.turned_away.lock().unwrap().insert(t.clone());
+                    self.turned_away.lock().unwrap_or_else(|e| e.into_inner()).insert(t.clone());
                 }
                 PeerKind::Inbound => {}
             }
@@ -2633,7 +2633,7 @@ impl Network {
     /// from the pools while they are still there (`submit` prunes them). `None` if it does not
     /// decode.
     pub fn prepare(&self, block: &StoredBlock) -> Option<Prepared> {
-        RelayBlock::from_stored(block, |payments, stake| self.node.lock().unwrap().pooled_digests(payments, stake)).map(|b| Prepared(Arc::new(b)))
+        RelayBlock::from_stored(block, |payments, stake| lock_node(&self.node).pooled_digests(payments, stake)).map(|b| Prepared(Arc::new(b)))
     }
 
     /// Relay a prepared block this node accepted.
@@ -2643,10 +2643,10 @@ impl Network {
 
     /// Keep `block` to answer requests for it and announce it to every peer except `except`.
     fn announce(&self, block: Arc<RelayBlock>, except: Option<PeerId>) {
-        self.seen.lock().unwrap().insert(block.key);
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(block.key);
         let msg = Msg::CompactBlock(block.compact());
         {
-            let mut recent = self.recent.lock().unwrap();
+            let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
             if !recent.iter().any(|b| b.key == block.key) {
                 recent.push_back(block);
             }
@@ -2654,7 +2654,7 @@ impl Network {
                 recent.pop_front();
             }
         }
-        for p in self.peers.lock().unwrap().iter() {
+        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if Some(p.info.id) != except {
                 p.tx.send(msg.clone());
             }
@@ -2662,17 +2662,17 @@ impl Network {
     }
 
     fn recent_block(&self, key: &BlockKey) -> Option<Arc<RelayBlock>> {
-        self.recent.lock().unwrap().iter().find(|b| b.key == *key).cloned()
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.key == *key).cloned()
     }
 
     /// Whether an announced block is worth decoding: not handled or held already, and not old
     /// news (below the finalized height, the reorg horizon or [`OLD_ANNOUNCEMENT_DEPTH`]).
     fn wanted(&self, h: &ChildHeader) -> bool {
         let key = h.commitment();
-        if self.seen.lock().unwrap().set.contains(&key) {
+        if self.seen.lock().unwrap_or_else(|e| e.into_inner()).set.contains(&key) {
             return false;
         }
-        let n = self.node.lock().unwrap();
+        let n = lock_node(&self.node);
         let floor = n.finalized_height().max(n.chain().ledger().reorg_base());
         !n.has_header(&key) && h.height > floor && h.height + OLD_ANNOUNCEMENT_DEPTH > n.height()
     }
@@ -2694,7 +2694,7 @@ impl Network {
     /// Check the header and seal of an announced block and fill it from the pools.
     fn examine(&self, p: &mut Partial) -> Work {
         {
-            let mut n = self.node.lock().unwrap();
+            let mut n = lock_node(&self.node);
             if n.has_header(&p.key) {
                 return Work::Known;
             }
@@ -2723,7 +2723,7 @@ impl Network {
             }
         }
         // A competing block at the same height carries what the first one took from the pools.
-        for b in self.recent.lock().unwrap().iter() {
+        for b in self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             for (tx, d) in b.body.payments.iter().zip(&b.payment_digests) {
                 p.offer_payment(tx, d);
             }
@@ -2738,7 +2738,7 @@ impl Network {
     /// are checked. It is announced to the other peers first, then its unknown proofs are
     /// verified without the node lock, then it is submitted.
     fn connect_rebuilt(&self, block: RelayBlock, from: PeerId) -> Offer {
-        if !self.seen.lock().unwrap().insert(block.key) {
+        if !self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(block.key) {
             return Offer::Known;
         }
         let block = Arc::new(block);
@@ -2747,10 +2747,10 @@ impl Network {
             Ok(b) => b,
             Err(e) => return outcome(Err(e)),
         };
-        let work = self.node.lock().unwrap().block_proofs(&incoming);
+        let work = lock_node(&self.node).block_proofs(&incoming);
         work.run(&incoming);
         let submitted = {
-            let mut n = self.node.lock().unwrap();
+            let mut n = lock_node(&self.node);
             if n.has_header(&block.key) {
                 return Offer::Known;
             }
@@ -2765,8 +2765,8 @@ impl Network {
 
     /// Drop a block key from the relay memory, so another copy of the block is looked at.
     fn forget(&self, key: &BlockKey) {
-        self.seen.lock().unwrap().remove(key);
-        self.recent.lock().unwrap().retain(|b| b.key != *key);
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.key != *key);
     }
 
     /// A block rebuilt from peer `id`'s announcement: complete it and connect it, or ask the
@@ -2774,7 +2774,7 @@ impl Network {
     /// reason to disconnect, if any.
     fn finish(&self, partial: Partial, id: PeerId, tx: &PeerTx, relay: &mut RelayState, below_finality: &mut bool) -> Option<String> {
         let key = partial.key;
-        let Some(block) = partial.complete_with(|h, base| self.node.lock().unwrap().chain().expected_body_root(h, base)) else {
+        let Some(block) = partial.complete_with(|h, base| lock_node(&self.node).chain().expected_body_root(h, base)) else {
             relay.asked_full = Some(key);
             tx.send(Msg::GetBlock { block: key });
             return None;
@@ -2795,7 +2795,7 @@ impl Network {
             Offer::Known | Offer::Header | Offer::Later => {}
         }
         // A heavier branch whose bodies this node lacks: ask this peer for them.
-        let refetch = self.node.lock().unwrap().take_refetch();
+        let refetch = lock_node(&self.node).take_refetch();
         if refetch.is_some() && !*below_finality {
             tx.send(self.get_blocks_from(tx, refetch));
         }
@@ -2805,7 +2805,7 @@ impl Network {
     /// FLUFF: broadcast a payment this node admitted to every peer except `except`.
     pub fn relay_payment(&self, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
         let msg = Msg::NewPayment { statement: statement.to_vec(), proof: proof.to_vec(), reference_height, proof_suite };
-        for p in self.peers.lock().unwrap().iter() {
+        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if Some(p.info.id) != except {
                 p.tx.send(msg.clone());
             }
@@ -2821,7 +2821,7 @@ impl Network {
     /// Peers a stem may go to: the outbound peers from the book, else the configured ones;
     /// never a seed.
     fn stem_relays(&self) -> Vec<PeerId> {
-        let peers = self.peers.lock().unwrap();
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let of = |k: PeerKind| peers.iter().filter(|p| p.info.kind == k).map(|p| p.info.id).collect::<Vec<_>>();
         let found = of(PeerKind::Discovered);
         if found.is_empty() {
@@ -2836,24 +2836,24 @@ impl Network {
     fn send_stem(&self, msg: Msg, first: PeerId, from: Option<PeerId>) -> Option<PeerId> {
         let mut order = vec![first];
         order.extend(self.stem_relays().into_iter().filter(|p| *p != first && Some(*p) != from));
-        let peers = self.peers.lock().unwrap();
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         order.into_iter().find(|id| peers.iter().find(|p| p.info.id == *id).is_some_and(|p| p.tx.send(msg.clone())))
     }
 
     fn route_payment(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, from: Option<PeerId>) {
         let relays = self.stem_relays();
-        let route = self.dandelion.lock().unwrap().d.route(Instant::now(), &relays, from);
+        let route = self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).d.route(Instant::now(), &relays, from);
         match route {
             Route::Fluff => self.fluff(id, statement, proof, reference_height, proof_suite, from),
             Route::Stem(relay) => {
                 // Embargo first, so a template made meanwhile does not include it.
-                self.node.lock().unwrap().set_payment_embargo(&id, true);
+                lock_node(&self.node).set_payment_embargo(&id, true);
                 let msg = Msg::NewStemPayment { statement: statement.to_vec(), proof: proof.to_vec(), reference_height, proof_suite };
                 let Some(relay) = self.send_stem(msg, relay, from) else {
                     return self.fluff(id, statement, proof, reference_height, proof_suite, from);
                 };
                 let start_timer = {
-                    let mut st = self.dandelion.lock().unwrap();
+                    let mut st = self.dandelion.lock().unwrap_or_else(|e| e.into_inner());
                     st.d.embargo(id, Instant::now());
                     if from.is_none() {
                         st.own.insert(id, (relay, false));
@@ -2870,18 +2870,18 @@ impl Network {
     /// End the stem here: release the payment for templates and broadcast it.
     fn fluff(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
         {
-            let mut st = self.dandelion.lock().unwrap();
+            let mut st = self.dandelion.lock().unwrap_or_else(|e| e.into_inner());
             st.d.clear(&id);
             st.own.remove(&id);
         }
-        self.node.lock().unwrap().set_payment_embargo(&id, false);
+        lock_node(&self.node).set_payment_embargo(&id, false);
         self.relay_payment(statement, proof, reference_height, proof_suite, except);
     }
 
     /// FLUFF: broadcast a stake transaction this node admitted to every peer except `except`.
     pub fn relay_stake(&self, tx: &StakeTx, except: Option<PeerId>) {
         let msg = Msg::stake(tx, false);
-        for p in self.peers.lock().unwrap().iter() {
+        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if Some(p.info.id) != except {
                 p.tx.send(msg.clone());
             }
@@ -2902,7 +2902,7 @@ impl Network {
         let relays = self.stem_relays();
         let vote = tx.kind == StakeKind::VoteBatch;
         let route = {
-            let mut st = self.dandelion.lock().unwrap();
+            let mut st = self.dandelion.lock().unwrap_or_else(|e| e.into_inner());
             // A vote's stem is short (each hop verifies it): a relay ends it at even odds, so
             // it is out well within the origin's embargo.
             if vote && from.is_some() && st.d.coin(VOTE_STEM_FLUFF) {
@@ -2914,12 +2914,12 @@ impl Network {
         match route {
             Route::Fluff => self.fluff_stake(id, tx, from),
             Route::Stem(relay) => {
-                self.node.lock().unwrap().set_stake_embargo(&id, true);
+                lock_node(&self.node).set_stake_embargo(&id, true);
                 let Some(relay) = self.send_stem(Msg::stake(tx, true), relay, from) else {
                     return self.fluff_stake(id, tx, from);
                 };
                 let start_timer = {
-                    let mut st = self.dandelion.lock().unwrap();
+                    let mut st = self.dandelion.lock().unwrap_or_else(|e| e.into_inner());
                     Self::embargo_stake(&mut st.d, id, vote);
                     if from.is_none() {
                         st.own.insert(id, (relay, false));
@@ -2945,17 +2945,17 @@ impl Network {
     /// End the stem here: release the stake transaction for templates and broadcast it.
     fn fluff_stake(&self, id: Digest64, tx: &StakeTx, except: Option<PeerId>) {
         {
-            let mut st = self.dandelion.lock().unwrap();
+            let mut st = self.dandelion.lock().unwrap_or_else(|e| e.into_inner());
             st.d.clear(&id);
             st.own.remove(&id);
         }
-        self.node.lock().unwrap().set_stake_embargo(&id, false);
+        lock_node(&self.node).set_stake_embargo(&id, false);
         self.relay_stake(tx, except);
     }
 
     /// Whether this node holds the stake transaction `id` on the stem.
     pub fn is_stake_embargoed(&self, id: &Digest64) -> bool {
-        self.dandelion.lock().unwrap().d.is_embargoed(id)
+        self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).d.is_embargoed(id)
     }
 
     /// Fluff every stem payment whose embargo expired; exits when none is left.
@@ -2964,7 +2964,7 @@ impl Network {
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(200));
             let expired = {
-                let mut st = net.dandelion.lock().unwrap();
+                let mut st = net.dandelion.lock().unwrap_or_else(|e| e.into_inner());
                 let e = st.d.expired(Instant::now());
                 if e.is_empty() && st.d.embargoed_count() == 0 {
                     st.timer_running = false;
@@ -2975,12 +2975,12 @@ impl Network {
             };
             for id in expired {
                 let (payment, stake) = {
-                    let n = net.node.lock().unwrap();
+                    let n = lock_node(&net.node);
                     (n.mempool().get(&id).cloned(), n.pooled_stake(&id))
                 };
                 // This node's own: along a second stem once, through another relay, before
                 // this node shows it to everyone.
-                let first = net.dandelion.lock().unwrap().own.get(&id).filter(|(_, again)| !again).map(|(r, _)| *r);
+                let first = net.dandelion.lock().unwrap_or_else(|e| e.into_inner()).own.get(&id).filter(|(_, again)| !again).map(|(r, _)| *r);
                 if let Some(first) = first {
                     let msg = payment
                         .as_ref()
@@ -2989,7 +2989,7 @@ impl Network {
                     let other = net.stem_relays().into_iter().find(|p| *p != first);
                     if let (Some(msg), Some(other)) = (msg, other) {
                         if let Some(r) = net.send_stem(msg, other, Some(first)) {
-                            let mut st = net.dandelion.lock().unwrap();
+                            let mut st = net.dandelion.lock().unwrap_or_else(|e| e.into_inner());
                             match &stake {
                                 Some(tx) => Self::embargo_stake(&mut st.d, id, tx.kind == StakeKind::VoteBatch),
                                 None => st.d.embargo(id, Instant::now()),
@@ -3011,7 +3011,7 @@ impl Network {
     }
 
     fn hello(&self) -> Msg {
-        let n = self.node.lock().unwrap();
+        let n = lock_node(&self.node);
         Msg::Hello { network: n.params().network.clone(), genesis: n.chain().ledger().genesis_id(), height: n.height() }
     }
 
@@ -3023,7 +3023,7 @@ impl Network {
     /// batch is not sent twice; once it is answered, or after [`SYNC_LEAD_TIMEOUT`] without an
     /// answer, any peer may be asked next.
     fn take_sync_lead(&self, peer: PeerId) -> bool {
-        let mut lead = self.sync_lead.lock().unwrap();
+        let mut lead = self.sync_lead.lock().unwrap_or_else(|e| e.into_inner());
         if lead.is_some_and(|(_, at, open)| open && at.elapsed() < SYNC_LEAD_TIMEOUT) {
             return false;
         }
@@ -3033,13 +3033,13 @@ impl Network {
 
     /// Make `peer` the lead with a request open, whoever held it: it just sent new blocks.
     fn keep_sync_lead(&self, peer: PeerId) -> bool {
-        *self.sync_lead.lock().unwrap() = Some((peer, Instant::now(), true));
+        *self.sync_lead.lock().unwrap_or_else(|e| e.into_inner()) = Some((peer, Instant::now(), true));
         true
     }
 
     /// `peer` answered a request for blocks.
     fn answered_sync_lead(&self, peer: PeerId) {
-        let mut lead = self.sync_lead.lock().unwrap();
+        let mut lead = self.sync_lead.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((p, at, open)) = lead.as_mut() {
             if *p == peer {
                 *open = false;
@@ -3050,7 +3050,7 @@ impl Network {
 
     /// Give up the lead held by `peer` (it disconnected).
     fn drop_sync_lead(&self, peer: PeerId) {
-        let mut lead = self.sync_lead.lock().unwrap();
+        let mut lead = self.sync_lead.lock().unwrap_or_else(|e| e.into_inner());
         if lead.is_some_and(|(p, _, _)| p == peer) {
             *lead = None;
         }
@@ -3060,7 +3060,7 @@ impl Network {
     /// side branch, so without it the peer would send the same batch again.
     /// Below the checkpoint, a pruning node asks a peer that speaks them for digest-form blocks.
     fn get_blocks_from(&self, tx: &PeerTx, hint: Option<z0_ledger::BlockId>) -> Msg {
-        let locator = hint.into_iter().chain(self.node.lock().unwrap().locator()).collect();
+        let locator = hint.into_iter().chain(lock_node(&self.node).locator()).collect();
         if tx.digest.load(Ordering::SeqCst) > 0 && self.wants_digest_form() {
             Msg::GetDigestBlocks { locator, below: crate::node::checkpoint_height() }
         } else {
@@ -3069,7 +3069,7 @@ impl Network {
     }
 
     fn wants_digest_form(&self) -> bool {
-        let n = self.node.lock().unwrap();
+        let n = lock_node(&self.node);
         n.prune_depth().is_some() && n.height() < crate::node::checkpoint_height()
     }
 
@@ -3082,7 +3082,7 @@ impl Network {
         // Unknown proofs of a block with valid work are verified without the lock, as on the
         // compact path; anything else is left to `submit_incoming` to refuse.
         let work = {
-            let n = self.node.lock().unwrap();
+            let n = lock_node(&self.node);
             if n.has_block(&id) {
                 return known;
             }
@@ -3098,14 +3098,14 @@ impl Network {
             work.run(&incoming);
         }
         let submitted = {
-            let mut n = self.node.lock().unwrap();
+            let mut n = lock_node(&self.node);
             if n.has_block(&id) {
                 return known;
             }
             work.submit(&mut n, incoming, (self.now)())
         };
         let submitted = crate::node::synced(&self.node, submitted);
-        let mut n = self.node.lock().unwrap();
+        let mut n = lock_node(&self.node);
         let offer = match submitted {
             Ok(_) if n.chain().is_detached(&id) => Offer::Header,
             r => outcome(r),
@@ -3127,7 +3127,7 @@ impl Network {
         }
         let known = Offered { offer: Offer::Known, stored: None, id: Some(id), refetch: None };
         let work = {
-            let n = self.node.lock().unwrap();
+            let n = lock_node(&self.node);
             if n.has_block(&id) {
                 return known;
             }
@@ -3141,14 +3141,14 @@ impl Network {
         };
         work.assume(&incoming);
         let submitted = {
-            let mut n = self.node.lock().unwrap();
+            let mut n = lock_node(&self.node);
             if n.has_block(&id) {
                 return known;
             }
             work.submit(&mut n, incoming, (self.now)())
         };
         let offer = outcome(crate::node::synced(&self.node, submitted));
-        let refetch = self.node.lock().unwrap().take_refetch();
+        let refetch = lock_node(&self.node).take_refetch();
         let known = matches!(offer, Offer::New | Offer::Header | Offer::Known);
         Offered { offer, stored: None, id: known.then_some(id), refetch }
     }
@@ -3167,7 +3167,7 @@ impl Network {
     ) {
         let outbound = kind != PeerKind::Inbound;
         let id = {
-            let mut n = self.next_id.lock().unwrap();
+            let mut n = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
             *n += 1;
             *n
         };
@@ -3212,21 +3212,21 @@ impl Network {
         tx.send(self.hello());
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
         let full_from = {
-            let n = self.node.lock().unwrap();
+            let n = lock_node(&self.node);
             crate::prune::limits(&n).map_or(0, |(main, _)| main + 1)
         };
         tx.send(Msg::GetBlock { block: digest_signal(full_from) });
         let key = self.conduct_key(addr, &identity);
         let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
         let addr_ok = Arc::new(AtomicBool::new(false));
-        self.peers.lock().unwrap().push(Peer { info, tx: tx.clone(), since: Instant::now(), addr_ok: addr_ok.clone() });
+        self.peers.lock().unwrap_or_else(|e| e.into_inner()).push(Peer { info, tx: tx.clone(), since: Instant::now(), addr_ok: addr_ok.clone() });
         let conn = Conn { id, key, kind, addr, target, identity, addr_ok };
         let net = self.clone();
         thread::spawn(move || {
             let _slot = slot;
             let mut reader = stream;
             let reason = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
-            net.peers.lock().unwrap().retain(|p| p.info.id != id);
+            net.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.info.id != id);
             net.drop_sync_lead(id);
             let _ = reader.shutdown(std::net::Shutdown::Both);
             let _ = reason;
@@ -3235,7 +3235,7 @@ impl Network {
 
     /// Score an invalid proof with reference height `r` (0: none, the context is deep state).
     fn invalid_proof(&self, id: PeerId, key: BanKey, r: u64, what: &str) -> bool {
-        let tip = self.node.lock().unwrap().height();
+        let tip = lock_node(&self.node).height();
         let points = if r != 0 && r + REORG_SLACK > tip { SCORE_INVALID_PROOF_NEAR_TIP } else { SCORE_INVALID_PROOF };
         self.misbehaved(id, key, points, what)
     }
@@ -3245,7 +3245,7 @@ impl Network {
     /// address book for a while, not scored.
     fn other_rules(&self, conn: &Conn, at: u64) -> String {
         if let Some(a) = conn.addr.filter(|_| conn.kind != PeerKind::Manual && conn.kind != PeerKind::Seed) {
-            self.book.lock().unwrap().shun(a, unix_now());
+            self.book.lock().unwrap_or_else(|e| e.into_inner()).shun(a, unix_now());
         }
         eprintln!("z0d: peer {} follows other consensus rules from height {at} (not upgraded?); disconnecting", conn.id);
         format!("other consensus rules from height {at}")
@@ -3255,7 +3255,7 @@ impl Network {
     /// finalized height, or below the reorg horizon.
     fn note_fork(&self, id: PeerId, below_finality: &mut bool, why: &str) {
         if !*below_finality {
-            let finalized = self.node.lock().unwrap().finalized_height();
+            let finalized = lock_node(&self.node).finalized_height();
             eprintln!("z0d: peer {id} is on a fork this node cannot follow, finalized height {finalized} ({why}); refusing its blocks");
         }
         *below_finality = true;
@@ -3322,7 +3322,7 @@ impl Network {
         let mut may_verify = |proof: &[u8]| proofs.try_take(proof.len() as f64);
         loop {
             // Checked again here: the chain may have reached the height while serving it.
-            if let Some(at) = split.filter(|at| *at <= (self.node.lock().unwrap().height() + 1).max(peer_height)) {
+            if let Some(at) = split.filter(|at| *at <= (lock_node(&self.node).height() + 1).max(peer_height)) {
                 return self.other_rules(conn, at);
             }
             // A peer on a fork below our finality is not asked for blocks again; if we dialed
@@ -3381,14 +3381,14 @@ impl Network {
                 hello_seen = true;
             }
             if let Some(at) = split {
-                let next = self.node.lock().unwrap().height() + 1;
+                let next = lock_node(&self.node).height() + 1;
                 if at <= next.max(peer_height) {
                     return self.other_rules(conn, at);
                 }
             }
             if below_finality && conn.kind == PeerKind::Discovered {
                 if let Some(a) = conn.addr {
-                    self.book.lock().unwrap().shun(a, unix_now());
+                    self.book.lock().unwrap_or_else(|e| e.into_inner()).shun(a, unix_now());
                 }
                 return "on a branch below the finalized height".into();
             }
@@ -3415,14 +3415,14 @@ impl Network {
             // whenever no request is open or the open one went unanswered.
             // A node that takes digest-form blocks first waits for the signal that follows them.
             let early = matches!(msg, Msg::Hello { .. }) || signal;
-            if hello_seen && !below_finality && peer_height > self.node.lock().unwrap().height() && !(early && self.wants_digest_form()) && self.take_sync_lead(id) {
+            if hello_seen && !below_finality && peer_height > lock_node(&self.node).height() && !(early && self.wants_digest_form()) && self.take_sync_lead(id) {
                 tx.send(self.get_blocks(tx));
             }
             match msg {
                 Msg::Rules { .. } => {}
                 Msg::Hello { network, genesis, height } => {
                     let (ours, our_height) = {
-                        let n = self.node.lock().unwrap();
+                        let n = lock_node(&self.node);
                         ((n.params().network.clone(), n.chain().ledger().genesis_id()), n.height())
                     };
                     if (network, genesis) != ours {
@@ -3452,7 +3452,7 @@ impl Network {
                     last_asked = Some(locator.clone());
                     // Only the positions under the lock; the blocks are read after it.
                     let ((refs, mut more), reader) = {
-                        let n = self.node.lock().unwrap();
+                        let n = lock_node(&self.node);
                         if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
                             tx.note_height(h);
                         }
@@ -3611,7 +3611,7 @@ impl Network {
                     };
                     // One block per peer is rebuilt at a time; its newer announcement wins.
                     relay.pending = None;
-                    if self.seen.lock().unwrap().set.contains(&partial.key) {
+                    if self.seen.lock().unwrap_or_else(|e| e.into_inner()).set.contains(&partial.key) {
                         continue;
                     }
                     match self.examine(&mut partial) {
@@ -3708,7 +3708,7 @@ impl Network {
                         continue;
                     }
                     let mut addrs: Vec<PeerAddr> =
-                        self.book.lock().unwrap().answer(ADDR_ANSWER, unix_now(), 1800).into_iter().filter(|(a, _)| Some(*a) != conn.addr).map(|(addr, seen)| PeerAddr { addr, seen }).collect();
+                        self.book.lock().unwrap_or_else(|e| e.into_inner()).answer(ADDR_ANSWER, unix_now(), 1800).into_iter().filter(|(a, _)| Some(*a) != conn.addr).map(|(addr, seen)| PeerAddr { addr, seen }).collect();
                     if let Some(me) = self.advertised() {
                         addrs.truncate(ADDR_ANSWER - 1);
                         addrs.insert(0, PeerAddr { addr: me, seen: unix_now() });
@@ -3755,7 +3755,7 @@ impl Network {
                         Err(PaymentRefusal::Duplicate) => {
                             let pid = payment_id(&PaymentTx { statement, proof, reference_height, proof_suite });
                             if self.is_embargoed(&pid) {
-                                let tx = self.node.lock().unwrap().mempool().get(&pid).cloned();
+                                let tx = lock_node(&self.node).mempool().get(&pid).cloned();
                                 if let Some(tx) = tx {
                                     self.fluff(pid, &tx.statement, &tx.proof, tx.reference_height, tx.proof_suite, Some(id));
                                 }
@@ -4042,6 +4042,29 @@ mod tests {
         assert!(tx.send(Msg::GetBlocks { locator: vec![] }));
         assert!(tx.send(Msg::GetAddr));
         assert!(!tx.dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_thread_that_panics_holding_peer_state_does_not_take_the_network_down() {
+        let (net, addr, dir) = quiet_node("poison", PeerLimits::default());
+        let n = net.clone();
+        let _ = thread::spawn(move || {
+            let _held = (n.peers.lock(), n.limits.lock(), n.book.lock(), n.inbound.lock(), n.conduct.lock());
+            panic!("a peer thread fails");
+        })
+        .join();
+        assert!(net.peers.is_poisoned() && net.limits.is_poisoned() && net.book.is_poisoned() && net.inbound.is_poisoned());
+        assert_eq!(net.limits().max_inbound, PeerLimits::default().max_inbound);
+        let mut c = raw(addr);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while net.peer_count() == 0 {
+            assert!(Instant::now() < deadline, "a new peer is still taken");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(c.recv().unwrap(), Msg::Hello { .. }));
+        assert_eq!(net.peers().len(), 1);
+        net.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn quiet_node(tag: &str, limits: PeerLimits) -> (Network, SocketAddr, std::path::PathBuf) {
