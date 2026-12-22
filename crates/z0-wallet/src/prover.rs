@@ -84,6 +84,10 @@ pub struct ProverConfig {
     /// shape needs more is made in steps with smaller shapes ([`ProverConfig::max_inputs`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit: Option<u64>,
+    /// Threads of the payment-air prover (`RAYON_NUM_THREADS`); `None`: all cores. Set for
+    /// proofs made side by side, never saved.
+    #[serde(skip)]
+    pub threads: Option<usize>,
 }
 
 /// The payment-air prover (`pa2-prover`) and the suite it proves for.
@@ -125,6 +129,7 @@ impl ProverConfig {
             device: None,
             pa2: None,
             memory_limit: None,
+            threads: None,
         }
     }
 
@@ -628,9 +633,16 @@ const PA2_WARM_SECS: u64 = 1800;
 /// when the wallet process ends. [`stop_pa2_server`] stops it explicitly.
 static PA2_SERVER: std::sync::Mutex<Option<Pa2Server>> = std::sync::Mutex::new(None);
 
+/// What a server was started with: suite, nice, device and threads.
+type ServerKey = (Pa2Config, Option<i32>, Option<String>, Option<usize>);
+
+fn server_key(cfg: &ProverConfig, p: &Pa2Config) -> ServerKey {
+    (p.clone(), cfg.nice, cfg.device.clone(), cfg.threads)
+}
+
 struct Pa2Server {
     /// The configuration it was started with (a different one restarts it).
-    key: (Pa2Config, Option<i32>, Option<String>),
+    key: ServerKey,
     /// The local process; `None` for a server behind a TCP address.
     child: Option<std::process::Child>,
     /// Its stdin pipe, or the socket.
@@ -707,7 +719,7 @@ pub fn warm_pa2_server(cfg: &ProverConfig, notes: usize) {
     let cfg = cfg.clone();
     let _ = std::thread::Builder::new().name("z0-pa2-warm".into()).spawn(move || {
         let mut held = PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (p.clone(), cfg.nice, cfg.device.clone());
+        let key = server_key(&cfg, &p);
         if !held.as_mut().is_some_and(|s| s.key == key && s.is_running()) {
             *held = start_pa2_server(&cfg, &p, &mut |_| {}, &AtomicBool::new(false), Instant::now()).ok();
         }
@@ -911,6 +923,7 @@ fn spawn_pa2_server(
         .arg("--cache")
         .arg(&p.cache)
         .args(device_arg(cfg, p).iter().flat_map(|d| ["--device", d.as_str()]))
+        .envs(cfg.threads.map(|t| ("RAYON_NUM_THREADS", t.to_string())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -923,7 +936,7 @@ fn spawn_pa2_server(
             return Err(WalletError::Format("pa2-prover: no pipes".into()));
         }
     };
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
+    let mut server = Pa2Server { key: server_key(cfg, p), child: Some(child), input: Box::new(stdin), lines: line_reader(stdout), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, "pa2-prover serve", Duration::from_secs(PA2_READY_SECS), progress, cancel, started)?;
     Ok(server)
 }
@@ -952,7 +965,7 @@ fn connect_pa2_server(cfg: &ProverConfig, p: &Pa2Config, address: &str, progress
     let stream = stream.ok_or_else(|| bad(last))?;
     let _ = stream.set_nodelay(true);
     let reader = stream.try_clone().map_err(|e| bad(e.to_string()))?;
-    let mut server = Pa2Server { key: (p.clone(), cfg.nice, cfg.device.clone()), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
+    let mut server = Pa2Server { key: server_key(cfg, p), child: None, input: Box::new(stream), lines: line_reader(reader), params_id: String::new(), backend: String::new(), warmed: Vec::new() };
     wait_ready(&mut server, &format!("remote prover {address}"), within, progress, cancel, started)?;
     Ok(server)
 }
@@ -1015,7 +1028,7 @@ fn request_proof(server: &mut Pa2Server, dev_net: Zeroizing<Vec<u8>>, limit: Opt
 /// configuration changed or it died). Under device `auto`, a CUDA server that dies before it is
 /// ready or during the proof is replaced by a CPU one, which proves the same input.
 fn prove_local(held: &mut Option<Pa2Server>, cfg: &ProverConfig, p: &Pa2Config, dev_net: Zeroizing<Vec<u8>>, progress: &mut dyn FnMut(&ProveProgress), cancel: &AtomicBool, started: Instant) -> Result<Vec<u8>, WalletError> {
-    let key = (p.clone(), cfg.nice, cfg.device.clone());
+    let key = server_key(cfg, p);
     if held.as_mut().is_some_and(|s| s.key != key || !s.is_running()) {
         *held = None;
     }
@@ -2003,6 +2016,48 @@ done
         assert_eq!(starts(), before + 2);
         assert!(Pa2Seat::seats(&cfg, 1, &["nohost".into()], limit, &slot).is_err());
         assert!(Pa2Seat::seats(&ProverConfig::default(), 2, &[], limit, &slot).is_err(), "the OpenVM prover has no seats");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Seats proving side by side share the cores: each server starts with the threads its
+    /// configuration gives, and a server of other threads is not reused.
+    #[cfg(unix)]
+    #[test]
+    fn seats_prove_with_the_threads_they_are_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-pa2-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "").unwrap();
+        let exe = d.join("ok.sh");
+        let j = "\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":\"p1\"";
+        std::fs::write(&exe, format!("#!/bin/sh\nif [ \"$1\" = info ]; then echo '{{{j}}}'; exit 0; fi\necho \"t${{RAYON_NUM_THREADS:-all}}\" >> \"$0.starts\"\necho '{{\"ready\":true,{j}}}'\nwhile read -r cmd hex; do echo \"{{\\\"proof\\\":\\\"$hex\\\"}}\"; done\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let starts = || std::fs::read_to_string(exe.with_extension("sh.starts")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+        let mut cfg = ProverConfig {
+            work_dir: Some(d.join("work")),
+            nice: None,
+            ..ProverConfig::pa2(Pa2Config { exe: exe.clone(), suite: 2, kind: "pa2-v1".into(), keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache") })
+        };
+        cfg.threads = Some(5);
+        let no = AtomicBool::new(false);
+        let input = b"{\"input\":[\"0x01abcd\"]}";
+        let seats = Pa2Seat::seats(&cfg, 2, &[], Duration::from_secs(1), &crate::prover_slot::ProverSlot::none()).unwrap();
+        std::thread::scope(|s| {
+            for seat in &seats {
+                s.spawn(|| assert_eq!(seat.prove(input, &mut |_| {}, &no).unwrap().proof, vec![0xab, 0xcd]));
+            }
+        });
+        assert_eq!(starts(), ["t5", "t5"]);
+        let mut held = None;
+        let p = cfg.pa2.clone().unwrap();
+        cfg.threads = None;
+        prove_local(&mut held, &cfg, &p, transport_bytes(input).unwrap(), &mut |_| {}, &no, Instant::now()).unwrap();
+        cfg.threads = Some(10);
+        prove_local(&mut held, &cfg, &p, transport_bytes(input).unwrap(), &mut |_| {}, &no, Instant::now()).unwrap();
+        prove_local(&mut held, &cfg, &p, transport_bytes(input).unwrap(), &mut |_| {}, &no, Instant::now()).unwrap();
+        assert_eq!(starts(), ["t5", "t5", "tall", "t10"]);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("\"threads\""), "never saved");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

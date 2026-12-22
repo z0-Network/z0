@@ -5,9 +5,9 @@
 //! payment goes out at once.
 //!
 //! A merge is a payment to this wallet itself with up to 8 inputs (the zero fee tier plus the
-//! chain's fee floor). Merges never take the exact note of a queued or prepared bond, never run
-//! while payments are queued or another proof is made, and they give way to anything the user
-//! starts.
+//! chain's fee floor). The merges of a round are proved side by side when the memory allows
+//! ([`parallel`]). They never take the exact note of a queued or prepared bond, never run while
+//! payments are queued or another proof is made, and they give way to anything the user starts.
 
 use serde::{Deserialize, Serialize};
 use z0_wallet::consolidate::{merging, plan_payable_skipping, unsettled_merges};
@@ -37,6 +37,9 @@ pub const MAX_IN_FLIGHT: usize = 12;
 /// Notes smaller than this cost about as much to merge as they hold, and are left as they are.
 pub const DUST: u64 = 3 * z0_wallet::FEE_FLOOR.1;
 
+/// Most merges proved at once.
+pub const MAX_PARALLEL: usize = 4;
+
 /// Whether `n` may be merged: not the exact note of a bond (`reserved` amounts) and not dust.
 fn free(n: &Note, reserved: &[u64]) -> bool {
     n.amount > DUST && !reserved.contains(&n.amount)
@@ -59,6 +62,13 @@ pub fn next_merges(scan: &ScanState, reserved: &[u64], merge_inputs: usize, prov
     let busy = |n: &Note| proving.iter().any(|g| g.contains(&n.commitment));
     let to_come = unsettled_merges(scan).count() + proving.len();
     plan_payable_skipping(scan, merge_inputs, merge_inputs, to_come, &|n| !free(n, reserved) || busy(n))
+}
+
+/// Merges of `inputs` notes to prove at once: as many as `memory` bytes hold (one when that is
+/// not known), at most one per four cores and [`MAX_PARALLEL`].
+pub fn parallel(memory: Option<u64>, cores: usize, inputs: usize) -> usize {
+    let by_memory = memory.map_or(1, |m| usize::try_from(m / z0_wallet::prover::peak_bytes(inputs)).unwrap_or(usize::MAX));
+    by_memory.min(cores / 4).clamp(1, MAX_PARALLEL)
 }
 
 /// The Balance page's line about the background merges (empty: nothing to say).
@@ -174,6 +184,19 @@ mod tests {
             submit(&mut w, g);
         }
         assert!(next_merges(&w, &[], 8, &[]).is_empty());
+    }
+
+    #[test]
+    fn proofs_at_once_follow_memory_and_cores() {
+        let gib = 1u64 << 30;
+        assert_eq!(parallel(None, 20, 8), 1, "memory not known");
+        assert_eq!(parallel(Some(16 * gib), 20, 8), 4);
+        assert_eq!(parallel(Some(5 * gib), 20, 8), 2, "2.4 GB each");
+        assert_eq!(parallel(Some(2 * gib), 20, 8), 1);
+        assert_eq!(parallel(Some(16 * gib), 8, 8), 2, "one per four cores");
+        assert_eq!(parallel(Some(16 * gib), 2, 8), 1);
+        assert_eq!(parallel(Some(64 * gib), 64, 8), MAX_PARALLEL);
+        assert_eq!(parallel(Some(4 * gib), 20, 4), 3, "4 -> 2 needs 1.35 GB");
     }
 
     #[test]

@@ -580,6 +580,17 @@ fn allow_foreground() {
     }
 }
 
+/// Physical memory free now: the background merges prove as many side by side as it holds.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn free_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // A plain struct the call fills in; only its size has to be set first.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
+}
+
 thread_local! {
     static WINDOW: RefCell<Option<slint::Weak<AppWindow>>> = const { RefCell::new(None) };
 }
@@ -646,6 +657,8 @@ fn main() -> Result<(), slint::PlatformError> {
     LOCAL.with(|l| l.borrow_mut().settings = settings.clone());
 
     let core = Core::new(settings, Some(settings_path), Box::new(provider), KdfParams::default(), Duration::from_secs(z0_wallet_gui::AUTO_SYNC_SECS));
+    #[cfg(windows)]
+    let core = core.with_free_memory(free_memory);
     let attesting = core.attesting();
     let weak = ui.as_weak();
     let worker = Rc::new(worker::spawn(core, move |ev| {

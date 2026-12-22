@@ -145,6 +145,7 @@ fn core(node: &Arc<Mutex<Node>>) -> Core {
         .with_idle_lock(None)
         .with_merge_poll(Duration::from_secs(1))
         .with_prove_override(prove)
+        .with_free_memory(|| None)
 }
 
 fn pass(p: &str) -> Secret {
@@ -403,6 +404,57 @@ fn after_the_background_merges_everything_goes_in_one_payment() {
     assert_eq!(mine(&node, "someone-else"), 1);
     drop(c);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The first round of background merges of 26 notes (six merges of four) with `gib` GB for
+/// proofs on 16 cores: the most proofs made at once, and the merges mined.
+fn side_by_side(tag: &str, gib: u64) -> (usize, usize) {
+    let (d, node) = setup_with(tag, 24);
+    let path = d.join("a.json");
+    let pw = std::str::from_utf8(PASS).unwrap();
+    let (running, most) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (r, m) = (running.clone(), most.clone());
+    let prove = Arc::new(move |p: &PreparedSend, _: &AtomicBool| {
+        m.fetch_max(r.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        r.fetch_sub(1, Ordering::SeqCst);
+        Ok(ProofOutput { proof: proof_for(&p.statement, &p.context), elapsed: Duration::from_millis(300), proof_suite: 1 })
+    });
+    let mut c = core(&node).with_prove_override(prove).with_cores(16);
+    let mut prover = c.settings().prover.clone();
+    prover.memory_limit = Some(gib << 30);
+    c.handle(Command::SaveProver(prover), Instant::now());
+    let t0 = Instant::now();
+    c.start(t0);
+    let ev = c.handle(Command::SignIn { path: path.clone(), pass: pass(pw) }, t0);
+    assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::SignIn, result: Ok(_) })), "{ev:?}");
+    for i in 1.. {
+        assert!(i < 30, "never synced");
+        let ev = c.tick(t0 + Duration::from_secs(i));
+        if ev.iter().any(|e| matches!(e, Event::Sync(s) if format!("{s:?}").starts_with("Synced"))) {
+            break;
+        }
+    }
+    let (mut now, t, mut quiet) = (t0 + Duration::from_secs(40), Instant::now(), 0);
+    while quiet < 3 {
+        assert!(t.elapsed() < Duration::from_secs(60), "the round never ended");
+        now += Duration::from_secs(1);
+        c.tick(now);
+        quiet = if c.is_proving() { 0 } else { quiet + 1 };
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mined = mine(&node, "someone-else");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+    (most.load(Ordering::SeqCst), mined)
+}
+
+/// The merges of a round are proved side by side, as many as the memory holds (a merge of
+/// four notes needs about 1.35 GB), and they are the same merges either way.
+#[test]
+fn a_round_of_merges_is_proved_side_by_side_within_the_memory() {
+    assert_eq!(side_by_side("gui-tidy-wide", 5), (3, 6));
+    assert_eq!(side_by_side("gui-tidy-narrow", 2), (1, 6));
 }
 
 /// A wallet of small pool payouts (8 notes of 17 Z0, none near a bond): Stake merges them

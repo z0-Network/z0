@@ -63,8 +63,9 @@ zbus = { version = "=5.19.0", default-features = false, features = ["blocking-ap
 # and monitors (the same arboard Slint's winit backend uses there).
 [target.'cfg(windows)'.dependencies]
 arboard = { version = "=3.7.0", default-features = false }
-# A second launch lets the running wallet take the foreground.
-windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+# A second launch lets the running wallet take the foreground; the free memory sizes the
+# background merges.
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
 
 # Linux/BSD: Slint's font stack loads fontconfig at run time instead of linking it, so building
 # needs no libfontconfig development package. (A feature of Slint's internal i-slint-common,
