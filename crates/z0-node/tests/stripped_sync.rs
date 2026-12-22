@@ -12,7 +12,7 @@ use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, U320};
-use z0_node::node::set_test_checkpoints;
+use z0_node::node::{set_test_checkpoints, synced, Incoming};
 use z0_node::p2p::{digest_signal, Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL};
 use z0_node::transport::Identity;
 use z0_node::{prune, rpc, snapshot, store, NetworkParams, Node};
@@ -91,8 +91,13 @@ fn pay(node: &Mutex<Node>, n: u8) {
 
 /// Blocks `heights` of one payment each.
 fn chain(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>) {
+    branch(node, heights, 0);
+}
+
+/// As `chain`, with payments of its own: another branch at the same heights.
+fn branch(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>, salt: u8) {
     for h in heights {
-        pay(node, h as u8);
+        pay(node, salt + h as u8);
         let time = T0 + 30 * h;
         let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
         let target = U320::from_le_bytes(&t.header.target);
@@ -333,6 +338,57 @@ fn off_the_checkpointed_chain_a_new_node_takes_every_block_whole() {
     net_b.connect(addr_a).unwrap();
     wait_for("b to sync from a", || tip(&b) == tip(&a));
     assert!(digest_heights(&db).is_empty());
+}
+
+/// Blocks `heights` of `from`, whole or in digest form as a peer below the checkpoint sends them.
+fn take(node: &Mutex<Node>, from: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>, digest_form: bool) {
+    for h in heights {
+        let block = WireBlock::from(from.lock().unwrap().best_block_at(h).unwrap().1);
+        let submitted = if digest_form {
+            let (wire, digest) = z0_node::stripped::wire(block);
+            assert!(digest);
+            let incoming = Incoming::digest_form(&wire.header, &wire.seal, &wire.body).unwrap();
+            let mut n = node.lock().unwrap();
+            let work = n.block_proofs(&incoming);
+            work.assume(&incoming);
+            work.submit(&mut n, incoming, now())
+        } else {
+            let incoming = Incoming::decode(&block.header, &block.seal, &block.body).unwrap();
+            let mut n = node.lock().unwrap();
+            let work = n.block_proofs(&incoming);
+            work.run(&incoming);
+            work.submit(&mut n, incoming, now())
+        };
+        if let Err(e) = synced(node, submitted) {
+            panic!("block {h}: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn with_its_tip_off_the_checkpointed_chain_a_node_takes_whole_blocks_and_returns_to_it() {
+    let _serial = serial();
+    let (da, db, dc) = (dir("tie-main"), dir("tie-node"), dir("tie-side"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=10);
+    set_test_checkpoints(ids(&a, 10));
+    let c = open(&dc);
+    c.lock().unwrap().set_prune_depth(None);
+    take(&c, &a, 1..=5, false);
+    branch(&c, 6..=6, 100);
+    let b = open(&db);
+    take(&b, &a, 1..=5, true);
+    take(&b, &c, 6..=6, false);
+    assert_eq!(tip(&b), tip(&c));
+
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to reach the checkpointed chain", || tip(&b) == tip(&a));
+    assert!(!digest_heights(&db).contains(&6));
+    set_test_checkpoints(vec![]);
 }
 
 #[test]

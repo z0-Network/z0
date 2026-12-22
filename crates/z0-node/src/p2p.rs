@@ -3178,9 +3178,14 @@ impl Network {
         }
     }
 
+    /// With its tip off the checkpointed chain a node asks for whole blocks, which it can
+    /// connect from any branch.
     fn wants_digest_form(&self) -> bool {
         let n = lock_node(&self.node);
-        n.prune_depth().is_some() && n.height() < crate::node::checkpoint_height()
+        let height = n.height();
+        n.prune_depth().is_some()
+            && height < crate::node::checkpoint_height()
+            && (height == 0 || crate::node::assumed_valid(height, &n.chain().ledger().tip_id()))
     }
 
     fn offer(&self, b: WireBlock) -> Offered {
