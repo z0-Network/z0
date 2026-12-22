@@ -744,6 +744,10 @@ pub struct Node {
     binding: z0_relation::Digest64,
     checkpointed: u64,
     checkpoint_every: u64,
+    /// A checkpoint taken by `submit_incoming`, written after the lock is released.
+    checkpoint_due: Option<checkpoint::Due>,
+    checkpoints_taken: u64,
+    checkpoint_writer: Arc<checkpoint::Writer>,
     dir: std::path::PathBuf,
     reader: Arc<BlockReader>,
     /// Suite 1 verifier. `None`: suite-1 payments refused (no verifier configured).
@@ -1138,6 +1142,9 @@ impl Node {
             binding,
             checkpointed: 0,
             checkpoint_every: CHECKPOINT_EVERY,
+            checkpoint_due: None,
+            checkpoints_taken: 0,
+            checkpoint_writer: Arc::default(),
             dir: dir.to_path_buf(),
             reader,
             verifier,
@@ -1689,6 +1696,11 @@ impl Node {
         }
         let (outcome, sync) = self.submit_incoming(Incoming::decode(header, seal, body)?, now)?;
         sync.run().map_err(|e| self.poison(e))?;
+        if let Some(due) = self.checkpoint_due.take() {
+            if let Err(e) = self.checkpoint_writer.write(due) {
+                eprintln!("z0d: checkpoint not written: {e}");
+            }
+        }
         Ok(outcome)
     }
 
@@ -1771,8 +1783,9 @@ impl Node {
             return Err(self.poison(e));
         }
         if self.height() >= self.checkpointed + self.checkpoint_every {
-            if let Err(e) = self.checkpoint() {
-                eprintln!("z0d: checkpoint not written: {e}");
+            match self.take_checkpoint() {
+                Ok(due) => self.checkpoint_due = Some(due),
+                Err(e) => eprintln!("z0d: checkpoint not written: {e}"),
             }
         }
         self.prune_relay_pool();
@@ -1782,6 +1795,12 @@ impl Node {
     /// Write the checkpoint of the current state (see `checkpoint`): the block store, the
     /// archive and the witness files are synced first.
     pub fn checkpoint(&mut self) -> Result<(), String> {
+        let due = self.take_checkpoint()?;
+        self.checkpoint_writer.write(due).map_err(|e| e.to_string())
+    }
+
+    /// The parts of a checkpoint of the current state, its files synced, to write later.
+    fn take_checkpoint(&mut self) -> Result<checkpoint::Due, String> {
         self.checkpointed = self.height();
         if let Some(e) = &self.leaves_error {
             return Err(format!("witness index disabled: {e}"));
@@ -1799,7 +1818,8 @@ impl Node {
             leaves: self.leaves.parts(),
             chain,
         };
-        checkpoint::write(&self.dir, &self.binding, &parts).map_err(|e| e.to_string())
+        self.checkpoints_taken += 1;
+        Ok(checkpoint::Due { seq: self.checkpoints_taken, dir: self.dir.clone(), binding: self.binding, parts })
     }
 
     fn poison(&mut self, e: std::io::Error) -> NodeError {
@@ -2453,6 +2473,13 @@ pub fn synced(node: &Mutex<Node>, submitted: Result<(Submitted, PendingSync), No
     let (outcome, sync) = submitted?;
     if let Err(e) = sync.run() {
         return Err(lock_node(&node).poison(e));
+    }
+    let (due, writer) = {
+        let mut n = lock_node(&node);
+        (n.checkpoint_due.take(), n.checkpoint_writer.clone())
+    };
+    if let Some(e) = due.and_then(|due| writer.write(due).err()) {
+        eprintln!("z0d: checkpoint not written: {e}");
     }
     // A reorganization may also come from a followed branch, whatever this block's outcome.
     return_folded(node);

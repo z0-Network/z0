@@ -7,9 +7,13 @@
 //! the lengths it records are always on disk. Anything that does not match (another build or
 //! network, a bad checksum, a state that fails the ledger's own checks) is ignored and the
 //! whole block store is replayed instead.
+//!
+//! A node takes the parts of a checkpoint under its lock and may write them after releasing
+//! it ([`Due`], [`Writer`]); a checkpoint taken earlier never replaces a later one.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sha3::{Digest, Sha3_512};
 use z0_ledger::snap::{Reader, Snap};
@@ -70,6 +74,31 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
 
 fn path(dir: &Path) -> PathBuf {
     dir.join(CHECKPOINT_FILE)
+}
+
+/// A checkpoint taken and not yet written: the `seq`-th of its node.
+pub struct Due {
+    pub seq: u64,
+    pub dir: PathBuf,
+    pub binding: Digest64,
+    pub parts: NodeParts,
+}
+
+/// Writes the checkpoints of one node in the order they were taken.
+#[derive(Default)]
+pub struct Writer(Mutex<u64>);
+
+impl Writer {
+    /// Write `due` unless a later checkpoint was written already.
+    pub fn write(&self, due: Due) -> io::Result<()> {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if due.seq <= *last {
+            return Ok(());
+        }
+        write(&due.dir, &due.binding, &due.parts)?;
+        *last = due.seq;
+        Ok(())
+    }
 }
 
 pub fn write(dir: &Path, binding: &Digest64, parts: &NodeParts) -> io::Result<()> {
@@ -136,5 +165,26 @@ mod tests {
             assert!(all[i + 1..].iter().all(|b| b != a), "binding {i} repeats");
         }
         assert_eq!(binding(&plain), binding(&plain.clone()));
+    }
+
+    #[test]
+    fn a_checkpoint_taken_earlier_never_replaces_a_later_one() {
+        let dir = std::env::temp_dir().join(format!("z0-checkpoint-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binding = [7; 64];
+        let due = |seq: u64| Due {
+            seq,
+            dir: dir.clone(),
+            binding,
+            parts: NodeParts { store_end: seq, last_time: 0, refs: 0, blocks: vec![], leaves: LeafParts { from: 0, heights: vec![], first: 0, leaves: vec![] }, chain: vec![] },
+        };
+        let writer = Writer::default();
+        writer.write(due(2)).unwrap();
+        writer.write(due(1)).unwrap();
+        assert_eq!(read(&dir, &binding).unwrap().unwrap().store_end, 2);
+        writer.write(due(3)).unwrap();
+        assert_eq!(read(&dir, &binding).unwrap().unwrap().store_end, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
