@@ -395,6 +395,8 @@ msgstr "Node offline: z0d ist nicht erreichbar"
         let texts = [
             SendStatus::Proving { elapsed_secs: 504, percent: 42 }.label(),
             SyncStatus::Synced { tip: 24_513, new_notes: 0, rewound: 0 }.label(),
+            SyncStatus::Unchecked { tip: 24_513, blocks: 99 }.label(),
+            SyncStatus::ReceiveFailed { tip: 24_513, error: "node offline".into() }.label(),
             NodeStatus::Online { network: "z0-main".into(), height: 24_513 }.label(),
             crate::format::age(12),
             crate::platform::node::connecting(3),

@@ -2727,3 +2727,13 @@ msgstr "Đang gộp {} khoản thanh toán thành một note (khoảng {} phút)
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Một máy tính khác cũng đang chứng thực bond {}. Chỉ bật tự chứng thực trên một máy tính."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} khối có thanh toán chưa được kiểm tra: đăng nhập để xem các khoản thanh toán đến"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "Đã cập nhật ở độ cao {}, chưa kiểm tra được thanh toán đến: {}"

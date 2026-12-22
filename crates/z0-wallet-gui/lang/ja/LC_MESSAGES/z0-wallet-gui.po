@@ -2727,3 +2727,13 @@ msgstr "{} 件の支払いを 1 つのノートに統合中 (約 {} 分)"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "別のコンピューターもボンド {} を証明しています。自動証明は1台のコンピューターだけでオンにしてください。"
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "支払いを含む {} 個のブロックがまだ確認されていません: サインインすると受け取った支払いが表示されます"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "高さ {} まで最新、受け取った支払いは未確認: {}"

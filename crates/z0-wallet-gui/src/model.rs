@@ -1166,6 +1166,10 @@ pub enum SyncStatus {
     Idle,
     Syncing,
     Synced { tip: u64, new_notes: usize, rewound: u64 },
+    /// Synced without the keys: `blocks` blocks with payments wait for a sign-in.
+    Unchecked { tip: u64, blocks: usize },
+    /// Synced, but the search for incoming payments failed.
+    ReceiveFailed { tip: u64, error: String },
     Failed(String),
 }
 
@@ -1185,6 +1189,8 @@ impl SyncStatus {
                 }
                 s
             }
+            Self::Unchecked { blocks, .. } => format!("{} blocks with payments not checked yet: sign in to see incoming payments", format::count(*blocks as u64)),
+            Self::ReceiveFailed { tip, error } => format!("Up to date at height {}, incoming payments not checked: {error}", format::count(*tip)),
             Self::Failed(m) => format!("Sync failed: {m}"),
         }
     }
@@ -1606,5 +1612,13 @@ mod tests {
         assert_eq!(SyncStatus::Synced { tip: 1000, new_notes: 0, rewound: 0 }.label(), "Up to date at height 1,000");
         assert_eq!(SyncStatus::Synced { tip: 7, new_notes: 1, rewound: 2 }.label(), "Synced to height 7, 1 new note, 2 blocks rewound (reorg)");
         assert!(SyncStatus::Failed("x".into()).label().starts_with("Sync failed"));
+        assert_eq!(
+            SyncStatus::Unchecked { tip: 7, blocks: 1_204 }.label(),
+            "1,204 blocks with payments not checked yet: sign in to see incoming payments"
+        );
+        assert_eq!(
+            SyncStatus::ReceiveFailed { tip: 7, error: "node offline".into() }.label(),
+            "Up to date at height 7, incoming payments not checked: node offline"
+        );
     }
 }

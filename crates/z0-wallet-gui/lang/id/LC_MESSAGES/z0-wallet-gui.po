@@ -2727,3 +2727,13 @@ msgstr "Menggabungkan {} pembayaran menjadi satu catatan (sekitar {} mnt)"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Komputer lain juga mengatestasi bond {}. Aktifkan atestasi otomatis di satu komputer saja."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} blok berisi pembayaran belum diperiksa: masuk untuk melihat pembayaran masuk"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "Terbaru di tinggi {}, pembayaran masuk belum diperiksa: {}"

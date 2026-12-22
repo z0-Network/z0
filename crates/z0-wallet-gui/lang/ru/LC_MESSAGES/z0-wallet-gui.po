@@ -2731,3 +2731,13 @@ msgstr "Объединение платежей ({}) в одну ноту, пр�
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Другой компьютер тоже аттестует бонд {}. Оставьте автоаттестацию включённой только на одном компьютере."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} блоков с платежами ещё не проверено: войдите, чтобы увидеть входящие платежи"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "Актуально на высоте {}, входящие платежи не проверены: {}"

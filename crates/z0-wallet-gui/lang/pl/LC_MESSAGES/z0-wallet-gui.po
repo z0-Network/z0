@@ -2731,3 +2731,13 @@ msgstr "Scalanie płatności ({}) w jedną notatkę, około {} min"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Inny komputer również atestuje bond {}. Pozostaw auto-atestację włączoną tylko na jednym komputerze."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} bloków z płatnościami jeszcze nie sprawdzono: zaloguj się, aby zobaczyć płatności przychodzące"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "Aktualne na wysokości {}, płatności przychodzące niesprawdzone: {}"

@@ -454,10 +454,10 @@ fn apply(ui: &AppWindow, ev: Event) {
             s.set_sync_state(match st {
                 SyncStatus::Idle => SyncState::Idle,
                 SyncStatus::Syncing => SyncState::Syncing,
-                SyncStatus::Synced { .. } => SyncState::Synced,
-                SyncStatus::Failed(_) => SyncState::Failed,
+                SyncStatus::Synced { .. } | SyncStatus::Unchecked { .. } => SyncState::Synced,
+                SyncStatus::Failed(_) | SyncStatus::ReceiveFailed { .. } => SyncState::Failed,
             });
-            if matches!(st, SyncStatus::Synced { .. }) {
+            if matches!(st, SyncStatus::Synced { .. } | SyncStatus::Unchecked { .. } | SyncStatus::ReceiveFailed { .. }) {
                 LOCAL.with(|l| l.borrow_mut().last_sync = Some(Instant::now()));
                 refresh_age(ui);
             }

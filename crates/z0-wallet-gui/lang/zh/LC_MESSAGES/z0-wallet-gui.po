@@ -2727,3 +2727,13 @@ msgstr "正在将 {} 笔付款合并为一张票据(约 {} 分钟)"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "另一台计算机也在为质押单 {} 见证。请只在一台计算机上开启自动见证。"
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} 个含付款的区块尚未检查：登录后即可看到收到的付款"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "已同步到高度 {}，未能检查收到的付款：{}"

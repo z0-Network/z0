@@ -2729,3 +2729,13 @@ msgstr "{} ödeme tek nota birleştiriliyor (yaklaşık {} dk)"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Başka bir bilgisayar da bond {} için tasdik yapıyor. Otomatik tasdiki yalnızca bir bilgisayarda açık tutun."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "Ödeme içeren {} blok henüz kontrol edilmedi: gelen ödemeleri görmek için oturum açın"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "{} yüksekliğinde güncel, gelen ödemeler kontrol edilemedi: {}"

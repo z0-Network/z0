@@ -2728,3 +2728,13 @@ msgstr ""
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr ""
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr ""
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr ""

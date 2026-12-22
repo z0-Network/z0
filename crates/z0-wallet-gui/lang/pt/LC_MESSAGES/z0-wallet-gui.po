@@ -2729,3 +2729,13 @@ msgstr "A juntar {} pagamentos numa nota (cerca de {} min)"
 #, c-format
 msgid "Another computer also attests bond {}. Keep auto attest on one computer only."
 msgstr "Outro computador também atesta o bond {}. Mantenha a atestação automática ativa em um só computador."
+
+#: src/model.rs
+#, c-format
+msgid "{} blocks with payments not checked yet: sign in to see incoming payments"
+msgstr "{} blocos com pagamentos ainda não verificados: entre para ver os pagamentos recebidos"
+
+#: src/model.rs
+#, c-format
+msgid "Up to date at height {}, incoming payments not checked: {}"
+msgstr "Atualizado na altura {}, pagamentos recebidos não verificados: {}"

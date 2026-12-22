@@ -268,6 +268,16 @@ fn unlock_with(held: Option<&Held>, wallet: &Wallet, pass: &[u8]) -> Result<Arc<
     }
 }
 
+/// The status line after a full sync: a failed search for payments (`received`), or, without
+/// the keys, the blocks whose payments wait for a sign-in.
+fn sync_status(rep: &z0_wallet::SyncReport, received: &Result<(), WalletError>, signed_in: bool, undecrypted: usize) -> SyncStatus {
+    match received {
+        Err(e) => SyncStatus::ReceiveFailed { tip: rep.tip_height, error: e.to_string() },
+        Ok(()) if !signed_in && undecrypted > 0 => SyncStatus::Unchecked { tip: rep.tip_height, blocks: undecrypted },
+        Ok(()) => SyncStatus::Synced { tip: rep.tip_height, new_notes: rep.new_notes, rewound: rep.rewound_blocks },
+    }
+}
+
 /// Queued payments confirmed longer ago than this before a sign-in need the passphrase again.
 pub const QUEUE_RECONFIRM_SECS: u64 = 48 * 3600;
 
@@ -430,6 +440,8 @@ pub struct Core {
     bonds_searched: bool,
     /// The registry size when the open wallet was last matched against it.
     registry_seen: Option<usize>,
+    /// The last error of the search for payments, logged once.
+    receive_error: Option<String>,
     /// The queued payments wait for the passphrase again (old when the wallet was signed in).
     queue_held: bool,
     /// The amount on the Stake page whose bond notes are prepared ahead.
@@ -629,6 +641,7 @@ impl Core {
             held: None,
             bonds_searched: false,
             registry_seen: None,
+            receive_error: None,
             queue_held: false,
             prep: None,
             stake_after: None,
@@ -2561,10 +2574,11 @@ impl Core {
                     Ok(rep) => {
                         new_chain = rep.new_chain;
                         let mut changed = rep.scanned_blocks > 0 || rep.rewound_blocks > 0 || rep.new_chain;
+                        let mut received = Ok(());
                         if let (Some(keys), Ok(rpc)) = (&keys, conn.as_mut()) {
                             let (w, path, rpc) = (&mut o.wallet, &o.path, rpc.as_mut());
                             bind_owner(w, rpc, pa2.as_deref());
-                            let _ = receive(w, keys, rpc);
+                            received = receive(w, keys, rpc).map(|_| ());
                             top_up_claims(w, rpc, |w, e| stake::top_up_open_bonds(w, keys, path, e));
                             if let Some(prover) = &register {
                                 registration = registration_with_funds(w, keys, rpc, prover.as_ref(), &fork);
@@ -2572,9 +2586,21 @@ impl Core {
                             changed = true;
                         } else if let (Some(keys), Ok(rpc)) = (&held, conn.as_mut()) {
                             // Signed in: payments and change show up at each sync.
-                            if receive(&mut o.wallet, keys, rpc.as_mut()).is_ok_and(|r| r.new_notes > 0 || r.spent_found > 0 || r.nullifiers_learned > 0) {
-                                changed = true;
+                            match receive(&mut o.wallet, keys, rpc.as_mut()) {
+                                Ok(r) => changed |= r.new_notes > 0 || r.spent_found > 0 || r.nullifiers_learned > 0,
+                                Err(e) => received = Err(e),
                             }
+                        }
+                        let signed_in = keys.is_some() || held.is_some();
+                        let status = sync_status(&rep, &received, signed_in, o.wallet.scan().undecrypted.len());
+                        if let Err(e) = &received {
+                            let line = format!("receive failed: {e}");
+                            if self.receive_error.as_deref() != Some(line.as_str()) {
+                                crate::log::line(&line);
+                            }
+                            self.receive_error = Some(line);
+                        } else {
+                            self.receive_error = None;
                         }
                         let saved = if changed { o.wallet.save(&o.path) } else { Ok(()) };
                         match conn.as_mut().ok().and_then(|rpc| peerless(rpc.as_mut())) {
@@ -2583,7 +2609,7 @@ impl Core {
                         }
                         out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
                         match saved {
-                            Ok(()) => out.push(Event::Sync(SyncStatus::Synced { tip: rep.tip_height, new_notes: rep.new_notes, rewound: rep.rewound_blocks })),
+                            Ok(()) => out.push(Event::Sync(status)),
                             Err(e) => out.push(Event::Sync(SyncStatus::Failed(format!("could not save the wallet file: {e}")))),
                         }
                         if let Ok(rpc) = conn.as_mut() {
@@ -3328,6 +3354,29 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) > 0);
         assert!(c.open.as_ref().unwrap().keys.is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_wallet_not_signed_in_says_its_payments_wait() {
+        let d = dir("unchecked");
+        let t0 = Instant::now();
+        let mut c = core(Box::new(Genesis));
+        let wp = d.join("w.json");
+        assert!(done(&c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0), Op::Create).is_ok());
+        c.open.as_mut().unwrap().wallet.scan_mut().undecrypted = vec![0];
+        let ev = c.tick(t0);
+        assert!(ev.contains(&Event::Sync(SyncStatus::Unchecked { tip: 0, blocks: 1 })), "{ev:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_sync_status_names_a_failed_or_waiting_payment_search() {
+        let rep = z0_wallet::SyncReport { tip_height: 900, new_notes: 2, ..Default::default() };
+        let failed: Result<(), WalletError> = Err(WalletError::Node("getblocks: busy".into()));
+        assert_eq!(sync_status(&rep, &failed, true, 4), SyncStatus::ReceiveFailed { tip: 900, error: failed.as_ref().unwrap_err().to_string() });
+        assert_eq!(sync_status(&rep, &Ok(()), false, 4), SyncStatus::Unchecked { tip: 900, blocks: 4 });
+        assert_eq!(sync_status(&rep, &Ok(()), false, 0), SyncStatus::Synced { tip: 900, new_notes: 2, rewound: 0 });
+        assert_eq!(sync_status(&rep, &Ok(()), true, 4), SyncStatus::Synced { tip: 900, new_notes: 2, rewound: 0 });
     }
 
     #[test]
