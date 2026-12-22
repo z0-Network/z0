@@ -214,6 +214,42 @@ fn a_seed_lets_go_of_nodes_that_have_other_peers() {
     }
 }
 
+/// A node whose peers all drop goes back to a seed; so does one whose tip is stuck, whatever
+/// its peer count.
+#[test]
+fn a_node_goes_back_to_a_seed_when_its_peers_drop_or_its_tip_is_stuck() {
+    let seed = peer("back-seed", PeerLimits::default(), true);
+    // An old tip: the node is stuck as soon as its tip has not moved for `stale_tip`.
+    mine(&seed, now() - 7200, 85);
+    let others: Vec<Peer> = ["ba", "bb", "bc"].iter().map(|t| peer(t, PeerLimits::default(), true)).collect();
+    for o in &others {
+        o.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to learn the three public nodes", 30, || seed.net.address_count() >= 3);
+    let wallet = peer("back-wallet", PeerLimits::default(), false);
+    wallet.net.discover(vec![seed.target()]);
+    wait_for("the wallet to dial the three", 30, || wallet.kinds(PeerKind::Discovered) == 3);
+    wait_for("the seed to be released", 60, || wallet.kinds(PeerKind::Seed) == 0);
+
+    wallet.net.set_discovery(Discovery { stale_tip: Duration::from_secs(3), ..wallet.net.discovery() });
+    wait_for("the stuck wallet to dial a seed", 30, || wallet.kinds(PeerKind::Seed) == 1);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(wallet.kinds(PeerKind::Seed), 1, "kept while the tip is stuck");
+
+    let fresh = peer("back-fresh", PeerLimits::default(), false);
+    fresh.net.discover(vec![seed.target()]);
+    wait_for("the fresh wallet to dial the three", 30, || fresh.kinds(PeerKind::Discovered) == 3);
+    wait_for("the seed to be released", 60, || fresh.kinds(PeerKind::Seed) == 0);
+    for o in &others {
+        o.net.shutdown();
+    }
+    wait_for("the wallet to go back to the seed once its peers are gone", 30, || fresh.kinds(PeerKind::Discovered) == 0 && fresh.kinds(PeerKind::Seed) == 1);
+    for p in others.iter().chain([&seed, &wallet, &fresh]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
 #[test]
 fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
     // A seed with two inbound slots that never evicts.

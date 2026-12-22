@@ -817,10 +817,10 @@ fn seed_connections(peers: &[(PeerInfo, Instant, Option<Instant>)], seed_addrs: 
 }
 
 /// Whether the seeds may go: `settled` book peers (not seeds) connected for [`SEED_SETTLE`],
-/// at least half the outbound target but never more than [`SEED_FLOOR`] + 1, and the tip not
-/// stuck.
-fn seeds_may_go(settled: usize, target_outbound: usize, stuck: bool) -> bool {
-    !stuck && settled >= (target_outbound / 2).clamp(1, SEED_FLOOR + 1)
+/// at least half the outbound target but never more than [`SEED_FLOOR`] + 1, the tip not
+/// stuck and the node not syncing.
+fn seeds_may_go(settled: usize, target_outbound: usize, stuck: bool, syncing: bool) -> bool {
+    !stuck && !syncing && settled >= (target_outbound / 2).clamp(1, SEED_FLOOR + 1)
 }
 
 /// Wait up to `wait` for the first bytes of a newcomer's handshake.
@@ -2426,7 +2426,11 @@ impl Network {
                 }
             }
         }
-        if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck) {
+        let syncing = !seeds_up.is_empty() && {
+            let best = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.tx.height()).max().unwrap_or(0);
+            best > lock_node(&self.node).height() + BEHIND_BLOCKS
+        };
+        if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck, syncing) {
             for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| seeds_up.contains(&p.info.id)) {
                 let name = p.info.target.clone().or_else(|| p.info.addr.map(|a| a.to_string())).unwrap_or_else(|| "?".into());
                 eprintln!("z0d: {discovered} other peers connected: seed {name} released");
@@ -4510,10 +4514,11 @@ mod tests {
         let seeds: HashSet<SocketAddr> = [at(3)].into();
         // A book peer at a seed's address is a seed; an inbound or configured one is not.
         assert_eq!(seed_connections(&peers, &seeds), vec![1, 3]);
-        assert!(!seeds_may_go(2, 8, false));
-        assert!(seeds_may_go(3, 8, false));
-        assert!(!seeds_may_go(8, 8, true), "never while the tip is stuck");
-        assert!(seeds_may_go(1, 2, false));
+        assert!(!seeds_may_go(2, 8, false, false));
+        assert!(seeds_may_go(3, 8, false, false));
+        assert!(!seeds_may_go(8, 8, true, false), "never while the tip is stuck");
+        assert!(!seeds_may_go(8, 8, false, true), "nor while the node syncs");
+        assert!(seeds_may_go(1, 2, false, false));
     }
 
     #[test]
