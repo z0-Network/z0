@@ -532,6 +532,13 @@ pub fn offence(a: &VoteLink, b: &VoteLink) -> Option<Offence> {
     (a.surrounds(b) || b.surrounds(a)).then_some(Offence::Surround)
 }
 
+/// Whether two links of one weekly key form an offence. They may be of two periods of its week
+/// (the caller checks the week). Two links of the same slots for different checkpoints are a
+/// double vote, as in [`offence`].
+fn week_offence(a: &VoteLink, b: &VoteLink) -> bool {
+    a != b && (a.target_slot == b.target_slot || a.surrounds(b) || b.surrounds(a))
+}
+
 /// Offence between links given as slots only (the links of one key on one branch, where the
 /// slot determines the checkpoint).
 fn slot_offence(a: (u64, u64), b: (u64, u64)) -> Option<Offence> {
@@ -1505,7 +1512,7 @@ impl crate::Ledger {
         let is_offence = if paired {
             cross_period_surround(&a.0, &b.0)
         } else if weekly {
-            p.week_of_period(a.0.period, l) == p.week_of_period(b.0.period, l) && slot_offence((a.0.source_slot, a.0.target_slot), (b.0.source_slot, b.0.target_slot)).is_some()
+            p.week_of_period(a.0.period, l) == p.week_of_period(b.0.period, l) && week_offence(&a.0, &b.0)
         } else {
             offence(&a.0, &b.0).is_some()
         };

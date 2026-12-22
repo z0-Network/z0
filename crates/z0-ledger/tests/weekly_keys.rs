@@ -341,3 +341,21 @@ fn a_weekly_key_is_one_key_for_evidence_across_its_week() {
     assert!(h.l.is_ejected(&key_id(&k.public_key())));
     assert!(h.l.vote_keys(P + 1)[0].ejected, "ejected in every period of the week");
 }
+
+#[test]
+fn a_weekly_key_that_votes_two_checkpoints_of_one_slot_is_ejected() {
+    let mut h = H::new(finality());
+    h.register(&[0, 1, 2, 3], &[]);
+    h.mine_to(WEEKLY + 40);
+    // Key 0 signs root -> S0+3 on this branch and the same slots for the checkpoints of another.
+    let k = key(weekly_seed(0));
+    let here = h.link(ROOT, S0 + 3);
+    let there = VoteLink { target_id: [0xD3; 64], ..here };
+    let reg = h.weekly(0, weekly_seed(0)).0.statement;
+    let signed = |l: &VoteLink| (*l, k.sign(&NET.chain, l).unwrap());
+    let same = VoteEvidence { first: signed(&here), second: signed(&here), registration: reg.clone(), second_registration: None };
+    assert_eq!(stake_error(h.block(&[], vec![same.to_tx(vec![])])), StakeReject::Vote(VoteReject::NotAnOffence));
+    let ev = VoteEvidence { first: signed(&here), second: signed(&there), registration: reg, second_registration: None };
+    h.block(&[], vec![ev.to_tx(vec![])]).unwrap();
+    assert!(h.l.is_ejected(&key_id(&k.public_key())));
+}
