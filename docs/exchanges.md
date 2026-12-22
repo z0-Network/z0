@@ -225,7 +225,12 @@ A pool's wallet receives many small reward notes. Run it with `--auto-consolidat
 
 Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` with the new release, copy `network/payment-suites` and `network/stake-suites` into place, and start both. Unfinished jobs are taken up as in section 4. The server reads its payment suite from the node at every proof; when a release activates a new suite, its notes say from which block to point `--pa2-keys` at the new key directory. `getpaymentsuites` shows the suites and their heights.
 
-1.2.0 is a network upgrade at height 40,320: replace `z0d` before then. A node still on 1.1 stops following the chain there. Addresses, subaddresses, the wallet server, its API and confirmations stay the same.
+1.2.0 is a network upgrade at height 40,320 with a new payment suite. A node still on 1.1 stops following the chain there. Withdrawals cross the upgrade in two steps:
+
+1. Before block 40,320: replace the binaries and copy the suite directories as above. Add `--pa2-suite 3` to the wallet server so a restart before the next step keeps the current suite. Withdrawals continue as before.
+2. After block 40,320 and before block 40,800: restart the wallet server with `--pa2-keys <payment-suites>/pa2-main-d2g8`, a new `--pa2-cache` directory and without `--pa2-suite`. It then proves with suite 4. From block 40,800 the node refuses suite 3 payments, so a server still on the suite 3 keys cannot withdraw.
+
+Addresses, subaddresses, the API and confirmations stay the same.
 
 ## Short deposit addresses
 
