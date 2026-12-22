@@ -22,7 +22,7 @@ One archive per target, `z0-<version>-x86_64-linux-gnu.tar.gz` and
 
 ```
 z0-<version>-<target>/
-  bin/            z0d, z0-wallet, z0-wallet-rpc, z0-explorer, pa2-prover, sa2-prover,
+  bin/            z0d, z0-wallet, z0-wallet-rpc, z0-voter, z0-explorer, pa2-prover, sa2-prover,
                   z0-verify-release, and the pool and miner binaries
   network/        the pinned key packages (payment-suites/, stake-suites/) and genesis.json
   systemd/        the units above and z0-poold.service (Linux)

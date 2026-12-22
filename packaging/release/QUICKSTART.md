@@ -10,6 +10,7 @@ Compare the archive itself with the `SHA256SUMS` published next to it.
 | `z0-wallet` | wallet command line (create, addresses, send, view keys, payment proofs) |
 | `z0-wallet-rpc` | wallet server for exchanges and payment processors (JSON RPC) |
 | `pa2-prover` | payment prover that `z0-wallet-rpc` starts for withdrawals |
+| `z0-voter` | votes with the weekly keys of a paired wallet; `z0d --voter` runs it beside the node |
 | `z0-explorer` | optional read-only block explorer over your own node |
 | `z0-poold`, `z0-pool`, `z0-sha-pool` | pool daemon and its lanes (Linux) |
 | `z0-miner` | QPoW miner (CPU; GPU builds are separate) |
