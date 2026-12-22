@@ -11,11 +11,11 @@ use z0_ledger::{BlockId, PaymentProofVerifier};
 use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::TreasuryParams;
-use z0_mining::{Seal, U320};
+use z0_mining::{Seal, Submitted, U320};
 use z0_node::node::{set_test_checkpoints, synced, Incoming};
 use z0_node::p2p::{digest_signal, Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL};
 use z0_node::transport::Identity;
-use z0_node::{prune, rpc, snapshot, store, NetworkParams, Node};
+use z0_node::{prune, rpc, snapshot, store, NetworkParams, Node, NodeError};
 use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
 
 const T0: u64 = 1_900_000_000;
@@ -340,26 +340,32 @@ fn off_the_checkpointed_chain_a_new_node_takes_every_block_whole() {
     assert!(digest_heights(&db).is_empty());
 }
 
-/// Blocks `heights` of `from`, whole or in digest form as a peer below the checkpoint sends them.
+/// Block `h` of the best chain of `from` offered to `node`, whole or in digest form as a peer
+/// below the checkpoint sends it.
+fn offer(node: &Mutex<Node>, from: &Mutex<Node>, h: u64, digest_form: bool) -> Result<Submitted, NodeError> {
+    let block = WireBlock::from(from.lock().unwrap().best_block_at(h).unwrap().1);
+    let submitted = if digest_form {
+        let (wire, digest) = z0_node::stripped::wire(block);
+        assert!(digest);
+        let incoming = Incoming::digest_form(&wire.header, &wire.seal, &wire.body).unwrap();
+        let mut n = node.lock().unwrap();
+        let work = n.block_proofs(&incoming);
+        work.assume(&incoming);
+        work.submit(&mut n, incoming, now())
+    } else {
+        let incoming = Incoming::decode(&block.header, &block.seal, &block.body).unwrap();
+        let mut n = node.lock().unwrap();
+        let work = n.block_proofs(&incoming);
+        work.run(&incoming);
+        work.submit(&mut n, incoming, now())
+    };
+    synced(node, submitted)
+}
+
+/// Blocks `heights` of `from`, whole or in digest form.
 fn take(node: &Mutex<Node>, from: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>, digest_form: bool) {
     for h in heights {
-        let block = WireBlock::from(from.lock().unwrap().best_block_at(h).unwrap().1);
-        let submitted = if digest_form {
-            let (wire, digest) = z0_node::stripped::wire(block);
-            assert!(digest);
-            let incoming = Incoming::digest_form(&wire.header, &wire.seal, &wire.body).unwrap();
-            let mut n = node.lock().unwrap();
-            let work = n.block_proofs(&incoming);
-            work.assume(&incoming);
-            work.submit(&mut n, incoming, now())
-        } else {
-            let incoming = Incoming::decode(&block.header, &block.seal, &block.body).unwrap();
-            let mut n = node.lock().unwrap();
-            let work = n.block_proofs(&incoming);
-            work.run(&incoming);
-            work.submit(&mut n, incoming, now())
-        };
-        if let Err(e) = synced(node, submitted) {
+        if let Err(e) = offer(node, from, h, digest_form) {
             panic!("block {h}: {e:?}");
         }
     }
@@ -388,6 +394,119 @@ fn with_its_tip_off_the_checkpointed_chain_a_node_takes_whole_blocks_and_returns
     net_b.connect(addr_a).unwrap();
     wait_for("b to reach the checkpointed chain", || tip(&b) == tip(&a));
     assert!(!digest_heights(&db).contains(&6));
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_node_whose_tip_left_the_checkpointed_chain_returns_to_it_after_a_restart_too() {
+    let _serial = serial();
+    let (da, dc) = (dir("one-main"), dir("one-side"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=12);
+    set_test_checkpoints(ids(&a, 12));
+    let c = open(&dc);
+    c.lock().unwrap().set_prune_depth(None);
+    take(&c, &a, 1..=5, false);
+    branch(&c, 6..=6, 100);
+    for restart in [false, true] {
+        let db = dir(&format!("one-{restart}"));
+        let mut b = open(&db);
+        take(&b, &a, 1..=5, true);
+        take(&b, &c, 6..=6, false);
+        assert_eq!(tip(&b), tip(&c));
+        if restart {
+            drop(b);
+            b = open(&db);
+            assert_eq!(tip(&b), tip(&c));
+        }
+        take(&b, &a, 6..=7, false);
+        assert_eq!(tip(&b).0, ids(&a, 7)[6]);
+        take(&b, &a, 8..=12, true);
+        assert_eq!(tip(&b), tip(&a));
+        assert!(!b.lock().unwrap().is_poisoned());
+    }
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_node_with_blocks_in_digest_form_takes_no_branch_that_forks_below_the_checkpoint() {
+    let _serial = serial();
+    let (da, dc) = (dir("keep-main"), dir("keep-side"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=12);
+    set_test_checkpoints(ids(&a, 12));
+    let c = open(&dc);
+    c.lock().unwrap().set_prune_depth(None);
+    take(&c, &a, 1..=5, false);
+    branch(&c, 6..=9, 100);
+    for depth in [2, 3] {
+        for restart in [false, true] {
+            let db = dir(&format!("keep-{depth}-{restart}"));
+            let mut b = open(&db);
+            take(&b, &a, 1..=5 + depth, true);
+            b.lock().unwrap().checkpoint().unwrap();
+            if restart {
+                drop(b);
+                b = open(&db);
+            }
+            let held = tip(&b);
+            assert_eq!(held.0, ids(&a, 5 + depth)[4 + depth as usize]);
+            // Heavier than the blocks in digest form it would disconnect.
+            for h in 6..=6 + depth {
+                assert!(matches!(offer(&b, &c, h, false), Err(NodeError::OffCheckpoint)));
+            }
+            assert_eq!(tip(&b), held);
+            take(&b, &a, 6 + depth..=12, true);
+            drop(b);
+            let b = open(&db);
+            assert_eq!(tip(&b), tip(&a));
+            assert!(!b.lock().unwrap().is_poisoned());
+        }
+    }
+    // An archive node follows the heavier branch and comes back, as before.
+    let dd = dir("keep-archive");
+    let d = open(&dd);
+    d.lock().unwrap().set_prune_depth(None);
+    take(&d, &a, 1..=8, false);
+    take(&d, &c, 6..=9, false);
+    assert_eq!(tip(&d), tip(&c));
+    take(&d, &a, 9..=12, false);
+    assert_eq!(tip(&d), tip(&a));
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_peer_on_a_branch_below_the_checkpoint_is_not_blamed_for_it() {
+    let _serial = serial();
+    let (da, db, dc) = (dir("blame-main"), dir("blame-node"), dir("blame-side"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=12);
+    set_test_checkpoints(ids(&a, 12));
+    let c = open(&dc);
+    c.lock().unwrap().set_prune_depth(None);
+    take(&c, &a, 1..=5, false);
+    branch(&c, 6..=9, 100);
+    let b = open(&db);
+    take(&b, &a, 1..=8, true);
+    let held = tip(&b);
+
+    let net_c = Network::new(c.clone(), now);
+    let addr_c = net_c.listen("127.0.0.1:0").unwrap();
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_c).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(tip(&b), held);
+    assert_eq!(net_b.peer_count(), 1);
+    assert_eq!(net_b.banned_count(), 0);
+
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to reach the checkpointed tip", || tip(&b) == tip(&a));
+    assert_eq!(net_b.banned_count(), 0);
     set_test_checkpoints(vec![]);
 }
 

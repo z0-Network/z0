@@ -1456,6 +1456,7 @@ fn outcome(r: Result<Submitted, NodeError>) -> Offer {
         Err(NodeError::Rejected(ChainError::Deferred)) => Offer::Later,
         // The alarm holds every block back; no peer is at fault.
         Err(NodeError::FinalityConflict) => Offer::Later,
+        Err(NodeError::OffCheckpoint) => Offer::BelowFinality("a branch off the checkpointed chain".into()),
         Err(NodeError::Rejected(e)) if miner_fault(&e) => Offer::Refused(format!("{e:?}")),
         Err(e @ (NodeError::Rejected(_) | NodeError::BadEncoding(_))) => Offer::Invalid(format!("{e:?}")),
         Err(e) => Offer::Failed(format!("{e:?}")),

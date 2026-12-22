@@ -683,6 +683,10 @@ pub enum NodeError {
     /// The conflicting finality alarm is raised: no block is followed until the operator
     /// clears it (`conflict`).
     FinalityConflict,
+    /// A block of a branch that forks from the checkpointed chain at or below its height, on a
+    /// pruning node of that chain (see `Node::conflicts_with_checkpoints`). Not the sender's
+    /// fault: the branch may be valid elsewhere.
+    OffCheckpoint,
     /// The family's next block could not carry a time within the future limit of this node's
     /// clock before `until` (unix seconds): a template now would only be deferred.
     FamilyResting { until: u64 },
@@ -1743,6 +1747,9 @@ impl Node {
         if self.watch.alarm().is_some() {
             return Err(NodeError::FinalityConflict);
         }
+        if self.conflicts_with_checkpoints(&block.header, &block.id) {
+            return Err(NodeError::OffCheckpoint);
+        }
         let Incoming { header: h, seal: s, body: b, stake, digest, record, .. } = block;
         let votes: Vec<StakeTx> = stake.iter().filter(|t| t.kind == z0_ledger::StakeKind::VoteBatch).cloned().collect();
         let old_tip = self.chain.ledger().tip_id();
@@ -1822,6 +1829,21 @@ impl Node {
         }
         self.prune_relay_pool();
         Ok((outcome, sync))
+    }
+
+    /// Whether the block `id` with header `h` is refused as off the checkpointed chain. A
+    /// pruning node on that chain holds, or will hold, its blocks up to the checkpoint in
+    /// digest form, and a block in digest form cannot be connected again once a reorganization
+    /// has disconnected it. So such a node takes no branch that forks from its chain at or below
+    /// the checkpoint height, as if each checkpoint were a rule; a block on its tip is still
+    /// taken. An archive node, or a node of another chain, takes any branch.
+    fn conflicts_with_checkpoints(&self, h: &ChildHeader, id: &BlockId) -> bool {
+        let ledger = self.chain.ledger();
+        self.prune_depth.is_some()
+            && h.height <= checkpoint_height()
+            && h.parent != ledger.tip_id()
+            && !assumed_valid(h.height, id)
+            && ledger.block_at(1).is_some_and(|first| assumed_valid(1, &first))
     }
 
     /// Write the checkpoint of the current state (see `checkpoint`): the block store, the
