@@ -10,16 +10,22 @@
 //! [`EMPTY_PROOF`].
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use openvm_stark_backend::p3_field::{PrimeCharacteristicRing, PrimeField32};
+use openvm_stark_backend::proof::Proof;
+use openvm_stark_sdk::config::pq::PqCpuEngine;
 use payment_air_zk::suite::SuiteVerifier;
 use sha3::{Digest, Sha3_512};
-use z0_ledger::epoch::{decode_context, EpochEntry, EpochLeafKey, EpochRootVerifier, PAYMENT};
-use z0_ledger::{decode_stake_context, PaymentProofVerifier, StakeKind, StakeProofVerifier};
-use z0_recursion::epoch::{load_verifier, payment_shape, stake_shape, EPOCH_SHAPES};
+use stake_air_zk::suite::StakeProgram;
+use z0_ledger::epoch::{decode_context, EpochEntry, EpochLeafKey, EpochRootProver, EpochRootVerifier, PAYMENT};
+use z0_ledger::{decode_stake_context, PaymentProofVerifier, StakeContext, StakeKind, StakeProofVerifier};
+use z0_recursion::circuit::SC;
+use z0_recursion::digest::tree_depth;
+use z0_recursion::epoch::{load_verifier, payment_shape, stake_shape, Program, EPOCH_MAX_DEPTH, EPOCH_PARAMS, EPOCH_SHAPES};
 use z0_recursion::mixed::{verify_mixed_root, MixedKeys};
+use z0_recursion::tree::{prove_mixed_tree_cached, Proven, Shape, Vk};
 use z0_relation::Digest64;
 
 type F = openvm_stark_sdk::p3_baby_bear::BabyBear;
@@ -114,10 +120,172 @@ pub fn load(dir: &Path, pin: &str, sources: LeafSources) -> Result<(Vec<EpochLea
     Ok((leaves, Box::new(MixedVerifier { keys: keys.keys, sources })))
 }
 
+/// Memory a producer of real roots needs: the upper joining nodes of a tree peak at about 17 GB.
+pub const PRODUCER_MEMORY: u64 = 24 << 30;
+
+/// The stake program and statement of an entry's proof under the concrete stake verifier.
+fn stake_expected(
+    v: &stake_air_zk::verifier::StakeVerifier,
+    kind: StakeKind,
+    statement: &[u8],
+    context: &StakeContext,
+) -> Result<(StakeProgram, payment_air_zk::verifier::ExpectedStatement), String> {
+    match (kind, context) {
+        (StakeKind::BondCreate, StakeContext::Create(c)) => v.expected_bond_create(statement, c),
+        (StakeKind::BondExit, StakeContext::Exit(c)) => v.expected_bond_exit(statement, c),
+        (StakeKind::Unbond, StakeContext::Unbond(c)) => v.expected_unbond(statement, c),
+        (StakeKind::Attestation, StakeContext::Attestation(c, duty)) => v.expected_attestation_for_duty(statement, c, &duty.unwrap_or_else(z0_stake::checkpoint_duty_id)),
+        _ => Err(format!("no {kind:?} proof against this context")),
+    }
+}
+
+/// Makes roots under a key package: the whole proof of every entry from its wire bytes
+/// (`SuiteVerifier::full_proof`, `StakeVerifier::full_proof`), then the mixed tree, on a thread
+/// pool of its own at the lowest priority. The dummy subtree tops of shapes without proofs are
+/// read from `tops` (`<shape>_<depth>.bin`, as the package build writes them) when there.
+pub struct Producer {
+    payments: HashMap<u16, Arc<SuiteVerifier>>,
+    stake: HashMap<u16, Arc<stake_air_zk::verifier::StakeVerifier>>,
+    shapes: Vec<(Vk, Proof<SC>)>,
+    tops: Option<PathBuf>,
+    pool: rayon::ThreadPool,
+}
+
+impl Producer {
+    /// A producer under the package in `dir` (with its dummy proofs), pinned by `pin`, whose
+    /// inner keys are those of `payments` and `stake`; every shape needs its key.
+    pub fn new(
+        dir: &Path,
+        pin: &str,
+        payments: Vec<(u16, Arc<SuiteVerifier>)>,
+        stake: Vec<(u16, Arc<stake_air_zk::verifier::StakeVerifier>)>,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let keys = z0_recursion::epoch::load(dir, pin, &EPOCH_SHAPES).map_err(|e| format!("{e:?}"))?;
+        let (payments, stake): (HashMap<_, _>, HashMap<_, _>) = (payments.into_iter().collect(), stake.into_iter().collect());
+        let mut shapes = Vec::with_capacity(EPOCH_SHAPES.len());
+        for (s, dummy) in EPOCH_SHAPES.iter().zip(&keys.dummies) {
+            let vk = match s.program {
+                Program::Payment { inputs, outputs } => {
+                    let suite = s.suites.iter().find_map(|id| payments.get(id)).ok_or_else(|| format!("{}: no payment suite of its keys", s.name))?;
+                    let shape = payment_air_zk::payment::Shape::new(inputs, outputs).ok_or("a payment shape")?;
+                    suite.shape(shape)?.inner.vk.clone()
+                }
+                Program::Stake(name) => {
+                    let suite = s.suites.iter().find_map(|id| stake.get(id)).ok_or_else(|| format!("{}: no stake suite of its keys", s.name))?;
+                    let program = StakeProgram::parse(name).ok_or("a stake program")?;
+                    suite.program(program).ok_or_else(|| format!("{}: no key of the program", s.name))?.vk.clone()
+                }
+            };
+            if payment_air_zk::suite::sha3_hex(&payment_air_zk::suite::encode_vk(&vk)) != s.key {
+                return Err(format!("{}: the node's key is not the package's", s.name));
+            }
+            let mut reader = &dummy[..];
+            let dummy = Proof::<SC>::decode_with_links(&mut reader, Some(&vk.inner)).map_err(|e| format!("{}: dummy proof: {e}", s.name))?;
+            shapes.push((vk, dummy));
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.max(1))
+            .thread_name(|i| format!("epoch-root-{i}"))
+            .start_handler(|_| lowest_priority())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let tops = Some(dir.join("tops")).filter(|t| t.is_dir());
+        Ok(Self { payments, stake, shapes, tops, pool })
+    }
+
+    /// The shape and whole proof of an entry with its statement and wire proof.
+    fn full(&self, entry: &EpochEntry, statement: &[u8], proof: &[u8]) -> Result<(usize, Proof<SC>), String> {
+        if entry.kind == PAYMENT {
+            let v = self.payments.get(&entry.suite).ok_or_else(|| format!("no verifier of payment suite {}", entry.suite))?;
+            let context = decode_context(&entry.context).ok_or("context")?;
+            let (s, _, full) = v.full_proof(statement, proof, &context)?;
+            let shape = payment_shape(entry.suite, s.n_in, s.n_out).ok_or_else(|| format!("no shape for payments {}x{}", s.n_in, s.n_out))?;
+            return Ok((shape, full));
+        }
+        let kind = StakeKind::from_byte(entry.kind).ok_or("unknown stake kind")?;
+        let v = self.stake.get(&entry.suite).ok_or_else(|| format!("no verifier of stake suite {}", entry.suite))?;
+        let context = decode_stake_context(kind, &entry.context).ok_or("context")?;
+        let (program, expected) = stake_expected(v, kind, statement, &context)?;
+        let shape = stake_shape(entry.suite, &program.name()).ok_or_else(|| format!("no shape for stake {}", program.name()))?;
+        Ok((shape, v.full_proof(program, proof, &expected)?))
+    }
+}
+
+impl EpochRootProver for Producer {
+    fn prove(&self, _digest: &Digest64, entries: &[&EpochEntry], statements: &[Vec<u8>], proofs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        if statements.len() != entries.len() || proofs.len() != entries.len() {
+            return Err("one statement and one proof per entry".into());
+        }
+        if entries.is_empty() {
+            return Ok(EMPTY_PROOF.to_vec());
+        }
+        let mut full = Vec::with_capacity(entries.len());
+        let mut counts = vec![0usize; EPOCH_SHAPES.len()];
+        for (i, e) in entries.iter().enumerate() {
+            let (shape, proof) = self.full(e, &statements[i], &proofs[i]).map_err(|err| format!("entry {i}: {err}"))?;
+            counts[shape] += 1;
+            full.push((shape, proof));
+        }
+        if let Some(s) = counts.iter().position(|&n| tree_depth(n, EPOCH_PARAMS.fan_in) > EPOCH_MAX_DEPTH) {
+            return Err(format!("{} proofs of {}: deeper than the package's keys", counts[s], EPOCH_SHAPES[s].name));
+        }
+        let shapes: Vec<Shape> = self.shapes.iter().map(|(vk, dummy)| Shape { vk, dummy }).collect();
+        let cached = |shape: usize, depth: usize| {
+            let file = self.tops.as_ref()?.join(format!("{}_{depth}.bin", EPOCH_SHAPES[shape].name));
+            Proven::from_file(&std::fs::read(file).ok()?)
+        };
+        let root = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.pool.install(|| prove_mixed_tree_cached::<PqCpuEngine<SC>>(&EPOCH_PARAMS, &shapes, &cached, full))
+        }));
+        root.map(|r| r.root.bytes()).map_err(|_| "the root prover failed".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lowest_priority() {
+    // SAFETY: changes the nice value of the calling thread only.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lowest_priority() {}
+
+/// Total memory of this machine in bytes, if known.
+pub fn total_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// The producer of the network of `params` in the node directory `dir`: the key package with
+/// its dummy proofs, and the node's payment and stake suite keys.
+pub fn producer(params: &crate::NetworkParams, dir: &Path, threads: usize) -> Result<Producer, String> {
+    let pins = match crate::profile::Profile::of(params)? {
+        crate::profile::Profile::Main => crate::profile::rules::ER_MAIN,
+        crate::profile::Profile::Test => crate::profile::rules::ER_TEST,
+        crate::profile::Profile::Dev => None,
+    };
+    let pins = pins.ok_or("this network has no epoch root key package")?;
+    let cache = dir.join(crate::node::VERIFIER_CACHE);
+    let mut payments = Vec::new();
+    for p in &params.payment_suites {
+        if let Some(mode) = payment_air_zk::suite::kind_mode(&p.kind) {
+            let v = SuiteVerifier::load_cached(&dir.join(&p.keys), &p.manifest_sha3_512, mode, Some(&cache)).map_err(|e| format!("payment suite {}: {e}", p.suite))?;
+            payments.push((p.suite, Arc::new(v)));
+        }
+    }
+    let mut stake = Vec::new();
+    for p in params.stake_suites.iter().filter(|p| p.kind == stake_air_zk::suite::KIND) {
+        let v = stake_air_zk::suite::load_cached(&dir.join(&p.keys), &p.manifest_sha3_512, 20, Some(&cache)).map_err(|e| format!("stake suite {}: {e}", p.suite))?;
+        stake.push((p.suite, Arc::new(v)));
+    }
+    Producer::new(&dir.join(pins.keys), pins.manifest_sha3_512, payments, stake, threads)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use z0_ledger::StakeContext;
     use std::sync::{Mutex, OnceLock};
     use z0_recursion::mixed::mixed_statement;
     use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
@@ -333,6 +501,55 @@ mod tests {
         covered.sort();
         assert_eq!(covered, [(false, 2), (false, 3), (false, 4), (true, 2)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_producer_without_a_package() {
+        let dir = std::env::temp_dir().join(format!("z0-epoch-producer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Producer::new(&dir, z0_recursion::epoch::EPOCH_KEYS_MAIN, Vec::new(), Vec::new(), 1).is_err());
+        let dev = crate::NetworkParams::dev(1_900_000_000);
+        assert!(matches!(producer(&dev, &dir, 1), Err(e) if e.contains("no epoch root key package")));
+        std::fs::remove_dir_all(&dir).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(total_memory().is_some_and(|m| m > 1 << 30));
+    }
+
+    /// The producer over the whole release package (`Z0_EPOCH_KEYS`, with its dummy proofs) and
+    /// the main suite keys (`Z0_NETWORK`): every inner key the node holds is the package's,
+    /// every dummy decodes under it, and an epoch without entries gets the empty proof.
+    ///   cargo test --release -p z0-node --features pqzk --lib epoch_mixed -- --ignored
+    #[test]
+    #[ignore]
+    fn the_producer_takes_the_release_package_and_the_main_keys() {
+        let from = std::path::PathBuf::from(std::env::var("Z0_EPOCH_KEYS").expect("set Z0_EPOCH_KEYS"));
+        let network = std::path::PathBuf::from(std::env::var("Z0_NETWORK").expect("set Z0_NETWORK"));
+        let pin = |d: &Path| payment_air_zk::suite::sha3_hex(&std::fs::read(d.join("manifest.txt")).unwrap());
+        let (mut payments, mut stake): (Vec<(u16, Arc<SuiteVerifier>)>, Vec<(u16, Arc<stake_air_zk::verifier::StakeVerifier>)>) = (Vec::new(), Vec::new());
+        let mut loaded: Vec<PathBuf> = Vec::new();
+        for s in &EPOCH_SHAPES {
+            let dir = network.join(s.file).parent().unwrap().to_path_buf();
+            if loaded.contains(&dir) {
+                continue;
+            }
+            loaded.push(dir.clone());
+            if s.stake {
+                let v = Arc::new(stake_air_zk::suite::load(&dir, &pin(&dir), 20).unwrap());
+                stake.extend(s.suites.iter().map(|id| (*id, v.clone())));
+            } else {
+                let kind = if s.suites.contains(&2) { "pa2-d2-pqzk" } else { "pa2-d2g-pqzk" };
+                let v = Arc::new(SuiteVerifier::load(&dir, &pin(&dir), payment_air_zk::suite::kind_mode(kind).unwrap()).unwrap());
+                payments.extend(s.suites.iter().map(|id| (*id, v.clone())));
+            }
+        }
+        let t = std::time::Instant::now();
+        let p = Producer::new(&from, z0_recursion::epoch::EPOCH_KEYS_MAIN, payments, stake, 2).unwrap();
+        eprintln!("producer of {} shapes loaded in {:.1} s", p.shapes.len(), t.elapsed().as_secs_f64());
+        assert_eq!(p.shapes.len(), EPOCH_SHAPES.len());
+        assert_eq!(p.prove(&[0; 64], &[], &[], &[]).unwrap(), EMPTY_PROOF);
+        let e = EpochEntry { kind: PAYMENT, suite: 9, statement: [0; 64], context: Vec::new() };
+        assert!(p.prove(&[0; 64], &[&e], &[Vec::new()], &[Vec::new()]).unwrap_err().contains("suite 9"));
     }
 
     #[test]
