@@ -751,6 +751,22 @@ impl Drop for InboundSlot {
     }
 }
 
+/// Takes a peer off the list and closes its connection when its reader ends, also when the
+/// reader fails: the writer and its descriptors go with it.
+struct Gone {
+    net: Network,
+    id: PeerId,
+    tx: PeerTx,
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.net.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.info.id != self.id);
+        self.net.drop_sync_lead(self.id);
+        self.tx.disconnect();
+    }
+}
+
 /// Inbound slots kept free for newcomers: from this many below the limit an inbound peer
 /// makes way for a new connection when one may.
 pub fn spare_inbound(max_inbound: usize) -> usize {
@@ -1856,7 +1872,7 @@ impl Network {
                 let held: Vec<Held> = peers
                     .iter()
                     .filter(|p| !p.info.outbound)
-                    .map(|p| Held { id: p.info.id, key: p.info.addr.map(|a| ClientKey::of(a.ip())), since: p.since, in_step: p.tx.height() + BEHIND_BLOCKS > tip })
+                    .map(|p| Held { id: p.info.id, key: p.info.addr.map(|a| ClientKey::of(a.ip())), since: p.since, in_step: p.tx.height().saturating_add(BEHIND_BLOCKS) > tip })
                     .collect();
                 let Some(id) = rotation.pick(&held, Instant::now(), linger) else { continue };
                 if let Some(i) = peers.iter().position(|p| p.info.id == id) {
@@ -1976,7 +1992,7 @@ impl Network {
                 subnet: p.info.addr.map(|a| subnet(a.ip())),
                 useful: p.tx.last_useful(),
                 block: p.tx.last_block(),
-                behind: p.tx.height() + BEHIND_BLOCKS <= height,
+                behind: p.tx.height().saturating_add(BEHIND_BLOCKS) <= height,
             })
             .collect();
         let since_last = last.map(|at| now.duration_since(at));
@@ -2650,7 +2666,7 @@ impl Network {
                     continue;
                 }
                 let new = book.add(a.addr, a.seen, source, unow);
-                if new && short && own(&a.addr) && a.seen + ADDR_RELAY_FRESH >= unow {
+                if new && short && own(&a.addr) && a.seen.saturating_add(ADDR_RELAY_FRESH) >= unow {
                     relay.push(PeerAddr { addr: crate::addrbook::normalize(a.addr), seen: a.seen.min(unow) });
                 }
             }
@@ -2765,7 +2781,7 @@ impl Network {
         }
         let n = lock_node(&self.node);
         let floor = n.finalized_height().max(n.chain().ledger().reorg_base());
-        !n.has_header(&key) && h.height > floor && h.height + OLD_ANNOUNCEMENT_DEPTH > n.height()
+        !n.has_header(&key) && h.height > floor && h.height.saturating_add(OLD_ANNOUNCEMENT_DEPTH) > n.height()
     }
 
     /// Apply peer `conn`'s announcement budget to a block with header `h`: `Ok(true)` to look
@@ -2794,7 +2810,7 @@ impl Network {
             }
             // A block on a branch that forks below the reorg horizon can never be connected,
             // so it is not checked or passed on.
-            if p.header.height <= n.chain().ledger().reorg_base() || p.header.height + OLD_ANNOUNCEMENT_DEPTH <= n.height() {
+            if p.header.height <= n.chain().ledger().reorg_base() || p.header.height.saturating_add(OLD_ANNOUNCEMENT_DEPTH) <= n.height() {
                 return Work::Known;
             }
             match n.check_seal(&p.header, &p.seal, (self.now)()) {
@@ -3327,12 +3343,9 @@ impl Network {
         let net = self.clone();
         let read = try_spawn(move || {
             let _slot = slot;
+            let _gone = Gone { net: net.clone(), id, tx: tx.clone() };
             let mut reader = stream;
-            let reason = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
-            net.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.info.id != id);
-            net.drop_sync_lead(id);
-            let _ = reader.shutdown(std::net::Shutdown::Both);
-            let _ = reason;
+            let _ = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
         });
         if !read {
             let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -3345,7 +3358,7 @@ impl Network {
     /// Score an invalid proof with reference height `r` (0: none, the context is deep state).
     fn invalid_proof(&self, id: PeerId, key: BanKey, r: u64, what: &str) -> bool {
         let tip = lock_node(&self.node).height();
-        let points = if r != 0 && r + REORG_SLACK > tip { SCORE_INVALID_PROOF_NEAR_TIP } else { SCORE_INVALID_PROOF };
+        let points = if r != 0 && r.saturating_add(REORG_SLACK) > tip { SCORE_INVALID_PROOF_NEAR_TIP } else { SCORE_INVALID_PROOF };
         self.misbehaved(id, key, points, what)
     }
 
@@ -4652,6 +4665,62 @@ mod tests {
         let answers: Vec<&Msg> = got.iter().filter(|m| matches!(m, Msg::Addr { .. })).collect();
         assert_eq!(answers.len(), 1, "{got:?}");
         assert!(matches!(answers[0], Msg::Addr { addrs } if addrs.len() == 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn heights_and_times_at_the_numeric_limit_leave_the_node_running() {
+        let (net, addr, dir) = quiet_node("numeric-limit", PeerLimits::default());
+        net.set_discovery(Discovery { local: true, ..net.discovery() });
+        let hello = {
+            let n = lock_node(net.node());
+            Msg::Hello { network: n.params().network.clone(), genesis: n.chain().ledger().genesis_id(), height: u64::MAX }
+        };
+        let claims_it = |net: &Network| net.peers.lock().unwrap().iter().any(|p| p.tx.height() == u64::MAX);
+        // Its own address, seen at the end of time.
+        let mut c = raw(addr);
+        c.send(&hello).unwrap();
+        let own = SocketAddr::new(c.stream().local_addr().unwrap().ip(), 9931);
+        c.send(&Msg::Addr { addrs: vec![PeerAddr { addr: own, seen: u64::MAX }] }).unwrap();
+        wait_for("the address", || net.address_count() == 1);
+        wait_for("the claimed height", || claims_it(&net));
+        net.evict(&net.limits(), None);
+        // A block announced at the last height is looked at and refused like any other.
+        let mut announcing = raw(addr);
+        let header = ChildHeader { version: 2, family: 1, parent: [7; 64], height: u64::MAX, body_root: [0; 64], time: 0, target: [0xFF; 32] };
+        announcing.send(&Msg::NewBlock { block: WireBlock { header: header.to_bytes().to_vec(), seal: vec![], body: vec![] } }).unwrap();
+        assert!(closed_after(&mut announcing).is_some());
+        assert_eq!(lock_node(net.node()).height(), 0);
+        let mut later = raw(addr);
+        later.send(&Msg::GetBlocks { locator: vec![] }).unwrap();
+        later.stream().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        wait_for("an answer", || matches!(later.recv(), Ok(Msg::Blocks { .. })));
+        // A seed lets such a peer go in its turn.
+        let mut held = raw(addr);
+        held.send(&hello).unwrap();
+        wait_for("the claimed height", || claims_it(&net));
+        net.rotate_as_seed(Duration::from_millis(40));
+        wait_for("the rotation", || net.peer_count() == 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reader_that_fails_takes_its_peer_off_the_list() {
+        let (net, addr, dir) = quiet_node("reader-fails", PeerLimits::default());
+        let _c = raw(addr);
+        wait_for("the peer", || net.peer_count() == 1);
+        let (id, tx) = {
+            let peers = net.peers.lock().unwrap();
+            (peers[0].info.id, peers[0].tx.clone())
+        };
+        let gone = Gone { net: net.clone(), id, tx };
+        assert!(thread::spawn(move || {
+            let _gone = gone;
+            panic!("reader failed");
+        })
+        .join()
+        .is_err());
+        assert_eq!(net.peer_count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
