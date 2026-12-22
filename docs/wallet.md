@@ -653,7 +653,7 @@ adds one option to z0d, which runs `z0-voter` beside it and prints the pairing c
 
 ```
 z0d --voter 203.0.113.5:39771                     # prints the pairing code at start
-z0-wallet voter-pair z0v1:203.0.113.5:39771:<fingerprint>
+z0-wallet voter-pair z0v1:203.0.113.5:39771:<fingerprint>:<secret>
 ```
 
 The voter answers on port 39771 of every interface (open it in the firewall) and only to
