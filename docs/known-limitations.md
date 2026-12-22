@@ -21,7 +21,7 @@ What z0 1.1.3 does not do yet, and what works this way by design. Trust assumpti
   merge-mined next to z0.
 - Stake finality starts once a tenth of the supply is bonded in at least 16 bonds.
 - A new node validates every block from genesis. Main chain blocks up to the checkpoint at
-  21,800 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
+  28,700 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
   checked against the same checkpoints; z0d has no snapshot sync over the network.
 
 ## Privacy
