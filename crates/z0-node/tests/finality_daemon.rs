@@ -704,3 +704,43 @@ fn two_voters_and_auto_attest_on_one_bond_register_one_key_per_term() {
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// Half the stake unstakes once its weekly key for week 3 is registered. The key stays in the
+/// voter set and the bond in the week's quorum denominator until the week ends, so the daemon
+/// keeps voting with it after the bond ended, and checkpoints still become final all week.
+#[test]
+fn an_unstaked_bond_votes_with_its_weekly_key_until_the_week_ends() {
+    let (d, node, files, chain) = weekly_files("unstaked", 1, 2);
+    let path = &files[0];
+    assert_eq!(bond_from(&node, path), 0);
+    assert_eq!(bond_from(&node, path), 1);
+    let (mut daemon, _) = auto_attest(&node, path, chain);
+    let mut rpc = Local(&node);
+    let mut unstaked = None;
+    while node.lock().unwrap().height() < WEEK3 + 1000 {
+        let h = node.lock().unwrap().height();
+        if h % 5 == 0 {
+            daemon.step(&mut rpc).unwrap();
+        }
+        if unstaked.is_none() && h % 5 == 0 && period_keys(&mut rpc, 504).len() == 2 {
+            let (mut w, keys) = Wallet::open_with_keys(path, PASS).unwrap();
+            sync(&mut w, &mut rpc).unwrap();
+            stake::refresh_bonds(&mut w, &mut rpc, path).unwrap();
+            let req = stake::request_unstake(&mut w, &keys, &mut rpc, path, stake::UnstakeTarget::Bond(0), None, &stake::StakeTiming::default(), &mut |_| {}, &mut |_| {}).unwrap();
+            w.save(path).unwrap();
+            unstaked = Some(req[0].request_epoch);
+        }
+        mine(&node, &[]);
+    }
+    let ended = unstaked.expect("both weekly keys registered") + 1;
+    assert!(ended * 1440 < WEEK3, "the bond ended before week 3 (epoch {ended})");
+    assert_eq!(rpc.call("getstakinginfo", json!({})).unwrap()["eligible_weight"].as_u64(), Some(D1000));
+    let q = (WEEK3 + 900) / 60;
+    let k = rpc.call("getvotekeys", json!({"period": q})).unwrap();
+    let keys = k["keys"].as_array().unwrap();
+    assert_eq!((keys.len(), k["weekly_denominator"].as_u64()), (2, Some(2 * D1000)), "{k}");
+    assert!(keys.iter().all(|k| k["weekly"] == json!(true) && !k["links"].as_array().unwrap().is_empty()), "both weekly keys vote: {k}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 800, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}

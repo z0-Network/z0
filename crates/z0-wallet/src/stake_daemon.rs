@@ -558,11 +558,14 @@ impl StakingDaemon {
             }
         }
         ks.bonds = known;
-        // Unstaked open-ended bonds (their request took effect) attest, register and vote no more.
+        // Unstaked open-ended bonds (their request took effect) attest and register no more.
+        let mut ended = Vec::new();
         if info.open_bonds {
             let mut live = Vec::with_capacity(ks.bonds.len());
             for hb in std::mem::take(&mut ks.bonds) {
-                if !(hb.activation_epoch <= epoch && self.is_ended(rpc, &hb, epoch)?) {
+                if hb.activation_epoch <= epoch && self.is_ended(rpc, &hb, epoch)? {
+                    ended.push(hb);
+                } else {
                     live.push(hb);
                 }
             }
@@ -575,10 +578,15 @@ impl StakingDaemon {
         }
         // Votes first: they are signatures only, and a vote that waits behind a proof leaves a
         // checkpoint slot without its link (a checkpoint is final only on a link s -> s+1).
+        // The keys a bond registered before it ended keep their weight in the quorum's
+        // denominator until their term ends (a weekly key: its whole week), so they still vote.
         let voters = if self.votes.is_some() {
-            let active: Vec<&HotBond> = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch).collect();
-            let voters = active.iter().map(|hb| voter_bond(hb)).collect::<Result<Vec<_>, _>>()?;
+            let active = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch);
+            let over = ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch >= b.unlock_epoch);
+            let n = active.clone().count();
+            let mut voters = active.chain(&ended).chain(over).map(voter_bond).collect::<Result<Vec<_>, _>>()?;
             self.vote(rpc, &voters, &mut rep)?;
+            voters.truncate(n);
             Some(voters)
         } else {
             None
