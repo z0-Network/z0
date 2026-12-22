@@ -649,10 +649,12 @@ the Dandelion stem, so the submitting node's IP is not trivially linked to the b
 On networks with weekly keys the daemon registers one voting key per bond for the next week and
 falls back to per-period keys only for a week it missed. Open the wallet at least once a week,
 or pair a voter on an always-on machine and let the wallet register its keys. A node operator
-adds one option to z0d, which runs `z0-voter` beside it and prints the pairing code:
+adds one option to z0d, which runs `z0-voter` beside it and prints the pairing code when it
+makes the voter key; later starts print the voter's fingerprint, and `z0-voter --dir
+<data>/voter code --address ...` prints the code again:
 
 ```
-z0d --voter 203.0.113.5:39771                     # prints the pairing code at start
+z0d --voter 203.0.113.5:39771                     # prints the pairing code on the first start
 z0-wallet voter-pair z0v1:203.0.113.5:39771:<fingerprint>:<secret>
 ```
 

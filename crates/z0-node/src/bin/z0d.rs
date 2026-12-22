@@ -802,7 +802,8 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         Ok(None) => {}
         Err(e) => fail(e),
     }
-    if !vdir.join("voter.key").exists() {
+    let created = !vdir.join("voter.key").exists();
+    if created {
         voter(&["init", "--address", &address]);
     }
     let code = voter(&["code", "--address", &address]);
@@ -810,7 +811,7 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
         Some((h, p)) if h == "0.0.0.0" || h == "[::]" => format!("http://127.0.0.1:{p}"),
         _ => format!("http://{rpc_addr}"),
     };
-    eprintln!("z0d: voter in {} answering on {listen}; pairing code {code}", vdir.display());
+    eprintln!("z0d: voter in {} answering on {listen}; {}", vdir.display(), pairing_note(&code, created, &vdir));
     let (token, pid) = (token_path.to_path_buf(), std::process::id().to_string());
     std::thread::Builder::new()
         .name("voter".into())
@@ -836,6 +837,21 @@ fn start_voter(dir: &Path, rpc_addr: &str, token_path: &Path, args: VoterArgs) {
             std::thread::sleep(std::time::Duration::from_secs(pause));
         })
         .unwrap_or_else(|e| fail(format!("--voter: {e}")));
+}
+
+/// What a `--voter` start says about the pairing: the whole code, which carries the pairing
+/// secret, only when the voter key was just made; on later starts the voter's fingerprint and
+/// how to print the code again.
+fn pairing_note(code: &str, created: bool, dir: &Path) -> String {
+    if created {
+        return format!("pairing code {code}");
+    }
+    let mut parts: Vec<&str> = code.split(':').collect();
+    if parts.last().is_some_and(|s| s.len() == 80) {
+        parts.pop();
+    }
+    let fingerprint = parts.last().copied().unwrap_or_default();
+    format!("voter fingerprint {fingerprint}; `z0-voter --dir {} code --address <host:port>` prints the pairing code", dir.display())
 }
 
 /// The `--voter-setup` file to import on this start. `z0-voter import` removes the file, so on a
@@ -961,6 +977,18 @@ mod tests {
         assert!(setup_to_import(Some(&f), false).is_err());
         assert_eq!(setup_to_import(None, false), Ok(None));
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_pairing_secret_is_printed_only_when_the_voter_key_is_made() {
+        let fp = "00112233445566778899aabbccddeeff";
+        let code = format!("z0v1:203.0.113.5:39771:{fp}:{}", "ab".repeat(40));
+        let dir = Path::new("z0-data/voter");
+        assert_eq!(pairing_note(&code, true, dir), format!("pairing code {code}"));
+        let later = pairing_note(&code, false, dir);
+        assert!(later.starts_with(&format!("voter fingerprint {fp};")) && later.contains("z0-voter --dir z0-data/voter code"), "{later}");
+        assert!(!later.contains(&"ab".repeat(40)), "{later}");
+        assert!(pairing_note(&format!("z0v1:[::1]:39771:{fp}"), false, dir).starts_with(&format!("voter fingerprint {fp};")));
     }
 
     #[test]
