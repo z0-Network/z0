@@ -59,6 +59,24 @@ fn bad(m: impl Into<String>) -> WalletError {
     WalletError::Format(m.into())
 }
 
+/// Serde for a secret held as `Zeroizing<String>`: the same text in the file.
+mod secret_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(s: &Zeroizing<String>, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(de).map(Zeroizing::new)
+    }
+
+    pub fn is_empty(s: &Zeroizing<String>) -> bool {
+        s.is_empty()
+    }
+}
+
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
@@ -353,8 +371,8 @@ pub struct PairingFile {
     pub format: String,
     pub address: String,
     pub signing_public_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub secret: String,
+    #[serde(default, with = "secret_text", skip_serializing_if = "secret_text::is_empty")]
+    pub secret: Zeroizing<String>,
 }
 
 impl PairingFile {
@@ -362,7 +380,7 @@ impl PairingFile {
 
     /// The pairing file of the voter with key `key` for wallets that reach it at `address`.
     pub fn for_voter(key: &VoterKey, address: &str) -> Result<Self, WalletError> {
-        Ok(Self { format: Self::FORMAT.into(), address: address.to_string(), signing_public_key: hex::encode(key.signing_public_key()?), secret: key.pairing(address).to_hex() })
+        Ok(Self { format: Self::FORMAT.into(), address: address.to_string(), signing_public_key: hex::encode(key.signing_public_key()?), secret: Zeroizing::new(key.pairing(address).to_hex()) })
     }
 
     pub fn code(&self) -> Result<PairingCode, WalletError> {
@@ -389,7 +407,8 @@ pub struct VoterSetup {
     pub format: String,
     pub chain_id: String,
     pub address: String,
-    pub secret: String,
+    #[serde(with = "secret_text")]
+    pub secret: Zeroizing<String>,
 }
 
 impl VoterSetup {
@@ -403,7 +422,7 @@ impl VoterSetup {
         let k = VoterKey::generate()?;
         let address = address.trim();
         let code = PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(address)) };
-        let setup = Self { format: Self::FORMAT.into(), chain_id: hex::encode(chain), address: code.address.clone(), secret: hex::encode(k.0.as_slice()) };
+        let setup = Self { format: Self::FORMAT.into(), chain_id: hex::encode(chain), address: code.address.clone(), secret: Zeroizing::new(hex::encode(k.0.as_slice())) };
         Ok((setup, Pairing::new(&code)))
     }
 
@@ -496,7 +515,7 @@ impl Pairing {
     pub fn load(wallet: &Path, key: &[u8; 32]) -> Result<Option<Self>, WalletError> {
         let path = pairing_path(wallet);
         let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
+            Ok(b) => Zeroizing::new(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
@@ -514,7 +533,7 @@ impl Pairing {
 
     pub fn save(&self, wallet: &Path, key: &[u8; 32]) -> Result<(), WalletError> {
         let signed = Self { mac: hex::encode(self.mac_under(key)), ..self.clone() };
-        crate::store::write_private(&pairing_path(wallet), &serde_json::to_vec_pretty(&signed).expect("pairing serializes"))
+        crate::store::write_private(&pairing_path(wallet), &Zeroizing::new(serde_json::to_vec_pretty(&signed).expect("pairing serializes")))
     }
 
     fn mac_under(&self, key: &[u8; 32]) -> [u8; 32] {
@@ -921,6 +940,22 @@ mod tests {
         assert!(rewritten["mac"].as_str().is_some_and(|m| m.len() == 64), "{rewritten}");
         assert_eq!(Pairing::load(&wallet, &other).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn voter_secrets_keep_their_file_format() {
+        let v = VoterKey::generate().unwrap();
+        let file = PairingFile::for_voter(&v, "203.0.113.5:39771").unwrap();
+        let text: Value = serde_json::to_value(&file).unwrap();
+        assert_eq!(text["secret"].as_str(), Some(v.pairing("203.0.113.5:39771").to_hex().as_str()));
+        assert_eq!(serde_json::from_value::<PairingFile>(text).unwrap(), file);
+        let open = PairingFile { secret: Zeroizing::new(String::new()), ..file };
+        assert!(serde_json::to_value(&open).unwrap().get("secret").is_none());
+        assert_eq!(serde_json::from_str::<PairingFile>(r#"{"format":"z0-voter-pairing-v1","address":"a:1","signing_public_key":""}"#).unwrap().secret.as_str(), "");
+        let (setup, _) = VoterSetup::create(&[7u8; 32], "203.0.113.5:39771").unwrap();
+        let text = serde_json::to_value(&setup).unwrap();
+        assert_eq!(text["secret"].as_str().map(str::len), Some(64));
+        assert_eq!(serde_json::from_value::<VoterSetup>(text).unwrap(), setup);
     }
 
     #[test]
