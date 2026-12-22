@@ -3800,8 +3800,17 @@ impl Network {
                     if outbound || std::mem::replace(&mut answered_getaddr, true) {
                         continue;
                     }
-                    let mut addrs: Vec<PeerAddr> =
-                        self.book.lock().unwrap_or_else(|e| e.into_inner()).answer(ADDR_ANSWER, unix_now(), 1800).into_iter().filter(|(a, _)| Some(*a) != conn.addr).map(|(addr, seen)| PeerAddr { addr, seen }).collect();
+                    // Seeds are known to every node already: the answer names the others.
+                    let seeds = self.seed_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut addrs: Vec<PeerAddr> = self
+                        .book
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .answer(ADDR_ANSWER, unix_now(), 1800)
+                        .into_iter()
+                        .filter(|(a, _)| Some(*a) != conn.addr && !seeds.contains(a))
+                        .map(|(addr, seen)| PeerAddr { addr, seen })
+                        .collect();
                     if let Some(me) = self.advertised() {
                         addrs.truncate(ADDR_ANSWER - 1);
                         addrs.insert(0, PeerAddr { addr: me, seen: unix_now() });

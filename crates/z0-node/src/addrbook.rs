@@ -499,18 +499,25 @@ impl AddrBook {
     }
 
     /// Up to `n` addresses for a `GetAddr` answer: advertised within the horizon and not
-    /// failing. A full sample is kept for `keep` seconds, so asking again learns nothing new;
-    /// a short one (a young book) only while the book does not grow.
+    /// failing, those this node reached within a week first. A full sample is kept for `keep`
+    /// seconds, so asking again learns nothing new; a short one (a young book) only while the
+    /// book does not grow.
     pub fn answer(&mut self, n: usize, now: u64, keep: u64) -> Vec<(SocketAddr, u64)> {
         if let Some((at, len, a)) = &self.answer {
             if now.saturating_sub(*at) < keep && (a.len() >= n || *len == self.entries.len()) {
                 return a.clone();
             }
         }
-        let mut pool: Vec<(SocketAddr, u64)> =
-            self.entries.values().filter(|e| e.failures < 3 && now.saturating_sub(e.seen) <= HORIZON_SECS).map(|e| (e.addr, e.seen)).collect();
-        pool.sort();
-        let out = self.shuffle_take(pool, n);
+        let (mut reached, mut rest): (Vec<(SocketAddr, u64)>, Vec<(SocketAddr, u64)>) = (Vec::new(), Vec::new());
+        for e in self.entries.values().filter(|e| e.failures < 3 && now.saturating_sub(e.seen) <= HORIZON_SECS) {
+            let worked = e.failures == 0 && e.success > 0 && now.saturating_sub(e.success) < RECENT_SUCCESS_SECS;
+            (if worked { &mut reached } else { &mut rest }).push((e.addr, e.seen));
+        }
+        reached.sort();
+        rest.sort();
+        let mut out = self.shuffle_take(reached, n);
+        let more = n - out.len();
+        out.extend(self.shuffle_take(rest, more));
         self.answer = Some((now, self.entries.len(), out.clone()));
         out
     }
@@ -846,6 +853,28 @@ mod tests {
         assert_eq!(young.answer(64, NOW + 1, 1800).len(), 1);
         young.add(a("9.9.9.9:1"), NOW, src("1.1.1.1:1"), NOW);
         assert_eq!(young.answer(64, NOW + 2, 1800).len(), 2, "a short sample is renewed when the book grows");
+    }
+
+    #[test]
+    fn answers_name_the_peers_this_node_reached_first() {
+        let mut b = AddrBook::new(false);
+        let mut reached = Vec::new();
+        for i in 0..200u8 {
+            let addr = SocketAddr::from(([i % 100 + 1, i, 3, 4], 9931));
+            b.add(addr, NOW, src(&format!("{}.1.1.1:1", i % 50 + 1)), NOW);
+            if i % 20 == 0 {
+                b.connected(&addr, NOW);
+                reached.push(addr);
+            }
+        }
+        let answer = b.answer(32, NOW + 10, 1800);
+        assert_eq!(answer.len(), 32);
+        let first: HashSet<SocketAddr> = answer[..reached.len()].iter().map(|(a, _)| *a).collect();
+        assert_eq!(first, reached.iter().copied().collect(), "all of them, ahead of the others");
+        // A failure since takes it out of the front.
+        b.failed(&reached[0], NOW + 20);
+        let answer = b.answer(32, NOW + 4000, 1800);
+        assert!(!answer[..reached.len() - 1].iter().any(|(a, _)| *a == reached[0]));
     }
 
     #[test]
