@@ -56,6 +56,9 @@ pub const HEADER_BATCH: u64 = 200;
 pub const STALE_TIP_SECS: u64 = 1800;
 /// A node this many blocks behind the best checked tip gets a warning.
 pub const LAG_BLOCKS: u64 = 4;
+/// The chain state is read from the header this many blocks below the tip, so one invalid
+/// block mined at the tip cannot move the anchor and final heights.
+pub const STATE_CONFIRMATIONS: u64 = 3;
 
 /// What the wallet holds every header to: the network's work rules and its genesis block.
 /// From the network's `genesis.json` (or a dev `network.json`), never from a node.
@@ -724,16 +727,18 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     if !report.partial && tip.height > 0 && now > tip.time.saturating_add(STALE_TIP_SECS) {
         report.warnings.push(format!("the newest block is {} minutes old: the nodes may be behind or holding blocks back", (now - tip.time) / 60));
     }
-    // From the state commitment height the tip's header commits to the state below it: the anchor
-    // and final heights come from there, never from what a node says.
-    let committed = rules.commits_state(tip.height);
+    // From the state commitment height each header commits to the state below it: the anchor and
+    // final heights come from a header buried under STATE_CONFIRMATIONS blocks, never from what a
+    // node says.
+    let at = tip.height.saturating_sub(STATE_CONFIRMATIONS);
+    let committed = at > 0 && rules.commits_state(at);
     let mut proven: Option<ChainState> = None;
     if committed {
         for s in servers.iter_mut() {
             if !views.iter().any(|(name, v)| *name == s.name && v.other_chain.is_none()) {
                 continue;
             }
-            match proven_state(s.rpc, &chain, tip.height) {
+            match proven_state(s.rpc, &chain, at) {
                 Ok(Ok(state)) => {
                     proven.get_or_insert(state);
                 }
@@ -742,14 +747,14 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
             }
         }
         if proven.is_none() {
-            report.warnings.push(format!("no node proved the chain state at height {}: the spendable and final heights stay where they were", tip.height));
+            report.warnings.push(format!("no node proved the chain state at height {at}: the spendable and final heights stay where they were"));
         }
     }
     // Below that height final is the nodes' word: the lowest one among the nodes on this
     // chain, never above the scanned tip.
     let reported = match (committed, &proven) {
         (false, _) => views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.finalized).min().unwrap_or(0),
-        (true, Some(s)) => s.final_height,
+        (true, Some(s)) => s.final_height.max(wallet.scan().finalized),
         (true, None) => wallet.scan().finalized,
     };
     let scanned_tip = wallet.scan().cursor().map_or(0, |c| c.height);
@@ -762,7 +767,7 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     // well ahead of the final height. Take the lowest one among the nodes on this chain.
     let anchor = match (committed, &proven) {
         (false, _) => views.iter().filter(|(_, v)| v.other_chain.is_none()).map(|(_, v)| v.anchor).min().unwrap_or(0),
-        (true, Some(s)) => s.anchor_height,
+        (true, Some(s)) => s.anchor_height.max(scan.anchor),
         (true, None) => scan.anchor,
     };
     scan.anchor = anchor.min(scanned_tip);

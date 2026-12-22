@@ -190,21 +190,27 @@ fn a_light_wallet_takes_the_anchor_height_from_the_committed_state() {
     let mut w = wallet();
     let node = committing_chain("committed", &w, 8);
     let rules = rules_of(&node);
-    // What a node says in getinfo does not count: the state block 8 commits to does.
+    // What a node says in getinfo does not count: the state block 5 commits to does, three
+    // blocks below the tip, so no block at the tip moves it.
+    let mut proofs = vec![];
     let boasting = |method: &str, v: &mut Value| {
         if method == "getinfo" {
             v["anchor_height"] = json!(8);
             v["finalized_height"] = json!(8);
         }
+        if method == "getstateproof" {
+            proofs.push(v["height"].as_u64().unwrap());
+        }
     };
     let r = sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, boasting))]).unwrap();
     assert_eq!(r.warnings, Vec::<String>::new());
-    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    assert_eq!(proofs, vec![4]);
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 4));
     assert_eq!(w.scan().finalized, 0);
     assert!(w.scan().anchor < 8);
     mine(&node, "someone-else");
     sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
-    assert_eq!(w.scan().anchor, committed_anchor(&node, 8));
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 5));
 }
 
 #[test]
@@ -224,7 +230,7 @@ fn a_node_whose_tip_moves_between_header_and_state_is_not_called_false() {
     };
     let r = sync_with(&mut w, &rules, &mut [("a", &mut hostile(&node, moved_once))]).unwrap();
     assert_eq!(r.warnings, Vec::<String>::new());
-    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 4));
     // One that keeps answering for another block is not used, and not called false either.
     let mut fresh = wallet();
     let moved = |method: &str, v: &mut Value| {
@@ -256,7 +262,7 @@ fn a_node_that_lies_about_the_chain_state_is_named() {
     // Beside an honest node the honest state counts.
     let r = sync_with(&mut w, &rules, &mut [("liar", &mut hostile(&node, inflate)), ("b", &mut honest(&node))]).unwrap();
     assert_eq!(r.warnings.iter().filter(|m| m.contains("false chain state")).count(), 1, "{:?}", r.warnings);
-    assert_eq!(w.scan().anchor, committed_anchor(&node, 7));
+    assert_eq!(w.scan().anchor, committed_anchor(&node, 4));
     // A commitment that does not match the header refuses the header itself.
     let swapped = |method: &str, v: &mut Value| {
         if method == "getheaders" {
