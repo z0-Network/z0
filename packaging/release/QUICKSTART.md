@@ -28,7 +28,7 @@ The node needs the network bundle in its data directory: `genesis.json`, `paymen
 ```
 mkdir -p /var/lib/z0d
 cp -a network/genesis.json network/payment-suites network/stake-suites /var/lib/z0d/
-bin/z0d --network main /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931 <seed host:9931#fingerprint> ...
+bin/z0d --network main --seed <seed host:9931#fingerprint> /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931
 ```
 
 At start z0d prints `network z0-main (main)` and the genesis id. It must equal the published id.

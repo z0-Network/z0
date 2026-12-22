@@ -61,7 +61,7 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
    ```
    mkdir -p /var/lib/z0d
    cp -a network/genesis.json network/payment-suites network/stake-suites /var/lib/z0d/
-   z0d --network main /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931 <seed host:9931#fingerprint> ...
+   z0d --network main --seed <seed host:9931#fingerprint> /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931
    ```
 
    z0d refuses a key package whose manifest differs from the pins in `profile.rs`.
@@ -81,7 +81,7 @@ Light wallets (`z0-wallet --public-node URL`, the GUI's "Public node" setting) h
 z0d --public-rpc 127.0.0.1:9940 --public-rpc-trust-proxy <data_dir> ...
 ```
 
-1. It needs no token and answers only the light-wallet methods: `getinfo` (without peers), `getblockcount`, `getpaymentsuites`, `getstakesuites`, `getstakinginfo`, `getblocks`, `getheaders`, `getanchors`, `getnotepath`, `getoriginpath`, `getpaymentcontext`, `getspendwitness`, `isspent`, `resolveaddress`, `getregistrybucket`, `gettxstatus`, `getbond`, `getbonds`, `submitpayment`. Everything else (mining, block and header submission, peers, mempool listing, staking and vote submission, finality, anchoring) answers `method not available on the public RPC`. The token RPC is unchanged and stays on loopback.
+1. It needs no token and answers only the light-wallet methods: `getinfo` (without peers), `getblockcount`, `getpaymentsuites`, `getstakesuites`, `getstakinginfo`, `getblocks`, `getstatements`, `getheaders`, `getstateproof`, `gethistoryproof`, `getanchors`, `getnotepath`, `getoriginpath`, `getpaymentcontext`, `getspendwitness`, `isspent`, `resolveaddress`, `getregistrybucket`, `gettxstatus`, `getbond`, `getbonds`, `submitpayment`. Everything else (mining, block and header submission, peers, mempool listing, staking and vote submission, finality, anchoring) answers `method not available on the public RPC`. The token RPC is unchanged and stays on loopback.
 2. Limits per client (IPv4 address, IPv6 /64): 8 requests in flight and a token bucket of 20 per second (burst 80). `getblocks` with statements costs 3, a witness path 4, `getspendwitness` 4 plus 4 per commitment, `submitpayment` 30. The whole listener has a bucket of 1000 per second and at most 256 connections. Headers must arrive within 10 s and 16 KiB, bodies at 64 KiB/s at least. Only `submitpayment` may send a body above 1 MiB, two at a time, up to one payment of the chain's largest payment proof (main and test: 28 MiB of proof, about 57 MiB of hex). Answers are at most 24 MiB. Refusals: `429` (rate, in flight) or `503` (busy) with `Retry-After`, `413` (too large), `411`, `405`, `400`.
 3. Flags: `--public-rpc addr:port`; `--public-rpc-trust-proxy` (the client address comes from `X-Forwarded-For` / `X-Real-IP`, only on loopback connections); `--public-rpc-max-request-mib N`; `--public-rpc-rate R` (tokens per second per client; burst 4 R, at least 40).
 4. The listener speaks plain HTTP. For public use, bind it to loopback and put a TLS proxy in front. Add `--public-rpc-trust-proxy` with the proxy: without it, every client shares the proxy's address and its limits. The proxy headers are believed only on connections from loopback, so a remote client cannot pick its own address, and the last `X-Forwarded-For` entry is used (the one the proxy adds; whatever the client sent comes before it).

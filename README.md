@@ -88,7 +88,7 @@ The main and test networks start from the network bundle (`genesis.json`, `payme
 `stake-suites/`) shipped with every node release:
 
 ```
-z0d --network main /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931 <seed host:9931#fingerprint>
+z0d --network main --seed <seed host:9931#fingerprint> /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931
 ```
 
 z0d writes its RPC token to `<data dir>/rpc-token`. Operator procedures are in
