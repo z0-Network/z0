@@ -37,3 +37,25 @@ fn the_voter_stops_when_its_parent_closes_the_pipe() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `z0-voter answer` writes the answer readable only by its owner, as the pairing file.
+#[cfg(unix)]
+#[test]
+fn an_answer_file_is_readable_only_by_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("z0-voter-answer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let voter = env!("CARGO_BIN_EXE_z0-voter");
+    let init = Command::new(voter).arg("--dir").arg(&dir).args(["init", "--address", "127.0.0.1:39771"]).output().unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    // What a first `run` against the node leaves: the voter pinned to its chain.
+    drop(z0_wallet::voter::Voter::open(&dir, Some([7u8; 32])).unwrap());
+    let request = z0_wallet::voter::PendingRequest::new(&[7u8; 32], 3, &[[1u8; 32]]).unwrap().request;
+    let (req, out) = (dir.join("request.json"), dir.join("answer.json"));
+    std::fs::write(&req, serde_json::to_vec(&request).unwrap()).unwrap();
+    let answer = Command::new(voter).arg("--dir").arg(&dir).arg("answer").arg(&req).arg(&out).output().unwrap();
+    assert!(answer.status.success(), "{}", String::from_utf8_lossy(&answer.stderr));
+    assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_dir_all(&dir).ok();
+}

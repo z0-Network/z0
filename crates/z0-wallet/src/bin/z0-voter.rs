@@ -15,6 +15,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use z0_wallet::store::write_private;
 use z0_wallet::voter::{serve, KeyRequest, PairingCode, PairingFile, Voter, VoterKey, VoterSetup};
 use z0_wallet::{HttpNode, NodeRpc, WalletError};
 
@@ -100,7 +101,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             let req: KeyRequest = serde_json::from_slice(&std::fs::read(request)?).map_err(|e| WalletError::Format(format!("request: {e}")))?;
             let mut v = Voter::open(&cli.dir, None)?;
             let a = v.answer(&req, None)?;
-            std::fs::write(out, serde_json::to_vec_pretty(&a).expect("answer serializes"))?;
+            write_private(out, &serde_json::to_vec_pretty(&a).expect("answer serializes"))?;
         }
         Cmd::Run { node, token_file, listen, poll, parent_pid, parent_stdin } => {
             let parent_gone = Arc::new(AtomicBool::new(false));
