@@ -636,7 +636,7 @@ impl Voter {
 
     fn answer_for(&mut self, pairing: &str, req: &KeyRequest, next_week: Option<u64>) -> Result<KeyAnswer, WalletError> {
         if let Some(n) = next_week {
-            if req.week + 1 < n || req.week > n + 1 {
+            if req.week.saturating_add(1) < n || req.week > n.saturating_add(1) {
                 return Err(WalletError::Refused(format!("week {} is not open (next: {n})", req.week)));
             }
         }
@@ -817,6 +817,14 @@ mod tests {
         let mut altered = request(0, Some(&home)).request;
         altered.week = 5;
         assert!(v.answer_paired(&altered, Some(4)).is_err());
+        // A signed request for a week that is not open, the last one included.
+        for week in [0, 6, u64::MAX] {
+            let mut far = PendingRequest::new(&chain, week, &[[9u8; 32]]).unwrap();
+            far.authenticate(&home);
+            let refused = v.answer_paired(&far.request, Some(4)).unwrap_err();
+            assert!(refused.to_string().contains("is not open"), "{refused}");
+        }
+        assert!(v.answer_paired(&request(0, Some(&home)).request, Some(u64::MAX)).is_err());
         // A signed request opens as before.
         let p = request(0, Some(&home));
         assert_eq!(p.open(&chain, &fp, &v.answer_paired(&p.request, Some(4)).unwrap()).unwrap().len(), MAX_BONDS_PER_REQUEST);

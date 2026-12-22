@@ -303,7 +303,7 @@ wallet at least once a week, or pairs a `z0-voter` and lets the wallet register 
 a secret of its own and gives the wallet their public halves; the wallet proves the
 registrations. The voter never holds a bond secret or a spending key, cannot move coins and is
 never slashed for being offline. Pairing: `z0-voter init --address host:port` prints a code
-(`z0v1:<host:port>:<fingerprint>:<secret>`) for `z0-wallet voter-pair`, or `z0-voter pairing-file` writes
+(`z0v1:<host:port>:<fingerprint>:<secret>`; keep it private) for `z0-wallet voter-pair`, or `z0-voter pairing-file` writes
 a file. Each week the daemon asks the voter (`POST /keys`) with a fresh ML-KEM-1024 key; the
 answer is sealed to it and signed with the voter's ML-DSA-87 identity named by the fingerprint.
 Without a connection: `z0-wallet voter-request`, `z0-voter answer`, `z0-wallet voter-import`.
