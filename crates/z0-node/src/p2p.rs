@@ -3214,12 +3214,15 @@ impl Network {
         if !tx.epochs.load(Ordering::SeqCst) || !self.wants_roots() {
             return None;
         }
-        let (next, epochs) = {
+        let (height, tip, epochs) = {
             let n = lock_node(&self.node);
-            (n.height() + 1, n.epochs())
+            (n.height(), n.chain().ledger().tip_id(), n.epochs())
         };
+        let next = height + 1;
         let (start, end) = epochs.epoch_of(next)?;
-        if epochs.holds(start) {
+        // With its tip inside the epoch but off the chain the root attests, the node asks for
+        // whole blocks, which it can connect from any branch.
+        if epochs.holds(start) && (height < start || epochs.attests(height, &tip)) {
             return Some(Msg::GetRootBlocks { locator: locator.to_vec(), below: end - 1 });
         }
         let ask = epochs.wanted(next).is_some() && tx.height() >= end - 1 && tx.asked_roots.lock().unwrap().insert(start);
@@ -3668,7 +3671,7 @@ impl Network {
                     }
                     last_asked = Some(locator.clone());
                     // Only the positions under the lock; the blocks are read after it.
-                    let ((refs, mut more), reader, index) = {
+                    let ((refs, mut more), reader, index, epochs) = {
                         let n = lock_node(&self.node);
                         if let Some(h) = locator.first().and_then(|b| n.height_of(b)) {
                             tx.note_height(h);
@@ -3676,8 +3679,11 @@ impl Network {
                         // A pruned record keeps its place in the store, and a digest-form answer
                         // is mostly read from the statements index: the bound is on what is read.
                         let stored = if below.is_some() { usize::MAX } else { self.batch_bytes };
-                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader(), n.statements_index())
+                        (n.refs_after(&locator[..locator.len().min(64)], BATCH, stored), n.block_reader(), n.statements_index(), n.epochs())
                     };
+                    // Under a root only blocks of the asked epoch that the held root lists, as only
+                    // checkpointed blocks go out in digest form.
+                    let root_epoch = below.filter(|_| root_form).and_then(|b| epochs.epoch_of(b)).map(|(start, _)| start);
                     let (mut blocks, mut want, mut read) = (Vec::with_capacity(refs.len()), 0usize, 0usize);
                     for (id, r) in refs {
                         if below.is_some() && read >= self.batch_bytes.saturating_mul(16) {
@@ -3710,7 +3716,11 @@ impl Network {
                             // A pruned block goes only to a peer that takes it, and below the
                             // height it asked for: the answer ends before any other.
                             let height = ChildHeader::from_bytes(&loaded.block.header).map_or(u64::MAX, |h| h.height);
-                            let wanted = below.is_some_and(|b| height <= b) && crate::node::assumed_valid(height, &id);
+                            let on_chain = match root_epoch {
+                                Some(start) => height >= start && epochs.attests(height, &id),
+                                None => !root_form && crate::node::assumed_valid(height, &id),
+                            };
+                            let wanted = below.is_some_and(|b| height <= b) && on_chain;
                             if loaded.stripped && !wanted {
                                 more = false;
                                 break;

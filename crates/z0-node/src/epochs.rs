@@ -131,7 +131,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// A verified package: its bytes to serve, and the entries it attests per block id.
+/// A verified package: its bytes to serve, and every block id of the epoch with the entries it
+/// attests for that block.
 struct Held {
     bytes: Arc<Vec<u8>>,
     claims: HashMap<BlockId, Vec<EpochEntry>>,
@@ -208,7 +209,7 @@ impl EpochRoots {
             p.statements.get(before + i).cloned()
         };
         rules.check(&self.params, &p.root, &p.blocks, &statement).map_err(|e| format!("{e:?}"))?;
-        let claims = p.blocks.iter().filter(|b| !b.entries.is_empty()).map(|b| (b.id, b.entries.clone())).collect();
+        let claims = p.blocks.iter().map(|b| (b.id, b.entries.clone())).collect();
         Ok((p.root.start, Held { bytes: Arc::new(bytes.to_vec()), claims }))
     }
 
@@ -261,6 +262,13 @@ impl EpochRoots {
         let (start, _) = self.epoch_of(height)?;
         let held = self.held.lock().unwrap();
         held.get(&start).map(|h| h.claims.get(id).cloned().unwrap_or_default())
+    }
+
+    /// Whether a held root lists block `id` in the epoch of `height`: the block is on the chain
+    /// that root attests.
+    pub fn attests(&self, height: u64, id: &BlockId) -> bool {
+        let Some((start, _)) = self.epoch_of(height) else { return false };
+        self.held.lock().unwrap().get(&start).is_some_and(|h| h.claims.contains_key(id))
     }
 
     /// The root of the epoch starting at `start` did not match the chain: drop it, and take
@@ -511,6 +519,9 @@ mod tests {
         assert_eq!(roots.claims(DEV_LENGTH + 1, &p.blocks[1].id).unwrap(), p.blocks[1].entries);
         assert_eq!(roots.claims(DEV_LENGTH + 2, &p.blocks[2].id), Some(vec![]));
         assert_eq!(roots.claims(1, &p.blocks[1].id), None, "another epoch");
+        assert!(roots.attests(DEV_LENGTH + 2, &p.blocks[2].id));
+        assert!(!roots.attests(DEV_LENGTH + 2, &[9; 64]), "a block of another chain");
+        assert!(!roots.attests(1, &p.blocks[1].id));
         roots.fail(DEV_LENGTH);
         assert_eq!(roots.claims(DEV_LENGTH + 1, &p.blocks[1].id), None);
         assert_eq!(roots.wanted(DEV_LENGTH + 3), None, "a failed epoch is synced whole");

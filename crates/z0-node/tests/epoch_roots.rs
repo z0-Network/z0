@@ -90,8 +90,13 @@ fn pay(node: &Mutex<Node>, n: u8) {
 }
 
 fn chain(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>) {
+    branch(node, heights, 0);
+}
+
+/// As `chain`, with payments of its own: another branch at the same heights.
+fn branch(node: &Mutex<Node>, heights: std::ops::RangeInclusive<u64>, salt: u8) {
     for h in heights {
-        pay(node, h as u8);
+        pay(node, salt + h as u8);
         let time = T0 + 30 * h;
         let t = node.lock().unwrap().template(ProofFamily::Sha256dAuxPow, "miner", time).unwrap();
         let target = U320::from_le_bytes(&t.header.target);
@@ -235,6 +240,34 @@ fn a_root_that_does_not_match_the_chain_sends_the_node_back_to_whole_blocks() {
     assert_eq!(epochs.held(), [0]);
     assert!(epochs.failed(DEV_LENGTH));
     assert!(!roots.join(format!("{DEV_LENGTH}.root")).exists());
+    assert_eq!(net_b.peers().len(), 1, "nobody is blamed");
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn with_its_tip_off_the_attested_chain_a_node_takes_whole_blocks_and_returns_to_it() {
+    let _serial = serial();
+    let (da, db) = (dir("tie-main"), dir("tie-node"));
+    let a = producer(&da, 50);
+    set_test_checkpoints(vec![id_at(&a, 1)]);
+    let roots = db.join(epochs::DIR);
+    std::fs::create_dir_all(&roots).unwrap();
+    std::fs::write(roots.join(format!("{DEV_LENGTH}.root")), a.lock().unwrap().epochs().package(DEV_LENGTH).unwrap().as_slice()).unwrap();
+    let b = open(&db);
+    for h in 1..=DEV_LENGTH + 1 {
+        let block = a.lock().unwrap().best_block_whole(h).unwrap();
+        b.lock().unwrap().submit(&block.header, &block.seal, &block.body, now()).unwrap();
+    }
+    branch(&b, DEV_LENGTH + 2..=DEV_LENGTH + 2, 100);
+    assert_ne!(id_at(&b, DEV_LENGTH + 2), id_at(&a, DEV_LENGTH + 2));
+    assert!(digest_heights(&db).is_empty());
+
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to reach the attested chain", || tip(&b) == tip(&a));
+    assert!(b.lock().unwrap().epochs().held().contains(&DEV_LENGTH));
     assert_eq!(net_b.peers().len(), 1, "nobody is blamed");
     set_test_checkpoints(vec![]);
 }
