@@ -52,6 +52,7 @@ pub mod profile;
 pub mod prune;
 pub mod public_rpc;
 pub mod rpc;
+pub mod seeding;
 pub mod selfcheck;
 pub mod signals;
 pub mod snapshot;

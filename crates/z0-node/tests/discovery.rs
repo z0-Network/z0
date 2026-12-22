@@ -181,6 +181,39 @@ fn a_seed_is_never_a_book_peer_and_is_let_go_once_others_settled() {
     }
 }
 
+/// A seed lets go of a node that held it long while it has other peers, and that node does not
+/// come back; a node with nobody else comes back and keeps it.
+#[test]
+fn a_seed_lets_go_of_nodes_that_have_other_peers() {
+    let seed = peer("rot-seed", PeerLimits::default(), true);
+    mine(&seed, now() + 1, 80);
+    seed.net.rotate_as_seed(Duration::from_secs(2));
+    let others: Vec<Peer> = ["ra", "rb"].iter().map(|t| peer(t, PeerLimits::default(), true)).collect();
+    for o in &others {
+        o.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to learn the two public nodes", 30, || seed.net.address_count() >= 2);
+    let wallet = peer("rot-wallet", PeerLimits::default(), false);
+    wallet.net.discover(vec![seed.target()]);
+    wait_for("the wallet to dial the two it learned", 30, || wallet.kinds(PeerKind::Discovered) == 2);
+    wait_for("the seed to let the wallet go", 60, || wallet.kinds(PeerKind::Seed) == 0);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(wallet.kinds(PeerKind::Seed), 0, "with two other peers it does not come back");
+    assert_eq!(wallet.kinds(PeerKind::Discovered), 2);
+
+    let alone = peer("rot-alone", PeerLimits::default(), false);
+    alone.net.maintain_peers(vec![seed.target()], Duration::from_millis(500));
+    wait_for("the lone node to reach the seed", 30, || alone.kinds(PeerKind::Manual) == 1);
+    std::thread::sleep(Duration::from_secs(8));
+    wait_for("the lone node to keep the seed", 5, || alone.kinds(PeerKind::Manual) == 1);
+    mine(&seed, now() + 2, 81);
+    wait_for("blocks to reach the lone node", 30, || tip(&alone) == tip(&seed));
+    for p in others.iter().chain([&seed, &wallet, &alone]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
 #[test]
 fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
     // A seed with two inbound slots that never evicts.

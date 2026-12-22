@@ -51,11 +51,7 @@ pub const NETWORK_ENV: &str = "Z0_WALLET_NETWORK";
 pub const DEFAULT_NODE_URL: &str = "http://127.0.0.1:9930";
 /// Seed nodes the built-in node keeps connected, pinned to their identities: a seed that shows
 /// another identity is not used, the others still are. The test network uses the first two.
-pub const SEED_NODES: &[&str] = &[
-    "seed1.z0.network:9931#046abab4f4ff9fd8d494b9a8edee4dae69d51da753406020c064d5b470fcfe43",
-    "seed2.z0.network:9931#45afacfa78de89d4cdebde41898beedc074e0b4a9027f25534728162dac4ef08",
-    "seed3.z0.network:9931#4e7e82b8f015d75876fedfc2a20dbac540831b00aadfde2646dfce06d9504bad",
-];
+pub const SEED_NODES: &[&str] = z0_node::profile::SEED_NODES;
 /// The built-in node's RPC and P2P ports on main, beside a z0d of the user's own on 9930 and
 /// 9931. Both bind to 127.0.0.1 only. The test network adds 10000, as z0d's own defaults do.
 pub const BUILTIN_RPC_PORT: u16 = 9934;

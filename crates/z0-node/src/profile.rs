@@ -82,6 +82,14 @@ pub struct ProfilePins {
     pub dev_options: Vec<String>,
 }
 
+/// Seed nodes, pinned to their identities: the desktop wallet's built-in node starts from them,
+/// and a z0d whose identity is one of them acts as a seed (`crate::seeding`).
+pub const SEED_NODES: &[&str] = &[
+    "seed1.z0.network:9931#046abab4f4ff9fd8d494b9a8edee4dae69d51da753406020c064d5b470fcfe43",
+    "seed2.z0.network:9931#45afacfa78de89d4cdebde41898beedc074e0b4a9027f25534728162dac4ef08",
+    "seed3.z0.network:9931#4e7e82b8f015d75876fedfc2a20dbac540831b00aadfde2646dfce06d9504bad",
+];
+
 impl Profile {
     pub fn parse(name: &str) -> Result<Self, String> {
         match name {
@@ -122,6 +130,15 @@ impl Profile {
             Self::Main => "z0-main",
             Self::Test => "z0-test",
             Self::Dev => "z0-dev",
+        }
+    }
+
+    /// The network's seed nodes, pinned to their identities. The test network has the first two.
+    pub fn seed_nodes(self) -> &'static [&'static str] {
+        match self {
+            Self::Main => SEED_NODES,
+            Self::Test => &SEED_NODES[..2],
+            Self::Dev => &[],
         }
     }
 

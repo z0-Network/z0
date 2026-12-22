@@ -553,6 +553,14 @@ fn main() {
     };
     let mut seeds = net_args.seeds;
     seeds.extend(config.seed_targets().unwrap_or_else(|e| fail(e)));
+    let me = net.identity().fingerprint();
+    let known_seeds = network.seed_nodes().iter().filter_map(|s| PeerTarget::parse(s).ok());
+    if seeds.iter().cloned().chain(known_seeds).any(|t| t.pin == Some(me)) {
+        // Dev networks rotate sooner, so that a local test network shows it.
+        let linger = if network == Profile::Dev { std::time::Duration::from_secs(300) } else { z0_node::seeding::LINGER };
+        eprintln!("z0d: this node is a seed: inbound peers held {} min are let go once in step with the chain", linger.as_secs() / 60);
+        net.rotate_as_seed(linger);
+    }
     let mut discovery = Discovery { local: network == Profile::Dev, ..Discovery::default() };
     discovery.enabled = !net_args.no_discovery && config.discovery.unwrap_or(true);
     if let Some(n) = net_args.outbound.or(config.outbound) {

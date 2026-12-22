@@ -182,6 +182,7 @@ use crate::fds::{self, Backoff, Every, Vital};
 use crate::mempool::{payment_id, PaymentId, PaymentRefusal};
 use crate::node::{lock_node, submit_payment, submit_stake, Incoming, Node, NodeError};
 use crate::public_rpc::ClientKey;
+use crate::seeding::{Held, Rotation};
 use crate::staking::{stake_id, StakeRefusal};
 use crate::store::StoredBlock;
 use crate::transport::{self, CipherState, Fingerprint, Identity, RekeyLimits, SecureConn};
@@ -1829,6 +1830,39 @@ impl Network {
 
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.info.clone()).collect()
+    }
+
+    /// As a seed (`crate::seeding`): let go of one inbound peer held longer than `linger`
+    /// every [`crate::seeding::ROTATE_TICK`] (a quarter of `linger` if that is shorter), in a
+    /// background thread.
+    pub fn rotate_as_seed(&self, linger: Duration) {
+        let net = self.clone();
+        let tick = crate::seeding::ROTATE_TICK.min(linger / 4);
+        thread::spawn(move || {
+            let mut rotation = Rotation::default();
+            while !net.is_stopped() {
+                thread::sleep(tick);
+                let tip = lock_node(&net.node).height();
+                let mut peers = net.peers.lock().unwrap_or_else(|e| e.into_inner());
+                let held: Vec<Held> = peers
+                    .iter()
+                    .filter(|p| !p.info.outbound)
+                    .map(|p| Held { id: p.info.id, key: p.info.addr.map(|a| ClientKey::of(a.ip())), since: p.since, in_step: p.tx.height() + BEHIND_BLOCKS > tip })
+                    .collect();
+                let Some(id) = rotation.pick(&held, Instant::now(), linger) else { continue };
+                if let Some(i) = peers.iter().position(|p| p.info.id == id) {
+                    // Off the list now; its slot returns when its reader ends.
+                    peers.remove(i).tx.disconnect();
+                    if let Some(more) = SEED_ROTATED.due() {
+                        eprintln!(
+                            "z0d: seed: inbound peer {id} let go after {} min, so it uses other peers ({more} more since the last report, {} addresses kept for having no others)",
+                            linger.as_secs() / 60,
+                            rotation.lonely()
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// Accept peers on `addr` in a background thread; returns the bound address. Every inbound
@@ -3956,6 +3990,7 @@ impl PeerConn {
 }
 
 static OUT_OF_FDS: Every = Every::new(Duration::from_secs(60));
+static SEED_ROTATED: Every = Every::new(Duration::from_secs(3600));
 static INBOUND_SHORT: Every = Every::new(Duration::from_secs(60));
 static NO_THREAD: Every = Every::new(Duration::from_secs(60));
 
