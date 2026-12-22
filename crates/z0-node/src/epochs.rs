@@ -409,12 +409,13 @@ impl EpochRootProver for DevRoot {
 }
 
 /// The epoch rules of a network, or `None` when it has none: the dev kind on a dev network,
-/// the pinned root keys of main and test ([`crate::profile::rules::ER_MAIN`], `ER_TEST`) in a
-/// pqzk build. This is the one place the pinned keys enter the node.
+/// the pinned key package of main and test ([`crate::profile::rules::ER_MAIN`], `ER_TEST`) in
+/// a pqzk build when the node has it. This is the one place the pinned keys enter the node.
 pub fn rules_for(
     params: &crate::NetworkParams,
     dir: &Path,
     suites: &[(u16, Arc<dyn z0_ledger::PaymentProofVerifier>)],
+    stake: &[(u16, Arc<dyn z0_ledger::StakeProofVerifier>)],
 ) -> Result<Option<EpochRules>, String> {
     if params.is_dev() {
         let mut ids: Vec<u16> = vec![z0_ledger::DEFAULT_PROOF_SUITE];
@@ -428,18 +429,32 @@ pub fn rules_for(
         crate::profile::Profile::Dev => None,
     };
     let Some(pins) = pins else { return Ok(None) };
-    real_rules(&pins, dir, suites)
+    Ok(real_rules(&pins, dir, suites, stake))
 }
 
+/// The rules of the key package `pins` in the node directory `dir`, or `None` (with a line on
+/// stderr) when it is not there or does not load: the node then syncs as without roots.
 #[cfg(feature = "pqzk")]
 fn real_rules(
     pins: &crate::profile::rules::RootKeyPackage,
     dir: &Path,
     suites: &[(u16, Arc<dyn z0_ledger::PaymentProofVerifier>)],
-) -> Result<Option<EpochRules>, String> {
+    stake: &[(u16, Arc<dyn z0_ledger::StakeProofVerifier>)],
+) -> Option<EpochRules> {
     const MAX_ROOT_PROOF_BYTES: usize = 4 << 20;
-    let (leaves, verifier) = crate::epoch_verifier::load(&dir.join(pins.keys), pins.manifest_sha3_512, suites.to_vec())?;
-    Ok(Some(EpochRules { root_suite: 1, length: LENGTH, max_proof_bytes: MAX_ROOT_PROOF_BYTES, leaves, verifier }))
+    let keys = dir.join(pins.keys);
+    if !keys.join("manifest.txt").is_file() {
+        eprintln!("z0d: epoch roots {}: no key package in {}; syncing without them", pins.name, keys.display());
+        return None;
+    }
+    let sources = crate::epoch_mixed::LeafSources { payments: suites.iter().cloned().collect(), stake: stake.iter().cloned().collect() };
+    match crate::epoch_mixed::load(&keys, pins.manifest_sha3_512, sources) {
+        Ok((leaves, verifier)) => Some(EpochRules { root_suite: crate::epoch_mixed::ROOT_SUITE, length: LENGTH, max_proof_bytes: MAX_ROOT_PROOF_BYTES, leaves, verifier }),
+        Err(e) => {
+            eprintln!("z0d: epoch roots {}: the key package in {} is refused ({e}); syncing without them", pins.name, keys.display());
+            None
+        }
+    }
 }
 
 #[cfg(not(feature = "pqzk"))]
@@ -447,9 +462,10 @@ fn real_rules(
     pins: &crate::profile::rules::RootKeyPackage,
     _: &Path,
     _: &[(u16, Arc<dyn z0_ledger::PaymentProofVerifier>)],
-) -> Result<Option<EpochRules>, String> {
+    _: &[(u16, Arc<dyn z0_ledger::StakeProofVerifier>)],
+) -> Option<EpochRules> {
     eprintln!("z0d: epoch roots {}: this build verifies none (built without pqzk); syncing without them", pins.name);
-    Ok(None)
+    None
 }
 
 #[cfg(test)]
@@ -540,5 +556,26 @@ mod tests {
         assert_eq!(roots.final_height(100, 90), 90);
         assert_eq!(roots.final_height(2, 0), 0);
         assert_eq!(roots.epoch_of(DEV_LENGTH * 3 + 4), Some((DEV_LENGTH * 3, DEV_LENGTH * 4)));
+    }
+
+    #[test]
+    fn main_and_test_without_the_pinned_key_package_sync_without_roots() {
+        let dir = std::env::temp_dir().join(format!("z0-epochs-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = crate::NetworkParams::dev(1_900_000_000);
+        p.network = "z0-main".into();
+        for name in ["main", "test"] {
+            p.profile = Some(crate::profile::ProfilePins { name: name.into(), launch_reserve: String::new(), founders: [String::new(), String::new()], dev_options: vec![] });
+            assert!(rules_for(&p, &dir, &[], &[]).unwrap().is_none(), "{name} without a package");
+        }
+        if let Some(pins) = crate::profile::rules::ER_MAIN {
+            let keys = dir.join(pins.keys);
+            std::fs::create_dir_all(&keys).unwrap();
+            std::fs::write(keys.join("manifest.txt"), b"epoch-roots 1\nfan-in 4\n").unwrap();
+            p.profile = Some(crate::profile::ProfilePins { name: "main".into(), launch_reserve: String::new(), founders: [String::new(), String::new()], dev_options: vec![] });
+            assert!(rules_for(&p, &dir, &[], &[]).unwrap().is_none(), "a package that is not the pinned one");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

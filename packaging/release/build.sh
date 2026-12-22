@@ -36,7 +36,8 @@
 #                        suite keys alone may be shipped (no genesis.json). Without it network/
 #                        only explains where the bundle comes from. Key packages of both
 #                        networks (pa2-main, pa2-test, sa2-main, sa2-test) ship together; the
-#                        test network's genesis.json goes in test/.
+#                        test network's genesis.json goes in test/. Of an epoch root package in
+#                        epoch-roots/ only the verifier part ships (manifest, values, root keys).
 #   --no-pool            skip the pool and miner binaries
 #   --no-prover          skip pa2-prover and sa2-prover (exchanges need pa2-prover for
 #                        withdrawals, stakers sa2-prover)
@@ -270,6 +271,11 @@ for t in $TARGETS; do
     if [ -n "$NETWORK" ]; then
         for s in payment-suites stake-suites; do
             [ -d "$NETWORK/$s" ] && cp -rL "$NETWORK/$s" "$d/network/"
+        done
+        for p in "$NETWORK"/epoch-roots/*/; do
+            [ -f "$p/manifest.txt" ] || continue
+            mkdir -p "$d/network/epoch-roots/$(basename "$p")"
+            cp -L "$p"/manifest.txt "$p"/values_*.bin "$p"/root_*.bin "$d/network/epoch-roots/$(basename "$p")/"
         done
         if [ -s "$NETWORK/genesis.json" ]; then
             cp -a "$NETWORK/genesis.json" "$d/network/"

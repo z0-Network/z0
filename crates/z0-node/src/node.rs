@@ -1007,9 +1007,11 @@ impl Node {
         }
         // Stake suites >= 2 (network.json `stake_suites`); suite 1 is the verifier above.
         let (mut stake_registry, stake_suites) = crate::stake_suites::configured_stake_suites(&params, dir)?;
+        let mut epoch_stake = Vec::with_capacity(stake_registry.len());
         for s in stake_registry.iter_mut() {
-            let inner = std::mem::replace(&mut s.verifier, Box::new(z0_ledger::NoStakeVerifier));
-            s.verifier = Box::new(Deferring::new(inner));
+            let inner = Deferring::new(std::mem::replace(&mut s.verifier, Box::new(z0_ledger::NoStakeVerifier)));
+            epoch_stake.push((s.suite, inner.plain()));
+            s.verifier = Box::new(inner);
         }
         if !stake_registry.is_empty() {
             chain.set_stake_suites(stake_registry).map_err(|e| NodeError::Params(format!("stake_suites: {e:?}")))?;
@@ -1151,7 +1153,7 @@ impl Node {
         let statements = Arc::new(crate::statements::StatementsIndex::open(dir).map_err(|e| NodeError::Store(e.into()))?);
         let prune_depth = Some(crate::prune::default_depth(params.emission().block_target_seconds));
         let epoch_suites: Vec<(u16, Arc<dyn PaymentProofVerifier>)> = suites.iter().map(|s| (s.suite, s.verifier.clone())).collect();
-        let epoch_rules = crate::epochs::rules_for(&params, dir, &epoch_suites).map_err(NodeError::Params)?;
+        let epoch_rules = crate::epochs::rules_for(&params, dir, &epoch_suites, &epoch_stake).map_err(NodeError::Params)?;
         let final_depth = if params.is_dev() { crate::epochs::DEV_FINAL_DEPTH } else { crate::epochs::FINAL_DEPTH };
         let epochs = Arc::new(crate::epochs::EpochRoots::new(epoch_rules, chain.ledger().params().clone(), final_depth, Some(dir)));
         let mut node = Self {

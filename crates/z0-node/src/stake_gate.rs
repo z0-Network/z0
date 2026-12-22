@@ -213,6 +213,11 @@ impl Deferring {
         Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), inner: Arc::from(inner), remembered: Arc::default() }
     }
 
+    /// The plain verifier inside.
+    pub fn plain(&self) -> Arc<dyn StakeProofVerifier> {
+        self.inner.clone()
+    }
+
     fn key(&self, statement: &[u8], proof: &[u8], call: &Call) -> Digest64 {
         let mut h = Sha3_512::new();
         h.update(b"z0.node.stake-gate.v1");

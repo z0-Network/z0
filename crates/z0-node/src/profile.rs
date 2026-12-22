@@ -368,7 +368,17 @@ pub mod rules {
         pub manifest_sha3_512: &'static str,
     }
 
-    /// Epoch root keys of main and test: none pinned until the root circuits are final.
+    /// ER1-MAIN: the epoch root key package of main (`z0_recursion::epoch::EPOCH_KEYS_MAIN`,
+    /// over the PA2-MAIN, PA2-MAIN-D2G and SA2-MAIN keys). A node without it in its data
+    /// directory syncs without roots. Test and the one-day build have other suite keys and no
+    /// package yet.
+    #[cfg(not(feature = "one-day"))]
+    pub const ER_MAIN: Option<RootKeyPackage> = Some(RootKeyPackage {
+        name: "ER1-MAIN",
+        keys: "epoch-roots/er1-main",
+        manifest_sha3_512: "6643659541ed15c4d8c5470504dfa981a9f4d5ac716319e58cacf1797faa775646c4840979f2a00583bd86adf38f2a567637daf2d3c8d51cd9d03998670bed5b",
+    });
+    #[cfg(feature = "one-day")]
     pub const ER_MAIN: Option<RootKeyPackage> = None;
     pub const ER_TEST: Option<RootKeyPackage> = None;
 

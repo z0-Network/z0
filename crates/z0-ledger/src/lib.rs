@@ -82,7 +82,7 @@ pub use history::HistoryProof;
 pub use registry::{BurnKind, BurnRecord, RegistryEntry, RegistryParams, RegistryReject};
 pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, DurableLedger, JournalError, RecoveryReport};
 pub use stake::{
-    BondRecord, EvidenceStatement, NoStakeVerifier, SlashRecord, StakeKind, UnbondRecord, StakeParams, StakeProofVerifier, StakeReject,
+    decode_stake_context, BondRecord, EvidenceStatement, NoStakeVerifier, SlashRecord, StakeContext, StakeKind, UnbondRecord, StakeParams, StakeProofVerifier, StakeReject,
     StakeSuite, StakeSummary, StakeTx, Tally, VoteRecord, DEFAULT_STAKE_PROOF_SUITE,
 };
 #[cfg(feature = "dev-stake-native")]

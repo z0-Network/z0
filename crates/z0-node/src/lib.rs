@@ -40,6 +40,8 @@ pub mod conflict;
 pub mod config;
 pub mod dandelion;
 #[cfg(feature = "pqzk")]
+pub mod epoch_mixed;
+#[cfg(feature = "pqzk")]
 pub mod epoch_verifier;
 pub mod epochs;
 pub mod explorer;

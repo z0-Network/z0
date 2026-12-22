@@ -334,6 +334,82 @@ pub trait StakeProofVerifier: Send + Sync {
     fn relation_params(&self) -> StakeParams {
         StakeParams::DEV
     }
+    /// The public values a proof of `statement` of `kind` carries against `context`, flattened in
+    /// key order as canonical field values: the leaf input of a proof that verifies stake proofs.
+    fn public_values(&self, kind: StakeKind, statement: &[u8], context: &StakeContext) -> Result<Vec<u32>, String> {
+        let _ = (kind, statement, context);
+        Err("this stake verifier has no public values".into())
+    }
+}
+
+/// The context of a stake proof as an epoch entry carries it (`crate::epoch::EpochEntry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StakeContext {
+    Create(TransportBondCreateContext),
+    Exit(TransportBondExitContext),
+    Unbond(TransportUnbondContext),
+    /// An attestation, with the duty of a session-key registration.
+    Attestation(TransportAttestationContext, Option<[u8; 32]>),
+}
+
+/// The context bytes the ledger binds into the proof fact of a stake transaction of `kind`,
+/// decoded; `None` for a kind without a proof or bytes of another length.
+pub fn decode_stake_context(kind: StakeKind, bytes: &[u8]) -> Option<StakeContext> {
+    let mut r = Fields(bytes);
+    let out = match kind {
+        StakeKind::BondCreate => StakeContext::Create(TransportBondCreateContext {
+            chain_id: r.take()?,
+            protocol_version: u32::from_be_bytes(r.take()?),
+            validation_tag: r.take()?,
+            anchor: r.take()?,
+            origin_count: u64::from_be_bytes(r.take()?),
+            origin_root: r.take()?,
+            parent_height: u64::from_be_bytes(r.take()?),
+        }),
+        StakeKind::BondExit => StakeContext::Exit(TransportBondExitContext {
+            chain_id: r.take()?,
+            protocol_version: u32::from_be_bytes(r.take()?),
+            validation_tag: r.take()?,
+            anchor: r.take()?,
+            parent_height: u64::from_be_bytes(r.take()?),
+        }),
+        StakeKind::Unbond => {
+            (r.take::<6>()? == *b"unbond").then_some(())?;
+            StakeContext::Unbond(TransportUnbondContext {
+                chain_id: r.take()?,
+                protocol_version: u32::from_be_bytes(r.take()?),
+                validation_tag: r.take()?,
+                anchor: r.take()?,
+                parent_height: u64::from_be_bytes(r.take()?),
+            })
+        }
+        StakeKind::Attestation => {
+            let context = TransportAttestationContext {
+                chain_id: r.take()?,
+                protocol_version: u32::from_be_bytes(r.take()?),
+                validation_tag: r.take()?,
+                snapshot_anchor: r.take()?,
+                epoch: u64::from_be_bytes(r.take()?),
+                checkpoint_id: r.take()?,
+                reward_budget: Amount::from_atomic(u64::from_be_bytes(r.take()?)),
+                eligible_weight: Amount::from_atomic(u64::from_be_bytes(r.take()?)),
+            };
+            let duty = if r.0.is_empty() { None } else { Some(r.take()?) };
+            StakeContext::Attestation(context, duty)
+        }
+        _ => return None,
+    };
+    r.0.is_empty().then_some(out)
+}
+
+struct Fields<'a>(&'a [u8]);
+
+impl Fields<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
 }
 
 /// Refuses every stake transaction. The default: no stake proof system is pinned yet (P2).
@@ -2005,3 +2081,50 @@ crate::snap_struct!(VoteRecord { epoch, denomination, checkpoint_id, claim_amoun
 crate::snap_struct!(SlashRecord { exit_tag, stake_secret, equivocation_epoch, denomination, weight_from, weight_until, height });
 crate::snap_struct!(Tally { count, weight });
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stake_contexts_decode_to_what_the_ledger_binds() {
+        let create = TransportBondCreateContext {
+            chain_id: [1; 32],
+            protocol_version: 7,
+            validation_tag: [2; 32],
+            anchor: [3; 64],
+            origin_count: 9,
+            origin_root: [4; 64],
+            parent_height: 11,
+        };
+        let exit = TransportBondExitContext { chain_id: [1; 32], protocol_version: 7, validation_tag: [2; 32], anchor: [5; 64], parent_height: 12 };
+        let unbond = TransportUnbondContext { chain_id: [1; 32], protocol_version: 7, validation_tag: [2; 32], anchor: [6; 64], parent_height: 13 };
+        let attest = TransportAttestationContext {
+            chain_id: [1; 32],
+            protocol_version: 7,
+            validation_tag: [2; 32],
+            snapshot_anchor: [7; 64],
+            epoch: 3,
+            checkpoint_id: [8; 64],
+            reward_budget: Amount::from_atomic(100),
+            eligible_weight: Amount::from_atomic(200),
+        };
+        let mut bound = encode_attestation_context(&attest);
+        bound.extend_from_slice(&[9; 32]);
+        let cases = [
+            (StakeKind::BondCreate, encode_create_context(&create), StakeContext::Create(create)),
+            (StakeKind::BondExit, encode_exit_context(&exit), StakeContext::Exit(exit.clone())),
+            (StakeKind::Unbond, encode_unbond_context(&unbond), StakeContext::Unbond(unbond)),
+            (StakeKind::Attestation, encode_attestation_context(&attest), StakeContext::Attestation(attest.clone(), None)),
+            (StakeKind::Attestation, bound, StakeContext::Attestation(attest, Some([9; 32]))),
+        ];
+        for (kind, bytes, want) in cases {
+            assert_eq!(decode_stake_context(kind, &bytes), Some(want));
+            assert_eq!(decode_stake_context(kind, &bytes[..bytes.len() - 1]), None);
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(decode_stake_context(kind, &longer), None);
+        }
+        assert_eq!(decode_stake_context(StakeKind::Unbond, &encode_exit_context(&exit)), None);
+        assert_eq!(decode_stake_context(StakeKind::Evidence, &[]), None);
+    }
+}

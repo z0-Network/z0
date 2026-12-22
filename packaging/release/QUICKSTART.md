@@ -24,11 +24,12 @@ Ports on main: node RPC 9930 (localhost), P2P 9931 (open this one), wallet RPC 9
 A node needs 2 GB of RAM and 2 cores at the least; it holds about 0.3 GB when warm.
 
 The node needs the network bundle in its data directory: `genesis.json`, `payment-suites/` and
-`stake-suites/` (see `network/README.txt`).
+`stake-suites/` (see `network/README.txt`). With `epoch-roots/` it also syncs final epochs under
+their roots, without their payment proofs; without it, it syncs as before.
 
 ```
 mkdir -p /var/lib/z0d
-cp -a network/genesis.json network/payment-suites network/stake-suites /var/lib/z0d/
+cp -a network/genesis.json network/payment-suites network/stake-suites network/epoch-roots /var/lib/z0d/
 bin/z0d --network main --seed <seed host:9931#fingerprint> /var/lib/z0d 127.0.0.1:9930 0.0.0.0:9931
 ```
 
