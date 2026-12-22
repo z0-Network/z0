@@ -1782,7 +1782,10 @@ impl Node {
         if let Err(e) = self.refs.catch_up(self.chain.ledger(), &self.blocks) {
             return Err(self.poison(e));
         }
-        if self.height() >= self.checkpointed + self.checkpoint_every {
+        // On the checkpointed chain a node is catching up: a replay of its blocks is quick, so
+        // it takes fewer checkpoints, each of which holds the lock for the state snapshot.
+        let every = if assumed_valid(self.height(), &self.chain.ledger().tip_id()) { self.checkpoint_every.saturating_mul(5) } else { self.checkpoint_every };
+        if self.height() / every > self.checkpointed / every {
             match self.take_checkpoint() {
                 Ok(due) => self.checkpoint_due = Some(due),
                 Err(e) => eprintln!("z0d: checkpoint not written: {e}"),
