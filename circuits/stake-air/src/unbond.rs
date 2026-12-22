@@ -343,7 +343,8 @@ impl UnbondVerifier {
         self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx)?, prep)
     }
 
-    fn expected(&self, statement_bytes: &[u8], ctx: &TransportUnbondContext) -> Result<ExpectedStatement, VerifyError> {
+    /// The statement a proof of `statement_bytes` against `ctx` must carry.
+    pub fn expected(&self, statement_bytes: &[u8], ctx: &TransportUnbondContext) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_unbond_with(statement_bytes, ctx, &self.params).map_err(VerifyError::Statement)?;
         Ok(expected_statement(&self.ids, &pubs))
     }

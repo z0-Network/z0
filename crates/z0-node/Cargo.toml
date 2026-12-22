@@ -124,6 +124,11 @@ required-features = ["pqzk"]
 name = "epoch_root_keys"
 required-features = ["pqzk"]
 
+# Needs Z0_NETWORK (the main key packages) and Z0_PROOF_FIXTURES; ignored by default.
+[[test]]
+name = "full_proofs"
+required-features = ["pqzk"]
+
 [[test]]
 name = "mainnet_keys_e2e"
 required-features = ["pqzk"]

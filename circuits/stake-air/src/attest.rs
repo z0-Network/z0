@@ -612,7 +612,8 @@ impl AttestationVerifier {
         self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx, duty)?, prep)
     }
 
-    fn expected(&self, statement_bytes: &[u8], ctx: &TransportAttestationContext, duty: &[u8; 32]) -> Result<ExpectedStatement, VerifyError> {
+    /// The statement a proof of `statement_bytes` against `ctx` must carry.
+    pub fn expected(&self, statement_bytes: &[u8], ctx: &TransportAttestationContext, duty: &[u8; 32]) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_attestation(statement_bytes, ctx, duty).map_err(VerifyError::Statement)?;
         if pubs.ended_root.is_some() != self.ids.ended.is_some() {
             return Err(VerifyError::Statement("statement version differs from the verifier's program".into()));

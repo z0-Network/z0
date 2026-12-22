@@ -599,7 +599,8 @@ impl ExitVerifier {
         self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx)?, prep)
     }
 
-    fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondExitContext) -> Result<ExpectedStatement, VerifyError> {
+    /// The statement a proof of `statement_bytes` against `ctx` must carry.
+    pub fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondExitContext) -> Result<ExpectedStatement, VerifyError> {
         if self.params.note_version != self.ids.note_version {
             return Err(VerifyError::Statement("note version differs from the verifier's program".into()));
         }

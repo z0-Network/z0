@@ -9,10 +9,12 @@
 //! exit tags), anchor/snapshot/origin authority, `B`/`W_elig` authority and the canonical
 //! checkpoint id stay ledger rules, exactly as for the P2 OpenVM verifier.
 
+use openvm_stark_backend::{p3_field::PrimeField32, proof::Proof};
 use payment_air::{
     prep_cache::Rebuild,
-    verifier::{ShapeVerifier, VerifyError},
+    verifier::{expected_public_values, ExpectedStatement, ShapeVerifier, VerifyError},
     wire::Prep,
+    SC,
 };
 use z0_stake::{TransportAttestationContext, TransportBondCreateContext, TransportBondExitContext, TransportUnbondContext, StakeParams};
 
@@ -92,6 +94,66 @@ impl StakeVerifier {
         let v = self.create.iter().find(|v| v.ids.n_in == n).ok_or_else(|| format!("no bond creation key pinned for {n} inputs"))?;
         self.checked(StakeProgram::Create(n), &v.inner, |prep| v.verify_bytes_with(proof, statement, context, prep))
             .map_err(|e| format!("bond creation proof refused: {e:?}"))
+    }
+
+    /// The program and the statement of a bond creation proof of `statement` against `context`.
+    pub fn expected_bond_create(&self, statement: &[u8], context: &TransportBondCreateContext) -> Result<(StakeProgram, ExpectedStatement), String> {
+        let n = z0_stake::BondCreateStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?.input_nullifiers.len();
+        let v = self.create.iter().find(|v| v.ids.n_in == n).ok_or_else(|| format!("no bond creation key pinned for {n} inputs"))?;
+        Ok((StakeProgram::Create(n), v.expected(statement, context).map_err(|e| format!("{e:?}"))?))
+    }
+
+    pub fn expected_bond_exit(&self, statement: &[u8], context: &TransportBondExitContext) -> Result<(StakeProgram, ExpectedStatement), String> {
+        let v = self.exit.as_ref().ok_or("no bond exit key pinned")?;
+        Ok((StakeProgram::Exit, v.expected(statement, context).map_err(|e| format!("{e:?}"))?))
+    }
+
+    pub fn expected_unbond(&self, statement: &[u8], context: &TransportUnbondContext) -> Result<(StakeProgram, ExpectedStatement), String> {
+        let v = self.unbond.as_ref().ok_or("no unbond request key pinned")?;
+        Ok((StakeProgram::Unbond, v.expected(statement, context).map_err(|e| format!("{e:?}"))?))
+    }
+
+    pub fn expected_attestation_for_duty(
+        &self,
+        statement: &[u8],
+        context: &TransportAttestationContext,
+        duty: &[u8; 32],
+    ) -> Result<(StakeProgram, ExpectedStatement), String> {
+        let v = self.attestation.as_ref().ok_or("no attestation key pinned")?;
+        Ok((StakeProgram::Attest, v.expected(statement, context, duty).map_err(|e| format!("{e:?}"))?))
+    }
+
+    /// The verifier of `program`.
+    pub fn program(&self, program: StakeProgram) -> Option<&ShapeVerifier> {
+        match program {
+            StakeProgram::Attest => self.attestation.as_ref().map(|v| &v.inner),
+            StakeProgram::Exit => self.exit.as_ref().map(|v| &v.inner),
+            StakeProgram::Unbond => self.unbond.as_ref().map(|v| &v.inner),
+            StakeProgram::Create(n) => self.create.iter().find(|v| v.ids.n_in == n).map(|v| &v.inner),
+        }
+    }
+
+    /// The public values a proof of `program` carries for `expected`, flattened in key order as
+    /// canonical field values.
+    pub fn public_values(&self, program: StakeProgram, expected: &ExpectedStatement) -> Result<Vec<u32>, String> {
+        let v = self.program(program).ok_or_else(|| format!("no {} key pinned", program.name()))?;
+        let values = expected_public_values(&v.program, &v.names, v.extra_airs, expected).map_err(|e| format!("{e:?}"))?;
+        Ok(values.concat().iter().map(PrimeField32::as_canonical_u32).collect())
+    }
+
+    /// The whole proof of wire bytes `proof` of `program`, once it verifies against `expected`:
+    /// every opening the bytes leave out filled in, as the plain verifier and a recursion leaf
+    /// take it.
+    pub fn full_proof(&self, program: StakeProgram, proof: &[u8], expected: &ExpectedStatement) -> Result<Proof<SC>, String> {
+        let v = self.program(program).ok_or_else(|| format!("no {} key pinned", program.name()))?;
+        let full = std::sync::Mutex::new(None);
+        self.checked(program, v, |prep| {
+            let p = v.full_proof_with(proof, expected, prep)?;
+            *full.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            Ok(())
+        })
+        .map_err(|e| format!("stake {} proof refused: {e:?}", program.name()))?;
+        full.into_inner().unwrap_or_else(|e| e.into_inner()).ok_or_else(|| "no proof".into())
     }
 
     /// `verify` against the program's tree; a tree read from the cache file is rebuilt once if

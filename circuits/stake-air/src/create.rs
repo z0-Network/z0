@@ -649,7 +649,8 @@ impl CreateVerifier {
         self.inner.verify_bytes_with(proof, &self.expected(statement_bytes, ctx)?, prep)
     }
 
-    fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<ExpectedStatement, VerifyError> {
+    /// The statement a proof of `statement_bytes` against `ctx` must carry.
+    pub fn expected(&self, statement_bytes: &[u8], ctx: &TransportBondCreateContext) -> Result<ExpectedStatement, VerifyError> {
         let pubs = public_create_with(statement_bytes, ctx, &self.params).map_err(VerifyError::Statement)?;
         if pubs.n_in != self.ids.n_in {
             return Err(VerifyError::Statement("input count differs from the verifier's".into()));
