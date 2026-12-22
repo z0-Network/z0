@@ -1,19 +1,97 @@
-//! Running out of file descriptors. Accepts that fail back off and are logged once a minute;
-//! the listeners the node cannot run without hold a [`Vital`] guard: if one ends while the
-//! node is not stopping, the process exits with an error and the service manager starts it
-//! again, instead of a node that runs on without it.
+//! Open files. z0d raises its soft limit on open files to the hard limit at start and keeps
+//! a reserve for the RPC listeners, the store and its indexes, child processes and the
+//! outbound peers; inbound peers are capped to what fits beside it.
+//!
+//! Running out all the same: accepts that fail back off and are logged once a minute; the
+//! listeners the node cannot run without hold a [`Vital`] guard: if one ends while the node
+//! is not stopping, the process exits with an error and the service manager starts it again,
+//! instead of a node that runs on without it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Descriptors one connected peer holds: the socket, its writer and the handle that closes it.
+pub const PEER_FDS: usize = 3;
+/// The local RPC: tiny_http holds two descriptors per connection.
+pub const RPC_FDS: usize = 64;
+/// The store, statements index, journal, verifier cache, address book, pipes to child processes
+/// and short reads of stored blocks.
+pub const FILE_FDS: usize = 96;
+/// Configured peers and seeds beyond the outbound target.
+pub const EXTRA_OUTBOUND: usize = 8;
+
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 
-/// The soft limit on open files once z0d has read it; `None` before or without one.
+/// Raise the soft limit on open files to the hard limit and return the limit now in force.
+/// `None` where the system has no such limit (Windows).
+#[cfg(unix)]
+pub fn raise_limit() -> Option<u64> {
+    // SAFETY: getrlimit and setrlimit on a local struct.
+    let soft = unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) != 0 {
+            return None;
+        }
+        // Linux refuses more than fs.nr_open (2^20 by default), macOS more than OPEN_MAX.
+        for want in [r.rlim_max, 1 << 20, 10240] {
+            let want = want.min(r.rlim_max);
+            if want <= r.rlim_cur {
+                break;
+            }
+            let next = libc::rlimit { rlim_cur: want, rlim_max: r.rlim_max };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &next) == 0 {
+                r.rlim_cur = want;
+                break;
+            }
+        }
+        r.rlim_cur
+    };
+    let soft = soft as u64;
+    LIMIT.store(soft, Ordering::SeqCst);
+    Some(soft)
+}
+
+#[cfg(not(unix))]
+pub fn raise_limit() -> Option<u64> {
+    None
+}
+
+/// The soft limit on open files as [`raise_limit`] left it; `None` before or without one.
 pub fn limit() -> Option<u64> {
     match LIMIT.load(Ordering::SeqCst) {
         0 => None,
         n => Some(n),
+    }
+}
+
+/// Descriptors kept from inbound peers: the RPC (`public`: connections of the public RPC, 0
+/// without one), files and `outbound` peers.
+pub fn reserve_for(public: usize, outbound: usize) -> usize {
+    RPC_FDS + public + FILE_FDS + (outbound + EXTRA_OUTBOUND) * PEER_FDS
+}
+
+/// Inbound peers that fit `limit` open files beside `reserve` and `handshaking` connections
+/// that hold one descriptor each before they become peers.
+pub fn inbound_fit(limit: u64, reserve: usize, handshaking: usize) -> usize {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    limit.saturating_sub(reserve + handshaking) / PEER_FDS
+}
+
+/// Descriptors open in this process; `None` where they cannot be counted.
+pub fn open_count() -> Option<usize> {
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else if cfg!(unix) {
+        "/dev/fd"
+    } else {
+        return None;
+    };
+    match std::fs::read_dir(dir) {
+        // One entry is the directory being read.
+        Ok(d) => Some(d.count().saturating_sub(1)),
+        Err(e) if exhausted(&e) => limit().map(|l| l as usize),
+        Err(_) => None,
     }
 }
 
@@ -95,6 +173,21 @@ impl Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_inbound_cap_follows_from_the_limit() {
+        let reserve = reserve_for(0, 8);
+        assert_eq!(reserve, RPC_FDS + FILE_FDS + 16 * PEER_FDS);
+        // The 1,024 of a default service limit leave room for fewer than 256 inbound peers.
+        let fit = inbound_fit(1024, reserve, 64 + 4);
+        assert!(fit > 200 && fit < 256, "{fit}");
+        assert_eq!(fit, (1024 - reserve - 68) / PEER_FDS);
+        assert!(inbound_fit(65536, reserve, 68) > 4096);
+        assert_eq!(inbound_fit(100, reserve, 68), 0);
+        // The public RPC keeps its connections out of the inbound share.
+        assert_eq!(reserve_for(256, 8), reserve + 256);
+        assert_eq!(inbound_fit(1024, reserve_for(256, 8), 68), (1024 - reserve - 256 - 68) / PEER_FDS);
+    }
 
     #[test]
     fn a_failing_accept_backs_off() {

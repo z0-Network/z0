@@ -369,6 +369,7 @@ fn main() {
     let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
     let mut p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
     z0_node::signals::catch().unwrap_or_else(|e| fail(format!("signals: {e}")));
+    let open_files = z0_node::fds::raise_limit();
     // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
     // invents genesis values. A dev network.json is created with dev defaults on first start.
     let opened = match network {
@@ -495,6 +496,20 @@ fn main() {
     let mut limits = net.limits();
     if let Some(n) = max_inbound {
         limits.max_inbound = n;
+    }
+    if let Some(open) = open_files {
+        let public_conns = if public.addr.is_some() { public_rpc::PublicRpcConfig::for_node(&lock_node(&node)).max_connections } else { 0 };
+        let outbound = net_args.outbound.or(config.outbound).unwrap_or(Discovery::default().target_outbound).clamp(1, 32) + peers.len();
+        let reserve = z0_node::fds::reserve_for(public_conns, outbound);
+        let fit = z0_node::fds::inbound_fit(open, reserve, limits.max_handshaking + z0_node::p2p::REDIRECT_PARALLEL);
+        if fit < limits.max_inbound {
+            eprintln!(
+                "z0d: WARNING: {} inbound peers do not fit the limit of {open} open files; at most {fit} are taken (raise LimitNOFILE or ulimit -n)",
+                limits.max_inbound
+            );
+            limits.max_inbound = fit;
+        }
+        eprintln!("z0d: up to {open} open files, {reserve} kept for the RPC, the store and outbound peers");
     }
     net.set_limits(limits);
     eprintln!(

@@ -114,3 +114,75 @@ fn out_of_descriptors_new_peers_are_closed_and_the_rpc_listens_again() {
     net.shutdown();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A dev z0d limited to `open_files` (soft and hard) with `args`, with its RPC and P2P
+/// addresses, once its RPC is up.
+fn z0d_limited(tag: &str, open_files: u64, args: &[&str]) -> (Z0d, String, SocketAddr) {
+    use std::io::BufRead;
+    use std::os::unix::process::CommandExt;
+    let dir = std::env::temp_dir().join(format!("z0-fd-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (rpc, p2p) = (format!("127.0.0.1:{}", free_port()), format!("127.0.0.1:{}", free_port()));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_z0d"));
+    cmd.args(["--network", "dev", "--no-discovery"]).args(args).arg(&dir).args([&rpc, &p2p]);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    // SAFETY: only sets a resource limit in the child before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let r = libc::rlimit { rlim_cur: open_files as libc::rlim_t, rlim_max: open_files as libc::rlim_t };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &r) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    let err = child.stderr.take().unwrap();
+    let log = Arc::new(Mutex::new(String::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if line.contains("RPC on") {
+                    let _ = tx.send(());
+                }
+                let mut l = log.lock().unwrap();
+                l.push_str(&line);
+                l.push('\n');
+            }
+        });
+    }
+    let z = Z0d { child, log, dir: dir.clone() };
+    assert!(rx.recv_timeout(Duration::from_secs(120)).is_ok(), "z0d did not start: {}", z.log());
+    (z, rpc, p2p.parse().unwrap())
+}
+
+struct Z0d {
+    child: std::process::Child,
+    log: Arc<Mutex<String>>,
+    dir: std::path::PathBuf,
+}
+
+impl Z0d {
+    fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Z0d {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+#[test]
+fn the_inbound_cap_follows_from_the_open_file_limit() {
+    let (z, _, _) = z0d_limited("cap", 600, &["--max-inbound", "256"]);
+    let fit = z0_node::fds::inbound_fit(600, z0_node::fds::reserve_for(0, 8), 64 + z0_node::p2p::REDIRECT_PARALLEL);
+    let log = z.log();
+    assert!(log.contains("WARNING: 256 inbound peers do not fit the limit of 600 open files"), "{log}");
+    assert!(log.contains(&format!("{fit} inbound peers (")), "{log}");
+    let (z, _, _) = z0d_limited("cap-fits", 8192, &["--max-inbound", "256"]);
+    let log = z.log();
+    assert!(!log.contains("WARNING") && log.contains("256 inbound peers ("), "{log}");
+}
