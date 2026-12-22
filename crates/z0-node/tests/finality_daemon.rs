@@ -31,7 +31,7 @@ use z0_wallet::node::unwrap_response;
 use z0_wallet::stake;
 use z0_wallet::stake_daemon::{DaemonConfig, StakingDaemon};
 use z0_wallet::voter::{self, Pairing, PairingCode, Voter, VoterKey};
-use z0_wallet::{sync, KdfParams, NodeRpc, Wallet, WalletError};
+use z0_wallet::{receive, sync, CapabilityForm, KdfParams, NodeRpc, Wallet, WalletError};
 
 const T0: u64 = 1_900_000_000;
 const A: u64 = 14_400;
@@ -514,5 +514,193 @@ fn an_ejected_weekly_key_falls_back_to_period_keys_for_the_rest_of_its_week() {
     assert!(!k["keys"][0]["links"].as_array().unwrap().is_empty(), "the voter votes in week 4: {k}");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK4 + 100, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// Wallet files restored from one phrase (one per computer) on a note version 3 chain with
+/// weekly keys from week 3, funded with `notes` notes of 1000 Z0, at height 10,152.
+fn weekly_files(tag: &str, files: usize, notes: u8) -> (PathBuf, Mutex<Node>, Vec<PathBuf>, [u8; 32]) {
+    let d = dir(tag);
+    let mut p = params();
+    p.note_version = Some(3);
+    let mut p = p.with_dev_development();
+    p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
+    let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
+    let node = Mutex::new(Node::open_test_fixture(&d.join("node"), p.clone(), p.chain(), rewards).unwrap().0);
+    let paths: Vec<PathBuf> = (0..files).map(|i| d.join(format!("wallet{i}.json"))).collect();
+    let (first, phrase) = Wallet::create_with_phrase_as("z0-dev", PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
+    first.save_new(&paths[0]).unwrap();
+    for path in &paths[1..] {
+        Wallet::restore_from_phrase_as("z0-dev", &phrase, PASS, KdfParams::insecure_for_tests(), 0, CapabilityForm::V3(None)).unwrap().save_new(path).unwrap();
+    }
+    let note = |s: u8| RewardOpening { role: RewardRole::Miner, capability: first.capability().to_vec(), amount: D1000, serial: [s; 32], blinding: [s ^ 0x5A; 32] };
+    mine(&node, &(0..notes).map(|i| note(0x60 + i)).collect::<Vec<_>>());
+    mine_to(&node, 10_080 + 2 + 70);
+    (d, node, paths, first.chain_id())
+}
+
+/// What the wallet does at every start: sync, then take in the bonds these keys made from
+/// another file and rebuild the keystore with them.
+fn find_bonds(w: &mut Wallet, keys: &z0_relation::WalletKeys, rpc: &mut Local, path: &Path) {
+    sync(w, rpc).unwrap();
+    receive(w, keys, rpc).unwrap();
+    if stake::recover_bonds(w, keys, rpc, path).unwrap() > 0 {
+        stake::rebuild_keystore(w, keys, path).unwrap();
+        w.scan_mut().reset();
+        sync(w, rpc).unwrap();
+        receive(w, keys, rpc).unwrap();
+    }
+    stake::refresh_bonds(w, rpc, path).unwrap();
+    w.save(path).unwrap();
+}
+
+/// Bond 1000 Z0 from the file at `path`; returns the bond index.
+fn bond_from(node: &Mutex<Node>, path: &Path) -> u32 {
+    let mut rpc = Local(node);
+    let (mut w, keys) = Wallet::open_with_keys(path, PASS).unwrap();
+    find_bonds(&mut w, &keys, &mut rpc, path);
+    let index = stake::create_bond(&mut w, &keys, &mut rpc, path, D1000, 0, 0).unwrap().index;
+    w.save(path).unwrap();
+    assert_eq!(mine(node, &[]).stake.len(), 1);
+    index
+}
+
+/// Start auto attest on the file at `path`; returns the daemon and the file's bond indices.
+fn auto_attest(node: &Mutex<Node>, path: &Path, chain: [u8; 32]) -> (StakingDaemon, Vec<u32>) {
+    let mut rpc = Local(node);
+    let (mut w, keys) = Wallet::open_with_keys(path, PASS).unwrap();
+    find_bonds(&mut w, &keys, &mut rpc, path);
+    let key = stake::keystore_key(&mut w).unwrap();
+    w.save(path).unwrap();
+    let indices = w.staking().bonds.iter().map(|b| b.index).collect();
+    (StakingDaemon::start_with_rng(path, key, chain, &mut rpc, cfg(), instant).unwrap().0, indices)
+}
+
+/// A voter in `dir` with its key server, and the pairing code it prints.
+fn start_voter(dir: &Path, chain: [u8; 32], next_week: &Arc<AtomicU64>) -> (Arc<Mutex<Voter>>, PairingCode) {
+    std::fs::create_dir_all(dir).unwrap();
+    let key = VoterKey::create(&dir.join("voter.key")).unwrap();
+    let voter = Arc::new(Mutex::new(Voter::open(dir, Some(chain)).unwrap()));
+    let at = voter::serve("127.0.0.1:0", voter.clone(), next_week.clone()).unwrap();
+    let code = PairingCode { address: at.clone(), fingerprint: key.fingerprint().unwrap(), secret: Some(key.pairing(&at)) };
+    (voter, PairingCode::parse(&code.to_string()).unwrap())
+}
+
+/// The keys registered for key period `q`: (public key, weekly, ejected).
+fn period_keys(rpc: &mut Local, q: u64) -> Vec<(String, bool, bool)> {
+    let k = rpc.call("getvotekeys", json!({"period": q, "public_keys": true})).unwrap();
+    let keys = k["keys"].as_array().unwrap();
+    keys.iter().map(|k| (k["public_key"].as_str().unwrap().to_string(), k["weekly"] == json!(true), k["ejected"] == json!(true))).collect()
+}
+
+/// One phrase on two computers, both paired with one voter (the code `z0d --voter` prints,
+/// entered on each Stake page). The second file finds the first one's bond without a restore
+/// and bonds on the next index. The voter gives both files the same weekly key per bond: two
+/// keys are registered for week 3 and the voter votes with both all week. Both daemons attest
+/// both bonds and say that another computer does too; no key is ejected and nothing slashed.
+#[test]
+fn two_wallet_files_paired_with_one_voter_share_its_weekly_keys() {
+    let (d, node, files, chain) = weekly_files("pairtwo", 2, 2);
+    let mut rpc = Local(&node);
+    let next_week = Arc::new(AtomicU64::new(0));
+    let (voter, code) = start_voter(&d.join("voter"), chain, &next_week);
+    Pairing::new(&code).save(&files[0]).unwrap();
+    assert_eq!(bond_from(&node, &files[0]), 0);
+    Pairing::new(&code).save(&files[1]).unwrap();
+    assert_eq!(bond_from(&node, &files[1]), 1, "the other file's bond is taken in first");
+    let (mut da, ia) = auto_attest(&node, &files[0], chain);
+    let (mut db, ib) = auto_attest(&node, &files[1], chain);
+    assert_eq!((ia, ib), (vec![0, 1], vec![0, 1]));
+
+    let (mut elsewhere, mut voted) = ([BTreeSet::new(), BTreeSet::new()], BTreeSet::new());
+    while node.lock().unwrap().height() < WEEK3 + 300 {
+        let h = node.lock().unwrap().height();
+        next_week.store(fin(&mut rpc)["weekly"]["registration"]["week"].as_u64().unwrap_or(0), Ordering::Relaxed);
+        if h % 25 == 0 {
+            elsewhere[0].extend(da.step(&mut rpc).unwrap().elsewhere);
+        }
+        if h % 25 == 12 {
+            elsewhere[1].extend(db.step(&mut rpc).unwrap().elsewhere);
+        }
+        if h >= WEEK3 {
+            voted.extend(voter.lock().unwrap().step(&mut rpc).unwrap().into_iter().filter(|(_, s)| s == "voted").map(|(k, _)| k));
+        }
+        mine(&node, &[]);
+    }
+    let (pa, pb) = (Pairing::load(&files[0]).unwrap().unwrap(), Pairing::load(&files[1]).unwrap().unwrap());
+    let theirs: Vec<Vec<u8>> = (0..2).map(|i| pa.key(3, i).expect("the voter's key")).collect();
+    assert_eq!(theirs, (0..2).map(|i| pb.key(3, i).unwrap()).collect::<Vec<_>>(), "one key per bond for both files");
+    assert_ne!(theirs[0], theirs[1]);
+    let issued: Value = serde_json::from_slice(&std::fs::read(d.join("voter").join("voter.json")).unwrap()).unwrap();
+    assert_eq!(issued["issued"].as_array().unwrap().iter().filter(|i| i[1] == json!(3)).count(), 2);
+    let want: BTreeSet<(String, bool, bool)> = theirs.iter().map(|k| (hex::encode(k), true, false)).collect();
+    for q in [504, 505, (WEEK3 + 250) / 60] {
+        assert_eq!(period_keys(&mut rpc, q).into_iter().collect::<BTreeSet<_>>(), want, "period {q}");
+    }
+    assert_eq!(voted.len(), 2, "the voter votes with both keys: {voted:?}");
+    assert_eq!(elsewhere, [BTreeSet::from([0, 1]), BTreeSet::from([0, 1])]);
+    assert_eq!(rpc.call("getstakinginfo", json!({})).unwrap()["slashed"], json!(0));
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// One bond attested from three computers: two paired with a voter of their own (two
+/// `z0d --voter`), one with auto attest alone. One weekly key of the bond reaches the chain
+/// for week 3 and one key per period at most; only the holder of the weekly key votes with
+/// it, no key is ejected and nothing is slashed, and the daemons say that another computer
+/// attests the bond.
+#[test]
+fn two_voters_and_auto_attest_on_one_bond_register_one_key_per_term() {
+    let (d, node, files, chain) = weekly_files("pairmany", 3, 1);
+    let mut rpc = Local(&node);
+    let next_week = Arc::new(AtomicU64::new(0));
+    let voters: Vec<(Arc<Mutex<Voter>>, PairingCode)> = (0..2).map(|i| start_voter(&d.join(format!("voter{i}")), chain, &next_week)).collect();
+    for (path, (_, code)) in files.iter().zip(&voters) {
+        Pairing::new(code).save(path).unwrap();
+    }
+    assert_eq!(bond_from(&node, &files[0]), 0);
+    let mut daemons = vec![];
+    for path in &files {
+        let (daemon, indices) = auto_attest(&node, path, chain);
+        assert_eq!(indices, vec![0]);
+        daemons.push(daemon);
+    }
+
+    let mut elsewhere = vec![BTreeSet::new(); 3];
+    let mut voted = [BTreeSet::new(), BTreeSet::new()];
+    while node.lock().unwrap().height() < WEEK3 + 300 {
+        let h = node.lock().unwrap().height();
+        next_week.store(fin(&mut rpc)["weekly"]["registration"]["week"].as_u64().unwrap_or(0), Ordering::Relaxed);
+        for (i, daemon) in daemons.iter_mut().enumerate() {
+            if h % 24 == 8 * i as u64 {
+                elsewhere[i].extend(daemon.step(&mut rpc).unwrap().elsewhere);
+            }
+        }
+        if h >= WEEK3 {
+            for (i, (v, _)) in voters.iter().enumerate() {
+                voted[i].extend(v.lock().unwrap().step(&mut rpc).unwrap().into_iter().filter(|(_, s)| s == "voted").map(|(k, _)| k));
+            }
+        }
+        mine(&node, &[]);
+    }
+    let theirs: Vec<String> = files[..2].iter().map(|f| hex::encode(Pairing::load(f).unwrap().unwrap().key(3, 0).expect("each voter's key"))).collect();
+    assert_ne!(theirs[0], theirs[1]);
+    let mut weekly = BTreeSet::new();
+    for q in (504..WEEK3 / 60 + 5).chain([(WEEK3 + 250) / 60]) {
+        let keys = period_keys(&mut rpc, q);
+        assert!(keys.iter().all(|(_, _, ejected)| !ejected), "period {q}: {keys:?}");
+        assert!(keys.iter().filter(|(_, w, _)| *w).count() <= 1 && keys.iter().filter(|(_, w, _)| !*w).count() <= 1, "period {q}: {keys:?}");
+        weekly.extend(keys.into_iter().filter(|(_, w, _)| *w).map(|(k, _, _)| k));
+    }
+    assert_eq!(weekly.len(), 1, "{weekly:?}");
+    let winner = weekly.into_iter().next().unwrap();
+    for i in 0..2 {
+        assert_eq!(voted[i].is_empty(), theirs[i] != winner, "voter {i}: {:?}", voted[i]);
+    }
+    assert!(elsewhere.iter().filter(|e| e.contains(&0)).count() >= 2, "{elsewhere:?}");
+    assert_eq!(rpc.call("getstakinginfo", json!({})).unwrap()["slashed"], json!(0));
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 100, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }
