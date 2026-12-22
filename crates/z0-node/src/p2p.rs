@@ -178,6 +178,7 @@ use z0_relation::Digest64;
 use crate::addrbook::{AddrBook, Group};
 use crate::compact::{BlockKey, Compact, Partial, RelayBlock, WireTx};
 use crate::dandelion::{Dandelion, DandelionParams, Route};
+use crate::fds::{self, Backoff, Every, Vital};
 use crate::mempool::{payment_id, PaymentId, PaymentRefusal};
 use crate::node::{lock_node, submit_payment, submit_stake, Incoming, Node, NodeError};
 use crate::public_rpc::ClientKey;
@@ -1838,14 +1839,32 @@ impl Network {
         *self.listening.lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
         let net = self.clone();
         thread::spawn(move || {
+            let vital = Vital::new("P2P listener");
+            let mut spare = spare_fd();
+            let mut wait = Backoff::default();
             for stream in listener.incoming() {
                 if net.is_stopped() {
                     break;
                 }
-                let Ok(stream) = stream else {
-                    // Out of file descriptors and the like: back off instead of spinning.
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
+                let stream = match stream {
+                    Ok(s) => {
+                        wait.ok();
+                        s
+                    }
+                    Err(e) => {
+                        if fds::exhausted(&e) {
+                            if let Some(held) = OUT_OF_FDS.due() {
+                                eprintln!("z0d: out of file descriptors ({}); new peers are closed{}", limit_text(), held_text(held));
+                            }
+                            // The spare descriptor takes the waiting connection, to close it.
+                            if spare.take().is_some() {
+                                drop(listener.accept());
+                                spare = spare_fd();
+                            }
+                        }
+                        thread::sleep(wait.failed());
+                        continue;
+                    }
                 };
                 // Behind a proxy the node takes no inbound connections.
                 if net.proxy().is_some() {
@@ -1879,7 +1898,7 @@ impl Network {
                 let slot = InboundSlot { count: net.inbound.clone(), keys };
                 let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
-                thread::spawn(move || {
+                try_spawn(move || {
                     if let Err(e) = net.accept(stream, slot, hs) {
                         if let Some(p) = peer {
                             eprintln!("z0d: inbound {p} refused: {e}");
@@ -1887,6 +1906,7 @@ impl Network {
                     }
                 });
             }
+            vital.release();
         });
         Ok(local)
     }
@@ -1934,12 +1954,15 @@ impl Network {
         }
         let net = self.clone();
         let hs = Handshaking::start(&self.handshaking);
-        thread::spawn(move || {
+        let redirecting = self.redirecting.clone();
+        if !try_spawn(move || {
             let _hs = hs;
             let _ = net.send_full(&stream);
             let _ = stream.shutdown(std::net::Shutdown::Both);
             net.redirecting.fetch_sub(1, Ordering::SeqCst);
-        });
+        }) {
+            redirecting.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// `Full` goes only to a node that said `Hello` and announced the address messages right
@@ -2296,7 +2319,8 @@ impl Network {
                 self.book.lock().unwrap_or_else(|e| e.into_inner()).attempt(&a, unow);
                 st.dialing.lock().unwrap_or_else(|e| e.into_inner()).insert(a);
                 let (net, dialing) = (self.clone(), st.dialing.clone());
-                thread::spawn(move || {
+                let undo = dialing.clone();
+                let spawned = try_spawn(move || {
                     let r = net.connect_addr(a);
                     let mut book = net.book.lock().unwrap_or_else(|e| e.into_inner());
                     match r {
@@ -2309,6 +2333,9 @@ impl Network {
                     drop(book);
                     dialing.lock().unwrap_or_else(|e| e.into_inner()).remove(&a);
                 });
+                if !spawned {
+                    undo.lock().unwrap_or_else(|e| e.into_inner()).remove(&a);
+                }
             }
         }
 
@@ -2333,7 +2360,8 @@ impl Network {
                 st.redial.failed(&t.addr, Duration::from_secs(5), now);
                 st.seed_dialing.store(true, Ordering::SeqCst);
                 let (net, flag) = (self.clone(), st.seed_dialing.clone());
-                thread::spawn(move || {
+                let undo = flag.clone();
+                let spawned = try_spawn(move || {
                     match net.connect_kind(&t, PeerKind::Seed) {
                         Ok(id) => {
                             if let Some(a) = net.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.info.identity == id).and_then(|p| p.info.addr) {
@@ -2349,6 +2377,9 @@ impl Network {
                     }
                     flag.store(false, Ordering::SeqCst);
                 });
+                if !spawned {
+                    undo.store(false, Ordering::SeqCst);
+                }
             }
         }
         if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck) {
@@ -2961,7 +2992,7 @@ impl Network {
     /// Fluff every stem payment whose embargo expired; exits when none is left.
     fn spawn_embargo_timer(&self) {
         let net = self.clone();
-        thread::spawn(move || loop {
+        let spawned = try_spawn(move || loop {
             thread::sleep(Duration::from_millis(200));
             let expired = {
                 let mut st = net.dandelion.lock().unwrap_or_else(|e| e.into_inner());
@@ -3008,6 +3039,9 @@ impl Network {
                 }
             }
         });
+        if !spawned {
+            self.dandelion.lock().unwrap_or_else(|e| e.into_inner()).timer_running = false;
+        }
     }
 
     fn hello(&self) -> Msg {
@@ -3172,7 +3206,12 @@ impl Network {
             *n
         };
         let limits = self.limits();
-        let (Ok(mut writer), Ok(conn)) = (stream.try_clone(), stream.try_clone()) else { return };
+        let (Ok(mut writer), Ok(conn)) = (stream.try_clone(), stream.try_clone()) else {
+            if let Some(held) = OUT_OF_FDS.due() {
+                eprintln!("z0d: out of file descriptors ({}); peer not started{}", limit_text(), held_text(held));
+            }
+            return;
+        };
         let (sender, rx) = sync_channel::<(Out, usize, Option<Served>)>(limits.send_queue_messages.max(1));
         let queued = Arc::new(AtomicUsize::new(0));
         let max_bytes = limits.send_queue_bytes.unwrap_or(2 * self.max_message as usize);
@@ -3194,7 +3233,7 @@ impl Network {
         };
         let max = self.max_message;
         let stats = self.stats.clone();
-        thread::spawn(move || {
+        let wrote = try_spawn(move || {
             for (m, size, served) in rx {
                 let ok = m.encode(max).and_then(|bytes| {
                     stats.lock().unwrap_or_else(|e| e.into_inner()).count(&m, bytes.len());
@@ -3209,6 +3248,10 @@ impl Network {
             }
             let _ = writer.shutdown(std::net::Shutdown::Both);
         });
+        if !wrote {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
         tx.send(self.hello());
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
         let full_from = {
@@ -3222,7 +3265,7 @@ impl Network {
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).push(Peer { info, tx: tx.clone(), since: Instant::now(), addr_ok: addr_ok.clone() });
         let conn = Conn { id, key, kind, addr, target, identity, addr_ok };
         let net = self.clone();
-        thread::spawn(move || {
+        let read = try_spawn(move || {
             let _slot = slot;
             let mut reader = stream;
             let reason = net.serve_peer(&conn, &mut reader, &mut recv, &tx);
@@ -3231,6 +3274,12 @@ impl Network {
             let _ = reader.shutdown(std::net::Shutdown::Both);
             let _ = reason;
         });
+        if !read {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = peers.iter().position(|p| p.info.id == id) {
+                peers.remove(i).tx.disconnect();
+            }
+        }
     }
 
     /// Score an invalid proof with reference height `r` (0: none, the context is deep state).
@@ -3893,6 +3942,44 @@ impl PeerConn {
 
     pub fn stream(&mut self) -> &mut TcpStream {
         self.conn.stream()
+    }
+}
+
+static OUT_OF_FDS: Every = Every::new(Duration::from_secs(60));
+static NO_THREAD: Every = Every::new(Duration::from_secs(60));
+
+fn limit_text() -> String {
+    fds::limit().map_or("no limit read".into(), |l| format!("limit {l}"))
+}
+
+fn held_text(held: u64) -> String {
+    if held == 0 { String::new() } else { format!(" ({held} more since the last report)") }
+}
+
+/// Start a thread for one connection or dial; false, logged once a minute, when the system
+/// gives no more threads.
+fn try_spawn(f: impl FnOnce() + Send + 'static) -> bool {
+    match thread::Builder::new().spawn(f) {
+        Ok(_) => true,
+        Err(e) => {
+            if let Some(held) = NO_THREAD.due() {
+                eprintln!("z0d: cannot start a thread: {e}; connection dropped{}", held_text(held));
+            }
+            false
+        }
+    }
+}
+
+/// A descriptor held back for the listener: when the process is out of them, it is closed to
+/// take the waiting connection and close that too, so peers are not left in the backlog.
+fn spare_fd() -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open("/dev/null").ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 

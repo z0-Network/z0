@@ -213,6 +213,7 @@
 //! `--public-rpc-trust-proxy` (docs/deployment.md, "Public light-wallet RPC"). Fee: there is no
 //! fee method; wallets use the standard fee tiers (`z0_wallet::FEE_TIERS`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1424,19 +1425,63 @@ pub fn serve(node: Arc<Mutex<Node>>, addr: &str, token: String) -> std::io::Resu
     serve_with(node, addr, token, None)
 }
 
-/// As `serve`, relaying RPC-submitted blocks to `net` peers.
+/// As `serve`, relaying RPC-submitted blocks to `net` peers. When the listener fails (out of
+/// file descriptors, say), the address is bound again and served by new workers.
 pub fn serve_with(node: Arc<Mutex<Node>>, addr: &str, token: String, net: Option<Network>) -> std::io::Result<()> {
     check_token(&token).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let server = Arc::new(tiny_http::Server::http(addr).map_err(std::io::Error::other)?);
+    let mut server = Arc::new(tiny_http::Server::http(addr).map_err(std::io::Error::other)?);
     let expected = Arc::new(format!("Bearer {token}"));
     let max_request = if lock_node(&node).payments_enabled() { MAX_REQUEST_PAYMENTS } else { MAX_REQUEST };
-    for _ in 1..RPC_WORKERS {
-        let (server, node, expected, net) = (server.clone(), node.clone(), expected.clone(), net.clone());
-        std::thread::Builder::new().name("rpc".into()).spawn(move || serve_requests(&server, &node, &expected, max_request, net.as_ref()))?;
+    let mut wait = crate::fds::Backoff::default();
+    loop {
+        let ended = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(RPC_WORKERS);
+        for _ in 0..RPC_WORKERS {
+            let (server, node, expected, net, ended) = (server.clone(), node.clone(), expected.clone(), net.clone(), ended.clone());
+            workers.push(std::thread::Builder::new().name("rpc".into()).spawn(move || serve_requests(&server, &node, &expected, max_request, net.as_ref(), &ended))?);
+        }
+        // tiny_http ends its accept thread on an accept error, and panics in it when it cannot
+        // clone a socket: then the port is closed, which a connect from here shows.
+        let probe = server.server_addr().to_ip().map(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => std::net::SocketAddr::new([127, 0, 0, 1].into(), a.port()),
+            std::net::IpAddr::V6(v6) if v6.is_unspecified() => std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), a.port()),
+            _ => a,
+        });
+        while !ended.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let refused = probe.is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(1)).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+            });
+            if refused {
+                ended.store(true, Ordering::SeqCst);
+                if RPC_DOWN.due().is_some() {
+                    eprintln!("z0d: RPC listener on {addr} gone; listening again");
+                }
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+        drop(server);
+        server = loop {
+            match tiny_http::Server::http(addr) {
+                Ok(s) => {
+                    eprintln!("z0d: RPC on http://{addr} again");
+                    wait.ok();
+                    break Arc::new(s);
+                }
+                Err(e) => {
+                    if let Some(held) = RPC_DOWN.due() {
+                        eprintln!("z0d: RPC listen {addr} failed: {e}; trying again{}", if held > 0 { format!(" ({held} more failures)") } else { String::new() });
+                    }
+                    std::thread::sleep(wait.failed());
+                }
+            }
+        };
     }
-    serve_requests(&server, &node, &expected, max_request, net.as_ref());
-    Ok(())
 }
+
+static RPC_DOWN: crate::fds::Every = crate::fds::Every::new(std::time::Duration::from_secs(60));
 
 /// Requests answered side by side: a slow one (a block, a payment proof, a long `getblocks`)
 /// does not hold up `getblockcount` or a template.
@@ -1444,8 +1489,20 @@ const RPC_WORKERS: usize = 8;
 /// An answer slower than this is logged with its method.
 const SLOW_RPC: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str, max_request: u64, net: Option<&Network>) {
-    for mut req in server.incoming_requests() {
+/// Answer requests until the listener fails, which sets `ended` for the other workers.
+fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str, max_request: u64, net: Option<&Network>, ended: &AtomicBool) {
+    while !ended.load(Ordering::SeqCst) {
+        let mut req = match server.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(Some(req)) => req,
+            Ok(None) => continue,
+            Err(e) => {
+                ended.store(true, Ordering::SeqCst);
+                if RPC_DOWN.due().is_some() {
+                    eprintln!("z0d: RPC listener failed: {e}; listening again");
+                }
+                return;
+            }
+        };
         let mut stop = false;
         let authed = req.headers().iter().any(|h| h.field.equiv("Authorization") && token_matches(h.value.as_str(), expected));
         let response = if !authed {
@@ -1461,7 +1518,8 @@ fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str
                     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
                     stop = method == "stop";
                     let started = std::time::Instant::now();
-                    let answer = handle_with(node, &request, net);
+                    // A failing method answers an error; the worker goes on.
+                    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_with(node, &request, net))).unwrap_or_else(|_| json!({"error": "internal error"}));
                     if started.elapsed() > SLOW_RPC {
                         eprintln!("z0d: RPC {} took {:.1} s", method.chars().take(32).collect::<String>(), started.elapsed().as_secs_f64());
                     }

@@ -524,11 +524,21 @@ pub fn spawn(node: Arc<Mutex<Node>>, addr: &str, cfg: PublicRpcConfig, net: Opti
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+    let _vital = crate::fds::Vital::new("public RPC listener");
+    let mut wait = crate::fds::Backoff::default();
     for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            // Out of file descriptors and the like: back off instead of spinning.
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
+        let stream = match stream {
+            Ok(s) => {
+                wait.ok();
+                s
+            }
+            Err(e) => {
+                if crate::fds::exhausted(&e) && ACCEPT_FAILED.due().is_some() {
+                    eprintln!("z0d: public RPC: {e}");
+                }
+                std::thread::sleep(wait.failed());
+                continue;
+            }
         };
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= shared.cfg.max_connections {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
@@ -560,6 +570,8 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
     }
 }
+
+static ACCEPT_FAILED: crate::fds::Every = crate::fds::Every::new(Duration::from_secs(60));
 
 fn status_text(code: u16) -> &'static str {
     match code {

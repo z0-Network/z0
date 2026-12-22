@@ -40,6 +40,7 @@ pub mod conflict;
 pub mod config;
 pub mod dandelion;
 pub mod explorer;
+pub mod fds;
 pub mod mempool;
 pub mod node;
 pub mod p2p;
