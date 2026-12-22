@@ -372,6 +372,11 @@ impl PairingFile {
         };
         Ok(PairingCode { address: self.address.clone(), fingerprint: fingerprint(&spk), secret })
     }
+
+    /// Write the file readable only by its owner: it carries the pairing secret.
+    pub fn write(&self, path: &Path) -> Result<(), WalletError> {
+        crate::store::write_private(path, &Zeroizing::new(serde_json::to_vec_pretty(self).expect("pairing file serializes")))
+    }
 }
 
 /// A voter secret the wallet made, for one voter to import (mode 0600; the voter removes it).
@@ -756,9 +761,9 @@ mod tests {
         assert_eq!(again.request, p.request);
         assert_eq!(again.open(&chain, &fp, &a).unwrap(), keys);
 
-        let code = PairingCode { address: "10.0.0.2:39771".into(), fingerprint: fp, secret: Some(v.pairing("10.0.0.2:39771")) };
+        let code = PairingCode { address: "203.0.113.7:39771".into(), fingerprint: fp, secret: Some(v.pairing("203.0.113.7:39771")) };
         assert_eq!(PairingCode::parse(&code.to_string()).unwrap(), code);
-        let earlier = format!("z0v1:10.0.0.2:39771:{}", hex::encode(fp));
+        let earlier = format!("z0v1:203.0.113.7:39771:{}", hex::encode(fp));
         assert_eq!(PairingCode::parse(&earlier).unwrap(), PairingCode { secret: None, ..code.clone() });
         assert!(PairingCode::parse("z0v1:host").is_err());
         assert!(PendingRequest::new(&chain, 9, &[[0u8; 32]; MAX_BONDS_PER_REQUEST + 1]).is_err());
@@ -826,6 +831,23 @@ mod tests {
         drop(v);
         let mut v = Voter::open(&dir, Some(chain)).unwrap();
         assert!(v.answer_paired(&request(999, Some(&home)).request, Some(4)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pairing_file_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("z0-voter-pairing-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = VoterKey::create(&dir.join("voter.key")).unwrap();
+        let file = PairingFile::for_voter(&key, "203.0.113.5:39771").unwrap();
+        let out = dir.join("pairing.json");
+        file.write(&out).unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+        let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(read.code().unwrap().secret, Some(key.pairing("203.0.113.5:39771")));
         std::fs::remove_dir_all(&dir).ok();
     }
 

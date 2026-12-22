@@ -94,8 +94,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
         }
         Cmd::PairingFile { address, out } => {
             let k = VoterKey::open(&cli.dir.join("voter.key"))?;
-            let f = PairingFile::for_voter(&k, address)?;
-            std::fs::write(out, serde_json::to_vec_pretty(&f).expect("pairing file serializes"))?;
+            PairingFile::for_voter(&k, address)?.write(out)?;
         }
         Cmd::Answer { request, out } => {
             let req: KeyRequest = serde_json::from_slice(&std::fs::read(request)?).map_err(|e| WalletError::Format(format!("request: {e}")))?;
