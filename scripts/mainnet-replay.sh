@@ -7,8 +7,8 @@
 # The snapshot dir holds blocks-snap.z0 (a copy of a main node's blocks.z0), genesis-snap.json
 # (the main genesis) and the payment-suites and stake-suites directories of the bundle. Both
 # checkouts replay it with tests/mainnet_replay.rs (copied into the other checkout for the
-# run): the state digest every Z0_REPLAY_STEP heights (default 500) and at the tip. Offline,
-# no node is started. Exit 0 when every digest is the same.
+# run): the state digest every Z0_REPLAY_STEP heights (default 500), at the
+# heights in Z0_REPLAY_AT (comma separated) and at the tip. Offline, no node is started. Exit 0 when every digest is the same.
 set -euo pipefail
 SNAP=$(cd "${1:?snapshot dir}" && pwd)
 BASE=$(cd "${2:?checkout of the running release}" && pwd)

@@ -3,7 +3,8 @@
 //! `Z0_MAINNET_SNAPSHOT` names a directory holding `blocks-snap.z0` (a copy of a node's
 //! `blocks.z0`), `genesis-snap.json` (the main genesis) and the release's `payment-suites` and
 //! `stake-suites` directories. The store is replayed under the main profile in steps of
-//! `Z0_REPLAY_STEP` heights (default 500): each step adds the next records to the store and
+//! `Z0_REPLAY_STEP` heights (default 500) and at the heights listed in `Z0_REPLAY_AT` (comma
+//! separated, for a checkpoint candidate): each step adds the next records to the store and
 //! opens the node again from the checkpoint the last step wrote, as a node does after a
 //! restart. Each step gives one line `<tip height> <tip id> <state digest>`; a last replay of
 //! the whole store from the genesis must end in the same line. With `Z0_REPLAY_OUT` the lines
@@ -86,7 +87,13 @@ fn mainnet_state_digests() {
     let d = data_dir(&snap, "steps");
     let (mut done, mut stored) = (0u64, 0usize);
     let mut lines = vec![];
-    let cuts = (step..tip).step_by(step as usize).map(|h| records.iter().position(|r| r.1 > h).unwrap()).chain([records.len()]);
+    let mut heights: Vec<u64> = (step..tip).step_by(step as usize).collect();
+    if let Ok(at) = std::env::var("Z0_REPLAY_AT") {
+        heights.extend(at.split(',').map(|h| h.trim().parse::<u64>().expect("Z0_REPLAY_AT")).filter(|h| *h > 0 && *h < tip));
+    }
+    heights.sort_unstable();
+    heights.dedup();
+    let cuts = heights.into_iter().map(|h| records.iter().position(|r| r.1 > h).unwrap()).chain([records.len()]);
     for upto in cuts {
         let to = records.get(upto).map_or(end, |r| r.0);
         extend_store(&snap, &d, done, to);
