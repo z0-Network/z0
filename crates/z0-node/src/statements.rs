@@ -5,8 +5,10 @@
 //! Entries are appended as blocks are stored; [`fill`] adds those of best-chain blocks stored
 //! before, and a read that finds none adds it. The file is a cache: an entry that fails its
 //! check, or names another block than the one stored at its offset, is not used, and a torn
-//! tail is cut when the file is opened.
+//! tail is cut when the file is opened. A file that does not start with [`MAGIC`] was written
+//! by a release that kept whole bodies with their proofs: it is emptied and filled again.
 //!
+//! File: `MAGIC | entry ...`.
 //! Entry: `offset u64 | id [64] | len u32 | header and body [len] | SHA3-256 of the rest`.
 
 use std::collections::HashMap;
@@ -22,6 +24,7 @@ use z0_mining::header::HEADER_BYTES;
 use crate::node::Node;
 
 pub const INDEX_FILE: &str = "blocks.z0.statements";
+pub const MAGIC: &[u8; 16] = b"z0.statements.v2";
 const FIXED: usize = 8 + 64 + 4;
 const CHECK: usize = 32;
 const MAX_ENTRY: u32 = 64 << 20;
@@ -46,10 +49,16 @@ impl StatementsIndex {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join(INDEX_FILE);
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        let size = file.metadata()?.len();
-        let mut bytes = Vec::with_capacity(size as usize);
+        let mut magic = [0u8; MAGIC.len()];
+        if file.read_exact(&mut magic).is_err() || magic != *MAGIC {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(MAGIC)?;
+        }
+        let mut bytes = MAGIC.to_vec();
         file.read_to_end(&mut bytes)?;
-        let (mut at, mut pos) = (HashMap::new(), 0usize);
+        let size = bytes.len() as u64;
+        let (mut at, mut pos) = (HashMap::new(), MAGIC.len());
         while let Some(fixed) = bytes.get(pos..pos + FIXED) {
             let len = u32::from_be_bytes(fixed[72..76].try_into().expect("four bytes"));
             let end = pos + FIXED + len as usize;
@@ -134,7 +143,8 @@ pub fn fill(node: &Mutex<Node>) -> io::Result<usize> {
                 continue;
             }
             let b = reader.read_statements(r)?;
-            index.put(r.offset, &id, &b.header, &b.body)?;
+            let (body, stake) = z0_ledger::decode_block_body(&b.body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stored block body does not decode"))?;
+            index.put(r.offset, &id, &b.header, &crate::stripped::statements_body(&body, &stake))?;
             added += 1;
         }
     }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
-use sha3::{Digest, Sha3_512};
+use sha3::{Digest, Sha3_256, Sha3_512};
 use z0_ledger::PaymentProofVerifier;
 use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
@@ -90,6 +90,13 @@ fn call(node: &Mutex<Node>, method: &str, params: Value) -> Value {
     r["result"].clone()
 }
 
+/// No run of the proof padding, and fewer bytes than two proofs for the whole chain.
+fn assert_holds_no_proofs(index: &Path) {
+    let bytes = std::fs::read(index).unwrap();
+    assert!(bytes.len() > statements::MAGIC.len() && bytes.len() < 2 * PROOF, "{} bytes", bytes.len());
+    assert!(!bytes.windows(256).any(|w| w.iter().all(|b| *b == 0x5A)), "the index holds proof bytes");
+}
+
 fn blocks(node: &Mutex<Node>) -> Value {
     call(node, "getblocks", json!({"from": 1, "count": 100, "statements": true}))["blocks"].clone()
 }
@@ -122,8 +129,7 @@ fn a_lost_index_is_rebuilt_and_the_answers_stay_the_same() {
     let node = open(&d);
     chain(&node, 8);
     let index = d.join(statements::INDEX_FILE);
-    let entries = std::fs::metadata(&index).unwrap().len();
-    assert!(entries > 0 && entries < 8 * PROOF as u64, "{entries} bytes");
+    assert_holds_no_proofs(&index);
     let before = blocks(&node);
     drop(node);
     std::fs::remove_file(&index).unwrap();
@@ -131,6 +137,7 @@ fn a_lost_index_is_rebuilt_and_the_answers_stay_the_same() {
     assert_eq!(statements::fill(&node).unwrap(), 8);
     assert_eq!(statements::fill(&node).unwrap(), 0);
     assert_eq!(blocks(&node), before);
+    assert_holds_no_proofs(&index);
     // A damaged entry is passed over and the block read from the store.
     drop(node);
     let mut bytes = std::fs::read(&index).unwrap();
@@ -140,4 +147,39 @@ fn a_lost_index_is_rebuilt_and_the_answers_stay_the_same() {
     let node = open(&d);
     assert_eq!(blocks(&node), before);
     assert_eq!(statements::fill(&node).unwrap(), 0, "the read put the entry back");
+}
+
+#[test]
+fn an_index_that_kept_whole_blocks_is_built_again_without_proofs() {
+    let d = dir("whole");
+    let node = open(&d);
+    chain(&node, 8);
+    let before = blocks(&node);
+    // What a release before this one wrote: whole blocks, no file magic.
+    let mut old = Vec::new();
+    {
+        let n = node.lock().unwrap();
+        for h in 1..=8 {
+            let (id, r) = n.best_ref_at(h).unwrap();
+            let (_, b) = n.best_block_at(h).unwrap();
+            assert!(b.body.len() > PROOF);
+            let mut entry = r.offset.to_be_bytes().to_vec();
+            entry.extend_from_slice(&id);
+            entry.extend_from_slice(&((b.header.len() + b.body.len()) as u32).to_be_bytes());
+            entry.extend_from_slice(&b.header);
+            entry.extend_from_slice(&b.body);
+            let mut c = Sha3_256::new();
+            c.update(b"z0.node.statements.v1");
+            c.update(&entry);
+            entry.extend_from_slice(&c.finalize());
+            old.extend_from_slice(&entry);
+        }
+    }
+    drop(node);
+    let index = d.join(statements::INDEX_FILE);
+    std::fs::write(&index, &old).unwrap();
+    let node = open(&d);
+    assert_eq!(statements::fill(&node).unwrap(), 8);
+    assert_holds_no_proofs(&index);
+    assert_eq!(blocks(&node), before);
 }
