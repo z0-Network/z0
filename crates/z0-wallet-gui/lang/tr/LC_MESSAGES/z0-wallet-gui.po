@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "Otomatik kilit"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "Cüzdan bu süre boyunca kullanılmazsa, sistem tepsisinde çalışırken de oturumu kapatır (ödeme kanıtlanırken veya sıradaki ödemeler gönderilmeyi beklerken asla). Parola her ödeme, stake ve yedekte sorulur."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Cüzdan bu süre boyunca kullanılmazsa, sistem tepsisinde çalışırken de oturumu kapatır (ödeme kanıtlanırken asla, sıradaki ödemeler gönderilmeyi beklerken ise en fazla 48 saat boyunca kapatmaz). Parola her ödeme, stake ve yedekte sorulur."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2712,8 +2712,8 @@ msgid "After the payment before it"
 msgstr "Önceki ödemeden sonra"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "Sıradaki ödemeler gönderilene kadar cüzdanın oturumu açık kalır."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "Sıradaki ödemeler gönderilene kadar cüzdanın oturumu en fazla 48 saat açık kalır."
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "Autoblokada"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "Portfel wylogowuje się po tym czasie bezczynności, także gdy działa w zasobniku (nigdy w trakcie dowodzenia płatności ani gdy płatności z kolejki czekają na wysłanie). Hasło jest wymagane przy każdej płatności, stake i backupie."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Portfel wylogowuje się po tym czasie bezczynności, także gdy działa w zasobniku (nigdy w trakcie dowodzenia płatności, a gdy płatności z kolejki czekają na wysłanie, najwyżej przez 48 godzin). Hasło jest wymagane przy każdej płatności, stake i backupie."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2714,8 +2714,8 @@ msgid "After the payment before it"
 msgstr "Po poprzedniej płatności"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "Portfel pozostaje zalogowany, dopóki płatności z kolejki nie zostaną wysłane."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "Portfel pozostaje zalogowany, dopóki płatności z kolejki nie zostaną wysłane, najwyżej przez 48 godzin."
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

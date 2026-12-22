@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "자동 잠금"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "이 시간 동안 사용하지 않으면 트레이에서 실행 중일 때도 지갑이 자동 로그아웃됩니다(결제 증명 중이거나 대기 중인 결제가 전송을 기다리는 동안은 제외). 결제, 스테이킹, 백업마다 암호문을 묻습니다."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "이 시간 동안 사용하지 않으면 트레이에서 실행 중일 때도 지갑이 자동 로그아웃됩니다(결제 증명 중에는 제외하며, 대기 중인 결제가 전송을 기다리는 동안은 최대 48시간까지 제외). 결제, 스테이킹, 백업마다 암호문을 묻습니다."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2710,8 +2710,8 @@ msgid "After the payment before it"
 msgstr "앞선 결제 다음"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "대기 중인 결제가 전송될 때까지 지갑은 로그인 상태로 유지됩니다."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "대기 중인 결제가 전송될 때까지 최대 48시간 동안 지갑은 로그인 상태로 유지됩니다."
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

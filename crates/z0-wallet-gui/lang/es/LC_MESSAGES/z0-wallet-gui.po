@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "Bloqueo automático"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "El monedero cierra sesión tras este tiempo sin uso, también mientras funciona en la bandeja del sistema (nunca mientras se prueba un pago o hay pagos en cola por enviar). La frase de contraseña se pide en cada pago, stake y copia."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "El monedero cierra sesión tras este tiempo sin uso, también mientras funciona en la bandeja del sistema (nunca mientras se prueba un pago, ni durante un máximo de 48 horas mientras hay pagos en cola por enviar). La frase de contraseña se pide en cada pago, stake y copia."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2712,8 +2712,8 @@ msgid "After the payment before it"
 msgstr "Después del pago anterior"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "El monedero sigue con la sesión iniciada hasta que se envíen los pagos en cola."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "El monedero sigue con la sesión iniciada hasta que se envíen los pagos en cola, como máximo 48 horas."
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

@@ -484,7 +484,7 @@ export component BalancePage inherits Rectangle {
         }
 
         if WalletState.tidy-status != "" : Caption { text: WalletState.tidy-status; }
-        if WalletState.queued-count > 0 && !WalletState.queued-held : Caption { text: @tr("The wallet stays signed in until the queued payments are sent."); }
+        if WalletState.queued-count > 0 && !WalletState.queued-held : Caption { text: @tr("The wallet stays signed in until the queued payments are sent, for at most 48 hours."); }
 
         // Activity
         Card {

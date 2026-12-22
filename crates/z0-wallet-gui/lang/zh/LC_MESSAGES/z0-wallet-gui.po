@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "自动锁定"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "无操作达到此时长后，钱包会自动退出，在托盘中运行时也是如此(付款证明期间或排队的付款等待发送时不会)。每次付款、质押和备份都会要求输入口令。"
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "无操作达到此时长后，钱包会自动退出，在托盘中运行时也是如此(付款证明期间不会；排队的付款等待发送时，最多 48 小时内不会)。每次付款、质押和备份都会要求输入口令。"
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2710,8 +2710,8 @@ msgid "After the payment before it"
 msgstr "在前一笔付款之后"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "在排队的付款发送完成前，钱包保持登录。"
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "在排队的付款发送完成前，钱包保持登录，最长 48 小时。"
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

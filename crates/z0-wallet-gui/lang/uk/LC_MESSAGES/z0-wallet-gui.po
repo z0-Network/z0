@@ -2038,8 +2038,8 @@ msgid "Auto-lock"
 msgstr "Автоблокування"
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
-msgstr "Гаманець виходить сам через цей час без використання, навіть коли працює в треї (але не під час доказу платежу і не поки платежі з черги чекають на надсилання). Пароль запитується при кожному платежі, стейку та резервній копії."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgstr "Гаманець виходить сам через цей час без використання, навіть коли працює в треї (але не під час доказу платежу, а поки платежі з черги чекають на надсилання, не довше 48 годин). Пароль запитується при кожному платежі, стейку та резервній копії."
 
 #: ui/pages/settings.slint:153
 msgid "15 min"
@@ -2714,8 +2714,8 @@ msgid "After the payment before it"
 msgstr "Після попереднього платежу"
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
-msgstr "Гаманець залишається в системі, доки платежі з черги не буде надіслано."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
+msgstr "Гаманець залишається в системі, доки платежі з черги не буде надіслано, але не довше 48 годин."
 
 #: src/worker.rs
 msgid "Signed out. The queued payments wait for the next sign-in."

@@ -447,6 +447,8 @@ pub struct Core {
     receive_error: Option<String>,
     /// The queued payments wait for the passphrase again (old when the wallet was signed in).
     queue_held: bool,
+    /// Unix seconds now (a test sets its own clock).
+    unix_clock: fn() -> u64,
     /// The amount on the Stake page whose bond notes are prepared ahead.
     prep: Option<u64>,
     /// A Stake pressed while its note was being prepared: it starts once that is sent.
@@ -647,6 +649,7 @@ impl Core {
             reused: Vec::new(),
             receive_error: None,
             queue_held: false,
+            unix_clock: unix_now,
             prep: None,
             stake_after: None,
             tidy_pause: None,
@@ -1085,9 +1088,16 @@ impl Core {
     }
 
     /// Whether the idle lock waits: while a payment is proved (the job needs the open wallet to
-    /// record it) and while queued payments wait to go out with the keys held since sign-in.
+    /// record it) and while queued payments wait to go out with the keys held since sign-in, until
+    /// the oldest has waited [`QUEUE_RECONFIRM_SECS`]. The queue stays for the next sign-in.
     fn lock_waits(&self) -> bool {
-        let queued = self.held.is_some() && !self.queue_held && self.open.as_ref().is_some_and(|o| !o.wallet.scan().queued_sends.is_empty());
+        let now = (self.unix_clock)();
+        let queued = self.held.is_some()
+            && !self.queue_held
+            && self.open.as_ref().is_some_and(|o| {
+                let q = &o.wallet.scan().queued_sends;
+                !q.is_empty() && q.iter().all(|s| s.created_unix.saturating_add(QUEUE_RECONFIRM_SECS) > now)
+            });
         self.user_proving() || queued
     }
 
@@ -3550,6 +3560,34 @@ mod tests {
         c.queue_held = true;
         c.tick(late);
         assert!(!c.is_signed_in());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn queued_payments_hold_the_idle_lock_back_for_two_days_at_most() {
+        let d = dir("autolock-queue-cap");
+        let t0 = Instant::now();
+        let wp = d.join("w.json");
+        let mut c = core(Box::new(Offline));
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        let mut c = core(Box::new(Offline)).with_idle_lock(Some(Duration::from_secs(600)));
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("a good passphrase") }, t0);
+        let to = c.open.as_ref().unwrap().wallet.capability_hex().to_string();
+        queue_one(&mut c, &to);
+
+        // No node takes the payment: idle long past the lock, a minute short of two days.
+        c.unix_clock = || unix_now() + QUEUE_RECONFIRM_SECS - 60;
+        let ev = c.tick(t0 + Duration::from_secs(3600));
+        assert!(c.is_signed_in() && c.keys_held(), "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, Event::Done { op: Op::AutoLock, .. })));
+
+        // Two days: the wallet signs out, the payment stays queued for the next sign-in.
+        c.unix_clock = || unix_now() + QUEUE_RECONFIRM_SECS + 60;
+        assert_eq!(c.wait(t0 + Duration::from_secs(3660)), Duration::ZERO);
+        let ev = c.tick(t0 + Duration::from_secs(3660));
+        assert!(!c.is_signed_in() && !c.keys_held(), "{ev:?}");
+        assert!(done(&ev, Op::AutoLock).unwrap().contains("Signed out after 10 minutes"));
+        assert_eq!(Wallet::open(&wp, b"a good passphrase").unwrap().scan().queued_sends.len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

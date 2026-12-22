@@ -2037,7 +2037,7 @@ msgid "Auto-lock"
 msgstr ""
 
 #: ui/pages/settings.slint
-msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved or queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
+msgid "The wallet signs itself out after this long without use, also while it runs in the tray (never while a payment is being proved, and for at most 48 hours while queued payments wait to be sent). The passphrase is asked for each payment, stake and backup."
 msgstr ""
 
 #: ui/pages/settings.slint:153
@@ -2711,7 +2711,7 @@ msgid "After the payment before it"
 msgstr ""
 
 #: ui/pages/balance.slint ui/pages/send.slint
-msgid "The wallet stays signed in until the queued payments are sent."
+msgid "The wallet stays signed in until the queued payments are sent, for at most 48 hours."
 msgstr ""
 
 #: src/worker.rs
