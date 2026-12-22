@@ -2,14 +2,18 @@
 //!
 //! `Z0_MAINNET_SNAPSHOT` names a directory holding `blocks-snap.z0` (a copy of a node's
 //! `blocks.z0`), `genesis-snap.json` (the main genesis) and the release's `payment-suites` and
-//! `stake-suites` directories. The store is cut after every `Z0_REPLAY_STEP` heights (default
-//! 500) and replayed under the main profile, then replayed whole; each replay gives one line
-//! `<tip height> <tip id> <state digest>`. With `Z0_REPLAY_OUT` the lines are written to that
-//! file, with `Z0_REPLAY_EXPECT` they must equal that file's. Offline: no peer is contacted.
+//! `stake-suites` directories. The store is replayed under the main profile in steps of
+//! `Z0_REPLAY_STEP` heights (default 500): each step adds the next records to the store and
+//! opens the node again from the checkpoint the last step wrote, as a node does after a
+//! restart. Each step gives one line `<tip height> <tip id> <state digest>`; a last replay of
+//! the whole store from the genesis must end in the same line. With `Z0_REPLAY_OUT` the lines
+//! are written to that file, with `Z0_REPLAY_EXPECT` they must equal that file's. Offline: no
+//! peer is contacted.
 //!
 //! `scripts/mainnet-replay.sh` runs it under the release a node runs today and under this
 //! checkout and compares the two.
 
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use z0_node::store::{BlockStore, StoreError};
 use z0_node::Node;
@@ -18,7 +22,6 @@ fn data_dir(snap: &Path, name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("z0-replay-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::copy(snap.join("blocks-snap.z0"), d.join("blocks.z0")).unwrap();
     std::fs::copy(snap.join("genesis-snap.json"), d.join("genesis.json")).unwrap();
     for kind in ["payment-suites", "stake-suites"] {
         copy_dir(&snap.join(kind), &d.join(kind));
@@ -38,24 +41,24 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// Append bytes `from..to` of the snapshot store to the store of `dir`.
+fn extend_store(snap: &Path, dir: &Path, from: u64, to: u64) {
+    let mut src = std::fs::File::open(snap.join("blocks-snap.z0")).unwrap();
+    src.seek(SeekFrom::Start(from)).unwrap();
+    let mut buf = vec![0; (to - from) as usize];
+    src.read_exact(&mut buf).unwrap();
+    let mut dst = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("blocks.z0")).unwrap();
+    dst.write_all(&buf).unwrap();
+    dst.sync_all().unwrap();
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Replay the store of `snap` up to the record at offset `cut` (all of it with `None`).
-fn replay(snap: &Path, cut: Option<u64>, blocks: usize) -> String {
-    let d = data_dir(snap, &cut.map_or("all".into(), |c| c.to_string()));
-    let mut kept = blocks;
-    if let Some(at) = cut {
-        kept -= BlockStore::cut(&d.join("blocks.z0"), at).unwrap();
-    }
-    let (node, report) = Node::open_existing(&d).unwrap_or_else(|e| panic!("replay to {cut:?}: {e:?}"));
-    assert_eq!(report.replayed, kept, "every kept block replays");
+fn state_line(node: &Node) -> String {
     let l = node.chain().ledger();
-    let line = format!("{} {} {}", l.tip_height(), hex(&l.tip_id()), hex(&l.state_digest()));
-    drop(node);
-    let _ = std::fs::remove_dir_all(&d);
-    line
+    format!("{} {} {}", l.tip_height(), hex(&l.tip_id()), hex(&l.state_digest()))
 }
 
 #[test]
@@ -67,24 +70,45 @@ fn mainnet_state_digests() {
     };
     let step: u64 = std::env::var("Z0_REPLAY_STEP").map_or(500, |s| s.parse().expect("Z0_REPLAY_STEP"));
     // Record offsets and heights, in store order.
+    let scan = data_dir(&snap, "scan");
+    std::fs::copy(snap.join("blocks-snap.z0"), scan.join("blocks.z0")).unwrap();
     let mut records = vec![];
-    let d = data_dir(&snap, "scan");
-    let (_, truncated) = BlockStore::open_with(&d.join("blocks.z0"), |r, b| {
+    let (_, truncated) = BlockStore::open_with(&scan.join("blocks.z0"), |r, b| {
         records.push((r.offset - 8, b.header.height));
         Ok::<(), StoreError>(())
     })
     .unwrap();
-    let _ = std::fs::remove_dir_all(&d);
+    let end = std::fs::metadata(scan.join("blocks.z0")).unwrap().len();
+    let _ = std::fs::remove_dir_all(&scan);
     assert!(!truncated, "a whole store");
     let tip = records.iter().map(|r| r.1).max().expect("blocks");
+
+    let d = data_dir(&snap, "steps");
+    let (mut done, mut stored) = (0u64, 0usize);
     let mut lines = vec![];
-    for h in (step..tip).step_by(step as usize) {
-        let at = records.iter().find(|r| r.1 > h).expect("a later block").0;
-        lines.push(replay(&snap, Some(at), records.len()));
+    let cuts = (step..tip).step_by(step as usize).map(|h| records.iter().position(|r| r.1 > h).unwrap()).chain([records.len()]);
+    for upto in cuts {
+        let to = records.get(upto).map_or(end, |r| r.0);
+        extend_store(&snap, &d, done, to);
+        let (mut node, report) = Node::open_existing(&d).unwrap_or_else(|e| panic!("replay to record {upto}: {e:?}"));
+        assert_eq!(report.replayed, upto - stored, "every new block replays");
+        lines.push(state_line(&node));
         eprintln!("{}", lines.last().unwrap());
+        node.checkpoint().unwrap();
+        drop(node);
+        (done, stored) = (to, upto);
     }
-    lines.push(replay(&snap, None, records.len()));
-    eprintln!("{} (all {} blocks)", lines.last().unwrap(), records.len());
+    let _ = std::fs::remove_dir_all(&d);
+
+    let whole = data_dir(&snap, "whole");
+    std::fs::copy(snap.join("blocks-snap.z0"), whole.join("blocks.z0")).unwrap();
+    let (node, report) = Node::open_existing(&whole).expect("replay of the whole store");
+    assert_eq!(report.replayed, records.len());
+    assert_eq!(&state_line(&node), lines.last().unwrap(), "the whole replay ends where the steps did");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&whole);
+    eprintln!("tip {tip}, {} blocks in the store", records.len());
+
     let text = lines.join("\n") + "\n";
     if let Some(out) = std::env::var_os("Z0_REPLAY_OUT") {
         std::fs::write(out, &text).unwrap();
