@@ -2714,3 +2714,13 @@ msgstr "Abgemeldet. Die eingereihten Zahlungen warten auf die nächste Anmeldung
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "{0} eingereiht, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "{} Zahlungen werden zu {} Notes zusammengeführt (etwa {} Min.)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "{} Zahlungen werden zu einer Note zusammengeführt (etwa {} Min.)"

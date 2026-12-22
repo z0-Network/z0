@@ -2714,3 +2714,13 @@ msgstr "Déconnecté. Les paiements en file attendent la prochaine connexion."
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "{0} en file, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "Fusion de {} paiements en {} notes (environ {} min)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "Fusion de {} paiements en une note (environ {} min)"

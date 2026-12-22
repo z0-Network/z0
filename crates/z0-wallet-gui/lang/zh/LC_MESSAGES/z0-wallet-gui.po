@@ -2712,3 +2712,13 @@ msgstr "已退出登录。排队的付款将等待下次登录。"
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "已排队 {0} 笔，{1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "正在将 {} 笔付款合并为 {} 张票据(约 {} 分钟)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "正在将 {} 笔付款合并为一张票据(约 {} 分钟)"

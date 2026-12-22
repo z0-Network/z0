@@ -10,10 +10,8 @@
 //! payments are queued or another proof is made, and they give way to anything the user starts.
 
 use serde::{Deserialize, Serialize};
-use z0_wallet::consolidate::{merging, plan_payable_skipping, unsettled_merges};
+use z0_wallet::consolidate::{plan_payable_skipping, round_sizes, unsettled_merges};
 use z0_wallet::scan::{Note, ScanState};
-
-use crate::format;
 
 /// Settings of the background merges (`tidy` in the settings file). Older files also carry
 /// `above`, `down_to` and `idle_minutes`, which are ignored.
@@ -39,6 +37,9 @@ pub const DUST: u64 = 3 * z0_wallet::FEE_FLOOR.1;
 
 /// Most merges proved at once.
 pub const MAX_PARALLEL: usize = 4;
+
+/// Seconds one merge takes to prove until this machine has made one.
+pub const MERGE_PROVE_SECS: u64 = 150;
 
 /// Whether `n` may be merged: not the exact note of a bond (`reserved` amounts) and not dust.
 fn free(n: &Note, reserved: &[u64]) -> bool {
@@ -71,13 +72,59 @@ pub fn parallel(memory: Option<u64>, cores: usize, inputs: usize) -> usize {
     by_memory.min(cores / 4).clamp(1, MAX_PARALLEL)
 }
 
+/// How fast merges go on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pace {
+    /// Merges proved at once.
+    pub parallel: usize,
+    /// Seconds per proof (several at once each take this long).
+    pub prove_secs: u64,
+    /// Seconds from a submitted merge to its note being spendable.
+    pub confirm_secs: u64,
+}
+
+/// What the background merges still have to do: `payments` notes become `notes` in about
+/// `secs` seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outlook {
+    pub payments: usize,
+    pub notes: usize,
+    pub secs: u64,
+}
+
+/// The rounds left: the merges being proved (`proving`, their input counts), those waiting to
+/// be final, and the rounds still to come when merges are on (`enabled`). `None`: nothing.
+pub fn outlook(scan: &ScanState, reserved: &[u64], enabled: bool, merge_inputs: usize, proving: &[usize], pace: &Pace) -> Option<Outlook> {
+    let confirming: Vec<_> = unsettled_merges(scan).collect();
+    let free = free_notes(scan, reserved).saturating_sub(proving.iter().sum());
+    let mut count = free + confirming.len() + proving.len();
+    let payments = free + confirming.iter().map(|p| p.inputs.len()).sum::<usize>() + proving.iter().sum::<usize>();
+    let round = |free: usize, count: usize| if enabled { round_sizes(free, count, merge_inputs, merge_inputs) } else { Vec::new() };
+    let proofs = |n: usize| n.div_ceil(pace.parallel.max(1)) as u64 * pace.prove_secs;
+    let mut sizes = round(free, count);
+    if sizes.is_empty() && proving.is_empty() && confirming.is_empty() {
+        return None;
+    }
+    let mut secs = proofs(proving.len() + sizes.len()) + pace.confirm_secs;
+    // Later rounds merge what the earlier ones made, once it is final.
+    for _ in 0..16 {
+        count -= sizes.iter().map(|s| s - 1).sum::<usize>();
+        sizes = round(count, count);
+        if sizes.is_empty() {
+            break;
+        }
+        secs += proofs(sizes.len()) + pace.confirm_secs;
+    }
+    Some(Outlook { payments, notes: count, secs })
+}
+
 /// The Balance page's line about the background merges (empty: nothing to say).
-pub fn status(scan: &ScanState, running: Option<usize>) -> String {
-    let confirming = merging(scan);
-    match running {
-        Some(n) => format!("Combining {n} small payments into one larger note in the background."),
-        None if confirming > 0 => format!("{} {} of combined payments is confirming.", format::amount(confirming), z0_wallet::TICKER),
-        None => String::new(),
+pub fn status(outlook: Option<Outlook>) -> String {
+    let Some(o) = outlook else { return String::new() };
+    let mins = o.secs.div_ceil(60).max(1);
+    match o.notes {
+        1 => format!("Combining {} payments into one note (about {mins} min)", o.payments),
+        n => format!("Combining {} payments into {n} notes (about {mins} min)", o.payments),
     }
 }
 
@@ -134,6 +181,8 @@ mod tests {
         g.iter().map(|n| n.commitment.clone()).collect()
     }
 
+    const PACE: Pace = Pace { parallel: 1, prove_secs: 120, confirm_secs: 420 };
+
     #[test]
     fn many_small_payouts_merge_eight_at_a_time_until_one_payment_spends_them() {
         let mut amounts: Vec<u64> = (0..40).map(|i| COIN / 10 + i * COIN / 100).collect();
@@ -143,18 +192,36 @@ mod tests {
         // 41 notes: five merges of the 40 smallest leave six.
         assert_eq!(round.iter().map(Vec::len).collect::<Vec<_>>(), vec![8; 5]);
         assert!(round.iter().flatten().all(|n| n.amount < COIN), "the smallest notes first");
-        // Two being proved: the rest of the round, nothing twice.
+        let o = outlook(&w, &[], true, 8, &[], &PACE).unwrap();
+        assert_eq!((o.payments, o.notes), (41, 6));
+        assert_eq!(o.secs, 5 * 120 + 420);
+        assert_eq!(status(Some(o)), "Combining 41 payments into 6 notes (about 17 min)");
+        // Two proved at once: the rest of the round, nothing twice.
         let proving: Vec<Vec<String>> = round[..2].iter().map(|g| ids(g)).collect();
         let rest = next_merges(&w, &[], 8, &proving);
         assert_eq!(rest.len(), 3);
         assert!(rest.iter().flatten().all(|n| !proving.iter().flatten().any(|c| *c == n.commitment)));
+        let o = outlook(&w, &[], true, 8, &[8, 8], &Pace { parallel: 2, ..PACE }).unwrap();
+        assert_eq!((o.payments, o.notes, o.secs), (41, 6, 3 * 120 + 420));
         for g in &round {
             submit(&mut w, g);
         }
         assert!(next_merges(&w, &[], 8, &[]).is_empty(), "the merges are confirming");
-        assert!(status(&w, None).contains("is confirming"), "{}", status(&w, None));
-        assert_eq!(status(&w, Some(8)), "Combining 8 small payments into one larger note in the background.");
-        assert_eq!(status(&scan(&[COIN]), None), "");
+        let o = outlook(&w, &[], true, 8, &[], &PACE).unwrap();
+        assert_eq!((o.payments, o.notes, o.secs), (41, 6, 420));
+        assert_eq!(status(outlook(&scan(&[COIN; 8]), &[], true, 8, &[], &PACE)), "");
+    }
+
+    #[test]
+    fn rounds_to_come_are_part_of_the_estimate() {
+        // 100 notes: twelve merges, then two of what they made.
+        let w = scan(&[COIN; 100]);
+        let o = outlook(&w, &[], true, 8, &[], &Pace { parallel: 4, ..PACE }).unwrap();
+        assert_eq!((o.payments, o.notes), (100, 2));
+        assert_eq!(o.secs, 3 * 120 + 420 + 120 + 420);
+        assert_eq!(status(Some(Outlook { payments: 9, notes: 1, secs: 61 })), "Combining 9 payments into one note (about 2 min)");
+        // Turned off: only what is already on its way.
+        assert!(outlook(&w, &[], false, 8, &[], &PACE).is_none());
     }
 
     #[test]

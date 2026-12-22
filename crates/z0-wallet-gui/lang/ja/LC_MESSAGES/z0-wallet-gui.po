@@ -2712,3 +2712,13 @@ msgstr "サインアウトしました。待機中の支払いは次回のサイ
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "待機中 {0} 件、{1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "{} 件の支払いを {} 個のノートに統合中 (約 {} 分)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "{} 件の支払いを 1 つのノートに統合中 (約 {} 分)"

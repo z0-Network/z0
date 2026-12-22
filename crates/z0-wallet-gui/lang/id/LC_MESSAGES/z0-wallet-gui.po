@@ -2712,3 +2712,13 @@ msgstr "Keluar akun. Pembayaran yang mengantre menunggu sampai Anda masuk lagi."
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "{0} dalam antrean, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "Menggabungkan {} pembayaran menjadi {} catatan (sekitar {} mnt)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "Menggabungkan {} pembayaran menjadi satu catatan (sekitar {} mnt)"

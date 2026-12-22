@@ -2716,3 +2716,13 @@ msgstr "Выход выполнен. Платежи в очереди ждут �
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "В очереди: {0}, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "Объединение платежей ({}) в ноты ({}), примерно {} мин"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "Объединение платежей ({}) в одну ноту, примерно {} мин"

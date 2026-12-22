@@ -288,7 +288,8 @@ fn an_idle_wallet_combines_small_payments_in_the_background() {
     let now = t0 + Duration::from_secs(40);
     let ev = c.tick(now);
     assert!(c.is_proving(), "{ev:?}");
-    assert_eq!(tidy_line(&ev).as_deref(), Some("Combining 4 small payments into one larger note in the background."), "{ev:?}");
+    // 22 notes: five merges, then one of what they made.
+    assert!(tidy_line(&ev).is_some_and(|t| t.starts_with("Combining 22 payments into 4 notes (about ") && t.ends_with(" min)")), "{ev:?}");
     let ev = c.handle(Command::SetTidy(false), now);
     assert!(!c.is_proving() && !c.settings().tidy.enabled, "{ev:?}");
     assert!(ev.iter().any(|e| matches!(e, Event::Done { op: Op::Settings, result: Ok(_) })), "{ev:?}");
@@ -320,7 +321,7 @@ fn an_idle_wallet_combines_small_payments_in_the_background() {
     drop(w);
     let ev = c.tick(now + Duration::from_secs(5));
     assert!(!c.is_proving(), "{ev:?}");
-    assert!(tidy_line(&ev).is_some_and(|t| t.ends_with("of combined payments is confirming.")), "{ev:?}");
+    assert!(tidy_line(&ev).is_some_and(|t| t.starts_with("Combining 22 payments into 4 notes (about ")), "{ev:?}");
     drop(c);
     let _ = std::fs::remove_dir_all(&d);
 }

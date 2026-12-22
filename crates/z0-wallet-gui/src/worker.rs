@@ -287,6 +287,11 @@ fn prep_bonds(amount: u64) -> Option<Vec<u64>> {
     stake::plan_stake(amount, &menu, stake::MAX_BONDS_PER_STAKE).ok().map(|p| p.split.bonds).filter(|b| !b.is_empty())
 }
 
+/// The exact note of any bond size, which the background merges leave as it is.
+fn bond_notes() -> Vec<u64> {
+    stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect()
+}
+
 fn about_minutes(secs: u64) -> String {
     format!("Preparing, ready in about {} min", secs.div_ceil(60).max(1))
 }
@@ -441,6 +446,8 @@ pub struct Core {
     cores: usize,
     /// Memory free for proofs now, when the prover settings set no limit.
     free_memory: fn() -> Option<u64>,
+    /// Seconds the last background merge took to prove on this machine.
+    tidy_secs: Option<u64>,
 }
 
 /// Write the backup file and recovery key as `z0-wallet backup` does (same formats: backup
@@ -628,6 +635,7 @@ impl Core {
             tidy_seats: Vec::new(),
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             free_memory: z0_wallet::prover::available_memory,
+            tidy_secs: None,
         }
     }
 
@@ -1680,7 +1688,10 @@ impl Core {
             let r = job.thread.join().unwrap_or_else(|_| Err(WalletError::Format("the prover thread panicked".into())));
             let r = match r {
                 Ok(_) if cancelled || job.discard => Ok(()),
-                Ok(proof) => self.submit_proof(&job.prepared, &proof).map(|_| ()),
+                Ok(proof) => {
+                    self.tidy_secs = Some(proof.elapsed.as_secs().max(1));
+                    self.submit_proof(&job.prepared, &proof).map(|_| ())
+                }
                 Err(_) if cancelled => Ok(()),
                 Err(e) => Err(e),
             };
@@ -1736,8 +1747,7 @@ impl Core {
         if !o.wallet.scan().queued_sends.is_empty() || !o.wallet.staking().stake_queue.is_empty() {
             return;
         }
-        // The exact note of any bond size stays as it is.
-        let reserved: Vec<u64> = stake::menu_for(true).0.iter().map(|d| d.saturating_add(stake::DEFAULT_STAKE_FEE)).collect();
+        let reserved = bond_notes();
         let merge_inputs = self.merge_inputs();
         let proving: Vec<Vec<String>> = self.tidy.iter().map(|j| j.prepared.inputs.clone()).collect();
         let groups = crate::tidy::next_merges(o.wallet.scan(), &reserved, merge_inputs, &proving);
@@ -1786,11 +1796,21 @@ impl Core {
         out.push(Event::Tidy(self.tidy_text()));
     }
 
-    /// The Balance page's line about the background merges.
+    /// The Balance page's line about the background merges: what they combine into what, and
+    /// about how long that takes with this machine's proof time and the wait for each round
+    /// to be final.
     fn tidy_text(&self) -> String {
         let Some(o) = &self.open else { return String::new() };
-        let running = (!self.tidy.is_empty()).then(|| self.tidy.iter().map(|j| j.prepared.inputs.len()).sum());
-        crate::tidy::status(o.wallet.scan(), running)
+        let scan = o.wallet.scan();
+        let merge_inputs = self.merge_inputs();
+        let proving: Vec<usize> = self.tidy.iter().map(|j| j.prepared.inputs.len()).collect();
+        let lag = scan.cursor().map_or(0, |c| c.height).saturating_sub(scan.spendable_height());
+        let pace = crate::tidy::Pace {
+            parallel: if self.tidy.is_empty() { self.tidy_width(merge_inputs) } else { self.tidy_seats.len().max(self.tidy.len()) },
+            prove_secs: self.tidy_secs.unwrap_or(crate::tidy::MERGE_PROVE_SECS),
+            confirm_secs: (lag + 1) * BLOCK_SECS,
+        };
+        crate::tidy::status(crate::tidy::outlook(scan, &bond_notes(), self.settings.tidy.enabled, merge_inputs, &proving, &pace))
     }
 
     /// The Stake page's line under the amount: when its bond notes are ready.

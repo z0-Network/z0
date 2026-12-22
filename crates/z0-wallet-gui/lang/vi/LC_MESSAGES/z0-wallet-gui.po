@@ -2712,3 +2712,13 @@ msgstr "Đã đăng xuất. Các khoản thanh toán đang chờ sẽ đợi l�
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "{0} đang chờ, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "Đang gộp {} khoản thanh toán thành {} note (khoảng {} phút)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "Đang gộp {} khoản thanh toán thành một note (khoảng {} phút)"

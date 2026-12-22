@@ -2714,3 +2714,13 @@ msgstr "Sesión cerrada. Los pagos en cola esperan al próximo inicio de sesión
 #: ui/pages/send.slint
 msgid "{0} queued, {1} {2}"
 msgstr "{0} en cola, {1} {2}"
+
+#: src/tidy.rs:127
+#, c-format
+msgid "Combining {} payments into {} notes (about {} min)"
+msgstr "Combinando {} pagos en {} notas (unos {} min)"
+
+#: src/tidy.rs:126
+#, c-format
+msgid "Combining {} payments into one note (about {} min)"
+msgstr "Combinando {} pagos en una nota (unos {} min)"

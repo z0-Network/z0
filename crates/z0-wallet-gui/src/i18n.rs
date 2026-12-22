@@ -372,6 +372,24 @@ msgstr "Node offline: z0d ist nicht erreichbar"
     }
 
     #[test]
+    fn background_merge_text_is_translated_everywhere() {
+        let ids = ["Combining {} payments into {} notes (about {} min)", "Combining {} payments into one note (about {} min)"];
+        for (code, po) in CATALOGS {
+            let all = entries(po);
+            for id in ids {
+                let found = all.iter().find(|(i, _)| i == id);
+                assert!(found.is_some_and(|(_, t)| !t.is_empty() && t != id), "{code}: {id:?} is not translated");
+            }
+        }
+        let many = crate::tidy::status(Some(crate::tidy::Outlook { payments: 41, notes: 6, secs: 1020 }));
+        let one = crate::tidy::status(Some(crate::tidy::Outlook { payments: 9, notes: 1, secs: 61 }));
+        for (i, (code, _)) in languages().iter().enumerate().skip(1) {
+            assert!(catalogs()[i].lookup(&many).is_some_and(|t| t.contains("41") && t.contains('6') && t.contains("17")), "{code}: {many:?}");
+            assert!(catalogs()[i].lookup(&one).is_some_and(|t| t.contains('9') && t.contains('2')), "{code}: {one:?}");
+        }
+    }
+
+    #[test]
     fn app_text_reaches_every_catalog() {
         use crate::model::{NodeStatus, SendStatus, SyncStatus};
         let texts = [
