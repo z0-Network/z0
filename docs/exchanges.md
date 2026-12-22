@@ -100,14 +100,14 @@ A withdrawal spends one note and makes two: the payment and your change. The cha
 
 `--prover-kind pa2` with `--pa2-prover <pa2-prover executable>` and `--pa2-keys <the suite's key directory>` runs the payment-air prover. The server starts `pa2-prover serve` at the first withdrawal and keeps it running. The payment suite, its kind and its key manifest are read from your node (`getpaymentsuites`) unless you give `--pa2-suite`, `--pa2-kind` or `--pa2-manifest`; before every proof the server checks them against the node and fails the withdrawal with a reason, before any note is locked, on a mismatch. `--prover-device auto|gpu|cpu` chooses where it runs.
 
-Suite 3 (`pa2-d2g-pqzk`), live since block 18,750, on 8 threads of a recent x86-64 CPU:
+The release prover with the keys of suite 3 (`pa2-d2g-pqzk`, live since block 18,750), on 8 threads of a fast x86-64 CPU. Times other than the first are approximate, scaled from it:
 
-| shape | proof size | time | memory |
+| shape | proof size | time | peak memory |
 |---|---|---|---|
-| 1 input, 2 outputs (a withdrawal) | 1.37-1.45 MB | 12.4-12.7 s | 1.45 GB |
-| 8 inputs, 2 outputs (a merge) | 1.68 MB | 29 s | 4.2 GB |
+| 1 input, 2 outputs (a withdrawal) | 1.37-1.45 MB | 12.5 s | 0.8 GB |
+| 8 inputs, 2 outputs (a merge) | 1.68 MB | about 40 s | 2.4 GB |
 
-Verification takes about 0.5 s. One prover makes one proof at a time, so an 8-core machine does about 3 to 4 withdrawals a minute when the wallet has the notes for them. `--provers N` runs N provers side by side (N times the memory, sharing the cores), and `--prover-remote host:port`, given once per remote prover, uses a `pa2-prover serve` on another machine over plain TCP: use loopback, a private link or an SSH tunnel, never an open port, because the connection carries the payment witness. A remote prover that fails or takes longer than `--prover-remote-timeout` seconds (default 1800) is replaced by the local one for that proof. `--prover-slot` makes several servers on one machine take turns.
+Verification takes about 0.5 s. One prover makes one proof at a time, so an 8-core machine does about 4 withdrawals a minute when the wallet has the notes for them. `--provers N` runs N provers side by side (N times the memory, sharing the cores), and `--prover-remote host:port`, given once per remote prover, uses a `pa2-prover serve` on another machine over plain TCP: use loopback, a private link or an SSH tunnel, never an open port, because the connection carries the payment witness. A remote prover that fails or takes longer than `--prover-remote-timeout` seconds (default 1800) is replaced by the local one for that proof. `--prover-slot` makes several servers on one machine take turns.
 
 ## 5. Confirmations, finality and when to credit
 

@@ -254,7 +254,7 @@ pub mod rules {
     pub const PAYMENT_PROOF_BYTES: usize = 28 << 20;
     pub const STAKE_PROOF_BYTES: usize = 28 << 20;
     /// Largest payment and stake proof a node pools and relays (policy, not validity): a
-    /// margin above the proofs wallets make, payments up to 2.8 MB and stake about 4 MB.
+    /// margin above the proofs wallets make, payments up to 1.7 MB, stake about 4 MB.
     pub const RELAY_PAYMENT_PROOF_BYTES: usize = 4 << 20;
     pub const RELAY_STAKE_PROOF_BYTES: usize = 12 << 20;
     /// First height of the second difficulty rules on main and test
@@ -423,7 +423,7 @@ pub mod rules {
 
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
-    /// appends it to [`PAYMENT_FORKS`] and raises [`FORK_FLOOR`] to the tip at release time.
+    /// appends it to [`PAYMENT_FORKS`] with heights above the tip at release time.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PaymentForkRule {
         pub suite: u16,
@@ -487,8 +487,10 @@ pub mod rules {
     /// parent anchor, and z0 with Dogecoin alone mines Dogecoin as the parent.
     pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
-    /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
-    /// history below it was validated under the old suites and has to replay unchanged.
+    /// Every entry of [`PAYMENT_FORKS`], those already live included, activates and retires
+    /// its suites above this height, and so do [`AUX_LOCK_HEIGHT`] and the aggregation rule
+    /// (`check_fork_table`, from `check` at start). So it stays below the first fork:
+    /// the history under it was validated under the launch suite and has to replay unchanged.
     pub const FORK_FLOOR: u64 = 12_800;
 
     /// What is not final about the proofs of this build. Printed by z0d at start.

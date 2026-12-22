@@ -53,7 +53,7 @@ use z0_ledger::{block_id_of_digest, decode_block_body, BlockBody, BlockId, BodyD
 use z0_mining::header::{ChildHeader, HEADER_BYTES};
 
 pub const MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
-const KIND_BLOCK: u8 = 1;
+pub(crate) const KIND_BLOCK: u8 = 1;
 pub(crate) const KIND_STRIPPED: u8 = 2;
 /// Kind, header and seal length: the start of every payload.
 const HEAD: usize = 1 + HEADER_BYTES + 4;
@@ -232,6 +232,8 @@ fn punch_hole(file: &File, offset: u64, len: u64) {
     }
     let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else { return };
     // Best effort: a file system without hole support keeps the bytes.
+    // SAFETY: fallocate takes a descriptor `file` keeps open for the call and plain integers;
+    // it touches no memory of this process.
     unsafe {
         libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, offset, len);
     }

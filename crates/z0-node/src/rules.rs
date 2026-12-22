@@ -26,9 +26,18 @@ fn change(what: &str, parts: &[&[u8]]) -> [u8; 32] {
 
 impl Rules {
     /// The changes `p` schedules: protocol activations, the aux lock, aggregation and payment
-    /// suite forks (local key paths left out).
+    /// suite forks (local key paths left out), and on a dev network the state commitments and
+    /// weekly keys, which main and test start with suite 4.
     pub fn of(p: &NetworkParams) -> Self {
         let mut v = vec![];
+        if let Ok(crate::profile::Profile::Dev) = crate::profile::Profile::of(p) {
+            if let Ok(Some(h)) = p.state_commit_height() {
+                v.push((h, change("state commitments", &[])));
+            }
+            if let Some(h) = p.finality_params().ok().flatten().and_then(|f| f.weekly_from) {
+                v.push((h, change("weekly keys", &[])));
+            }
+        }
         for a in p.protocol_activations().iter().filter(|a| a.height > 0) {
             v.push((a.height, change("protocol", &[&a.version.to_be_bytes()])));
         }
@@ -98,5 +107,18 @@ mod tests {
         // The same height with another change.
         assert_eq!(fork.diverge(&Rules(vec![(100, [3; 32])])), Some(100));
         assert_eq!(Rules::of(&crate::params::NetworkParams::dev(0)), Rules::default());
+    }
+
+    #[test]
+    fn dev_networks_announce_their_state_commitments_and_weekly_keys() {
+        let plain = crate::params::NetworkParams::dev(0);
+        let mut committed = plain.clone();
+        committed.state_commitments = Some(50);
+        assert_eq!(Rules::of(&committed).diverge(&Rules::of(&plain)), Some(50));
+        let mut weekly = plain.clone();
+        weekly.finality = Some(crate::params::FinalityPins { weekly_from: Some(70), ..crate::params::FinalityPins::dev(10) });
+        let mut later = weekly.clone();
+        later.finality = Some(crate::params::FinalityPins { weekly_from: Some(140), ..crate::params::FinalityPins::dev(10) });
+        assert_eq!(Rules::of(&weekly).diverge(&Rules::of(&later)), Some(70));
     }
 }

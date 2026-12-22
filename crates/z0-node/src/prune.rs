@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use sha3::{Digest, Sha3_512};
 
 use crate::node::{assumed_valid, checkpoint_height, lock_node, Node};
-use crate::store::{self, PRUNE_JOURNAL};
+use crate::store::{self, KIND_BLOCK, PRUNE_JOURNAL};
 
 const MAGIC: &[u8; 16] = b"z0.prune.v1\0\0\0\0\0";
 /// Records looked at per batch; the node lock is taken once per batch.
@@ -253,7 +253,7 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
                 stop = true;
                 break;
             }
-            if kind == 1 {
+            if kind == KIND_BLOCK {
                 if let Some((slot, payload, check)) = store::strip_record(&file, at, size) {
                     rewrites.push(Rewrite { at, slot, payload, check });
                 }
