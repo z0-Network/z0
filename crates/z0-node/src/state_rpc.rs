@@ -98,8 +98,8 @@ pub fn get_state_proof(node: &Mutex<Node>, params: &Value) -> Result<Value, Stri
         Some(h) => h,
         None => tip.checked_sub(1).ok_or("no block above the genesis yet")?,
     };
-    if h + 1 < from || h > tip {
-        return Err(format!("states are committed from height {} to the tip {tip}", from - 1));
+    if h > tip || h + 1 < from {
+        return Err(format!("states are committed from height {} to the tip {tip}", from.saturating_sub(1)));
     }
     let state = ledger.chain_state(h).ok_or_else(|| format!("the state after height {h} is no longer kept"))?;
     let mut v = chain_state_json(&state, &ledger.params().chain_id);
@@ -144,4 +144,26 @@ pub fn get_history_proof(node: &Mutex<Node>, params: &Value) -> Result<Value, St
     let proof = ledger.history_proof(h, leaves).ok_or("block history unreadable")?;
     let root = ledger.history_root(leaves).ok_or("block history unreadable")?;
     Ok(history_proof_json(&proof, &id, &root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_height_at_the_numeric_limit_is_refused() {
+        let dir = std::env::temp_dir().join(format!("z0-state-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut params = crate::NetworkParams::dev(1_700_000_000);
+        params.state_commitments = Some(1);
+        let node = Mutex::new(Node::open_with(&dir, params).unwrap().0);
+        for h in [u64::MAX, u64::MAX - 1] {
+            let e = get_state_proof(&node, &json!({"height": h})).unwrap_err();
+            assert!(e.contains("to the tip 0"), "{e}");
+            assert!(get_history_proof(&node, &json!({"height": h})).is_err());
+            assert!(get_history_proof(&node, &json!({"height": 0, "leaves": h})).is_err());
+        }
+        assert_eq!(lock_node(&node).height(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
