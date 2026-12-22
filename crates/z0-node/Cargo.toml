@@ -70,8 +70,9 @@ test-hooks = []
 # dev_stake_native on a dev network. Never enable it for a real network.
 dev-stake-native = ["z0-ledger/dev-stake-native"]
 
-# z0d sets the glibc mmap threshold (src/bin/z0d.rs).
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# z0d sets the glibc mmap threshold (src/bin/z0d.rs) and waits for SIGINT and SIGTERM
+# (src/signals.rs).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

@@ -69,7 +69,8 @@
 //! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
-//! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way).
+//! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way),
+//! and so do SIGINT and SIGTERM (`z0_node::signals`).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
 //! the P2P identity (ML-DSA-87) in `<data_dir>/p2p-identity` (mode 0600). Its fingerprint is
 //! printed at start: give it to operators who want to pin this node.
@@ -366,6 +367,7 @@ fn main() {
     let (rpc_port, p2p_port) = network.default_ports();
     let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
     let mut p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
+    z0_node::signals::catch().unwrap_or_else(|e| fail(format!("signals: {e}")));
     // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
     // invents genesis values. A dev network.json is created with dev defaults on first start.
     let opened = match network {
@@ -617,6 +619,15 @@ fn main() {
             ),
             Err(e) => fail(format!("public RPC listen {addr} failed: {e}")),
         }
+    }
+    {
+        let (node, net) = (node.clone(), net.clone());
+        z0_node::signals::on_stop(move || {
+            net.shutdown();
+            let _held = node.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!("z0d: stopped");
+            std::process::exit(0);
+        });
     }
     start_voter(&dir, &rpc_addr, &token_path, voter);
     eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
