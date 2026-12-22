@@ -490,6 +490,8 @@ struct Reach {
     failures: u32,
     /// Addresses helpers reported, with the helper's group.
     reports: Vec<(IpAddr, Group, Instant)>,
+    /// The address the last helper saw this node at, reachable or not.
+    seen: Option<(IpAddr, Instant)>,
 }
 
 /// Retry times of configured peers and seeds: doubling from `every` to [`MAX_REDIAL`].
@@ -1656,6 +1658,12 @@ impl Network {
         book.add(addr, unix_now(), source, unix_now())
     }
 
+    /// The address the last peer that dialed this node back saw it at, within the last hour.
+    pub fn seen_ip(&self) -> Option<IpAddr> {
+        let r = self.reach.lock().unwrap_or_else(|e| e.into_inner());
+        r.seen.filter(|(_, t)| t.elapsed() < Duration::from_secs(3600)).map(|(ip, _)| ip)
+    }
+
     /// The address this node advertises: a peer dialed it back, no proxy is set and
     /// advertising is on.
     pub fn advertised(&self) -> Option<SocketAddr> {
@@ -1685,6 +1693,7 @@ impl Network {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        crate::portmap::release();
         self.save_book();
         for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             p.tx.disconnect();
@@ -2552,6 +2561,9 @@ impl Network {
         };
         let became = {
             let mut r = self.reach.lock().unwrap_or_else(|e| e.into_inner());
+            if helper.is_some() {
+                r.seen = Some((dialed.ip(), Instant::now()));
+            }
             let ok = ok && book_ok && Some(dialed.port()) == self.public_port(&d);
             if ok && (matches!(d.advertise, Advertise::Fixed(_)) || agreed(&mut r)) {
                 let addr = match d.advertise {

@@ -599,24 +599,9 @@ fn main() {
         eprintln!("z0d: peer discovery off: only the configured peers{}", if seeds.is_empty() { "" } else { " and seeds" });
         peers.extend(seeds);
     }
-    if (net_args.upnp || config.upnp == Some(true)) && !proxied && !listen.ip().is_loopback() && discovery.advertise != Advertise::Off {
+    if maps_port(net_args.upnp || config.upnp == Some(true), proxied, listen, discovery.advertise) {
         let net = net.clone();
-        std::thread::spawn(move || loop {
-            match z0_node::portmap::map(listen.port(), std::time::Duration::from_secs(3600)) {
-                Some(m) => {
-                    let mut d = net.discovery();
-                    let ip = m.external_ip.map(std::net::IpAddr::V4);
-                    if d.external_port != Some(m.external_port) || d.external_ip != ip {
-                        eprintln!("z0d: router opened port {} ({})", m.external_port, m.how);
-                        d.external_port = Some(m.external_port);
-                        d.external_ip = ip;
-                        net.set_discovery(d);
-                    }
-                }
-                None => eprintln!("z0d: no router answered a port mapping request (UPnP, NAT-PMP)"),
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1800));
-        });
+        std::thread::spawn(move || keep_port_mapped(&net, listen.port()));
     }
     if !peers.is_empty() {
         let shown: Vec<String> = peers.iter().map(|p| if p.pin.is_some() { format!("{} (pinned)", p.addr) } else { p.addr.clone() }).collect();
@@ -779,9 +764,92 @@ struct PublicArgs {
     rate: Option<f64>,
 }
 
+/// Whether to ask the router to open the P2P port: only when asked for, never with a proxy,
+/// and only for a node that listens beyond loopback and advertises its address.
+fn maps_port(asked: bool, proxied: bool, listen: std::net::SocketAddr, advertise: Advertise) -> bool {
+    asked && !proxied && !listen.ip().is_loopback() && advertise != Advertise::Off
+}
+
+/// Keeps the P2P port open on the router while the node runs: leased for an hour, renewed
+/// every half hour. Not through a VPN, where it would publish the home address the VPN hides.
+/// The router's public address is only taken once a peer saw this node at it.
+fn keep_port_mapped(net: &Network, port: u16) {
+    use std::time::{Duration, Instant};
+    use z0_node::portmap;
+    let base = net.discovery();
+    let mut mapped: Option<(portmap::Mapping, Instant)> = None;
+    let (mut tunnel, mut checked): (Option<String>, Option<Instant>) = (None, None);
+    let mut said = String::new();
+    loop {
+        if checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+            tunnel = portmap::tunnel();
+            checked = Some(Instant::now());
+        }
+        let seen = net.seen_ip();
+        let why = match (&tunnel, &mapped) {
+            (Some(t), _) => Some(format!("the default route goes through {t}")),
+            (None, Some((m, _))) if portmap::hides_this_node(m.external_ip, seen) => {
+                Some(format!("peers see this node at {}, not at the router's address", seen.map(|s| s.to_string()).unwrap_or_default()))
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            if mapped.take().is_some() {
+                portmap::release();
+                let mut d = net.discovery();
+                (d.external_port, d.external_ip) = (base.external_port, base.external_ip);
+                net.set_discovery(d);
+            }
+            if why != said {
+                eprintln!("z0d: no port mapping, the node looks to be behind a VPN: {why}");
+                said = why;
+            }
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+        said.clear();
+        if mapped.as_ref().is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(1800)) {
+            match portmap::map(port, Duration::from_secs(3600)) {
+                Some(m) => {
+                    if mapped.as_ref().is_none_or(|(o, _)| *o != m) {
+                        eprintln!("z0d: router opened port {} ({})", m.external_port, m.how);
+                    }
+                    portmap::hold(m.clone(), port);
+                    mapped = Some((m, Instant::now()));
+                }
+                None => {
+                    eprintln!("z0d: no router answered a port mapping request (UPnP, NAT-PMP)");
+                    mapped = None;
+                    std::thread::sleep(Duration::from_secs(1800));
+                    continue;
+                }
+            }
+        }
+        if let Some((m, _)) = &mapped {
+            let ip = m.external_ip.map(std::net::IpAddr::V4).filter(|ip| seen == Some(*ip));
+            let mut d = net.discovery();
+            if d.external_port != Some(m.external_port) || d.external_ip != ip {
+                (d.external_port, d.external_ip) = (Some(m.external_port), ip);
+                net.set_discovery(d);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_is_mapped_only_when_asked_and_never_through_a_proxy() {
+        let open: std::net::SocketAddr = "0.0.0.0:9931".parse().unwrap();
+        assert!(maps_port(true, false, open, Advertise::Auto));
+        assert!(!maps_port(false, false, open, Advertise::Auto), "not without the opt-in");
+        assert!(!maps_port(true, true, open, Advertise::Auto), "never with a proxy");
+        assert!(!maps_port(true, false, "127.0.0.1:9931".parse().unwrap(), Advertise::Auto));
+        assert!(!maps_port(true, false, open, Advertise::Off));
+    }
 
     #[test]
     fn a_setup_file_already_taken_does_not_stop_a_restart() {
