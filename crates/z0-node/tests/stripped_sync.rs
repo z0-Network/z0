@@ -319,6 +319,23 @@ fn a_block_in_digest_form_off_the_checkpointed_chain_is_refused() {
 }
 
 #[test]
+fn off_the_checkpointed_chain_a_new_node_takes_every_block_whole() {
+    let _serial = serial();
+    let (da, db) = (dir("plain-src"), dir("plain-dst"));
+    let a = open(&da);
+    a.lock().unwrap().set_prune_depth(None);
+    chain(&a, 1..=4);
+    let net_a = Network::new(a.clone(), now);
+    let addr_a = net_a.listen("127.0.0.1:0").unwrap();
+
+    let b = open(&db);
+    let net_b = Network::new(b.clone(), now);
+    net_b.connect(addr_a).unwrap();
+    wait_for("b to sync from a", || tip(&b) == tip(&a));
+    assert!(digest_heights(&db).is_empty());
+}
+
+#[test]
 fn a_snapshot_in_digest_form_is_small_and_replays_to_the_same_chain() {
     let _serial = serial();
     let (da, dn, dp) = (dir("snap"), dir("snap-new"), dir("snap-pruned"));

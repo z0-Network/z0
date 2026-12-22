@@ -3589,11 +3589,13 @@ impl Network {
                             more = true;
                             break;
                         }
-                        // Below the asked height a whole block goes out in the digest form its
-                        // statements index entry holds, without reading and hashing its proofs.
+                        // Below the asked height a whole block of the checkpointed chain goes out in
+                        // the digest form its statements index entry holds, without reading and
+                        // hashing its proofs. Any other block goes out whole.
                         let indexed = below.and_then(|b| {
                             let (header, seal, stripped) = reader.read_head(r).ok()?;
-                            if stripped || ChildHeader::from_bytes(&header)?.height > b {
+                            let height = ChildHeader::from_bytes(&header)?.height;
+                            if stripped || height > b || !crate::node::assumed_valid(height, &id) {
                                 return None;
                             }
                             let (_, body) = index.digest_form(r.offset, &id)?;
@@ -3613,7 +3615,7 @@ impl Network {
                             // A pruned block goes only to a peer that takes it, and below the
                             // height it asked for: the answer ends before any other.
                             let height = ChildHeader::from_bytes(&loaded.block.header).map_or(u64::MAX, |h| h.height);
-                            let wanted = below.is_some_and(|b| height <= b);
+                            let wanted = below.is_some_and(|b| height <= b) && crate::node::assumed_valid(height, &id);
                             if loaded.stripped && !wanted {
                                 more = false;
                                 break;
