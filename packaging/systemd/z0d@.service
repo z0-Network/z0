@@ -29,7 +29,8 @@ RestartSec=10
 TimeoutStartSec=infinity
 TimeoutStopSec=120
 KillSignal=SIGTERM
-LimitNOFILE=8192
+# z0d raises its soft limit to this and fits its inbound peers to it.
+LimitNOFILE=65536
 
 # State: /var/lib/z0d/<network>, owned by z0, mode 0700.
 StateDirectory=z0d/%i

@@ -44,6 +44,7 @@ ExecStart=/usr/local/bin/z0-wallet-rpc \
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=60
+LimitNOFILE=65536
 
 StateDirectory=z0-wallet-rpc/%i
 StateDirectoryMode=0700
