@@ -154,6 +154,9 @@ fn a_new_node_takes_old_blocks_in_digest_form_and_the_rest_whole() {
     wait_for("b to sync from a", || tip(&b) == tip(&a));
     assert_eq!(digest_heights(&db), (1..=20).collect::<Vec<_>>());
     assert!(digest_heights(&da).is_empty());
+    // Its wallet witness index reads the blocks in digest form, so it writes checkpoints.
+    assert!(b.lock().unwrap().leaves().is_ok());
+    b.lock().unwrap().checkpoint().unwrap();
 
     // From that pruned node: the same.
     let c = open(&dc);

@@ -1887,7 +1887,7 @@ impl Node {
     fn update_leaves(&mut self) {
         if self.leaves_error.is_none() {
             let (blocks, reader) = (&self.blocks, &self.reader);
-            let load = |id: &BlockId| blocks.get(id).and_then(|(_, r)| reader.read(r).ok()).and_then(|b| decode_block_body(&b.body));
+            let load = |id: &BlockId| blocks.get(id).and_then(|(_, r)| reader.read_statements(r).ok()).and_then(|b| decode_block_body(&b.body));
             if let Err(e) = self.leaves.update(self.chain.ledger(), load) {
                 eprintln!("z0d: wallet witness index disabled: {e}");
                 self.leaves_error = Some(e);
