@@ -680,9 +680,17 @@ msgid "Fast prover"
 msgstr "快速证明器"
 
 #: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. Syncing to find its payments."
+msgstr "钱包已从恢复短语恢复。正在同步以查找其付款。"
+
+#: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. 1 bond recovered. Syncing to find its payments."
+msgstr "钱包已从恢复短语恢复。已恢复 1 个质押单。正在同步以查找其付款。"
+
+#: src/worker.rs:1510
 #, c-format
-msgid "Wallet restored from its recovery phrase.{} Signing in again finds its payments."
-msgstr "钱包已从恢复短语恢复。{}再次登录即可找到其付款。"
+msgid "Wallet restored from its recovery phrase. {} bonds recovered. Syncing to find its payments."
+msgstr "钱包已从恢复短语恢复。已恢复 {} 个质押单。正在同步以查找其付款。"
 
 #: src/worker.rs:1541
 msgid "Signed in."

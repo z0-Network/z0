@@ -680,9 +680,17 @@ msgid "Fast prover"
 msgstr "Hızlı kanıtlayıcı"
 
 #: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. Syncing to find its payments."
+msgstr "Cüzdan kurtarma ifadesinden geri yüklendi. Ödemelerini bulmak için senkronize ediliyor."
+
+#: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. 1 bond recovered. Syncing to find its payments."
+msgstr "Cüzdan kurtarma ifadesinden geri yüklendi. 1 bond kurtarıldı. Ödemelerini bulmak için senkronize ediliyor."
+
+#: src/worker.rs:1510
 #, c-format
-msgid "Wallet restored from its recovery phrase.{} Signing in again finds its payments."
-msgstr "Cüzdan kurtarma ifadesinden geri yüklendi.{} Yeniden oturum açmak ödemelerini bulur."
+msgid "Wallet restored from its recovery phrase. {} bonds recovered. Syncing to find its payments."
+msgstr "Cüzdan kurtarma ifadesinden geri yüklendi. {} bond kurtarıldı. Ödemelerini bulmak için senkronize ediliyor."
 
 #: src/worker.rs:1541
 msgid "Signed in."

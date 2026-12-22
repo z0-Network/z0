@@ -679,8 +679,16 @@ msgid "Fast prover"
 msgstr ""
 
 #: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. Syncing to find its payments."
+msgstr ""
+
+#: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. 1 bond recovered. Syncing to find its payments."
+msgstr ""
+
+#: src/worker.rs:1510
 #, c-format
-msgid "Wallet restored from its recovery phrase.{} Signing in again finds its payments."
+msgid "Wallet restored from its recovery phrase. {} bonds recovered. Syncing to find its payments."
 msgstr ""
 
 #: src/worker.rs:1541

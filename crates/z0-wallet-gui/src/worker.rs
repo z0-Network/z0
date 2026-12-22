@@ -22,7 +22,8 @@
 //! passphrase and the open [`Wallet`] keeps it in memory so sync progress and contact edits can
 //! be saved; it is zeroized when the wallet is dropped: on sign-out, and on the idle auto-lock
 //! ([`AUTO_LOCK_MINUTES`](crate::AUTO_LOCK_MINUTES) by default, without a command, not while proving). The
-//! spending keys are unsealed at sign-in and held for the session ([`Held`]): queued payments
+//! spending keys are unsealed at sign-in, and when a wallet is created or restored, and held
+//! for the session ([`Held`]): queued payments
 //! and stake preparations use them without asking. They are wiped with the open wallet. Every
 //! action the user starts still asks for the passphrase, checked against the held keys.
 //! Payments queued more than [`QUEUE_RECONFIRM_SECS`] before a sign-in wait for the passphrase
@@ -1096,6 +1097,30 @@ impl Core {
         });
     }
 
+    /// Hold the keys unsealed for the open wallet for the session, as every sign-in does: the
+    /// first sync finds new payments with them, sign-out and the idle lock wipe them. Auto attest
+    /// resumes when it was on. Returns what to add to the message.
+    fn hold(&mut self, held: Held, now: Instant, out: &mut Vec<Event>) -> String {
+        let Some(o) = self.open.as_mut() else { return String::new() };
+        o.keys = Some(held.keys.clone());
+        let auto = o.wallet.staking().auto_attest;
+        self.held = Some(held);
+        self.warm_prover();
+        // Payments queued long ago wait until the user confirms them again.
+        let old = |q: &z0_wallet::scan::QueuedSend| q.created_unix.saturating_add(QUEUE_RECONFIRM_SECS) < unix_now();
+        self.queue_held = self.open.as_ref().is_some_and(|o| o.wallet.scan().queued_sends.iter().any(old));
+        if self.queue_held {
+            out.push(Event::QueueHeld(true));
+        }
+        if !auto || self.daemon.is_some() {
+            return String::new();
+        }
+        match self.start_daemon(now) {
+            Ok(_) => " Auto attest resumed.".into(),
+            Err(e) => format!(" Auto attest could not start: {e}."),
+        }
+    }
+
     /// Start the payment prover and load the keys of the payments this wallet likely makes.
     fn warm_prover(&self) {
         if self.prove_override.is_some() {
@@ -2013,21 +2038,28 @@ impl Core {
                     let form = self.new_wallet_form()?;
                     let (provider, node) = (&mut self.provider, &self.settings.node);
                     let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
-                    let (wallet, bonds) = self.lock.run(pass, |p| {
+                    let (wallet, held, bonds) = self.lock.run(pass, |p| {
                         let mut w = with_form(&form, |f| Wallet::restore_from_phrase_as(&network, phrase.as_str(), p, kdf, birthday, f))?;
+                        let keys = w.unlock(p)?;
                         // Bond keys derive from the phrase's keys: re-find bonds in the public
                         // registry (best effort; `recover-bonds` can run later).
                         let mut bonds = 0;
-                        if let (Ok(mut rpc), Ok(keys)) = (provider.connect(node), w.unlock(p)) {
+                        if let Ok(mut rpc) = provider.connect(node) {
                             bind_owner(&mut w, rpc.as_mut(), pa2.as_deref());
                             bonds = stake::recover_bonds(&mut w, &keys, rpc.as_mut(), &path).unwrap_or(0);
                         }
                         w.save_new(&path)?;
-                        Ok::<_, WalletError>((w, bonds))
+                        let held = Held::new(&w, keys, p);
+                        Ok::<_, WalletError>((w, held, bonds))
                     })?;
                     self.open_wallet(path, wallet, now, &mut out)?;
-                    let staked = if bonds > 0 { if bonds == 1 { " 1 bond recovered.".to_string() } else { format!(" {bonds} bonds recovered.") } } else { String::new() };
-                    Ok::<_, WalletError>(format!("Wallet restored from its recovery phrase.{staked} Signing in again finds its payments."))
+                    let mut msg = match bonds {
+                        0 => "Wallet restored from its recovery phrase. Syncing to find its payments.".to_string(),
+                        1 => "Wallet restored from its recovery phrase. 1 bond recovered. Syncing to find its payments.".to_string(),
+                        n => format!("Wallet restored from its recovery phrase. {n} bonds recovered. Syncing to find its payments."),
+                    };
+                    msg.push_str(&self.hold(held, now, &mut out));
+                    Ok::<_, WalletError>(msg)
                 })();
                 out.push(Event::Done { op: Op::Restore, result: r.map_err(|e| e.to_string()) });
             }
@@ -2051,27 +2083,9 @@ impl Core {
                         let h = Held::new(&w, k, p);
                         (w, h)
                     }))?;
-                    let auto = wallet.staking().auto_attest;
                     let notices = self.open_wallet(path, wallet, now, &mut out)?;
-                    if let Some(o) = self.open.as_mut() {
-                        o.keys = Some(held.keys.clone());
-                    }
-                    self.held = Some(held);
-                    self.warm_prover();
                     let mut msg = if notices.is_empty() { "Signed in.".to_string() } else { format!("Signed in. {}.", notices.join(". ")) };
-                    // Payments queued long ago wait until the user confirms them again.
-                    let old = |q: &z0_wallet::scan::QueuedSend| q.created_unix.saturating_add(QUEUE_RECONFIRM_SECS) < unix_now();
-                    self.queue_held = self.open.as_ref().is_some_and(|o| o.wallet.scan().queued_sends.iter().any(old));
-                    if self.queue_held {
-                        out.push(Event::QueueHeld(true));
-                    }
-                    // Auto-attest was on: the sign-in is the once-per-session unlock.
-                    if auto && self.daemon.is_none() {
-                        match self.start_daemon(now) {
-                            Ok(_) => msg.push_str(" Auto attest resumed."),
-                            Err(e) => msg.push_str(&format!(" Auto attest could not start: {e}.")),
-                        }
-                    }
+                    msg.push_str(&self.hold(held, now, &mut out));
                     Ok::<_, WalletError>(msg)
                 })();
                 out.push(Event::Done { op: Op::SignIn, result: r.map_err(|e| e.to_string()) });
@@ -2447,20 +2461,23 @@ impl Core {
         let network = self.network.clone();
         let kdf = self.kdf;
         let form = self.new_wallet_form()?;
-        let (wallet, backup_result, phrase) = self.lock.run(pass, |p| {
+        let (wallet, held, backup_result, phrase) = self.lock.run(pass, |p| {
             let (w, phrase) = with_form(&form, |f| Wallet::create_with_phrase_as(&network, p, kdf, f))?;
             w.save_new(&path)?;
             let b = backup.as_ref().map(|(b, k)| write_backup_files(&w, p, b, k).map(|()| (b.clone(), k.clone())));
-            Ok::<_, WalletError>((w, b, phrase))
+            let held = Held::new(&w, w.unlock(p)?, p);
+            Ok::<_, WalletError>((w, held, b, phrase))
         })?;
         self.open_wallet(path, wallet, now, out)?;
         // "Write down your 24 words", with a short quiz (shown once; Settings shows it again).
         out.push(Event::Phrase { words: phrase.split(' ').map(str::to_string).collect(), quiz: true });
-        Ok(match backup_result {
+        let mut msg = match backup_result {
             None => "Wallet created. Export a backup from Settings and store it offline.".into(),
             Some(Ok((b, k))) => format!("Wallet created. Backup written to {} and recovery key to {}. Store them offline, in different places.", b.display(), k.display()),
             Some(Err(e)) => format!("Wallet created, but the backup was not written ({e}). Export one from Settings."),
-        })
+        };
+        msg.push_str(&self.hold(held, now, out));
+        Ok(msg)
     }
 
     fn restore(&mut self, path: PathBuf, backup: &Path, recovery_key: &Path, pass: Secret, now: Instant, out: &mut Vec<Event>) -> Result<String, WalletError> {
@@ -2471,32 +2488,30 @@ impl Core {
         let kdf = self.kdf;
         let (provider, node) = (&mut self.provider, &self.settings.node);
         let pa2 = self.settings.prover.pa2.as_ref().map(|c| c.exe.clone());
-        let (wallet, bonds) = self.lock.run(pass, |p| {
+        let (wallet, held, bonds) = self.lock.run(pass, |p| {
             let mut w = Wallet::restore(&file, key, p, kdf)?;
+            let keys = w.unlock(p)?;
             // Bonds are derived from the restored keys: find them in the public registry
             // (best effort: the node may be offline; `recover-bonds` can run later).
             let mut bonds = 0;
             if let Ok(mut rpc) = provider.connect(node) {
                 bind_owner(&mut w, rpc.as_mut(), pa2.as_deref());
-                if let Ok(keys) = w.unlock(p) {
-                    if let Ok(n) = stake::recover_bonds(&mut w, &keys, rpc.as_mut(), &path) {
-                        bonds = n;
-                    }
+                if let Ok(n) = stake::recover_bonds(&mut w, &keys, rpc.as_mut(), &path) {
+                    bonds = n;
                 }
             }
             w.save_new(&path)?;
-            Ok::<_, WalletError>((w, bonds))
+            let held = Held::new(&w, keys, p);
+            Ok::<_, WalletError>((w, held, bonds))
         })?;
         self.open_wallet(path, wallet, now, out)?;
-        Ok(if bonds > 0 {
-            if bonds == 1 {
-                "Wallet restored with 1 bond. Syncing to find its notes and claims".to_string()
-            } else {
-                format!("Wallet restored with {bonds} bonds. Syncing to find its notes and claims")
-            }
-        } else {
-            "Wallet restored. Syncing to find its notes".into()
-        })
+        let mut msg = match bonds {
+            0 => "Wallet restored. Syncing to find its notes".to_string(),
+            1 => "Wallet restored with 1 bond. Syncing to find its notes and claims".to_string(),
+            n => format!("Wallet restored with {n} bonds. Syncing to find its notes and claims"),
+        };
+        msg.push_str(&self.hold(held, now, out));
+        Ok(msg)
     }
 
     /// Run whatever is due: a sync when a wallet is open, otherwise a node status check.
@@ -2891,14 +2906,14 @@ mod tests {
         assert!(!c.is_staking());
         let ev = c.handle(Command::SetAutoAttest { on: true, pass: Some(Secret::new(pass)) }, t0);
         assert!(done(&ev, Op::Stake).is_ok(), "{ev:?}");
-        assert!(c.is_staking() && !c.keys_unlocked() && !c.keys_held(), "the daemon holds only K_s. The spending keys are dropped");
+        assert!(c.is_staking() && !c.keys_unlocked() && c.keys_held(), "the daemon holds only K_s; the session holds the spending keys");
         assert!(ev.iter().any(|e| matches!(e, Event::Stake(v) if v.auto_attest)));
         assert!(z0_wallet::stake::journal_path(&path).exists(), "anti-double-sign journal created");
 
         // The idle auto-lock signs the wallet out but the daemon keeps stepping.
         let t1 = t0 + Duration::from_secs(61);
         c.tick(t1);
-        assert!(!c.is_signed_in() && c.is_staking());
+        assert!(!c.is_signed_in() && !c.keys_held() && c.is_staking());
         c.tick(t1 + Duration::from_secs(6));
         assert!(c.daemon_status().text.starts_with("Auto attest on."), "{:?}", c.daemon_status());
         assert!(c.wait(t1 + Duration::from_secs(6)) <= Duration::from_secs(5), "wakes up for the daemon while locked");
@@ -3067,8 +3082,8 @@ mod tests {
         let ev = c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: Some((bp.clone(), kp.clone())) }, t0);
         assert!(done(&ev, Op::Create).unwrap().contains("Backup written"), "{ev:?}");
         assert!(c.is_signed_in());
-        assert!(!c.keys_unlocked(), "auto-lock after create");
-        assert!(!c.keys_held(), "a new wallet holds no spending keys until it is signed in");
+        assert!(!c.keys_unlocked(), "no action holds the passphrase after create");
+        assert!(c.keys_held(), "a new wallet is signed in with its keys, as after a sign-in");
         assert!(bp.exists() && kp.exists());
         assert_eq!(std::fs::read_to_string(&kp).unwrap().trim().len(), 64);
         let view = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
@@ -3079,7 +3094,7 @@ mod tests {
         assert!(done(&ev, Op::Address).is_err());
         let ev = c.handle(Command::NewAddress { label: "Shop".into(), pass: Secret::new("a good passphrase") }, t0);
         assert!(done(&ev, Op::Address).unwrap().contains("#1"), "{ev:?}");
-        assert!(!c.keys_unlocked() && !c.keys_held());
+        assert!(!c.keys_unlocked() && c.keys_held());
         let v2 = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
         assert_eq!((v2.addresses.len(), v2.addresses[1].label.as_str()), (2, "Shop"));
         assert_ne!(v2.addresses[1].address, view.address);
@@ -3114,11 +3129,12 @@ mod tests {
         assert!(!d.join("b2.json").exists());
         let ev = c.handle(Command::ExportBackup { pass: Secret::new("a good passphrase"), backup: d.join("b2.json"), recovery_key: d.join("k2") }, t0);
         assert!(done(&ev, Op::Backup).is_ok());
-        assert!(!c.keys_unlocked() && !c.keys_held());
+        assert!(!c.keys_unlocked() && c.keys_held());
 
         // Sign out, then sign in: wrong passphrase refused.
         let ev = c.handle(Command::SignOut, t0);
         assert!(ev.contains(&Event::Wallet(None)));
+        assert!(!c.keys_held(), "sign-out wipes the keys held since create");
         let ev = c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new("wrong wrong wrong") }, t0);
         assert!(done(&ev, Op::SignIn).is_err());
         assert!(!c.is_signed_in());
@@ -3138,7 +3154,9 @@ mod tests {
         assert!(done(&ev, Op::Restore).is_ok(), "{ev:?}");
         let restored = ev.iter().find_map(|e| if let Event::Wallet(Some(v)) = e { Some(v.clone()) } else { None }).unwrap();
         assert_eq!(restored.fingerprint, view.fingerprint);
-        assert!(!c.keys_unlocked() && !c.keys_held());
+        assert!(!c.keys_unlocked() && c.keys_held(), "a restored wallet is signed in with its keys");
+        c.handle(Command::SignOut, t0);
+        assert!(!c.keys_held());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -3356,16 +3374,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A new wallet at `path` and its recovery phrase, signed out again.
+    fn phrase_wallet(c: &mut Core, path: &Path, t0: Instant) -> String {
+        let ev = c.handle(Command::Create { path: path.to_path_buf(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        let words = ev.iter().find_map(|e| if let Event::Phrase { words, .. } = e { Some(words.join(" ")) } else { None });
+        c.handle(Command::SignOut, t0);
+        words.expect("a recovery phrase")
+    }
+
     #[test]
-    fn a_wallet_not_signed_in_says_its_payments_wait() {
-        let d = dir("unchecked");
+    fn a_restored_wallet_finds_its_payments_without_signing_in_again() {
+        let d = dir("restore-receive");
         let t0 = Instant::now();
         let mut c = core(Box::new(Genesis));
-        let wp = d.join("w.json");
-        assert!(done(&c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0), Op::Create).is_ok());
+        let phrase = phrase_wallet(&mut c, &d.join("a.json"), t0);
+        let wp = d.join("b.json");
+        let ev = c.handle(Command::RestorePhrase { path: wp.clone(), phrase: Secret::new(&phrase), birthday: 0, pass: Secret::new("another passphrase") }, t0);
+        assert_eq!(done(&ev, Op::Restore), Ok("Wallet restored from its recovery phrase. Syncing to find its payments.".into()));
+        assert!(c.is_signed_in() && c.keys_held() && !c.keys_unlocked());
+        assert!(c.open.as_ref().unwrap().keys.is_some());
+        // A block whose payments are not read yet: the first sync reads it with the keys.
         c.open.as_mut().unwrap().wallet.scan_mut().undecrypted = vec![0];
         let ev = c.tick(t0);
-        assert!(ev.contains(&Event::Sync(SyncStatus::Unchecked { tip: 0, blocks: 1 })), "{ev:?}");
+        assert!(ev.contains(&Event::Sync(SyncStatus::Synced { tip: 0, new_notes: 0, rewound: 0 })), "{ev:?}");
+        assert!(c.open.as_ref().unwrap().wallet.scan().undecrypted.is_empty());
+        assert!(c.open.as_ref().unwrap().keys.is_none());
+        // Later syncs read new blocks with the held keys.
+        c.open.as_mut().unwrap().wallet.scan_mut().undecrypted = vec![0];
+        c.handle(Command::SyncNow, t0);
+        let ev = c.tick(t0);
+        assert!(ev.contains(&Event::Sync(SyncStatus::Synced { tip: 0, new_notes: 0, rewound: 0 })), "{ev:?}");
+        assert!(c.open.as_ref().unwrap().wallet.scan().undecrypted.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_idle_lock_drops_the_keys_of_a_restored_wallet() {
+        let d = dir("restore-lock");
+        let t0 = Instant::now();
+        let mut c = core(Box::new(Offline)).with_idle_lock(Some(Duration::from_secs(600)));
+        c.start(t0);
+        let (bp, kp) = (d.join("a.backup.json"), d.join("a.key"));
+        let ev = c.handle(Command::Create { path: d.join("a.json"), pass: Secret::new("a good passphrase"), backup: Some((bp.clone(), kp.clone())) }, t0);
+        assert!(done(&ev, Op::Create).is_ok());
+        c.handle(Command::SignOut, t0);
+        let wp = d.join("b.json");
+        let ev = c.handle(Command::Restore { path: wp.clone(), backup: bp, recovery_key: kp, pass: Secret::new("another passphrase") }, t0);
+        assert!(done(&ev, Op::Restore).is_ok(), "{ev:?}");
+        assert!(c.keys_held() && !c.keys_unlocked());
+        let file = std::fs::read(&wp).unwrap();
+        assert!(c.wait(t0) <= Duration::from_secs(600), "the lock is timed from the restore");
+        assert!(c.tick(t0 + Duration::from_secs(599)).iter().all(|e| !matches!(e, Event::Done { op: Op::AutoLock, .. })));
+        assert!(c.keys_held());
+        let ev = c.tick(t0 + Duration::from_secs(601));
+        assert!(done(&ev, Op::AutoLock).unwrap().contains("Signed out after 10 minutes"), "{ev:?}");
+        assert!(!c.is_signed_in() && !c.keys_held() && !c.keys_unlocked());
+        assert_eq!(std::fs::read(&wp).unwrap(), file, "the lock does not touch the file");
+        // The same after a restore from the recovery phrase.
+        let phrase = phrase_wallet(&mut c, &d.join("c.json"), t0);
+        let t1 = t0 + Duration::from_secs(700);
+        let ev = c.handle(Command::RestorePhrase { path: d.join("e.json"), phrase: Secret::new(&phrase), birthday: 0, pass: Secret::new("another passphrase") }, t1);
+        assert!(done(&ev, Op::Restore).is_ok(), "{ev:?}");
+        assert!(c.keys_held());
+        let ev = c.tick(t1 + Duration::from_secs(601));
+        assert!(done(&ev, Op::AutoLock).is_ok(), "{ev:?}");
+        assert!(!c.is_signed_in() && !c.keys_held());
         let _ = std::fs::remove_dir_all(&d);
     }
 

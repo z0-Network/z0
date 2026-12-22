@@ -680,9 +680,17 @@ msgid "Fast prover"
 msgstr "Prover cepat"
 
 #: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. Syncing to find its payments."
+msgstr "Dompet dipulihkan dari frasa pemulihannya. Menyinkronkan untuk menemukan pembayarannya."
+
+#: src/worker.rs:1510
+msgid "Wallet restored from its recovery phrase. 1 bond recovered. Syncing to find its payments."
+msgstr "Dompet dipulihkan dari frasa pemulihannya. 1 bond dipulihkan. Menyinkronkan untuk menemukan pembayarannya."
+
+#: src/worker.rs:1510
 #, c-format
-msgid "Wallet restored from its recovery phrase.{} Signing in again finds its payments."
-msgstr "Dompet dipulihkan dari frasa pemulihannya.{} Masuk lagi akan menemukan pembayarannya."
+msgid "Wallet restored from its recovery phrase. {} bonds recovered. Syncing to find its payments."
+msgstr "Dompet dipulihkan dari frasa pemulihannya. {} bond dipulihkan. Menyinkronkan untuk menemukan pembayarannya."
 
 #: src/worker.rs:1541
 msgid "Signed in."
