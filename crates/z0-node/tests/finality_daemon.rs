@@ -373,7 +373,7 @@ fn a_paired_voter_votes_with_its_own_weekly_key() {
         let v = voter.lock().unwrap();
         (v.key().fingerprint().unwrap(), v.key().pairing(&at))
     };
-    Pairing::new(&PairingCode { address: at, fingerprint: fp, secret: Some(secret) }).save(&wpath).unwrap();
+    pair(&wpath, &PairingCode { address: at, fingerprint: fp, secret: Some(secret) });
 
     let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
     mine_to(&node, 20_160 + 70);
@@ -383,7 +383,7 @@ fn a_paired_voter_votes_with_its_own_weekly_key() {
     let week = fin(&mut rpc)["weekly"]["registration"]["week"].as_u64().unwrap();
     next_week.store(week, Ordering::Relaxed);
     daemon.step(&mut rpc).unwrap();
-    let theirs = Pairing::load(&wpath).unwrap().unwrap().key(3, 0).expect("the voter's key for week 3");
+    let theirs = pairing(&wpath).key(3, 0).expect("the voter's key for week 3");
 
     let mut voted = 0;
     while node.lock().unwrap().height() < WEEK3 + 300 {
@@ -434,7 +434,7 @@ fn an_ejected_weekly_key_falls_back_to_period_keys_for_the_rest_of_its_week() {
     let next_week = Arc::new(AtomicU64::new(0));
     let at = voter::serve("127.0.0.1:0", voter.clone(), next_week.clone()).unwrap();
     let fp = vkey.fingerprint().unwrap();
-    Pairing::new(&PairingCode { address: at.clone(), fingerprint: fp, secret: Some(vkey.pairing(&at)) }).save(&wpath).unwrap();
+    pair(&wpath, &PairingCode { address: at.clone(), fingerprint: fp, secret: Some(vkey.pairing(&at)) });
     let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
 
     let mut step = |rpc: &mut Local, every: u64| -> Vec<String> {
@@ -455,7 +455,7 @@ fn an_ejected_weekly_key_falls_back_to_period_keys_for_the_rest_of_its_week() {
     while node.lock().unwrap().height() < WEEK3 + 300 {
         step(&mut rpc, 25);
     }
-    let theirs = Pairing::load(&wpath).unwrap().unwrap().key(3, 0).expect("the voter's key for week 3");
+    let theirs = pairing(&wpath).key(3, 0).expect("the voter's key for week 3");
     let q = node.lock().unwrap().chain().ledger().finality_params().unwrap().period_of(WEEK3 + 301);
     let k = rpc.call("getvotekeys", json!({"period": q, "public_keys": true})).unwrap();
     assert_eq!(k["keys"].as_array().unwrap().len(), 1, "{k}");
@@ -503,7 +503,7 @@ fn an_ejected_weekly_key_falls_back_to_period_keys_for_the_rest_of_its_week() {
         step(&mut rpc, if h + 1500 >= WEEK4 { 5 } else { 20 });
     }
     let p4 = WEEK4 / K;
-    let week4 = Pairing::load(&wpath).unwrap().unwrap().key(4, 0).expect("the voter's key for week 4");
+    let week4 = pairing(&wpath).key(4, 0).expect("the voter's key for week 4");
     for q in [p4, p4 + 1, p4 + 4] {
         let k = rpc.call("getvotekeys", json!({"period": q, "public_keys": true})).unwrap();
         let ks = k["keys"].as_array().unwrap();
@@ -576,6 +576,20 @@ fn auto_attest(node: &Mutex<Node>, path: &Path, chain: [u8; 32]) -> (StakingDaem
     (StakingDaemon::start_with_rng(path, key, chain, &mut rpc, cfg(), instant).unwrap().0, indices)
 }
 
+/// Pair the wallet file at `path` with the voter of `code`, as `voter-pair` does.
+fn pair(path: &Path, code: &PairingCode) {
+    let mut w = Wallet::open(path, PASS).unwrap();
+    let key = stake::keystore_key(&mut w).unwrap();
+    w.save(path).unwrap();
+    Pairing::new(code).save(path, &key).unwrap();
+}
+
+/// The pairing of the wallet file at `path`.
+fn pairing(path: &Path) -> Pairing {
+    let mut w = Wallet::open(path, PASS).unwrap();
+    Pairing::load(path, &stake::keystore_key(&mut w).unwrap()).unwrap().expect("a pairing")
+}
+
 /// A voter in `dir` with its key server, and the pairing code it prints.
 fn start_voter(dir: &Path, chain: [u8; 32], next_week: &Arc<AtomicU64>) -> (Arc<Mutex<Voter>>, PairingCode) {
     std::fs::create_dir_all(dir).unwrap();
@@ -604,9 +618,9 @@ fn two_wallet_files_paired_with_one_voter_share_its_weekly_keys() {
     let mut rpc = Local(&node);
     let next_week = Arc::new(AtomicU64::new(0));
     let (voter, code) = start_voter(&d.join("voter"), chain, &next_week);
-    Pairing::new(&code).save(&files[0]).unwrap();
+    pair(&files[0], &code);
     assert_eq!(bond_from(&node, &files[0]), 0);
-    Pairing::new(&code).save(&files[1]).unwrap();
+    pair(&files[1], &code);
     assert_eq!(bond_from(&node, &files[1]), 1, "the other file's bond is taken in first");
     let (mut da, ia) = auto_attest(&node, &files[0], chain);
     let (mut db, ib) = auto_attest(&node, &files[1], chain);
@@ -627,7 +641,7 @@ fn two_wallet_files_paired_with_one_voter_share_its_weekly_keys() {
         }
         mine(&node, &[]);
     }
-    let (pa, pb) = (Pairing::load(&files[0]).unwrap().unwrap(), Pairing::load(&files[1]).unwrap().unwrap());
+    let (pa, pb) = (pairing(&files[0]), pairing(&files[1]));
     let theirs: Vec<Vec<u8>> = (0..2).map(|i| pa.key(3, i).expect("the voter's key")).collect();
     assert_eq!(theirs, (0..2).map(|i| pb.key(3, i).unwrap()).collect::<Vec<_>>(), "one key per bond for both files");
     assert_ne!(theirs[0], theirs[1]);
@@ -657,7 +671,7 @@ fn two_voters_and_auto_attest_on_one_bond_register_one_key_per_term() {
     let next_week = Arc::new(AtomicU64::new(0));
     let voters: Vec<(Arc<Mutex<Voter>>, PairingCode)> = (0..2).map(|i| start_voter(&d.join(format!("voter{i}")), chain, &next_week)).collect();
     for (path, (_, code)) in files.iter().zip(&voters) {
-        Pairing::new(code).save(path).unwrap();
+        pair(path, code);
     }
     assert_eq!(bond_from(&node, &files[0]), 0);
     let mut daemons = vec![];
@@ -684,7 +698,7 @@ fn two_voters_and_auto_attest_on_one_bond_register_one_key_per_term() {
         }
         mine(&node, &[]);
     }
-    let theirs: Vec<String> = files[..2].iter().map(|f| hex::encode(Pairing::load(f).unwrap().unwrap().key(3, 0).expect("each voter's key"))).collect();
+    let theirs: Vec<String> = files[..2].iter().map(|f| hex::encode(pairing(f).key(3, 0).expect("each voter's key"))).collect();
     assert_ne!(theirs[0], theirs[1]);
     let mut weekly = BTreeSet::new();
     for q in (504..WEEK3 / 60 + 5).chain([(WEEK3 + 250) / 60]) {

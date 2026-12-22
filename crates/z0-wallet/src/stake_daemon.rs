@@ -866,7 +866,7 @@ impl StakingDaemon {
 
     /// Ask the paired voter for the week's public keys of the bonds it has none for yet.
     fn fetch_voter_keys(&mut self, week: u64, active: &[&HotBond], rep: &mut StepReport) -> Result<(), WalletError> {
-        self.pairing = crate::voter::Pairing::load(&self.wallet_path)?;
+        self.pairing = crate::voter::Pairing::load(&self.wallet_path, &self.key)?;
         let Some(p) = self.pairing.as_mut() else { return Ok(()) };
         let voter = p.voter()?;
         let missing: Vec<(u32, [u8; 32])> = active
@@ -899,7 +899,7 @@ impl StakingDaemon {
         }
         if changed {
             p.prune(week.saturating_sub(1));
-            p.save(&self.wallet_path)?;
+            p.save(&self.wallet_path, &self.key)?;
         }
         Ok(())
     }

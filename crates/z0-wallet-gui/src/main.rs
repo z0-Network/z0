@@ -1092,15 +1092,15 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = worker.clone();
-        s.on_pair_voter(move |code| w.send(Command::PairVoter(code.trim().to_string())));
+        s.on_pair_voter(move |code, pass| w.send(Command::PairVoter { code: code.trim().to_string(), pass: Secret::new(&pass) }));
     }
     {
         let w = worker.clone();
-        s.on_unpair_voter(move || w.send(Command::UnpairVoter));
+        s.on_unpair_voter(move |pass| w.send(Command::UnpairVoter { pass: Secret::new(&pass) }));
     }
     {
         let w = worker.clone();
-        s.on_create_voter_setup(move |address, p| w.send(Command::CreateVoterSetup { address: address.trim().to_string(), path: path(&p) }));
+        s.on_create_voter_setup(move |address, p, pass| w.send(Command::CreateVoterSetup { address: address.trim().to_string(), path: path(&p), pass: Secret::new(&pass) }));
     }
     s.on_check_stake(|a| {
         let c = model::check_stake(&a);

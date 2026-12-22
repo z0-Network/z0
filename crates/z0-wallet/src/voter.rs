@@ -40,6 +40,7 @@ const REF_DOMAIN: &[u8] = b"z0.voter.bond-ref.v1";
 const CONTEXT_DOMAIN: &[u8] = b"z0.voter.keys.v1";
 const PAIR_DOMAIN: &[u8] = b"z0.voter.pairing.v1";
 const MAC_DOMAIN: &[u8] = b"z0.voter.request-mac.v1";
+const STORE_DOMAIN: &[u8] = b"z0.voter.pairing-store.v1";
 const CODE_PREFIX: &str = "z0v1";
 /// Bonds per request: an answer must fit one sealed envelope.
 pub const MAX_BONDS_PER_REQUEST: usize = 4;
@@ -56,6 +57,10 @@ fn hash(parts: &[&[u8]]) -> [u8; 32] {
 
 fn bad(m: impl Into<String>) -> WalletError {
     WalletError::Format(m.into())
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 fn context(chain: &ChainId) -> Context {
@@ -132,8 +137,7 @@ impl VoterKey {
     fn pairing_of(&self, req: &KeyRequest) -> Option<[u8; 8]> {
         let id: [u8; 8] = hex::decode(req.pairing.as_ref()?).ok()?.try_into().ok()?;
         let mac = hex::decode(req.mac.as_ref()?).ok()?;
-        let want = request_mac(&self.pairing_key(&id), req);
-        (mac.len() == want.len() && mac.iter().zip(&want).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0).then_some(id)
+        same(&mac, &request_mac(&self.pairing_key(&id), req)).then_some(id)
     }
 
     pub fn session_seed(&self, chain: &ChainId, bond: &[u8; 32], week: u64) -> Zeroizing<[u8; 32]> {
@@ -436,7 +440,8 @@ impl VoterSetup {
 }
 
 /// The wallet's side of a pairing (`<wallet>.voter`, mode 0600): the voter, and the public keys
-/// it gave per (week, bond index).
+/// it gave per (week, bond index). The file carries a MAC under a key derived from the wallet's
+/// keystore key `K_s`, which the staking daemon holds as well.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pairing {
     pub address: String,
@@ -449,6 +454,8 @@ pub struct Pairing {
     /// A request written to a file, waiting for its answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingFile>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    mac: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,16 +490,37 @@ impl Pairing {
         Ok(req)
     }
 
-    pub fn load(wallet: &Path) -> Result<Option<Self>, WalletError> {
-        match std::fs::read(pairing_path(wallet)) {
-            Ok(b) => Ok(Some(serde_json::from_slice(&b).map_err(|e| bad(format!("voter pairing: {e}")))?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+    /// The pairing of the wallet at `wallet`, checked under its keystore key `key`. A file that
+    /// does not verify counts as no pairing. A file from before pairings carried a MAC is taken
+    /// and written back with one.
+    pub fn load(wallet: &Path, key: &[u8; 32]) -> Result<Option<Self>, WalletError> {
+        let path = pairing_path(wallet);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let p: Self = serde_json::from_slice(&bytes).map_err(|e| bad(format!("voter pairing: {e}")))?;
+        if p.mac.is_empty() {
+            p.save(wallet, key)?;
+            return Ok(Some(p));
         }
+        if !same(p.mac.as_bytes(), hex::encode(p.mac_under(key)).as_bytes()) {
+            eprintln!("z0-wallet: {} does not verify with this wallet's keys; no voter is paired", path.display());
+            return Ok(None);
+        }
+        Ok(Some(p))
     }
 
-    pub fn save(&self, wallet: &Path) -> Result<(), WalletError> {
-        crate::store::write_private(&pairing_path(wallet), &serde_json::to_vec_pretty(self).expect("pairing serializes"))
+    pub fn save(&self, wallet: &Path, key: &[u8; 32]) -> Result<(), WalletError> {
+        let signed = Self { mac: hex::encode(self.mac_under(key)), ..self.clone() };
+        crate::store::write_private(&pairing_path(wallet), &serde_json::to_vec_pretty(&signed).expect("pairing serializes"))
+    }
+
+    fn mac_under(&self, key: &[u8; 32]) -> [u8; 32] {
+        let unsigned = Self { mac: String::new(), ..self.clone() };
+        let file_key = Zeroizing::new(hash(&[STORE_DOMAIN, b"key", key]));
+        hash(&[STORE_DOMAIN, file_key.as_slice(), &Zeroizing::new(serde_json::to_vec(&unsigned).expect("pairing serializes"))])
     }
 
     pub fn voter(&self) -> Result<[u8; 16], WalletError> {
@@ -856,6 +884,42 @@ mod tests {
         assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
         let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(read.code().unwrap().secret, Some(key.pairing("203.0.113.5:39771")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pairing_file_changed_without_the_wallet_keys_counts_as_no_pairing() {
+        let dir = std::env::temp_dir().join(format!("z0-voter-pairing-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet = dir.join("w.json");
+        let (key, other) = ([5u8; 32], [6u8; 32]);
+        let v = VoterKey::generate().unwrap();
+        let code = PairingCode { address: "203.0.113.5:39771".into(), fingerprint: v.fingerprint().unwrap(), secret: Some(v.pairing("203.0.113.5:39771")) };
+        let mut p = Pairing::new(&code);
+        p.set_key(3, 0, &[9; 8]);
+        p.save(&wallet, &key).unwrap();
+        assert_eq!(Pairing::load(&wallet, &key).unwrap().unwrap().key(3, 0), Some(vec![9; 8]));
+        assert_eq!(Pairing::load(&wallet, &other).unwrap(), None, "another wallet's keys");
+
+        // Another voter put in its place: the file no longer verifies.
+        let text = std::fs::read_to_string(pairing_path(&wallet)).unwrap();
+        std::fs::write(pairing_path(&wallet), text.replace("203.0.113.5:39771", "198.51.100.9:39771")).unwrap();
+        assert_eq!(Pairing::load(&wallet, &key).unwrap(), None);
+        let mut tampered: Value = serde_json::from_str(&text).unwrap();
+        tampered["fingerprint"] = json!(hex::encode([1u8; 16]));
+        std::fs::write(pairing_path(&wallet), serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert_eq!(Pairing::load(&wallet, &key).unwrap(), None);
+
+        // A file written before the MAC: taken once, and from then on it carries one.
+        let mut old: Value = serde_json::from_str(&text).unwrap();
+        old.as_object_mut().unwrap().remove("mac");
+        std::fs::write(pairing_path(&wallet), serde_json::to_vec(&old).unwrap()).unwrap();
+        let taken = Pairing::load(&wallet, &key).unwrap().unwrap();
+        assert_eq!((taken.address.as_str(), taken.key(3, 0)), ("203.0.113.5:39771", Some(vec![9; 8])));
+        let rewritten: Value = serde_json::from_slice(&std::fs::read(pairing_path(&wallet)).unwrap()).unwrap();
+        assert!(rewritten["mac"].as_str().is_some_and(|m| m.len() == 64), "{rewritten}");
+        assert_eq!(Pairing::load(&wallet, &other).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

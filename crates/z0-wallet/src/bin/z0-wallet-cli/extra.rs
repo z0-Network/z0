@@ -174,6 +174,24 @@ pub fn receive_watch_only(cli: &Cli, node: &NodeOpts) -> Result<(), WalletError>
     Ok(())
 }
 
+/// Open the wallet with its keys, as a payment does, and return it with its keystore key, which
+/// authenticates the voter pairing (made and saved on first use).
+fn pairing_key(cli: &Cli) -> Result<(Wallet, Zeroizing<[u8; 32]>), WalletError> {
+    let pass = passphrase(cli)?;
+    let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
+    drop((pass, keys));
+    let new_key = z0_wallet::stake::stored_keystore_key(&w)?.is_none();
+    let key = z0_wallet::stake::keystore_key(&mut w)?;
+    if new_key {
+        w.save(&cli.wallet)?;
+    }
+    Ok((w, key))
+}
+
+fn paired(cli: &Cli, key: &[u8; 32]) -> Result<Pairing, WalletError> {
+    Pairing::load(&cli.wallet, key)?.ok_or_else(|| WalletError::Refused("no voter paired (voter-pair)".into()))
+}
+
 fn read_arg_or_file(s: &str) -> Result<String, WalletError> {
     match s.strip_prefix('@') {
         Some(path) => Ok(std::fs::read_to_string(Path::new(path))?),
@@ -188,7 +206,8 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
                 Some(f) => serde_json::from_slice::<PairingFile>(&std::fs::read(f)?).map_err(|e| WalletError::Format(format!("pairing file: {e}")))?.code()?,
                 None => PairingCode::parse(code)?,
             };
-            Pairing::new(&code).save(&cli.wallet)?;
+            let (_, key) = pairing_key(cli)?;
+            Pairing::new(&code).save(&cli.wallet, &key)?;
             println!("paired with the voter at {}; the staking daemon registers its keys from the next week", code.address);
             if code.secret.is_none() {
                 println!("this code carries no pairing secret: the voter answers it only by file (voter-request); take the code from an updated voter to pair over the network");
@@ -196,25 +215,23 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
         }
         Extra::VoterSetup { address, out } => {
             refuse_existing(out)?;
-            let w = Wallet::open(&cli.wallet, passphrase(cli)?.as_bytes())?;
+            let (w, key) = pairing_key(cli)?;
             let (setup, pairing) = VoterSetup::create(&w.chain_id(), address)?;
             setup.write(out)?;
             drop(setup);
-            pairing.save(&cli.wallet)?;
+            pairing.save(&cli.wallet, &key)?;
             println!("voter setup written to {}; move it to the voter and run `z0-voter import` there (or start z0d with --voter-setup). Paired with the voter at {address}", out.display());
         }
         Extra::VoterUnpair => {
+            pairing_key(cli)?;
             match std::fs::remove_file(pairing_path(&cli.wallet)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => println!("no voter paired; weekly keys registered from the next week are this wallet's own"),
             }
         }
         Extra::VoterRequest { node, out } => {
-            let mut p = Pairing::load(&cli.wallet)?.ok_or_else(|| WalletError::Refused("no voter paired (voter-pair)".into()))?;
-            let pass = passphrase(cli)?;
-            let (mut w, keys) = Wallet::open_with_keys(&cli.wallet, pass.as_bytes())?;
-            drop((pass, keys));
-            let key = z0_wallet::stake::keystore_key(&mut w)?;
+            let (w, key) = pairing_key(cli)?;
+            let mut p = paired(cli, &key)?;
             let chain = w.chain_id();
             let mut rpc = node.connect()?;
             let fin = rpc.call("getfinality", serde_json::json!({}))?;
@@ -233,15 +250,15 @@ pub fn run(cli: &Cli, cmd: &Extra) -> Result<(), WalletError> {
             bonds.truncate(MAX_BONDS_PER_REQUEST);
             let req = p.request_file(&chain, week, &bonds)?;
             std::fs::write(out, serde_json::to_vec_pretty(&req).expect("request serializes"))?;
-            p.save(&cli.wallet)?;
+            p.save(&cli.wallet, &key)?;
             println!("request for week {week}, {} bond(s){}", bonds.len(), if more { "; import the answer, then request again for the rest" } else { "" });
         }
         Extra::VoterImport { answer } => {
-            let mut p = Pairing::load(&cli.wallet)?.ok_or_else(|| WalletError::Refused("no voter paired (voter-pair)".into()))?;
             let a: KeyAnswer = serde_json::from_slice(&std::fs::read(answer)?).map_err(|e| WalletError::Format(format!("answer: {e}")))?;
-            let w = Wallet::open(&cli.wallet, passphrase(cli)?.as_bytes())?;
+            let (w, key) = pairing_key(cli)?;
+            let mut p = paired(cli, &key)?;
             let n = p.import(&w.chain_id(), &a)?;
-            p.save(&cli.wallet)?;
+            p.save(&cli.wallet, &key)?;
             println!("{n} key(s) taken");
         }
         Extra::ShowPhrase => {

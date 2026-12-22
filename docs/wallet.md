@@ -667,7 +667,10 @@ z0-wallet voter-setup --address 203.0.113.5:39771 voter-setup.json
 z0d --voter 203.0.113.5:39771 --voter-setup voter-setup.json
 ```
 
-The desktop wallet does both from the Voter section of the Stake page. `z0-voter` also runs on
+The desktop wallet does both from the Voter section of the Stake page. Pairing, removing the
+voter and making a setup file ask for the wallet passphrase; the pairing file (`<wallet>.voter`)
+carries a MAC under the wallet's keystore key, and a file changed without it counts as no
+pairing. `z0-voter` also runs on
 its own (`z0-voter init --address ...`, `z0-voter run --node ...`, `z0-voter import FILE`). The
 voter holds voting keys only (`docs/finality.md`, section 10).
 

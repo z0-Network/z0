@@ -137,11 +137,11 @@ pub enum Command {
     /// session) or off.
     SetAutoAttest { on: bool, pass: Option<Secret> },
     /// Pair with a voter: its code, or the path of its pairing file.
-    PairVoter(String),
+    PairVoter { code: String, pass: Secret },
     /// Forget the paired voter.
-    UnpairVoter,
+    UnpairVoter { pass: Secret },
     /// Make a new voter key, write it to `path` for the voter at `address`, and pair with it.
-    CreateVoterSetup { address: String, path: PathBuf },
+    CreateVoterSetup { address: String, path: PathBuf, pass: Secret },
     /// Send exactly `amount` atoms to this wallet's own address, to make one note of that
     /// amount (a normal payment: about 20 minutes of proving).
     MakeExactNote { amount: u64, pass: Secret },
@@ -718,7 +718,8 @@ impl Core {
     fn stake_event(&self) -> Option<Event> {
         let o = self.open.as_ref()?;
         let mut v = StakeView::new(&o.wallet, self.stake_info.as_ref(), &self.daemon_status);
-        v.voter = Pairing::load(&o.path).ok().flatten().map(|p| p.address).unwrap_or_default();
+        let key = stake::stored_keystore_key(&o.wallet).ok().flatten();
+        v.voter = key.and_then(|k| Pairing::load(&o.path, &k).ok().flatten()).map(|p| p.address).unwrap_or_default();
         v.reused = crate::model::reused_warning(&self.reused);
         Some(Event::Stake(v))
     }
@@ -844,6 +845,20 @@ impl Core {
             NodeMode::Builtin => !self.local.ready,
             NodeMode::Own => false,
         }
+    }
+
+    /// Change the voter pairing of the open wallet once `pass` opens its keys, as a payment
+    /// does: `f` gets the wallet, its path and its keystore key, which authenticates the pairing.
+    fn change_pairing(&mut self, pass: Secret, f: impl FnOnce(&Wallet, &Path, &[u8; 32]) -> Result<String, WalletError>) -> Result<String, WalletError> {
+        let o = self.open.as_mut().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
+        let held = self.held.clone();
+        self.lock.run(pass, |p| unlock_with(held.as_ref(), &o.wallet, p).map(drop))?;
+        let new_key = stake::stored_keystore_key(&o.wallet)?.is_none();
+        let key = stake::keystore_key(&mut o.wallet)?;
+        if new_key {
+            o.wallet.save(&o.path)?;
+        }
+        f(&o.wallet, &o.path, &key)
     }
 
     fn refuse_public_staking(&self) -> Result<(), WalletError> {
@@ -2390,42 +2405,34 @@ impl Core {
                 };
                 out.push(Event::Done { op: Op::ViewKey, result: r.map_err(|e| e.to_string()) });
             }
-            Command::PairVoter(code) => {
-                let r = match &self.open {
-                    None => Err(WalletError::Format("no wallet is open".into())),
-                    Some(o) => voter_code(&code).and_then(|c| {
-                        Pairing::new(&c).save(&o.path)?;
-                        Ok(format!("Paired with the voter at {}. It votes from the next week.", c.address))
-                    }),
-                };
+            Command::PairVoter { code, pass } => {
+                let r = self.change_pairing(pass, |_, wallet, key| {
+                    let c = voter_code(&code)?;
+                    Pairing::new(&c).save(wallet, key)?;
+                    Ok(format!("Paired with the voter at {}. It votes from the next week.", c.address))
+                });
                 out.push(Event::Done { op: Op::Stake, result: r.map_err(|e| e.to_string()) });
                 out.extend(self.stake_event());
             }
-            Command::UnpairVoter => {
-                let r = match &self.open {
-                    None => Err(WalletError::Format("no wallet is open".into())),
-                    Some(o) => match std::fs::remove_file(pairing_path(&o.path)) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                        _ => Ok("Voter removed. This wallet votes with its own keys from the next week.".to_string()),
-                    },
-                };
+            Command::UnpairVoter { pass } => {
+                let r = self.change_pairing(pass, |_, wallet, _| match std::fs::remove_file(pairing_path(wallet)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok("Voter removed. This wallet votes with its own keys from the next week.".to_string()),
+                });
                 out.push(Event::Done { op: Op::Stake, result: r.map_err(|e| e.to_string()) });
                 out.extend(self.stake_event());
             }
-            Command::CreateVoterSetup { address, path } => {
-                let r = match &self.open {
-                    None => Err(WalletError::Format("no wallet is open".into())),
-                    Some(o) => (|| {
-                        refuse_existing(&path)?;
-                        ensure_parent(&path)?;
-                        let (setup, pairing) = VoterSetup::create(&o.wallet.chain_id(), &address)?;
-                        setup.write(&path)?;
-                        drop(setup);
-                        pairing.save(&o.path)?;
-                        Ok(format!("Voter setup saved to {}. Start z0d with --voter {address} --voter-setup and this file; z0d removes it.", path.display()))
-                    })(),
-                };
-                out.push(Event::Done { op: Op::Stake, result: r.map_err(|e: WalletError| e.to_string()) });
+            Command::CreateVoterSetup { address, path, pass } => {
+                let r = self.change_pairing(pass, |w, wallet, key| {
+                    refuse_existing(&path)?;
+                    ensure_parent(&path)?;
+                    let (setup, pairing) = VoterSetup::create(&w.chain_id(), &address)?;
+                    setup.write(&path)?;
+                    drop(setup);
+                    pairing.save(wallet, key)?;
+                    Ok(format!("Voter setup saved to {}. Start z0d with --voter {address} --voter-setup and this file; z0d removes it.", path.display()))
+                });
+                out.push(Event::Done { op: Op::Stake, result: r.map_err(|e| e.to_string()) });
                 out.extend(self.stake_event());
             }
             Command::Shutdown => self.shutdown(),
@@ -3588,6 +3595,46 @@ mod tests {
         assert!(!c.is_signed_in() && !c.keys_held(), "{ev:?}");
         assert!(done(&ev, Op::AutoLock).unwrap().contains("Signed out after 10 minutes"));
         assert_eq!(Wallet::open(&wp, b"a good passphrase").unwrap().scan().queued_sends.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pairing_with_a_voter_or_removing_it_needs_the_passphrase() {
+        let d = dir("voter-pass");
+        let t0 = Instant::now();
+        let wp = d.join("w.json");
+        let mut c = core(Box::new(Offline));
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        assert!(c.is_signed_in());
+        let v = z0_wallet::voter::VoterKey::generate().unwrap();
+        let at = "203.0.113.5:39771";
+        let code = PairingCode { address: at.into(), fingerprint: v.fingerprint().unwrap(), secret: Some(v.pairing(at)) }.to_string();
+        for pass in ["", "not the passphrase"] {
+            let ev = c.handle(Command::PairVoter { code: code.clone(), pass: Secret::new(pass) }, t0);
+            assert!(done(&ev, Op::Stake).is_err(), "{ev:?}");
+            assert!(!pairing_path(&wp).exists());
+        }
+        let ev = c.handle(Command::PairVoter { code: code.clone(), pass: Secret::new("a good passphrase") }, t0);
+        assert!(done(&ev, Op::Stake).unwrap().starts_with("Paired with the voter at 203.0.113.5:39771"), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Stake(s) if s.voter == at)));
+
+        let ev = c.handle(Command::UnpairVoter { pass: Secret::new("") }, t0);
+        assert!(done(&ev, Op::Stake).is_err() && pairing_path(&wp).exists());
+        let ev = c.handle(Command::UnpairVoter { pass: Secret::new("a good passphrase") }, t0);
+        assert!(done(&ev, Op::Stake).is_ok() && !pairing_path(&wp).exists());
+
+        let setup = d.join("voter-setup.json");
+        let ev = c.handle(Command::CreateVoterSetup { address: at.into(), path: setup.clone(), pass: Secret::new("not the passphrase") }, t0);
+        assert!(done(&ev, Op::Stake).is_err() && !setup.exists() && !pairing_path(&wp).exists());
+        let ev = c.handle(Command::CreateVoterSetup { address: at.into(), path: setup.clone(), pass: Secret::new("a good passphrase") }, t0);
+        assert!(done(&ev, Op::Stake).is_ok() && setup.exists() && pairing_path(&wp).exists());
+
+        // A pairing file changed without the wallet's keys is not taken.
+        let theirs = z0_wallet::voter::VoterKey::generate().unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(pairing_path(&wp)).unwrap()).unwrap();
+        file["fingerprint"] = serde_json::json!(hex::encode(theirs.fingerprint().unwrap()));
+        std::fs::write(pairing_path(&wp), serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(matches!(c.stake_event(), Some(Event::Stake(s)) if s.voter.is_empty()));
         let _ = std::fs::remove_dir_all(&d);
     }
 

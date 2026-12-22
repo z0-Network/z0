@@ -2272,7 +2272,8 @@ pub fn keystore_key(wallet: &mut Wallet) -> Result<Zeroizing<[u8; 32]>, WalletEr
     Ok(k)
 }
 
-fn stored_keystore_key(wallet: &Wallet) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
+/// The keystore key `K_s` if the wallet has one.
+pub fn stored_keystore_key(wallet: &Wallet) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
     let Some(k) = wallet.staking().keystore_key.as_deref() else { return Ok(None) };
     let v = Zeroizing::new(hex::decode(k).map_err(|_| err("keystore key"))?);
     let mut out = Zeroizing::new([0u8; 32]);
