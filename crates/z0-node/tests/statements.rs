@@ -155,7 +155,7 @@ fn an_index_that_kept_whole_blocks_is_built_again_without_proofs() {
     let node = open(&d);
     chain(&node, 8);
     let before = blocks(&node);
-    // What a release before this one wrote: whole blocks, no file magic.
+    // A file of whole blocks without the file magic.
     let mut old = Vec::new();
     {
         let n = node.lock().unwrap();

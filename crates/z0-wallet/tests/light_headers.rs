@@ -190,7 +190,7 @@ fn a_light_wallet_takes_the_anchor_height_from_the_committed_state() {
     let mut w = wallet();
     let node = committing_chain("committed", &w, 8);
     let rules = rules_of(&node);
-    // What a node says in getinfo no longer counts: the state block 8 commits to does.
+    // What a node says in getinfo does not count: the state block 8 commits to does.
     let boasting = |method: &str, v: &mut Value| {
         if method == "getinfo" {
             v["anchor_height"] = json!(8);

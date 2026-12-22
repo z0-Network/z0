@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use z0_wallet::consolidate::{plan_payable_skipping, round_sizes, unsettled_merges};
 use z0_wallet::scan::{Note, ScanState};
 
-/// Settings of the background merges (`tidy` in the settings file). Older files also carry
-/// `above`, `down_to` and `idle_minutes`, which are ignored.
+/// Settings of the background merges (`tidy` in the settings file). Other fields found
+/// there are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TidySettings {

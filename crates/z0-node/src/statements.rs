@@ -8,7 +8,7 @@
 //! check, or names another block than the one stored at its offset, is not used, and a torn
 //! tail is cut when the file is opened. Opening reads the fixed part of each entry and only the
 //! last entry in full; the others are checked when they are read. A file that does not start
-//! with [`MAGIC`] was written by an earlier release: it is emptied and filled again.
+//! with [`MAGIC`] is emptied and filled again.
 //!
 //! File: `MAGIC | entry ...`.
 //! Entry: `offset u64 | id [64] | len u32 | header and body [len] | SHA3-256 of the rest`.

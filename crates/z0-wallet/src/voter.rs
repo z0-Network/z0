@@ -307,7 +307,7 @@ impl std::fmt::Debug for PairingSecret {
     }
 }
 
-/// Where a voter listens, who it is, and the pairing secret (absent in codes of earlier voters).
+/// Where a voter listens, who it is, and the pairing secret when the code carries one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingCode {
     pub address: String,
