@@ -60,13 +60,6 @@ pub struct Prover {
     pub cache: PathBuf,
 }
 
-/// Cells x bytes-per-cell estimate of the peak memory of a shape (CPU prover, measured:
-/// 1 -> 2 v1 73.5 M cells / 3.3 GB, d2 51.9 M / 3.1 GB), with a margin; GPU builds use their own
-/// calibration.
-pub fn estimate_peak_bytes(cells: usize) -> u64 {
-    (cells as u64) * 52 + (1u64 << 30)
-}
-
 fn zero_fields(f: &mut TransportFields) {
     for i in &mut f.inputs {
         i.secret.iter_mut().for_each(|b| *b = 0);
