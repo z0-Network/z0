@@ -2152,8 +2152,8 @@ impl Node {
     }
 
     /// For a block in digest form on top of the tip: `None` if no root is held for its epoch,
-    /// otherwise whether the root attests exactly the payment proofs it drops, under the
-    /// contexts the ledger will verify them against.
+    /// otherwise whether the root attests every payment proof it drops, under the contexts the
+    /// ledger will verify them against.
     pub fn root_covers(&self, block: &Incoming) -> Option<bool> {
         let claims = self.epochs.claims(block.height(), &block.id())?;
         let ledger = self.chain.ledger();
@@ -2509,6 +2509,11 @@ impl Incoming {
 
     pub fn height(&self) -> u64 {
         self.header.height
+    }
+
+    /// Whether this digest form drops a stake proof ([`crate::epochs::drops_stake`]).
+    pub fn drops_stake(&self) -> bool {
+        crate::epochs::drops_stake(&self.stake, &self.digest)
     }
 
     pub fn parent(&self) -> &BlockId {

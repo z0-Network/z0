@@ -3297,7 +3297,7 @@ impl Network {
 
     /// A block in digest form: taken only on the tip, not by an archive node, and either on the
     /// checkpointed chain, where its proofs are assumed, or under the held root of its epoch,
-    /// which must attest exactly the payment proofs it drops; its other proofs are verified.
+    /// which must attest every payment proof it drops; its other proofs are verified.
     /// It is stored as it came and never relayed. A block the root does not attest ends the
     /// digest form for its epoch: it is asked for again whole, and nobody is blamed.
     fn offer_digest(&self, b: WireBlock) -> Offered {
@@ -3322,6 +3322,9 @@ impl Network {
             }
             if *incoming.parent() != n.chain().ledger().tip_id() {
                 return Offered::only(Offer::Orphan);
+            }
+            if !assumed && incoming.drops_stake() {
+                return Offered::only(Offer::Invalid("a block in digest form without its stake proofs".into()));
             }
             if !assumed && n.root_covers(&incoming) != Some(true) {
                 let epochs = n.epochs();

@@ -15,7 +15,7 @@ use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, U320};
 use z0_node::epochs::{self, DevRoot, Package, DEV_LENGTH};
 use z0_node::node::set_test_checkpoints;
-use z0_node::p2p::{Msg, Network, PeerConn, ADDR_SIGNAL, EPOCH_SIGNAL};
+use z0_node::p2p::{Msg, Network, PeerConn, WireBlock, ADDR_SIGNAL, EPOCH_SIGNAL};
 use z0_node::transport::Identity;
 use z0_node::{rpc, store, NetworkParams, Node};
 use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
@@ -333,5 +333,57 @@ fn an_epoch_root_ask_takes_one_answer_per_peer() {
     };
     assert_eq!(served, good, "the held root stays");
     assert!(!b.lock().unwrap().epochs().holds(DEV_LENGTH), "the unasked root was not taken");
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn a_block_that_keeps_proofs_the_root_attests_is_taken_and_the_root_stays() {
+    let _serial = serial();
+    let (da, db) = (dir("keep-src"), dir("keep-dst"));
+    let a = producer(&da, 50);
+    let package = a.lock().unwrap().epochs().package(0).unwrap().to_vec();
+    set_test_checkpoints(vec![id_at(&a, 1)]);
+    let roots = db.join(epochs::DIR);
+    std::fs::create_dir_all(&roots).unwrap();
+    std::fs::write(roots.join("0.root"), &package).unwrap();
+
+    let b = open(&db);
+    assert!(b.lock().unwrap().epochs().holds(0));
+    {
+        let one = a.lock().unwrap().best_block_whole(1).unwrap();
+        b.lock().unwrap().submit(&one.header, &one.seal, &one.body, now()).unwrap();
+    }
+    let net_b = Network::new(b.clone(), now);
+    let addr = net_b.listen("127.0.0.1:0").unwrap();
+    let mut c = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    let (network, genesis) = {
+        let n = b.lock().unwrap();
+        (n.params().network.clone(), n.chain().ledger().genesis_id())
+    };
+    c.send(&Msg::Hello { network, genesis, height: 50 }).unwrap();
+    c.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+    c.send(&Msg::GetBlock { block: EPOCH_SIGNAL }).unwrap();
+    // Any late message makes the node ask the peer it is behind for blocks.
+    c.send(&Msg::GetBlock { block: [0x42; 64] }).unwrap();
+    c.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    loop {
+        match c.recv().unwrap() {
+            Msg::GetRootBlocks { below, .. } => {
+                assert_eq!(below, DEV_LENGTH - 1);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    // Block 2 in digest form that drops nothing: its payment proof stays, so the root only has
+    // to attest what is dropped, and it keeps covering the epoch.
+    let stored = a.lock().unwrap().best_block_whole(2).unwrap();
+    let mut body = vec![0u8; 8];
+    body.extend_from_slice(&stored.body);
+    let block = WireBlock { header: stored.header.clone(), seal: stored.seal.clone(), body };
+    c.send(&Msg::DigestBlocks { blocks: vec![(block, true)], more: false }).unwrap();
+    wait_for("block 2 to be taken", || b.lock().unwrap().height() == 2);
+    assert!(b.lock().unwrap().epochs().holds(0), "the root stays held");
+    assert_eq!(net_b.peers().len(), 1);
     set_test_checkpoints(vec![]);
 }

@@ -4,9 +4,9 @@
 //! A package is a root with what it attests: the block ids of the epoch with their entries
 //! (kind, suite, statement digest and context of every attested proof) and the statement of
 //! every entry. A node verifies a package as soon as it has it, from the package alone. A block
-//! of the epoch is then taken in digest form only if its dropped payment proofs are exactly the
-//! payment entries listed for its id, with the contexts the ledger is about to hand their
-//! verifiers; its stake proofs come with it and are verified as usual. Every other block, and
+//! of the epoch is then taken in digest form only if every payment proof it drops is among the
+//! payment entries listed for its id, in order, with the contexts the ledger is about to hand
+//! their verifiers; its stake proofs come with it and are verified as usual. Every other block, and
 //! every block of an epoch without a verified root, comes whole. Nothing is taken on trust and
 //! checked later, so nothing is ever undone: a root that does not match a block only ends the
 //! digest form for the rest of its epoch.
@@ -362,7 +362,7 @@ pub fn dropped_payments(
     context: &dyn Fn(usize) -> Option<Vec<u8>>,
 ) -> Option<Vec<EpochEntry>> {
     let empty: Digest64 = Sha3_512::digest([]).into();
-    if stake.iter().zip(&digest.stake).any(|(t, d)| t.proof.is_empty() && d.proof != empty) {
+    if drops_stake(stake, digest) {
         return None;
     }
     let mut out = Vec::new();
@@ -374,9 +374,20 @@ pub fn dropped_payments(
     Some(out)
 }
 
-/// Whether `dropped` (from [`dropped_payments`]) are exactly the payment entries `claims` lists.
+/// Whether this digest form drops a stake proof. No block sent under an epoch root does
+/// ([`crate::stripped::encode_payments`] keeps them), so one that does is the sender's doing,
+/// not the root's.
+pub fn drops_stake(stake: &[z0_ledger::StakeTx], digest: &z0_ledger::BodyDigest) -> bool {
+    let empty: Digest64 = Sha3_512::digest([]).into();
+    stake.iter().zip(&digest.stake).any(|(t, d)| t.proof.is_empty() && d.proof != empty)
+}
+
+/// Whether every entry of `dropped` (from [`dropped_payments`]) is among the payment entries
+/// `claims` lists, in order: a block may keep proofs the root attests, but not drop one the
+/// root does not.
 pub fn covered(dropped: &[EpochEntry], claims: &[EpochEntry]) -> bool {
-    claims.iter().filter(|e| e.kind == PAYMENT).eq(dropped.iter())
+    let mut claims = claims.iter().filter(|e| e.kind == PAYMENT);
+    dropped.iter().all(|d| claims.by_ref().any(|c| c == d))
 }
 
 /// The dev root kind: the proof is a hash of the statement digest. It proves nothing and is
@@ -552,9 +563,11 @@ mod tests {
         let stake = EpochEntry { kind: 3, suite: 2, statement: [9; 64], context: vec![] };
         assert!(covered(&[e(1), e(2)], &[e(1), stake.clone(), e(2)]));
         assert!(covered(&[], &[]));
+        assert!(covered(&[e(1)], &[e(1), e(2)]), "a kept proof the root attests");
+        assert!(covered(&[], &[e(1)]), "every proof kept");
         assert!(!covered(&[e(1), e(2)], &[e(2), e(1)]), "another order");
-        assert!(!covered(&[e(1)], &[e(1), e(2)]), "a claim without its payment");
         assert!(!covered(&[e(1), e(2)], &[e(1)]), "a payment without its claim");
+        assert!(!covered(&[e(1), e(1)], &[e(1), e(2)]), "a dropped proof claimed twice");
         let mut other = e(1);
         other.context[0] ^= 1;
         assert!(!covered(&[e(1)], &[other]), "another context");
