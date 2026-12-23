@@ -512,8 +512,7 @@ impl Pairing {
     }
 
     /// The pairing of the wallet at `wallet`, checked under its keystore key `key`. A file that
-    /// does not verify counts as no pairing. A file from before pairings carried a MAC is taken
-    /// and written back with one.
+    /// does not verify counts as no pairing.
     pub fn load(wallet: &Path, key: &[u8; 32]) -> Result<Option<Self>, WalletError> {
         let path = pairing_path(wallet);
         let bytes = match std::fs::read(&path) {
@@ -522,10 +521,6 @@ impl Pairing {
             Err(e) => return Err(e.into()),
         };
         let p: Self = serde_json::from_slice(&bytes).map_err(|e| bad(format!("voter pairing: {e}")))?;
-        if p.mac.is_empty() {
-            p.save(wallet, key)?;
-            return Ok(Some(p));
-        }
         if !same(p.mac.as_bytes(), hex::encode(p.mac_under(key)).as_bytes()) {
             eprintln!("z0-wallet: {} does not verify with this wallet's keys; no voter is paired", path.display());
             return Ok(None);
@@ -1099,15 +1094,13 @@ mod tests {
         std::fs::write(pairing_path(&wallet), serde_json::to_vec(&tampered).unwrap()).unwrap();
         assert_eq!(Pairing::load(&wallet, &key).unwrap(), None);
 
-        // A file written before the MAC: taken once, and from then on it carries one.
-        let mut old: Value = serde_json::from_str(&text).unwrap();
-        old.as_object_mut().unwrap().remove("mac");
-        std::fs::write(pairing_path(&wallet), serde_json::to_vec(&old).unwrap()).unwrap();
-        let taken = Pairing::load(&wallet, &key).unwrap().unwrap();
-        assert_eq!((taken.address.as_str(), taken.key(3, 0)), ("203.0.113.5:39771", Some(vec![9; 8])));
-        let rewritten: Value = serde_json::from_slice(&std::fs::read(pairing_path(&wallet)).unwrap()).unwrap();
-        assert!(rewritten["mac"].as_str().is_some_and(|m| m.len() == 64), "{rewritten}");
-        assert_eq!(Pairing::load(&wallet, &other).unwrap(), None);
+        // A file without a MAC is no pairing either, and stays as it is.
+        let mut bare: Value = serde_json::from_str(&text).unwrap();
+        bare.as_object_mut().unwrap().remove("mac");
+        let bare = serde_json::to_vec(&bare).unwrap();
+        std::fs::write(pairing_path(&wallet), &bare).unwrap();
+        assert_eq!(Pairing::load(&wallet, &key).unwrap(), None);
+        assert_eq!(std::fs::read(pairing_path(&wallet)).unwrap(), bare);
         std::fs::remove_dir_all(&dir).ok();
     }
 
