@@ -204,9 +204,15 @@ impl EpochRoots {
     fn verify(&self, bytes: &[u8]) -> Result<(u64, Held), String> {
         let rules = self.rules.as_ref().ok_or("this network has no epoch roots")?;
         let p = Package::decode(bytes).ok_or("the package does not decode")?;
+        let mut offsets = Vec::with_capacity(p.blocks.len());
+        let mut before = 0usize;
+        for b in &p.blocks {
+            offsets.push(before);
+            before += b.entries.len();
+        }
         let statement = |h: u64, i: usize| {
-            let before: usize = p.blocks.iter().take_while(|b| b.height < h).map(|b| b.entries.len()).sum();
-            p.statements.get(before + i).cloned()
+            let k = usize::try_from(h.checked_sub(p.root.start)?).ok()?;
+            p.statements.get(offsets.get(k)? + i).cloned()
         };
         rules.check(&self.params, &p.root, &p.blocks, &statement).map_err(|e| format!("{e:?}"))?;
         let claims = p.blocks.iter().map(|b| (b.id, b.entries.clone())).collect();
@@ -571,6 +577,23 @@ mod tests {
         let mut other = e(1);
         other.context[0] ^= 1;
         assert!(!covered(&[e(1)], &[other]), "another context");
+    }
+
+    #[test]
+    fn statements_are_read_per_block() {
+        let roots = EpochRoots::new(Some(DevRoot::rules(&[1])), params(), DEV_FINAL_DEPTH, None);
+        let mut p = package(0, DEV_LENGTH);
+        let more: Vec<Vec<u8>> = (0..3u8).map(|i| vec![0x51 + i; 9]).collect();
+        let entry = |s: &Vec<u8>| EpochEntry { kind: PAYMENT, suite: 1, statement: Sha3_512::digest(s).into(), context: vec![8; 236] };
+        p.blocks[3].entries = vec![entry(&more[0]), entry(&more[1])];
+        p.blocks[5].entries = vec![entry(&more[2])];
+        p.statements = [p.statements[0].clone()].into_iter().chain(more).collect();
+        let rules = DevRoot::rules(&[1]);
+        let (digest, count) = rules.statement_digest(&params(), &p.blocks).unwrap();
+        p.root.count = count;
+        p.root.proof = DevRoot::proof(&digest);
+        assert_eq!(roots.accept(&p.encode()), Ok(0));
+        assert_eq!(roots.claims(5, &p.blocks[5].id).unwrap(), p.blocks[5].entries);
     }
 
     #[test]
