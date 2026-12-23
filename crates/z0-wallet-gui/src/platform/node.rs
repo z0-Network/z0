@@ -483,6 +483,7 @@ impl BuiltinNode {
             }
             let mut keys = crate::bundle::key_packages(kind).map_or(vec!["payment-suites", "stake-suites"], |(p, s)| vec![p, s]);
             keys.extend(crate::bundle::fork_key_package(kind));
+            keys.extend(crate::bundle::batch_key_package(kind));
             for dir in keys {
                 if b.join(dir).is_dir() {
                     copy_dir(&b.join(dir), &data.join(dir)).map_err(|e| format!("{dir}: {e}"))?;
