@@ -7,13 +7,19 @@
 
 use std::{
     fs::File,
-    io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(feature = "pqzk")]
+use std::{
+    io::{BufWriter, Write},
+    sync::Arc,
+};
 
-use openvm_stark_backend::{keygen::types::MultiStarkVerifyingKey, AirRef, StarkEngine};
+use openvm_stark_backend::{keygen::types::MultiStarkVerifyingKey, AirRef};
+#[cfg(feature = "pqzk")]
+use openvm_stark_backend::StarkEngine;
 use sha3::{Digest, Sha3_512};
 
 use crate::{
@@ -92,6 +98,7 @@ pub fn intact(path: &Path) -> bool {
 }
 
 /// The cached tree of `path` for `vk`, or why it cannot be used.
+#[cfg(feature = "pqzk")]
 pub fn read(engine: &Engine, vk: &MultiStarkVerifyingKey<SC>, path: &Path) -> Result<Prep, String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let len = checked(&f)?;
@@ -104,6 +111,7 @@ pub fn read(engine: &Engine, vk: &MultiStarkVerifyingKey<SC>, path: &Path) -> Re
 }
 
 /// Write `prep` to `path` (via a temporary file, synced, then renamed).
+#[cfg(feature = "pqzk")]
 pub fn write(prep: &Prep, path: &Path) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -124,6 +132,23 @@ pub fn write(prep: &Prep, path: &Path) -> std::io::Result<()> {
 
 /// The tree of `vk` from the cache file `path`, else rebuilt from `airs()` and cached.
 pub fn load_or_build(
+    engine: &Engine,
+    vk: &MultiStarkVerifyingKey<SC>,
+    airs: impl FnOnce() -> Result<Vec<AirRef<SC>>, String>,
+    path: &Path,
+) -> Result<Option<Prep>, String> {
+    #[cfg(not(feature = "pqzk"))]
+    {
+        // The upstream build has no prep tree to cache.
+        let _ = (engine, vk, airs, path);
+        Ok(None)
+    }
+    #[cfg(feature = "pqzk")]
+    load_or_build_inner(engine, vk, airs, path)
+}
+
+#[cfg(feature = "pqzk")]
+fn load_or_build_inner(
     engine: &Engine,
     vk: &MultiStarkVerifyingKey<SC>,
     airs: impl FnOnce() -> Result<Vec<AirRef<SC>>, String>,

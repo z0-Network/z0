@@ -22,7 +22,6 @@ pub mod narrow;
 pub mod ntt;
 pub mod p2commit;
 pub mod payment;
-#[cfg(feature = "pqzk")]
 pub mod prep_cache;
 pub mod program;
 pub mod programs;
