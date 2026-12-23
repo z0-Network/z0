@@ -1043,9 +1043,10 @@ struct PeerTx {
     /// One more than the height from which the peer holds every proof ([`DIGEST_SIGNAL`]);
     /// 0 when it did not say.
     digest: Arc<AtomicU64>,
-    /// The peer sent [`EPOCH_SIGNAL`], and the epochs whose root this node asked it for.
+    /// The peer sent [`EPOCH_SIGNAL`], and the epochs whose root this node asked it for,
+    /// true once it answered: one ask and one answer per epoch.
     epochs: Arc<AtomicBool>,
-    asked_roots: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    asked_roots: Arc<Mutex<std::collections::BTreeMap<u64, bool>>>,
     dropped: Arc<AtomicBool>,
     /// Messages in the channel not written yet, and the channel's size.
     pending: Arc<AtomicUsize>,
@@ -3225,7 +3226,11 @@ impl Network {
         if epochs.holds(start) && (height < start || epochs.attests(height, &tip)) {
             return Some(Msg::GetRootBlocks { locator: locator.to_vec(), below: end - 1 });
         }
-        let ask = epochs.wanted(next).is_some() && tx.height() >= end - 1 && tx.asked_roots.lock().unwrap().insert(start);
+        let mut asked = tx.asked_roots.lock().unwrap();
+        let ask = epochs.wanted(next).is_some() && tx.height() >= end - 1 && !asked.contains_key(&start);
+        if ask {
+            asked.insert(start, false);
+        }
         ask.then_some(Msg::GetEpochRoot { start })
     }
 
@@ -3999,7 +4004,8 @@ impl Network {
                     }
                 }
                 Msg::EpochRoot { start, package } => {
-                    if !tx.asked_roots.lock().unwrap().contains(&start) {
+                    let answered = tx.asked_roots.lock().unwrap().get_mut(&start).map(|a| std::mem::replace(a, true));
+                    if answered != Some(false) {
                         continue;
                     }
                     self.answered_sync_lead(id);

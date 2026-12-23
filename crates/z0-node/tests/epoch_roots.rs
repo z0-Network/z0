@@ -15,7 +15,8 @@ use z0_mining::treasury::TreasuryParams;
 use z0_mining::{Seal, U320};
 use z0_node::epochs::{self, DevRoot, Package, DEV_LENGTH};
 use z0_node::node::set_test_checkpoints;
-use z0_node::p2p::Network;
+use z0_node::p2p::{Msg, Network, PeerConn, ADDR_SIGNAL, EPOCH_SIGNAL};
+use z0_node::transport::Identity;
 use z0_node::{rpc, store, NetworkParams, Node};
 use z0_relation::{output_encryption_context, PaymentOutput, PaymentStatement, TransportContext, WalletKeys};
 
@@ -269,5 +270,68 @@ fn with_its_tip_off_the_attested_chain_a_node_takes_whole_blocks_and_returns_to_
     wait_for("b to reach the attested chain", || tip(&b) == tip(&a));
     assert!(b.lock().unwrap().epochs().held().contains(&DEV_LENGTH));
     assert_eq!(net_b.peers().len(), 1, "nobody is blamed");
+    set_test_checkpoints(vec![]);
+}
+
+#[test]
+fn an_epoch_root_ask_takes_one_answer_per_peer() {
+    let _serial = serial();
+    let (da, db) = (dir("once-src"), dir("once-dst"));
+    let a = producer(&da, 50);
+    let good = a.lock().unwrap().epochs().package(0).unwrap().to_vec();
+    let later = a.lock().unwrap().epochs().package(DEV_LENGTH).unwrap().to_vec();
+    set_test_checkpoints(vec![id_at(&a, 1)]);
+
+    let b = open(&db);
+    {
+        let one = a.lock().unwrap().best_block_whole(1).unwrap();
+        b.lock().unwrap().submit(&one.header, &one.seal, &one.body, now()).unwrap();
+    }
+    let net_b = Network::new(b.clone(), now);
+    let addr = net_b.listen("127.0.0.1:0").unwrap();
+    let mut c = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    let (network, genesis) = {
+        let n = b.lock().unwrap();
+        (n.params().network.clone(), n.chain().ledger().genesis_id())
+    };
+    c.send(&Msg::Hello { network, genesis, height: 50 }).unwrap();
+    c.send(&Msg::GetBlock { block: ADDR_SIGNAL }).unwrap();
+    c.send(&Msg::GetBlock { block: EPOCH_SIGNAL }).unwrap();
+    // A root nobody asked for is ignored, valid or not.
+    c.send(&Msg::EpochRoot { start: DEV_LENGTH, package: later }).unwrap();
+    c.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    loop {
+        match c.recv().unwrap() {
+            Msg::GetEpochRoot { start } => {
+                assert_eq!(start, 0);
+                break;
+            }
+            _ => continue,
+        }
+    }
+    c.send(&Msg::EpochRoot { start: 0, package: good.clone() }).unwrap();
+    wait_for("the root to be verified and held", || b.lock().unwrap().epochs().holds(0));
+
+    // A second answer that also verifies, over another context: the ask is used up, so it
+    // cannot replace the held root.
+    let rules = DevRoot::rules(&[z0_ledger::DEFAULT_PROOF_SUITE]);
+    let chain_params = b.lock().unwrap().chain().ledger().params().clone();
+    let mut other = Package::decode(&good).unwrap();
+    other.blocks[1].entries[0].context[40] ^= 1;
+    let (digest, _) = rules.statement_digest(&chain_params, &other.blocks).unwrap();
+    other.root.proof = DevRoot.prove(&digest, &[], &[], &[]).unwrap();
+    c.send(&Msg::EpochRoot { start: 0, package: other.encode() }).unwrap();
+    c.send(&Msg::GetEpochRoot { start: 0 }).unwrap();
+    let served = loop {
+        match c.recv().unwrap() {
+            Msg::EpochRoot { start, package } => {
+                assert_eq!(start, 0);
+                break package;
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(served, good, "the held root stays");
+    assert!(!b.lock().unwrap().epochs().holds(DEV_LENGTH), "the unasked root was not taken");
     set_test_checkpoints(vec![]);
 }
