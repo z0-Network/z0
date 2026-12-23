@@ -3608,7 +3608,7 @@ mod tests {
         assert!(c.is_signed_in());
         let v = z0_wallet::voter::VoterKey::generate().unwrap();
         let at = "203.0.113.5:39771";
-        let code = PairingCode { address: at.into(), fingerprint: v.fingerprint().unwrap(), secret: Some(v.pairing(at)) }.to_string();
+        let code = PairingCode { address: at.into(), fingerprint: v.fingerprint().unwrap(), secret: v.pairing(at) }.to_string();
         for pass in ["", "not the passphrase"] {
             let ev = c.handle(Command::PairVoter { code: code.clone(), pass: Secret::new(pass) }, t0);
             assert!(done(&ev, Op::Stake).is_err(), "{ev:?}");

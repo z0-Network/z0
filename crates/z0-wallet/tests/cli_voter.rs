@@ -36,7 +36,7 @@ fn voter_pairing_changes_need_the_passphrase() {
     Wallet::create("z0-dev", PASS.as_bytes(), kdf).unwrap().save_new(&wallet).unwrap();
     let v = VoterKey::generate().unwrap();
     let at = "203.0.113.5:39771";
-    let code = PairingCode { address: at.into(), fingerprint: v.fingerprint().unwrap(), secret: Some(v.pairing(at)) }.to_string();
+    let code = PairingCode { address: at.into(), fingerprint: v.fingerprint().unwrap(), secret: v.pairing(at) }.to_string();
 
     for pass in [None, Some("not the passphrase")] {
         let out = wallet_cli(&wallet, pass, &["voter-pair", &code]);

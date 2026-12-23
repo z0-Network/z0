@@ -12,7 +12,7 @@ fn the_voter_stops_when_its_parent_closes_the_pipe() {
     let init = Command::new(voter).arg("--dir").arg(&dir).args(["init", "--address", "127.0.0.1:39771"]).output().unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
     let code = String::from_utf8(init.stdout).unwrap();
-    assert!(z0_wallet::voter::PairingCode::parse(&code).unwrap().secret.is_some(), "{code}");
+    assert!(z0_wallet::voter::PairingCode::parse(&code).is_ok(), "{code}");
     // No node answers on port 1: the voter waits for it, and would wait forever.
     let mut child = Command::new(voter)
         .arg("--dir")

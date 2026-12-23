@@ -77,7 +77,7 @@ enum Cmd {
 
 fn code(dir: &std::path::Path, address: &str) -> Result<PairingCode, WalletError> {
     let k = VoterKey::open(&dir.join("voter.key"))?;
-    Ok(PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(address)) })
+    Ok(PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: k.pairing(address) })
 }
 
 fn run(cli: &Cli) -> Result<(), WalletError> {

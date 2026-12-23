@@ -73,10 +73,6 @@ mod secret_text {
     pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Zeroizing<String>, D::Error> {
         String::deserialize(de).map(Zeroizing::new)
     }
-
-    pub fn is_empty(s: &Zeroizing<String>) -> bool {
-        s.is_empty()
-    }
 }
 
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -331,23 +327,20 @@ impl std::fmt::Debug for PairingSecret {
     }
 }
 
-/// Where a voter listens, who it is, and the pairing secret when the code carries one.
+/// Where a voter listens, who it is, and the pairing secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingCode {
     pub address: String,
     pub fingerprint: [u8; 16],
-    pub secret: Option<PairingSecret>,
+    pub secret: PairingSecret,
 }
 
 impl PairingCode {
     pub fn parse(code: &str) -> Result<Self, WalletError> {
         let code = code.trim();
         let rest = code.strip_prefix(CODE_PREFIX).and_then(|r| r.strip_prefix(':')).ok_or_else(|| bad("not a z0 voter pairing code"))?;
-        let (mut rest, mut secret) = (rest, None);
-        if let Some((head, s)) = rest.rsplit_once(':').filter(|(_, s)| s.len() == PairingSecret::HEX_LEN) {
-            secret = Some(PairingSecret::from_hex(s).ok_or_else(|| bad("pairing code: secret"))?);
-            rest = head;
-        }
+        let (rest, s) = rest.rsplit_once(':').ok_or_else(|| bad("pairing code: no secret"))?;
+        let secret = PairingSecret::from_hex(s).ok_or_else(|| bad("pairing code: secret"))?;
         let (address, fp) = rest.rsplit_once(':').ok_or_else(|| bad("pairing code: no fingerprint"))?;
         let fingerprint = hex::decode(fp).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| bad("pairing code: fingerprint"))?;
         if address.is_empty() {
@@ -359,11 +352,7 @@ impl PairingCode {
 
 impl std::fmt::Display for PairingCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{CODE_PREFIX}:{}:{}", self.address, hex::encode(self.fingerprint))?;
-        match &self.secret {
-            Some(s) => write!(f, ":{}", s.to_hex()),
-            None => Ok(()),
-        }
+        write!(f, "{CODE_PREFIX}:{}:{}:{}", self.address, hex::encode(self.fingerprint), self.secret.to_hex())
     }
 }
 
@@ -373,7 +362,7 @@ pub struct PairingFile {
     pub format: String,
     pub address: String,
     pub signing_public_key: String,
-    #[serde(default, with = "secret_text", skip_serializing_if = "secret_text::is_empty")]
+    #[serde(with = "secret_text")]
     pub secret: Zeroizing<String>,
 }
 
@@ -390,10 +379,7 @@ impl PairingFile {
             return Err(bad("not a z0 voter pairing file"));
         }
         let spk = hex::decode(&self.signing_public_key).map_err(|_| bad("pairing file: key"))?;
-        let secret = match self.secret.as_str() {
-            "" => None,
-            s => Some(PairingSecret::from_hex(s).ok_or_else(|| bad("pairing file: secret"))?),
-        };
+        let secret = PairingSecret::from_hex(&self.secret).ok_or_else(|| bad("pairing file: secret"))?;
         Ok(PairingCode { address: self.address.clone(), fingerprint: fingerprint(&spk), secret })
     }
 
@@ -423,7 +409,7 @@ impl VoterSetup {
         }
         let k = VoterKey::generate()?;
         let address = address.trim();
-        let code = PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(address)) };
+        let code = PairingCode { address: address.to_string(), fingerprint: k.fingerprint()?, secret: k.pairing(address) };
         let setup = Self { format: Self::FORMAT.into(), chain_id: hex::encode(chain), address: code.address.clone(), secret: Zeroizing::new(hex::encode(k.0.as_slice())) };
         Ok((setup, Pairing::new(&code)))
     }
@@ -456,7 +442,7 @@ impl VoterSetup {
             }
         }
         Voter::open(dir, Some(chain))?;
-        Ok(PairingCode { address: self.address.clone(), fingerprint: k.fingerprint()?, secret: Some(k.pairing(&self.address)) })
+        Ok(PairingCode { address: self.address.clone(), fingerprint: k.fingerprint()?, secret: k.pairing(&self.address) })
     }
 }
 
@@ -467,7 +453,7 @@ impl VoterSetup {
 pub struct Pairing {
     pub address: String,
     pub fingerprint: String,
-    /// The pairing secret (hex), when the code carried one.
+    /// The pairing secret (hex).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret: String,
     #[serde(default)]
@@ -493,8 +479,7 @@ pub fn pairing_path(wallet: &Path) -> std::path::PathBuf {
 
 impl Pairing {
     pub fn new(code: &PairingCode) -> Self {
-        let secret = code.secret.map(PairingSecret::to_hex).unwrap_or_default();
-        Self { address: code.address.clone(), fingerprint: hex::encode(code.fingerprint), secret, ..Default::default() }
+        Self { address: code.address.clone(), fingerprint: hex::encode(code.fingerprint), secret: code.secret.to_hex(), ..Default::default() }
     }
 
     /// The pairing secret, if the pairing has one.
@@ -914,10 +899,9 @@ mod tests {
         assert_eq!(again.request, p.request);
         assert_eq!(again.open(&chain, &fp, &a).unwrap(), keys);
 
-        let code = PairingCode { address: "203.0.113.7:39771".into(), fingerprint: fp, secret: Some(v.pairing("203.0.113.7:39771")) };
+        let code = PairingCode { address: "203.0.113.7:39771".into(), fingerprint: fp, secret: v.pairing("203.0.113.7:39771") };
         assert_eq!(PairingCode::parse(&code.to_string()).unwrap(), code);
-        let earlier = format!("z0v1:203.0.113.7:39771:{}", hex::encode(fp));
-        assert_eq!(PairingCode::parse(&earlier).unwrap(), PairingCode { secret: None, ..code.clone() });
+        assert!(PairingCode::parse(&format!("z0v1:203.0.113.7:39771:{}", hex::encode(fp))).is_err(), "no secret");
         assert!(PairingCode::parse("z0v1:host").is_err());
         assert!(PendingRequest::new(&chain, 9, &[[0u8; 32]; MAX_BONDS_PER_REQUEST + 1]).is_err());
         std::fs::remove_dir_all(&dir).ok();
@@ -1008,7 +992,7 @@ mod tests {
         file.write(&out).unwrap();
         assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
         let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
-        assert_eq!(read.code().unwrap().secret, Some(key.pairing("203.0.113.5:39771")));
+        assert_eq!(read.code().unwrap().secret, key.pairing("203.0.113.5:39771"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1078,7 +1062,7 @@ mod tests {
         let wallet = dir.join("w.json");
         let (key, other) = ([5u8; 32], [6u8; 32]);
         let v = VoterKey::generate().unwrap();
-        let code = PairingCode { address: "203.0.113.5:39771".into(), fingerprint: v.fingerprint().unwrap(), secret: Some(v.pairing("203.0.113.5:39771")) };
+        let code = PairingCode { address: "203.0.113.5:39771".into(), fingerprint: v.fingerprint().unwrap(), secret: v.pairing("203.0.113.5:39771") };
         let mut p = Pairing::new(&code);
         p.set_key(3, 0, &[9; 8]);
         p.save(&wallet, &key).unwrap();
@@ -1111,9 +1095,7 @@ mod tests {
         let text: Value = serde_json::to_value(&file).unwrap();
         assert_eq!(text["secret"].as_str(), Some(v.pairing("203.0.113.5:39771").to_hex().as_str()));
         assert_eq!(serde_json::from_value::<PairingFile>(text).unwrap(), file);
-        let open = PairingFile { secret: Zeroizing::new(String::new()), ..file };
-        assert!(serde_json::to_value(&open).unwrap().get("secret").is_none());
-        assert_eq!(serde_json::from_str::<PairingFile>(r#"{"format":"z0-voter-pairing-v1","address":"a:1","signing_public_key":""}"#).unwrap().secret.as_str(), "");
+        assert!(serde_json::from_str::<PairingFile>(r#"{"format":"z0-voter-pairing-v1","address":"a:1","signing_public_key":""}"#).is_err());
         let (setup, _) = VoterSetup::create(&[7u8; 32], "203.0.113.5:39771").unwrap();
         let text = serde_json::to_value(&setup).unwrap();
         assert_eq!(text["secret"].as_str().map(str::len), Some(64));
