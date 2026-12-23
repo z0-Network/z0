@@ -28,9 +28,15 @@
 //!   together and released later by a light voter. A session key that repeats an earlier
 //!   one of the same period gets no index (a copied key could otherwise reuse the owner's
 //!   signatures for a second weight). A key's weight is its public denomination.
+//! * Weekly keys, from `weekly_from` ([`FinalityParams::weekly_from`]): a registration with duty
+//!   `week_key_duty_id(w)`, mined in the week before w and proven against the first epoch of
+//!   that week, gives a session key that votes in every key period of week w
+//!   ([`WEEK_EPOCHS`] staking epochs). Weekly and per-period keys are tallied apart.
 //! * Quorum: a link is supermajority when `den * sum D(distinct counted keys) >= num * W` (default
 //!   2/3), with W = `W_elig(E(q))`, the eligible weight of the registration epoch of the
-//!   link's period: the full eligible weight, never the registered weight. Being offline (no
+//!   link's period: the full eligible weight, never the registered weight. The weekly tally uses
+//!   W of the weekly registration epoch; a link is justified when either tally reaches the
+//!   quorum, never their sum, and only while that epoch meets the stake floor. Being offline (no
 //!   registration, no vote) is never an offence: it only leaves weight out of the numerator.
 //! * Vote message: `m = H("z0.finality.vote.v1", chain, p, s, id_s, t, id_t)`, signed with
 //!   ML-DSA-87 (FIPS 204 pure mode, hedged) under the context string `z0 finality vote v1`.
