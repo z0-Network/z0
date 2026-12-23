@@ -5,6 +5,78 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-23
+
+The Featherweight release: a network upgrade at block 40,320 (26 December 2026). Nodes,
+wallets and pools older than 2.0.0 stop following main at that height. Rewards are unchanged.
+
+The first start after the upgrade replays the stored blocks once (restart checkpoints are
+bound to the release) and rebuilds the statements index.
+
+### Changed
+
+- Payments: suite 4 (package `PA2-MAIN-D2G8`, suite 3 circuit) from block 40,320 with batch
+  shapes: one payment pays up to 7 recipients, about 210 KB per recipient at 1x8 instead of
+  1.4 MB. Suite 3 payments are refused from block 40,800.
+- Finality: weekly session keys. Registrations open at block 40,320 and weekly keys vote from
+  block 60,480. A bond registers one voting key a week instead of one every 3 hours;
+  per-period keys stay valid and take over for the rest of a week whose weekly key was ejected.
+- Ledger: from block 40,320 every header commits to the chain state and block history.
+  `getstateproof` returns the state after a recent block, `gethistoryproof` the path of any
+  block to a later history root. A light wallet takes anchor and final heights from its nodes
+  below 40,320 and from the committed state from there on.
+- Staking daemon: an unstaked bond keeps voting with the keys it registered until they expire.
+- Voter: `z0-voter` holds voting keys only and votes for a paired wallet; `z0d --voter` runs it
+  beside the node. Pairing from the desktop wallet Stake page or `z0-wallet voter-pair`.
+  Requests are authenticated with the pairing secret. A voter at a public address answers on
+  every interface, a local one on 127.0.0.1; `--voter-listen` picks another address.
+- Node: the ids of main chain blocks 1 to 28,700 ship as checkpoints.
+- Node: old proofs are dropped from the block store below the compiled checkpoint by default;
+  `--prune-depth` prunes deeper, `--archive` keeps everything. Seeds run `--archive`.
+  `z0d snapshot export --digest-form` writes the checkpointed chain without its proofs.
+- Node: block statements are indexed without their proofs for `getblocks` and `getstatements`.
+- Node: restart checkpoints are written after the node lock is released and are bound to the
+  state commitment and weekly key heights. A node that synced blocks in digest form keeps
+  writing them.
+- Node: z0d stops cleanly on SIGINT and SIGTERM.
+- Node: a panicked thread no longer takes shared state down; a node that cannot go on exits
+  so its service manager restarts it.
+- Node: the open file limit is raised at start and inbound peers are capped to it. Descriptors
+  kept for the RPC are never given to peers, and listeners survive running out of them.
+- P2P: blocks below the checkpoint sync in digest form, without their proofs, served from the
+  statements index. Digest answers are bounded by what they cost to read. 1.1 peers still get
+  whole blocks.
+- P2P: seeds are a fallback. A node leaves them once it has other peers and returns when its
+  peers drop or its tip stalls; seeds rotate long-held inbound peers and answer address
+  requests with reachable nodes first.
+- P2P: the router mapping of a node that accepts inbound peers is removed on stop and never
+  made behind a VPN or a proxy.
+- Relay: pooled proofs are capped near their real size; stake proofs get a wider margin.
+- Ledger: a failed archive write no longer changes the committed nullifier count; a trial
+  connection that cannot return to the previous tip stops the node instead of continuing.
+- Prover: less work per payment proof, and the wallet's memory budget falls from 2.0 to
+  0.8 GB for one input and from 6.05 to 2.4 GB for eight.
+- Wallet: received payments are merged in the background while the wallet is idle, so the
+  whole balance stays payable in one payment; merges of one round are proved side by side and
+  the Balance page says how long they take. One payment spends up to 8 notes.
+- Wallet: one payment to several recipients.
+- Wallet: queued payments show in the Balance activity list; the idle lock waits for them, and
+  a sign-out keeps the queued payment being proved.
+- Wallet: bonds made from another wallet file of the same phrase are found, and a new bond
+  never takes an index already used on chain.
+- Wallet: a failed search for incoming payments is shown instead of dropped. A new or restored
+  wallet keeps its keys as a sign-in does and finds its payments at once.
+- Wallet: the full address under Advanced is shown in one line and has its own copy button.
+- Wallet: a light wallet does not call a node false after an ordinary reorg.
+- Wallet: `stake` from the CLI binds the owner key with the payment prover.
+- Wallet: the prover is never taken from the working directory or a relative PATH entry.
+- Wallet RPC: `safe` means final while finality runs, 40 confirmations while it does not;
+  background sync, reads from memory, a withdrawal journal with `list_jobs`, enough notes kept
+  for steady withdrawals, withdrawals wait for incoming notes instead of failing,
+  `transfer_many`.
+- Packaging: 65536 open files for z0d and the wallet RPC; the seeds are listed as seeds.
+- Docs: exchange guide for crediting, the withdrawal journal and notes.
+
 ## [1.1.3] - 2026-12-19
 
 Node, explorer and desktop wallet update. No consensus change; 1.1.0 nodes keep following main.

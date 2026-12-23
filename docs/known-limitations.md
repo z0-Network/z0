@@ -1,6 +1,6 @@
 # Known limitations
 
-What z0 1.1.3 does not do yet, and what works this way by design. Trust assumptions are in
+What z0 2.0.0 does not do yet, and what works this way by design. Trust assumptions are in
 `threat-model.md` and `trust.md`.
 
 ## Proofs

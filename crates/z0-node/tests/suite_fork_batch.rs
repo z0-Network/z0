@@ -2,7 +2,7 @@
 //! `pa2-d2g-pqzk`) from `BATCH`, suite 3 retired one payment window later, on a chain that had
 //! the first fork (suite 3 from `FIRST`). Each suite's verifier is a TEST DOUBLE bound to its
 //! package name, the statement and the ledger's context. Also the compiled table of main and
-//! test: suite 4 joins it at the height of release 1.2.0 only.
+//! test: suite 4 joins it at the height of release 2.0.0 only.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

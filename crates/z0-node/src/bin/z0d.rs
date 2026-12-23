@@ -54,7 +54,7 @@
 //! `snapshot export` writes the main chain's blocks 1 to HEIGHT from a block store (a node's
 //! `blocks.z0`, read only) as a snapshot a new wallet node starts from; `snapshot verify` checks
 //! one (`z0_node::snapshot`). With `--digest-form` the blocks go without their proofs, for
-//! nodes from 1.2.0 on.
+//! nodes from 2.0.0 on.
 //!
 //! Networks (`z0_node::profile`):
 //! * `main` (the default, `z0-main`) and `test` (`z0-test`) run from `<data_dir>/genesis.json`.

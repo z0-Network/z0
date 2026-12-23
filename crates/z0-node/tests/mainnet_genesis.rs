@@ -1,6 +1,6 @@
 //! The live main genesis (`tests/fixtures/main-genesis.json`, as shipped in the network bundle)
 //! under this release: it passes the main profile, keeps its genesis id and validation tag, and
-//! the rules of the 1.2.0 upgrade stay compiled in, outside the tag and the genesis.
+//! the rules of the 2.0.0 upgrade stay compiled in, outside the tag and the genesis.
 
 use z0_node::profile::{self, rules, Profile};
 use z0_node::NetworkParams;
@@ -48,7 +48,7 @@ fn main_and_test_validation_tags_are_those_of_release_1_1_3() {
 #[test]
 fn weekly_keys_on_main_are_a_compiled_rule_outside_the_tag() {
     let main = main_genesis();
-    let fork = rules::WEEKLY_KEYS_FROM.expect("the 1.2.0 height");
+    let fork = rules::WEEKLY_KEYS_FROM.expect("the 2.0.0 height");
     let week = z0_ledger::finality::WEEK_EPOCHS * main.emission().staking_epoch_blocks;
     for p in [main.clone(), as_test(&main)] {
         let f = p.finality_params().unwrap().unwrap();

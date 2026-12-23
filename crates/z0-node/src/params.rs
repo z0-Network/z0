@@ -92,7 +92,7 @@ pub struct NetworkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aux_lock: Option<AuxLockPins>,
     /// First height whose header commits to the chain state after its parent
-    /// (`z0_ledger::ChainState`). Absent = never. Main and test use the 1.2.0 fork height
+    /// (`z0_ledger::ChainState`). Absent = never. Main and test use the 2.0.0 fork height
     /// (`profile::rules::WEEKLY_KEYS_FROM`); not part of the validation tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_commitments: Option<u64>,
@@ -734,7 +734,7 @@ impl NetworkParams {
         Ok(Some(p))
     }
 
-    /// The first height whose header commits to the chain state: the 1.2.0 fork height on
+    /// The first height whose header commits to the chain state: the 2.0.0 fork height on
     /// main and test, else the file's.
     pub fn state_commit_height(&self) -> Result<Option<u64>, String> {
         Ok(match crate::profile::Profile::of(self)? {

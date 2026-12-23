@@ -44,7 +44,7 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 | Evidence validity (`EVIDENCE_EPOCHS`) | 7 epochs |
 | Vote data per block | at most 1 MiB |
 | `bond_forfeit` | off |
-| Weekly keys from (`weekly_from`) | 60,480, registered from 40,320 (release 1.2.0) |
+| Weekly keys from (`weekly_from`) | 60,480, registered from 40,320 (release 2.0.0) |
 
 K must divide 1,440 and be a multiple of N. The `finality` object in network.json carries
 `version`, `activation_height`, `checkpoint_interval`, `key_period_blocks`, `vote_delay`,
@@ -95,7 +95,7 @@ validation tag).
 
 From `weekly_from` (a multiple of 7L, at least two weeks after activation) a bond can also
 vote with one key for a whole week instead of one per key period. The first weekly keys are
-registered in the week before; on main and test that week starts at the 1.2.0 upgrade, so no
+registered in the week before; on main and test that week starts at the 2.0.0 upgrade, so no
 block below it holds weekly data, and the finality digest binds `weekly_from` and the weekly
 keys only from the start of that week.
 

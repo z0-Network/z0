@@ -12,7 +12,7 @@
 //!
 //! The AuxPoW witness is not part of either hash (it is the seal over them).
 //!
-//! From the state commitment height (the 1.2.0 fork) the body root also binds the
+//! From the state commitment height (the 2.0.0 fork) the body root also binds the
 //! commitment of the chain state after the parent block (`committed_body_root`,
 //! `z0_ledger::commitment`). The header keeps its size and layout.
 

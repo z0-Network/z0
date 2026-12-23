@@ -220,7 +220,7 @@ pub mod rules {
     /// Session-key period without the compressed PQ+ZK stake suite (docs/finality.md
     /// section 2): 360 blocks.
     pub const KEY_PERIOD_BLOCKS: u64 = 360;
-    /// The 1.2.0 network upgrade on main and test (a multiple of a week, 20,160 blocks): suite
+    /// The 2.0.0 network upgrade on main and test (a multiple of a week, 20,160 blocks): suite
     /// 4, state commitments, and the first weekly key registrations. Those keys vote from the
     /// week after ([`super::weekly_from`]); nothing changes below this height.
     pub const WEEKLY_KEYS_FROM: Option<u64> = Some(40_320);
@@ -450,7 +450,7 @@ pub mod rules {
     }
 
     /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
-    /// payment window later; suite 4 from the height of release 1.2.0 ([`WEEKLY_KEYS_FROM`]),
+    /// payment window later; suite 4 from the height of release 2.0.0 ([`WEEKLY_KEYS_FROM`]),
     /// suite 3 retired one payment window after it.
     pub const PAYMENT_FORKS: &[PaymentForkRule] = match WEEKLY_KEYS_FROM {
         Some(h) => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)), PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW))],
