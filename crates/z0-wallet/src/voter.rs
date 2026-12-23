@@ -17,10 +17,12 @@
 //! (`z0-voter import`, `z0d --voter-setup`); it keeps only the pairing.
 
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -738,41 +740,150 @@ impl Voter {
 }
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+const MAX_HEAD_BYTES: usize = 8 * 1024;
+/// Time a client has to send its whole request.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Requests read or answered at once; a connection beyond them is answered 503 at once.
+const MAX_CONNECTIONS: usize = 8;
 
-/// Answer `POST /keys` on `listen` from a thread of its own; `next_week` is the week the node
-/// registers now (0 until known). Returns the address it listens on.
+type Refusal = (u16, String);
+
+/// Answer `POST /keys` on `listen` from a thread of its own, each request on a thread of its
+/// own; `next_week` is the week the node registers now (0 until known). Returns the address it
+/// listens on.
 pub fn serve(listen: &str, voter: Arc<Mutex<Voter>>, next_week: Arc<AtomicU64>) -> Result<String, WalletError> {
-    let server = tiny_http::Server::http(listen).map_err(|e| WalletError::Refused(format!("listen on {listen}: {e}")))?;
-    let at = server.server_addr().to_ip().map(|a| a.to_string()).unwrap_or_else(|| listen.to_string());
+    let listener = TcpListener::bind(listen).map_err(|e| WalletError::Refused(format!("listen on {listen}: {e}")))?;
+    let at = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| listen.to_string());
+    let open = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("z0-voter-keys".into())
         .spawn(move || {
-            for mut req in server.incoming_requests() {
-                let r = if req.method() != &tiny_http::Method::Post || req.url() != "/keys" {
-                    Err((404, "not found".to_string()))
-                } else {
-                    let mut body = Vec::new();
-                    match req.as_reader().take(MAX_REQUEST_BYTES).read_to_end(&mut body) {
-                        Err(e) => Err((400, e.to_string())),
-                        Ok(_) => match serde_json::from_slice::<KeyRequest>(&body) {
-                            Err(e) => Err((400, format!("request: {e}"))),
-                            Ok(k) => match Some(next_week.load(Ordering::Relaxed)).filter(|w| *w > 0) {
-                                None => Err((503, "the voter's node has no weekly keys open".to_string())),
-                                n => voter.lock().unwrap().answer_paired(&k, n).map_err(|e| (400, e.to_string())),
-                            },
-                        },
-                    }
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
                 };
-                let (code, body) = match r {
-                    Ok(a) => (200, serde_json::to_vec(&a).expect("answer serializes")),
-                    Err((c, m)) => (c, serde_json::to_vec(&json!({"error": m})).expect("error serializes")),
-                };
-                let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).expect("static header");
-                let _ = req.respond(tiny_http::Response::from_data(body).with_status_code(code).with_header(header));
+                let slot = Slot::take(&open);
+                if slot.is_none() {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    respond(&mut stream, 503, &json!({"error": "busy"}));
+                    continue;
+                }
+                let (voter, next_week) = (voter.clone(), next_week.clone());
+                let _ = std::thread::Builder::new().name("z0-voter-request".into()).spawn(move || {
+                    let _slot = slot;
+                    answer_connection(stream, &voter, &next_week);
+                });
             }
         })
         .map_err(|e| bad(format!("key server thread: {e}")))?;
     Ok(at)
+}
+
+/// One of the [`MAX_CONNECTIONS`], given back when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            open.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(open.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn answer_connection(mut stream: TcpStream, voter: &Mutex<Voter>, next_week: &AtomicU64) {
+    let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
+    let r = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE).and_then(|body| {
+        let k = serde_json::from_slice::<KeyRequest>(&body).map_err(|e| (400, format!("request: {e}")))?;
+        match Some(next_week.load(Ordering::Relaxed)).filter(|w| *w > 0) {
+            None => Err((503, "the voter's node has no weekly keys open".to_string())),
+            n => voter.lock().unwrap_or_else(|e| e.into_inner()).answer_paired(&k, n).map_err(|e| (400, e.to_string())),
+        }
+    });
+    match r {
+        Ok(a) => respond(&mut stream, 200, &serde_json::to_value(&a).expect("answer serializes")),
+        Err((code, m)) => respond(&mut stream, code, &json!({"error": m})),
+    }
+}
+
+fn respond(stream: &mut TcpStream, code: u16, body: &Value) {
+    let body = body.to_string();
+    let reason = match code {
+        200 => "OK",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Bad Request",
+    };
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes()));
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+/// The body of a `POST /keys` on `stream`, all of it sent by `deadline`. A body over
+/// [`MAX_REQUEST_BYTES`] is refused by its length, before it is read.
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Refusal> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err((431, "request head too large".into()));
+        }
+        let n = read_some(stream, &mut chunk, deadline)?;
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| (400, "bad request".to_string()))?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    if (first.next(), first.next()) != (Some("POST"), Some("/keys")) {
+        return Err((404, "not found".into()));
+    }
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<u64>().map_err(|_| (400, "bad Content-Length".to_string()))?);
+        } else if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+            return Err((411, "Content-Length required".into()));
+        }
+    }
+    let length = length.ok_or((411, "Content-Length required".to_string()))?;
+    if length > MAX_REQUEST_BYTES {
+        return Err((413, "request too large".into()));
+    }
+    let mut body = buf.split_off(end + 4);
+    while (body.len() as u64) < length {
+        let n = read_some(stream, &mut chunk, deadline)?;
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(length as usize);
+    Ok(body)
+}
+
+fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Result<usize, Refusal> {
+    let timed_out = || (408, "request not sent in time".to_string());
+    let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(timed_out)?;
+    stream.set_read_timeout(Some(left)).map_err(|e| (400, e.to_string()))?;
+    match stream.read(chunk) {
+        Ok(0) => Err((400, "request cut short".into())),
+        Ok(n) => Ok(n),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Err(timed_out()),
+        Err(e) => Err((400, e.to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -903,6 +1014,64 @@ mod tests {
         assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
         let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(read.code().unwrap().secret, Some(key.pairing("203.0.113.5:39771")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The status code of the answer on `s`.
+    fn status(s: &mut TcpStream) -> u16 {
+        s.set_read_timeout(Some(REQUEST_DEADLINE + Duration::from_secs(5))).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    }
+
+    #[test]
+    fn a_stalled_or_oversized_request_does_not_hold_up_the_key_server() {
+        let dir = std::env::temp_dir().join(format!("z0-voter-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chain = [6u8; 32];
+        VoterKey::create(&dir.join("voter.key")).unwrap();
+        let voter = Arc::new(Mutex::new(Voter::open(&dir, Some(chain)).unwrap()));
+        let (fp, secret) = {
+            let v = voter.lock().unwrap();
+            (v.key().fingerprint().unwrap(), v.key().pairing("127.0.0.1:39771"))
+        };
+        let at = serve("127.0.0.1:0", voter, Arc::new(AtomicU64::new(4))).unwrap();
+        let ask = |n: u8| {
+            let mut p = PendingRequest::new(&chain, 4, &[[n; 32]]).unwrap();
+            p.authenticate(&secret);
+            let answer = fetch(&at, &p.request).unwrap();
+            assert_eq!(p.open(&chain, &fp, &answer).unwrap().len(), 1);
+        };
+
+        // A body that never comes, and a head that never ends.
+        let mut stalled = TcpStream::connect(&at).unwrap();
+        stalled.write_all(b"POST /keys HTTP/1.1\r\nContent-Length: 900\r\n\r\n{\"week\"").unwrap();
+        let mut trickled = TcpStream::connect(&at).unwrap();
+        trickled.write_all(b"POST /keys HTTP/1.1\r\nHost: x").unwrap();
+        let start = Instant::now();
+        ask(1);
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // A body over the limit is refused by its length, without being read.
+        let mut large = TcpStream::connect(&at).unwrap();
+        large.write_all(format!("POST /keys HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_REQUEST_BYTES + 1).as_bytes()).unwrap();
+        assert_eq!(status(&mut large), 413);
+
+        // Past the deadline the stalled requests are cut off.
+        assert_eq!(status(&mut stalled), 408);
+        assert_eq!(status(&mut trickled), 408);
+        assert!(start.elapsed() < REQUEST_DEADLINE + Duration::from_secs(5));
+
+        // Connections beyond the limit are turned away at once, and served once one is free.
+        let held: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(&at).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut extra = TcpStream::connect(&at).unwrap();
+        assert_eq!(status(&mut extra), 503);
+        drop(held);
+        std::thread::sleep(Duration::from_millis(300));
+        ask(2);
         std::fs::remove_dir_all(&dir).ok();
     }
 
