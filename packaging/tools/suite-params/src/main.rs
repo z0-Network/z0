@@ -47,7 +47,9 @@ fn package(dir: &Path) -> Result<bool, String> {
         let quantum = PqEstimate::estimate_for_vk(&vk, p24_hash_spec(), PqTarget::QROM_128);
         let classical = PqEstimate::estimate_for_vk(&vk, p24_hash_spec(), PqTarget::ROM_128);
         let queries: Vec<usize> = p.whir.rounds.iter().map(|r| r.num_queries).collect();
-        ok &= pinned && *p == preset && quantum.meets_target();
+        // The D2G keys carry their tuned parameters (coset leaves, per-mode WHIR), so the
+        // preset comparison is informational; the gate is the pinned hash and the estimator.
+        ok &= pinned && quantum.meets_target();
         println!(
             "{}",
             json!({

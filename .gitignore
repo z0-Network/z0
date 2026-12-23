@@ -1,5 +1,6 @@
 # Build output (cargo); never commit.
 /target/
+target/
 /target-*/
 
 # Release archives; published as release assets only.
