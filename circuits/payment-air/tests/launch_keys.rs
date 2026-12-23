@@ -7,6 +7,8 @@
 //!
 //!   Z0_LAUNCH_KEYS=<dir> cargo test --release --offline --manifest-path pqzk/Cargo.toml \
 //!     --test launch_keys -- --ignored --nocapture
+#![cfg(feature = "pqzk")]
+
 #[path = "common/fixture.rs"]
 mod fixture;
 
