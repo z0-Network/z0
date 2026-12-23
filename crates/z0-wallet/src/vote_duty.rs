@@ -402,15 +402,6 @@ pub struct RegistrationQueue {
     items: Vec<PendingRegistration>,
 }
 
-fn uniform(lo: u64, hi: u64) -> u64 {
-    if hi <= lo {
-        return lo;
-    }
-    let mut b = [0u8; 8];
-    let r = if getrandom::fill(&mut b).is_ok() { u64::from_be_bytes(b) } else { 0 };
-    lo + r % (hi - lo + 1)
-}
-
 impl RegistrationQueue {
     pub fn open(path: &Path) -> Result<Self, WalletError> {
         let items = match std::fs::read(path) {
@@ -437,21 +428,11 @@ impl RegistrationQueue {
         crate::store::write_private(&self.path, &serde_json::to_vec(&self.items).expect("queue serializes"))
     }
 
-    /// Queue a proven registration, released at a random height in `[earliest, deadline]`.
+    /// Queue the registration of `term`, released at `release` (clamped into `window`);
+    /// `period` is its first key period. The caller draws the release height, so a daemon
+    /// under test controls it through its own number source.
     #[allow(clippy::too_many_arguments)]
-    pub fn push(&mut self, bond: u32, period: u64, statement: &[u8], proof: &[u8], earliest: u64, deadline: u64) -> Result<(), WalletError> {
-        self.push_suite(bond, period, statement, proof, z0_ledger::DEFAULT_STAKE_PROOF_SUITE, earliest, deadline)
-    }
-
-    /// As [`Self::push`] for a proof of stake suite `proof_suite`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_suite(&mut self, bond: u32, period: u64, statement: &[u8], proof: &[u8], proof_suite: u16, earliest: u64, deadline: u64) -> Result<(), WalletError> {
-        self.push_term(bond, KeyTerm::Period(period), period, statement, proof, proof_suite, (earliest, deadline))
-    }
-
-    /// Queue the registration of `term`; `period` is its first key period.
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_term(&mut self, bond: u32, term: KeyTerm, period: u64, statement: &[u8], proof: &[u8], proof_suite: u16, window: (u64, u64)) -> Result<(), WalletError> {
+    pub fn push_term(&mut self, bond: u32, term: KeyTerm, period: u64, statement: &[u8], proof: &[u8], proof_suite: u16, window: (u64, u64), release: u64) -> Result<(), WalletError> {
         let week = match term {
             KeyTerm::Period(_) if self.contains(bond, period) => return Ok(()),
             KeyTerm::Week(w) if self.contains_week(bond, w) => return Ok(()),
@@ -459,7 +440,7 @@ impl RegistrationQueue {
             KeyTerm::Period(_) => None,
         };
         let (earliest, deadline) = window;
-        let release_height = uniform(earliest, deadline);
+        let release_height = if deadline <= earliest { earliest } else { release.clamp(earliest, deadline) };
         self.items.push(PendingRegistration {
             bond,
             period,
@@ -888,7 +869,7 @@ mod tests {
         let mut q = RegistrationQueue::open(&path).unwrap();
         for period in 1..=4u64 {
             // Due now (release height 50), in time until height 200.
-            q.push(0, period, &[period as u8], &[0xAA], 50, 50).unwrap();
+            q.push_term(0, KeyTerm::Period(period), period, &[period as u8], &[0xAA], z0_ledger::DEFAULT_STAKE_PROOF_SUITE, (50, 50), 50).unwrap();
             q.items[period as usize - 1].deadline_height = 200;
         }
         q.save().unwrap();

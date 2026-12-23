@@ -827,10 +827,11 @@ impl StakingDaemon {
                 WorkerMsg::Proved(r) => {
                     let job = self.registration.take().expect("in flight");
                     let statement = job.statement.clone();
+                    let release = self.release_in(window);
                     let queued = r.and_then(|(proof, suite)| {
                         let statement = statement.ok_or_else(|| WalletError::Format("registration proven without a witness".into()))?;
                         let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
-                        queue.push_term(bond, term, q, &statement, &proof, suite, window)
+                        queue.push_term(bond, term, q, &statement, &proof, suite, window, release)
                     });
                     if let Err(e) = queued {
                         rep.messages.push(format!("bond #{bond} {term}: {e}"));
@@ -940,8 +941,16 @@ impl StakingDaemon {
         drop(slot);
         drop(transport);
         let bytes = statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?;
+        let release = self.release_in(window);
         let queue = self.votes.as_mut().and_then(|d| d.queue_mut()).ok_or_else(|| WalletError::Format("no registration queue".into()))?;
-        queue.push_term(hb.index, term, q, &bytes, &proof, suite, window)
+        queue.push_term(hb.index, term, q, &bytes, &proof, suite, window, release)
+    }
+
+    /// A release height drawn by the daemon number source, uniform over `window`.
+    fn release_in(&self, window: (u64, u64)) -> u64 {
+        let (lo, hi) = window;
+        let span = hi.saturating_sub(lo);
+        lo + (((self.rand)() * (span + 1) as f64) as u64).min(span)
     }
 
     /// Attest `hb` for the next block's epoch if due. Returns whether the log changed.
