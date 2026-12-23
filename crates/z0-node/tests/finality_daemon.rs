@@ -169,9 +169,9 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     let targets: Vec<u64> = lines.map(|r| r["target_slot"].as_u64().unwrap()).collect();
     assert!(floor >= ROOT && !targets.is_empty() && targets.iter().all(|t| *t > floor), "{journal}");
 
-    // A second installation of the same keys (another journal: a VPS paired with the same
+    // A second installation of the same keys (another journal: another machine with the same
     // bundle) sees the first installation's keys registered and stays silent.
-    let other = d.join("vps");
+    let other = d.join("second");
     std::fs::create_dir_all(&other).unwrap();
     let opath = other.join("wallet.json");
     for ext in ["json", "staking-keystore", "keystore"] {
@@ -182,9 +182,9 @@ fn staking_daemon_pre_proves_registrations_and_finalizes_checkpoints() {
     }
     let _ = std::fs::copy(stake::keystore_path(&wpath), stake::keystore_path(&opath));
     drop(daemon);
-    let (mut vps, _) = StakingDaemon::start_with_rng(&opath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+    let (mut second, _) = StakingDaemon::start_with_rng(&opath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
     let before = node.lock().unwrap().vote_pool().len();
-    let r = vps.step(&mut rpc).unwrap();
+    let r = second.step(&mut rpc).unwrap();
     assert!(!r.messages.iter().any(|m| m.contains("vote: voted")), "{r:?}");
     assert_eq!(node.lock().unwrap().vote_pool().len(), before);
     std::fs::remove_dir_all(&d).ok();
@@ -333,7 +333,7 @@ fn a_weekly_key_votes_all_week() {
 
     // Another installation of the same bond: its own weekly key is not on chain and the
     // window for week 3 is gone, so it registers per-period keys and votes with them.
-    let other = d.join("vps");
+    let other = d.join("second");
     std::fs::create_dir_all(&other).unwrap();
     let opath = other.join("wallet.json");
     for ext in ["json", "staking-keystore", "keystore"] {
@@ -343,11 +343,11 @@ fn a_weekly_key_votes_all_week() {
         }
     }
     let _ = std::fs::copy(stake::keystore_path(&wpath), stake::keystore_path(&opath));
-    let (mut vps, _) = StakingDaemon::start_with_rng(&opath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    let (mut second, _) = StakingDaemon::start_with_rng(&opath, key, chain, &mut rpc, cfg(), instant).unwrap();
     let mut notice = false;
     while node.lock().unwrap().height() < WEEK3 + 3 * 1440 + 200 {
         daemon.step(&mut rpc).unwrap();
-        let r = vps.step(&mut rpc).unwrap();
+        let r = second.step(&mut rpc).unwrap();
         notice |= r.messages.iter().any(|m| m.contains("per-period keys"));
         mine(&node, &[]);
     }
