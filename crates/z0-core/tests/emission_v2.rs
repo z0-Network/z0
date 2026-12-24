@@ -11,7 +11,7 @@ const V2: &str = include_str!("../../../research/emission/golden_vectors_v2.csv"
 const DEV_GOLDEN: &str = include_str!("../../../research/emission/golden_vectors.csv");
 const DEV_SCHEDULE: &str = include_str!("../../../research/emission/schedule.csv");
 
-const END: u64 = 76_238_800;
+const END: u64 = 21_208_832;
 
 fn atoms(value: u64) -> Amount {
     Amount::from_atomic(value)
@@ -97,7 +97,7 @@ fn v2_pure_schedule_matches_every_reference_vector() {
         );
         rows += 1;
     }
-    assert_eq!(rows, 26);
+    assert_eq!(rows, 29);
 }
 
 /// The epoch model under the main profile issues exactly the scheduled coinbase at every
@@ -158,7 +158,9 @@ fn v2_reaches_the_cap_exactly_and_stops() {
         assert_eq!(main.block_reward(h).total(), Amount::ZERO);
         assert_eq!(main.scheduled_issuance_through(h).total(), ISSUANCE_CAP);
     }
-    // Every full period issues exactly M * s_k until the budget is reached.
+    // Every full period issues exactly M * s_k until the budget is reached: the launch
+    // series up to the reset, the reset series after it (its last pre-reset period is one
+    // block short, so only period 0 of the launch series is checked whole).
     let BaseSchedule::Geometric {
         initial_atoms,
         interval_blocks: m,
@@ -167,13 +169,19 @@ fn v2_reaches_the_cap_exactly_and_stops() {
     else {
         panic!()
     };
-    let mut s = initial_atoms;
-    for k in 1..=(END / m) {
-        let issued = main.base_issued_through(k * m).atomic()
-            - main.base_issued_through((k - 1) * m).atomic();
-        assert_eq!(issued, m * s, "period {}", k - 1);
-        assert_eq!(main.base_subsidy((k - 1) * m + 1), atoms(s));
-        s = s * 49 / 50;
+    let reset = main.base_reset.unwrap();
+    assert_eq!(main.base_issued_through(m).atomic(), m * initial_atoms);
+    assert_eq!(main.base_subsidy(1), atoms(initial_atoms));
+    assert_eq!(main.base_subsidy(reset.height - 1), atoms(initial_atoms * 49 / 50));
+    assert_eq!(main.base_subsidy(reset.height), atoms(reset.initial_atoms));
+    let mut s = reset.initial_atoms;
+    for k in 0..((END - reset.height) / m) {
+        let start = reset.height + k * m;
+        let issued = main.base_issued_through(start + m - 1).atomic()
+            - main.base_issued_through(start - 1).atomic();
+        assert_eq!(issued, m * s, "reset period {k}");
+        assert_eq!(main.base_subsidy(start), atoms(s));
+        s = s * reset.ratio_numerator / reset.ratio_denominator;
     }
     // The cap clip never binds on a schedule-following chain, and a restored state at the
     // cap issues nothing.
@@ -221,9 +229,28 @@ fn v2_initial_subsidy_is_the_smallest_that_reaches_the_budget() {
             },
             _ => unreachable!(),
         },
+        base_reset: None,
         ..*main
     };
     assert!(smaller.base_issued_through(u64::MAX) < atoms(budget_atoms));
+}
+
+#[test]
+fn v2_reset_restarts_the_series_at_the_upgrade_height() {
+    let main = EmissionParams::main();
+    let r = main.base_reset.unwrap();
+    assert_eq!(r.height, z0_core::UPGRADE_HEIGHT);
+    assert_eq!(
+        (r.initial_atoms, r.ratio_numerator, r.ratio_denominator),
+        (892_000_000, 74, 75)
+    );
+    // The series restarts at the upgrade height and still spends the whole budget.
+    assert!(main.base_subsidy(r.height - 1) > atoms(r.initial_atoms));
+    assert_eq!(main.base_subsidy(r.height), atoms(r.initial_atoms));
+    assert_eq!(main.base_subsidy(r.height + 87_600), atoms(r.initial_atoms * 74 / 75));
+    // The dev and test profiles agree with main where they share the schedule.
+    assert_eq!(EmissionParams::dev().base_reset, None);
+    assert_eq!(EmissionParams::test().base_reset, main.base_reset);
 }
 
 #[test]

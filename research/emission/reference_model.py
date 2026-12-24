@@ -307,6 +307,9 @@ def epochs_main():
 #   * base: s_0, then s_{k+1} = floor(s_k * 49 / 50) every 87,600 blocks; s_0 is the smallest
 #     integer whose series reaches the base budget; the block that would cross the budget pays
 #     the remainder, later blocks pay 0;
+#   * from RESET_HEIGHT (the 2027 upgrade, community vote of December 2026) the base subsidy
+#     restarts at 8.92 Z0 and drops 1/75 per interval; interval and budget stay, so the series
+#     still ends by paying the remainder of the same budget;
 #   * founders: q = F // N per block, plus 1 atom on heights 1..F % N;
 #   * base split 60/30/10 exactly as above (staking floor(3c/10), dev floor(c/10), miner rest).
 # ---------------------------------------------------------------------------------------------
@@ -340,10 +343,37 @@ V2_BEFORE = [0]  # scheduled base issuance before each period
 for _s in V2_PERIODS:
     V2_BEFORE.append(V2_BEFORE[-1] + V2_INTERVAL * _s)
 
+# The 2027 upgrade: the base subsidy restarts at RESET_S0 and drops 1/75 per interval.
+# The height is provisional until the upgrade is scheduled.
+RESET_HEIGHT = 175_200
+RESET_S0 = 892_000_000
+
+
+def reset_periods():
+    out, s = [], RESET_S0
+    while s > 0:
+        out.append(s)
+        s = s * 74 // 75
+    return out
+
+
+RESET_PERIODS = reset_periods()
+RESET_BEFORE = [0]
+for _s in RESET_PERIODS:
+    RESET_BEFORE.append(RESET_BEFORE[-1] + V2_INTERVAL * _s)
+
+_k, _off = divmod(RESET_HEIGHT - 2, V2_INTERVAL)
+BEFORE_RESET = V2_BEFORE[_k] + (_off + 1) * V2_PERIODS[_k]
+
 
 def v2_base(h):
     if h == 0:
         return 0
+    if h >= RESET_HEIGHT:
+        k, off = divmod(h - RESET_HEIGHT, V2_INTERVAL)
+        if k >= len(RESET_PERIODS):
+            return 0
+        return max(0, min(RESET_PERIODS[k], V2_BUDGET - BEFORE_RESET - RESET_BEFORE[k] - off * RESET_PERIODS[k]))
     k, off = divmod(h - 1, V2_INTERVAL)
     if k >= len(V2_PERIODS):
         return 0
@@ -353,6 +383,11 @@ def v2_base(h):
 def v2_base_through(h):
     if h == 0:
         return 0
+    if h >= RESET_HEIGHT:
+        k, off = divmod(h - RESET_HEIGHT, V2_INTERVAL)
+        if k >= len(RESET_PERIODS):
+            return V2_BUDGET
+        return min(V2_BUDGET, BEFORE_RESET + RESET_BEFORE[k] + (off + 1) * RESET_PERIODS[k])
     k, off = divmod(h - 1, V2_INTERVAL)
     if k >= len(V2_PERIODS):
         return V2_BUDGET
@@ -371,11 +406,11 @@ def v2_founder_through(h):
 
 
 def v2_end():
-    k = len(V2_PERIODS) - 1
-    while V2_BEFORE[k] >= V2_BUDGET:
+    k = len(RESET_PERIODS) - 1
+    while BEFORE_RESET + RESET_BEFORE[k] >= V2_BUDGET:
         k -= 1
-    left = V2_BUDGET - V2_BEFORE[k]
-    return max(V2_FOUNDER_BLOCKS, k * V2_INTERVAL + -(-left // V2_PERIODS[k]))
+    left = V2_BUDGET - BEFORE_RESET - RESET_BEFORE[k]
+    return max(V2_FOUNDER_BLOCKS, RESET_HEIGHT - 1 + k * V2_INTERVAL + -(-left // RESET_PERIODS[k]))
 
 
 V2_END = v2_end()
@@ -386,7 +421,9 @@ V2_COLUMNS = ["id", "height", "period", "period_subsidy_atoms", "base_subsidy_at
               "remaining_cap_atoms"]
 V2_CASES = [
     ("genesis", 0), ("first_paid", 1), ("second", 2), ("period_0_last", V2_INTERVAL),
-    ("period_1_first", V2_INTERVAL + 1), ("period_2_first", 2 * V2_INTERVAL + 1),
+    ("period_1_first", V2_INTERVAL + 1), ("reset_last_before", RESET_HEIGHT - 1),
+    ("reset_first", RESET_HEIGHT), ("reset_period_0_last", RESET_HEIGHT + V2_INTERVAL - 1),
+    ("reset_period_1_first", RESET_HEIGHT + V2_INTERVAL),
     ("founder_extra_last", V2_FOUNDER % V2_FOUNDER_BLOCKS),
     ("founder_extra_after", V2_FOUNDER % V2_FOUNDER_BLOCKS + 1),
     ("year_1", V2_YEAR), ("year_2", 2 * V2_YEAR), ("founder_last", V2_FOUNDER_BLOCKS), ("founder_after", V2_FOUNDER_BLOCKS + 1),
@@ -394,7 +431,7 @@ V2_CASES = [
     ("year_10", 10 * V2_YEAR), ("year_20", 20 * V2_YEAR), ("year_30", 30 * V2_YEAR),
     ("year_50", 50 * V2_YEAR), ("subsidy_below_50_first", None), ("last_period_first", None),
     ("end_minus_one", V2_END - 1), ("end", V2_END), ("end_plus_one", V2_END + 1),
-    ("after_series", len(V2_PERIODS) * V2_INTERVAL + 1), ("maximum_height", 2**64 - 1),
+    ("after_series", RESET_HEIGHT + len(RESET_PERIODS) * V2_INTERVAL), ("maximum_height", 2**64 - 1),
 ]
 
 
@@ -406,11 +443,16 @@ def v2_row(rid, h):
         st, dev = base * 3 // 10, base // 10
     f = v2_founder(h)
     pre = V2_PREMINE if h == 0 else 0
-    k = (h - 1) // V2_INTERVAL if h else 0
+    if h >= RESET_HEIGHT:
+        k = (h - RESET_HEIGHT) // V2_INTERVAL
+        ps = RESET_PERIODS[k] if k < len(RESET_PERIODS) else 0
+    else:
+        k = (h - 1) // V2_INTERVAL if h else 0
+        ps = V2_PERIODS[k] if h and k < len(V2_PERIODS) else 0
     through = V2_PREMINE + 2 * v2_founder_through(h) + v2_base_through(h)
     assert through <= CAP
     return dict(id=rid, height=h, period="" if h == 0 else k,
-                period_subsidy_atoms=V2_PERIODS[k] if h and k < len(V2_PERIODS) else 0,
+                period_subsidy_atoms=ps,
                 base_subsidy_atoms=base, miner_atoms=base - st - dev, staking_budget_atoms=st,
                 development_atoms=dev, founder_1_atoms=f, founder_2_atoms=f, premine_atoms=pre,
                 block_total_atoms=pre + 2 * f + base, premine_through_atoms=V2_PREMINE,
@@ -422,14 +464,15 @@ def v2_main():
     assert v2_founder_through(V2_FOUNDER_BLOCKS) == V2_FOUNDER
     assert v2_base_through(V2_END) == V2_BUDGET > v2_base_through(V2_END - 1)
     assert V2_PREMINE + 2 * V2_FOUNDER + V2_BUDGET == CAP
-    below = next(k for k, s in enumerate(V2_PERIODS) if s < 50)
-    last = max(k for k in range(len(V2_PERIODS)) if V2_BEFORE[k] < V2_BUDGET)
+    assert BEFORE_RESET + V2_INTERVAL * sum(RESET_PERIODS) >= V2_BUDGET
+    below = next(k for k, s in enumerate(RESET_PERIODS) if s < 50)
+    last = max(k for k in range(len(RESET_PERIODS)) if BEFORE_RESET + RESET_BEFORE[k] < V2_BUDGET)
     rows = []
     for rid, h in V2_CASES:
         if rid == "subsidy_below_50_first":
-            h = below * V2_INTERVAL + 1
+            h = RESET_HEIGHT + below * V2_INTERVAL
         if rid == "last_period_first":
-            h = last * V2_INTERVAL + 1
+            h = RESET_HEIGHT + last * V2_INTERVAL
         rows.append(v2_row(rid, h))
     w = csv.DictWriter(sys.stdout, fieldnames=V2_COLUMNS, lineterminator="\n")
     w.writeheader()

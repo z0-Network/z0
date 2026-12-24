@@ -30,7 +30,7 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
 | Supply cap | 63,000,000 Z0 | `issuance.md` |
 | Genesis premine | 1,890,000 Z0, unlocked | `genesis_premine_atoms` |
 | Founders' reward | 2 x 1,260,000 Z0 over heights 1 to 3,153,600 | `founder_reward_atoms`, `founder_reward_blocks` |
-| Base subsidy | 13.37671661 Z0 at height 1, minus 2% every 87,600 blocks, 58,590,000 Z0 in total, split 60/30/10 | `BaseSchedule::Geometric` |
+| Base subsidy | 13.37671661 Z0 at height 1, minus 2% every 87,600 blocks; restarts at 8.92 Z0 at the upgrade height, minus 1/75 per interval; 58,590,000 Z0 in total, split 60/30/10 | `BaseSchedule::Geometric`, `BaseReset` |
 | Reward maturity | 20,160 blocks (7 days) | `reward_maturity_blocks` |
 | Staking epoch | 2,880 blocks | `staking_epoch_blocks` |
 | Bond denominations | 100, 1,000, 10,000, 100,000 Z0, no term | `z0-stake/src/params.rs` `DENOMINATION_COINS_V3` |
