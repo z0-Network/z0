@@ -489,8 +489,9 @@ pub mod rules {
 
     /// The parent reward split of main and test (`z0_mining::treasury::split_miner_ppm`):
     /// from this height the parent miners keep a share that rises every quarter, and equal
-    /// QPoW tips go to the newer Quantus parent (`z0_mining::headers::tie_rank`).
-    pub const SPLIT_HEIGHT: u64 = 60_000;
+    /// QPoW tips go to the newer Quantus parent (`z0_mining::headers::tie_rank`). It is the
+    /// upgrade height of the emission reset, so both change together.
+    pub const SPLIT_HEIGHT: u64 = z0_ledger::z0_core::UPGRADE_HEIGHT;
     pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:

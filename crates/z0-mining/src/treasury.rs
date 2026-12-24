@@ -27,9 +27,11 @@
 //! header, so z0 requires that preimage to be the treasury's: 100% of the QTC reward.
 //!
 //! Split. From `WorkParams::parent_split_height` the miners keep a share of every parent
-//! reward that rises every `SPLIT_STEP` blocks (`SPLIT_MINER_PPM`); the treasury output only
-//! has to carry the rest. Quantus cannot split one block, so its share is taken across blocks:
-//! `quantus_miner_slot` gives the miners' heights, on which any rewards preimage is accepted.
+//! reward: 5% for the first two months, then 10%, rising 5% a quarter to 45% and 15% a
+//! quarter after that, 100% exactly three years in (`SPLIT_MINER_PPM`); the treasury output
+//! only has to carry the rest. Quantus cannot split one block, so its share is taken across
+//! blocks: `quantus_miner_slot` gives the miners' heights, on which any rewards preimage is
+//! accepted.
 //!
 //! Limit: z0 only sees parent blocks that are submitted as z0 blocks. A pool
 //! can mine a parent chain without sealing z0 and keep everything; it then gets no z0 reward.
@@ -38,24 +40,41 @@ use crate::auxpow::{coinbase_outputs, AuxPow};
 
 pub const PPM: u64 = 1_000_000;
 
-/// Parent rewards move to the miners in steps of this many z0 blocks (three months at 30 s).
-/// Steps are counted from genesis: step k covers heights k * SPLIT_STEP + 1 ..= (k + 1) * SPLIT_STEP.
+/// Blocks of the opening miner share (two months at 30 s), counted from the split height.
+pub const SPLIT_INTRO: u64 = 175_200;
+
+/// Opening miner share (ppm) during [`SPLIT_INTRO`].
+pub const SPLIT_INTRO_PPM: u64 = 50_000;
+
+/// After the opening share, parent rewards move to the miners in steps of this many z0
+/// blocks (three months at 30 s).
 pub const SPLIT_STEP: u64 = 262_800;
 
-/// Miner share of parent rewards (ppm) per step, from the split height on. After the last
-/// step the miners keep everything; on main and test the treasury rule ends there anyway.
-pub const SPLIT_MINER_PPM: [u64; 12] = [
-    150_000, 200_000, 250_000, 300_000, 350_000, 400_000, 450_000, 500_000, 600_000, 700_000, 800_000, 900_000,
+/// Blocks from the split height to the full miner share (three years at 30 s).
+pub const SPLIT_FULL: u64 = 3_153_600;
+
+/// Miner share of parent rewards (ppm) per step after the opening share: +5% a quarter to
+/// 45%, then +15%. The last step runs a month longer, so the share reaches 100% exactly
+/// three years after the split height.
+pub const SPLIT_MINER_PPM: [u64; 11] = [
+    100_000, 150_000, 200_000, 250_000, 300_000, 350_000, 400_000, 450_000, 600_000, 750_000, 900_000,
 ];
 
 /// Miner share of parent rewards (ppm) at z0 height `height`, for a split from `split_height`
-/// (0 = no split).
+/// (0 = no split). The schedule is counted from the split height.
 pub fn split_miner_ppm(split_height: u64, height: u64) -> u64 {
     if split_height == 0 || height < split_height {
         return 0;
     }
-    let step = (height.max(1) - 1) / SPLIT_STEP;
-    SPLIT_MINER_PPM.get(step as usize).copied().unwrap_or(PPM)
+    let blocks = height - split_height;
+    if blocks >= SPLIT_FULL {
+        return PPM;
+    }
+    if blocks < SPLIT_INTRO {
+        return SPLIT_INTRO_PPM;
+    }
+    let step = (blocks - SPLIT_INTRO) / SPLIT_STEP;
+    SPLIT_MINER_PPM.get(step as usize).copied().unwrap_or(SPLIT_MINER_PPM[10])
 }
 
 /// Treasury amount a parent reward of `base` units must carry: `share_ppm` of it, less the

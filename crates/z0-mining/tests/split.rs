@@ -4,8 +4,8 @@ use z0_ledger::{BlockBody, ChainParams, PaymentProofVerifier, RewardPolicy};
 use z0_mining::miner::mine_with;
 use z0_mining::parents::{build_coinbase, ProofFamily, ECASH};
 use z0_mining::treasury::{
-    check_quantus, check_sha256d, quantus_miner_slot, split_miner_ppm, treasury_due_amount, TreasuryError, TreasuryParams, PPM, SPLIT_MINER_PPM,
-    SPLIT_STEP,
+    check_quantus, check_sha256d, quantus_miner_slot, split_miner_ppm, treasury_due_amount, TreasuryError, TreasuryParams, PPM, SPLIT_FULL,
+    SPLIT_INTRO, SPLIT_INTRO_PPM, SPLIT_MINER_PPM, SPLIT_STEP,
 };
 use z0_mining::{Chain, ChainError, FamilyParams, Seal, Submitted, WorkParams, U320};
 use z0_relation::{Digest64, TransportContext};
@@ -22,19 +22,27 @@ fn pool_script() -> Vec<u8> {
 }
 
 #[test]
-fn schedule_steps_every_quarter_from_genesis() {
-    let want = [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90];
+fn schedule_steps_every_quarter_from_the_split_height() {
+    let want = [10, 15, 20, 25, 30, 35, 40, 45, 60, 75, 90];
     assert_eq!(SPLIT_MINER_PPM.map(|p| p / 10_000), want);
+    // The opening two months pay 5%.
+    assert_eq!(split_miner_ppm(1, 1), SPLIT_INTRO_PPM);
+    assert_eq!(split_miner_ppm(1, SPLIT_INTRO), SPLIT_INTRO_PPM);
     for (k, pct) in want.iter().enumerate() {
-        let first = k as u64 * SPLIT_STEP + 1;
-        let last = (k as u64 + 1) * SPLIT_STEP;
+        let first = 1 + SPLIT_INTRO + k as u64 * SPLIT_STEP;
+        let last = SPLIT_INTRO + (k as u64 + 1) * SPLIT_STEP;
         assert_eq!(split_miner_ppm(1, first), pct * 10_000, "step {k} first");
         assert_eq!(split_miner_ppm(1, last), pct * 10_000, "step {k} last");
     }
-    assert_eq!(12 * SPLIT_STEP + 1, END);
-    assert_eq!(split_miner_ppm(1, END - 1), 900_000);
-    assert_eq!(split_miner_ppm(1, END), PPM);
+    // The 90% step runs a month longer, so 100% lands exactly three years in.
+    assert_eq!(SPLIT_INTRO + 11 * SPLIT_STEP + 87_600, SPLIT_FULL);
+    assert_eq!(split_miner_ppm(1, SPLIT_FULL), 900_000);
+    assert_eq!(split_miner_ppm(1, 1 + SPLIT_FULL), PPM);
     assert_eq!(split_miner_ppm(1, u64::MAX), PPM);
+    // The vote's waypoints: 25% after a year, 45% after two.
+    assert_eq!(split_miner_ppm(1, 1 + 1_051_200), 250_000);
+    assert_eq!(split_miner_ppm(1, 1 + 2_102_400), 450_000);
+    assert_eq!(END, 1 + SPLIT_FULL);
 }
 
 #[test]
@@ -43,17 +51,15 @@ fn schedule_before_and_after_the_split_height() {
     for h in [0, 1, 20_000, END, u64::MAX] {
         assert_eq!(split_miner_ppm(0, h), 0);
     }
-    // A split inside the first quarter starts at that quarter's share.
+    // The schedule starts at the split height, wherever it lands.
     assert_eq!(split_miner_ppm(20_000, 19_999), 0);
-    assert_eq!(split_miner_ppm(20_000, 20_000), 150_000);
-    assert_eq!(split_miner_ppm(20_000, SPLIT_STEP + 1), 200_000);
-    // A split later on joins the schedule where it stands, not at 15%.
-    let h = 5 * SPLIT_STEP + 7;
-    assert_eq!(split_miner_ppm(h, h - 1), 0);
-    assert_eq!(split_miner_ppm(h, h), 400_000);
+    assert_eq!(split_miner_ppm(20_000, 20_000), SPLIT_INTRO_PPM);
+    assert_eq!(split_miner_ppm(20_000, 20_000 + SPLIT_INTRO), 100_000);
+    assert_eq!(split_miner_ppm(20_000, 20_000 + SPLIT_INTRO + SPLIT_STEP), 150_000);
+    assert_eq!(split_miner_ppm(20_000, 20_000 + SPLIT_FULL), PPM);
     // The share never goes down.
     let mut last = 0;
-    for h in (0..END + 10).step_by(9_973) {
+    for h in (0..20_000 + SPLIT_FULL + 10).step_by(9_973) {
         let p = split_miner_ppm(20_000, h);
         assert!(p >= last, "height {h}");
         last = p;
@@ -206,20 +212,20 @@ fn chain_splits_parent_rewards_from_the_split_height() {
     let mut c = chain(2);
     let g = c.ledger().genesis_id();
     let t = 1_800_000_060;
-    let split = [(85, tp().sha256d_script), (15, pool_script())];
-    // Height 1 is below the split: 85% to the treasury is not enough.
+    let split = [(95, tp().sha256d_script), (5, pool_script())];
+    // Height 1 is below the split: 95% to the treasury is not enough.
     let mut b = body(1);
     let h = c.template(&g, 0, &b, t).unwrap();
     b.header_commitment = h.commitment();
-    assert_eq!(c.submit(&h, &sha_seal(&h, &split), b.clone(), t), Err(ChainError::Treasury(TreasuryError::Underpaid { paid: 85, required: 100 })));
+    assert_eq!(c.submit(&h, &sha_seal(&h, &split), b.clone(), t), Err(ChainError::Treasury(TreasuryError::Underpaid { paid: 95, required: 100 })));
     let (tip, _) = c.submit(&h, &sha_seal(&h, &[(100, tp().sha256d_script)]), b, t).unwrap();
-    // Height 2: the miner keeps 15%, one unit more is refused.
+    // Height 2: the miner keeps the opening 5%, one unit more is refused.
     let t2 = t + 60;
     let mut b2 = body(2);
     let h2 = c.template(&tip, 0, &b2, t2).unwrap();
     b2.header_commitment = h2.commitment();
-    let greedy = [(84, tp().sha256d_script), (16, pool_script())];
-    assert_eq!(c.submit(&h2, &sha_seal(&h2, &greedy), b2.clone(), t2), Err(ChainError::Treasury(TreasuryError::Underpaid { paid: 84, required: 85 })));
+    let greedy = [(94, tp().sha256d_script), (6, pool_script())];
+    assert_eq!(c.submit(&h2, &sha_seal(&h2, &greedy), b2.clone(), t2), Err(ChainError::Treasury(TreasuryError::Underpaid { paid: 94, required: 95 })));
     assert_eq!(c.submit(&h2, &sha_seal(&h2, &split), b2, t2).unwrap().1, Submitted::Extended);
 }
 
@@ -231,14 +237,14 @@ fn chain_takes_quantus_slots_by_quantus_height() {
     let mut b = body(1);
     let h = c.template(&g, 1, &b, t).unwrap();
     b.header_commitment = h.commitment();
-    // Quantus height 6 is the treasury's, 7 the miners'.
-    assert_eq!(c.submit(&h, &qpow_seal(&h, 6, [0x55; 32]), b.clone(), t), Err(ChainError::Treasury(TreasuryError::QuantusRewardsNotTreasury)));
-    assert_eq!(c.submit(&h, &qpow_seal(&h, 7, [0x55; 32]), b, t).unwrap().1, Submitted::Extended);
+    // At 5%, Quantus height 19 is the treasury's, 20 the miners'.
+    assert_eq!(c.submit(&h, &qpow_seal(&h, 19, [0x55; 32]), b.clone(), t), Err(ChainError::Treasury(TreasuryError::QuantusRewardsNotTreasury)));
+    assert_eq!(c.submit(&h, &qpow_seal(&h, 20, [0x55; 32]), b, t).unwrap().1, Submitted::Extended);
     // Without a split the miner slot does not exist.
     let mut c = chain(0);
     let g = c.ledger().genesis_id();
     let mut b = body(1);
     let h = c.template(&g, 1, &b, t).unwrap();
     b.header_commitment = h.commitment();
-    assert_eq!(c.submit(&h, &qpow_seal(&h, 7, [0x55; 32]), b, t), Err(ChainError::Treasury(TreasuryError::QuantusRewardsNotTreasury)));
+    assert_eq!(c.submit(&h, &qpow_seal(&h, 20, [0x55; 32]), b, t), Err(ChainError::Treasury(TreasuryError::QuantusRewardsNotTreasury)));
 }

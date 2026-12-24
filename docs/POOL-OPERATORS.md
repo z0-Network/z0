@@ -541,14 +541,14 @@ What pools change:
 
 ### 7.5 Parent split (from height `H_split`)
 
-From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is block
-60,000, the height of the 1.2.0 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share
-steps up every 262,800 z0 blocks (a quarter), counted from genesis, so the first step runs from
-60,000 to 262,800:
+From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is the
+height of the next network upgrade (`profile::rules::SPLIT_HEIGHT`). The share opens at 5% for
+two months of z0 blocks, then steps up every 262,800 blocks (a quarter), counted from `H_split`;
+the 90% step runs a month longer, so 100% lands exactly three years in:
 
-| Quarter | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | from 3,153,601 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Miner share | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 50% | 60% | 70% | 80% | 90% | 100% |
+| Blocks from `H_split` | first 175,200 (2 months) | then per 262,800 (a quarter) | | | | | | | | | | | last step + 87,600 | from 3,153,600 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 90% | 100% |
 
 `getanchorstate` shows `parent_split {height, active}` and, per chain, `miner_share_ppm` for
 `next_height`.
@@ -559,7 +559,7 @@ steps up every 262,800 z0 blocks (a quarter), counted from genesis, so the first
    not the parent's.
 2. QPoW. Quantus pays a block to one account, so the split is by Quantus block: block `n` is a
    miner slot when `floor(n * s) > floor((n - 1) * s)` with `s = miner_share_ppm / 1,000,000`.
-   At 15% the slots are 7, 14 and 20 of every 20 blocks. A seal on a miner slot may name any
+   At the opening 5% the slot is block 20 of every 20. A seal on a miner slot may name any
    rewards preimage; every other Quantus block must name the treasury's. `miner_slot` of the
    Quantus chain says whether the next Quantus block is one.
 3. The slots move when the share steps up. Check the slot against the share at the height of

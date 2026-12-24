@@ -1114,23 +1114,24 @@ fn the_ltc_parent_coinbase_always_pays_the_ltc_treasury() {
 fn ltc_parent_and_doge_cochild_split_from_the_split_height() {
     let split = |treasury: Vec<u8>, kept: u64| vec![(50_000 - kept, treasury), (kept, vec![0x51])];
     let h = DOGE_CP + 4;
-    // Block 2 is at the split height: both coinbases keep 15% (7_500 of 50_000) for the miner.
+    // Block 2 is at the split height: both coinbases keep the opening 5% (2_500 of 50_000)
+    // for the miner.
     let (mut c, b1, hs, ltc) = doge_chain_split(2, 2);
     let tip = sha256d(&hs[2]);
-    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 7_500) });
-    submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 7_500), |_| {})).unwrap();
+    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_500) });
+    submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_500), |_| {})).unwrap();
     // One unit more for the miner, on the co-child or on the parent, is refused.
-    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 7_501), |_| {}));
-    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 42_499, required: 42_500 });
-    let greedy = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 7_501) });
-    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &greedy, tip, h, split(doge_treasury(), 7_500), |_| {}));
-    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 42_499, required: 42_500 });
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_501), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_499, required: 47_500 });
+    let greedy = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_501) });
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &greedy, tip, h, split(doge_treasury(), 2_500), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_499, required: 47_500 });
     // One block before the split height the same seal owes everything.
     let (mut c, b1, hs, ltc) = doge_chain_split(2, 3);
     let tip = sha256d(&hs[2]);
-    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 7_500) });
-    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 7_500), |_| {}));
-    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 42_500, required: 50_000 });
+    let lp = Some(LtcParent { prev: ltc, height: LTC_CP + 4, pay: split(ltc_treasury(), 2_500) });
+    let r = submit(&mut c, b1, SCRYPT, G + 120, vec![], LD.to_vec(), |aux, t| doge_cochild_seal(aux, t, &lp, tip, h, split(doge_treasury(), 2_500), |_| {}));
+    assert_eq!(anchor_err(r), AnchorError::Underpaid { paid: 47_500, required: 50_000 });
 }
 
 #[test]

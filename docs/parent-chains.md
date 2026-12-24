@@ -42,11 +42,11 @@ Implemented in `crates/z0-mining/src/treasury.rs` and `anchor.rs` (rule R5). Tes
 
 1. AuxPoW anchors. The parent coinbase always pays its own chain's treasury, on SHA256d and on Scrypt, and so does every declared co-child coinbase. Each must pay the chain's treasury script at least 100% (`share_ppm` 1,000,000) of the larger of the coinbase total and the subsidy at that height. Integer rule: `paid >= ceil(total * share_ppm / 1e6)`.
 2. Quantus. The seal's Quantus header must name the treasury's rewards preimage, so the whole Quantus block reward goes to the treasury account.
-3. Parent split. From the split height (60,000 on main and test) the miner keeps a share of the parent reward that rises every quarter of 262,800 blocks, counted from genesis:
+3. Parent split. From the split height (the next network upgrade on main and test) the miner keeps a share of the parent reward: 5% for the first two months of z0 blocks, then a quarterly ladder counted from the split height, 100% exactly three years in:
 
-| Quarter | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | from 3,153,601 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Miner share | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 50% | 60% | 70% | 80% | 90% | 100% |
+| Blocks from `H_split` | first 175,200 (2 months) | then per 262,800 (a quarter) | | | | | | | | | | | last step + 87,600 | from 3,153,600 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 90% | 100% |
 
    On SHA256d and Scrypt the treasury output carries the rest, rounded up. On Quantus the split is by block: Quantus block `n` is a miner slot when `floor(n * s) > floor((n - 1) * s)`, and only a slot may pay another account. Details and pool steps: `POOL-OPERATORS.md` 7.5.
 4. Below the split height miners and pools are paid in Z0 only for the blocks they seal for z0. A miner keeps a parent-chain reward only by mining that parent block without sealing z0.
