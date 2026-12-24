@@ -5,6 +5,19 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-25
+
+Desktop wallet only. The node, the provers, the key packages and the chain rules are those of
+2.0.0; no network upgrade.
+
+### Changed
+
+- Desktop wallet: a sent payment shows its payment id in the Balance activity list. Every row
+  with an id has a copy button for the full id, and the short id opens the payment on the block
+  explorer. The Send result links the short payment id the same way.
+- Desktop wallet: the explorer address is a setting (Settings, Preferences), by default
+  https://explorer.z0.network.
+
 ## [2.0.0] - 2026-12-23
 
 The Featherweight release: a network upgrade at block 40,320 (26 December 2026). Nodes,
