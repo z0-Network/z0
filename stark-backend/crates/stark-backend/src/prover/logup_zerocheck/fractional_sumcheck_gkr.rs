@@ -64,6 +64,17 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
     evals: &[Frac<SC::EF>],
     assert_zero: bool,
 ) -> Result<(FracSumcheckProof<SC>, Vec<SC::EF>), LogupZerocheckError> {
+    fractional_sumcheck_owned(transcript, evals.to_vec(), assert_zero)
+}
+
+/// [`fractional_sumcheck`] taking the leaves: they become the last layer of the tree without a
+/// copy, and each layer is freed once its round is done. Same proof.
+#[instrument(level = "info", skip_all)]
+pub fn fractional_sumcheck_owned<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>>(
+    transcript: &mut TS,
+    evals: Vec<Frac<SC::EF>>,
+    assert_zero: bool,
+) -> Result<(FracSumcheckProof<SC>, Vec<SC::EF>), LogupZerocheckError> {
     if evals.is_empty() {
         return Ok((
             FracSumcheckProof {
@@ -79,27 +90,17 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
     // sumcheck polys for layers j=2,...,total_rounds
     let mut sumcheck_polys = Vec::with_capacity(total_rounds);
 
-    // segment tree: layer i=0,...,total_rounds starts at 2^i (index 0 unused)
-    let mut tree_evals: Vec<Frac<SC::EF>> = vec![Frac::default(); 2 << total_rounds];
-    tree_evals[(1 << total_rounds)..].copy_from_slice(evals);
-
-    #[cfg(not(feature = "pq128"))]
-    for node_idx in (1..(1 << total_rounds)).rev() {
-        tree_evals[node_idx] = tree_evals[2 * node_idx] + tree_evals[2 * node_idx + 1];
-    }
-    // z0 fork, pq128: the same tree, built layer by layer in parallel (each node depends only on
-    // its two children). Identical values; matters for large extension fields (BabyBear^10).
-    #[cfg(feature = "pq128")]
-    for layer in (0..total_rounds).rev() {
+    // Layer i = 0, ..., total_rounds has 2^i nodes; the leaves are the last layer. Each node
+    // depends only on its two children, so a layer is built in parallel.
+    let mut layers: Vec<Vec<Frac<SC::EF>>> = vec![evals];
+    for _ in 0..total_rounds {
         use p3_maybe_rayon::prelude::*;
-        let (lo, hi) = tree_evals.split_at_mut(2 << layer);
-        let children = &hi[..2 << layer];
-        lo[1 << layer..]
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(k, node)| *node = children[2 * k] + children[2 * k + 1]);
+        let hi = layers.last().unwrap();
+        let lo = (0..hi.len() / 2).into_par_iter().map(|k| hi[2 * k] + hi[2 * k + 1]).collect();
+        layers.push(lo);
     }
-    let frac_sum = tree_evals[1];
+    layers.reverse();
+    let frac_sum = layers[0][0];
     if assert_zero {
         if frac_sum.p != SC::EF::ZERO {
             return Err(LogupZerocheckError::NonZeroRootSum);
@@ -117,10 +118,10 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
     //
     // Round `j = 1` is special since "sumcheck" is directly checked by verifier
     claims_per_layer.push(GkrLayerClaims::<SC> {
-        p_xi_0: tree_evals[2].p,
-        q_xi_0: tree_evals[2].q,
-        p_xi_1: tree_evals[3].p,
-        q_xi_1: tree_evals[3].q,
+        p_xi_0: layers[1][0].p,
+        q_xi_0: layers[1][0].q,
+        p_xi_1: layers[1][1].p,
+        q_xi_1: layers[1][1].q,
     });
     transcript.observe_ext(claims_per_layer[0].p_xi_0);
     transcript.observe_ext(claims_per_layer[0].q_xi_0);
@@ -145,7 +146,9 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
         debug!(gkr_round = round, %lambda);
 
         // Columns are p_j0, q_j0, p_j1, q_j1
-        let segment = &tree_evals[2 * eval_size..4 * eval_size];
+        #[allow(unused_mut)]
+        let mut segment = std::mem::take(&mut layers[round + 1]);
+        debug_assert_eq!(segment.len(), 2 * eval_size);
         #[cfg(not(feature = "pq128"))]
         let mut pq_j_evals = {
             // PERF: use a view instead of re-allocating memory
@@ -158,6 +161,8 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
             }
             ColMajorMatrix::new(pq_j_evals, 4)
         };
+        #[cfg(not(feature = "pq128"))]
+        drop(segment);
         // z0 fork, pq128: the first sumcheck round of the layer reads the tree segment in place
         // and folds straight out of it (no full-size copy of the four columns).
         #[cfg(feature = "pq128")]
@@ -195,7 +200,7 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
                 };
                 #[cfg(feature = "pq128")]
                 let s_evals: [SC::EF; 3] = if sumcheck_round == 0 {
-                    gkr_layer_round_evals_from_tree(&eq_xis.values, segment, lambda)
+                    gkr_layer_round_evals_from_tree(&eq_xis.values, &segment, lambda)
                 } else {
                     gkr_layer_round_evals(&eq_xis.values, &pq_j_evals.values, lambda)
                 };
@@ -207,7 +212,8 @@ pub fn fractional_sumcheck<SC: StarkProtocolConfig, TS: FiatShamirTranscript<SC>
                 let r_round = transcript.sample_ext();
                 #[cfg(feature = "pq128")]
                 if sumcheck_round == 0 {
-                    pq_j_evals = fold_from_tree(segment, r_round);
+                    pq_j_evals = fold_from_tree(&segment, r_round);
+                    segment = Vec::new();
                 } else {
                     pq_j_evals = fold_mle_evals(pq_j_evals, r_round);
                 }
