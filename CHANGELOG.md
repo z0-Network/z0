@@ -5,6 +5,10 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+### Fixed
+
+- Node: `getblocksummary`, `getpoolshare` and the explorer's block records read the header, seal and statements of a block instead of the whole record with its proofs. A node whose block store is not in memory, as after a restart, spent most of a minute per hundred blocks on those calls with the node locked, and every other RPC call and peer waited.
+
 ## [2.0.0] - 2026-12-23
 
 The Featherweight release: a network upgrade at block 40,320 (26 December 2026). Nodes,

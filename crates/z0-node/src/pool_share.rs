@@ -164,7 +164,7 @@ pub fn method(n: &Node, p: &Value) -> Result<Value, String> {
     let last = if to >= from { to.min(from + MAX_BLOCKS - 1) } else { from.saturating_sub(1) };
     let mut rows = Vec::new();
     for height in from..=last {
-        let (id, stored) = n.best_block_at(height).ok_or("block not found")?;
+        let (id, stored, _) = n.best_block_lean_at(height).ok_or("block not found")?;
         let header = ChildHeader::from_bytes(&stored.header).ok_or("bad header")?;
         if from_time.is_some_and(|t| header.time < t) || to_time.is_some_and(|t| header.time > t) {
             continue;

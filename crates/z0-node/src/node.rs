@@ -2357,6 +2357,18 @@ impl Node {
         }
     }
 
+    /// The block at `height` on the best chain without its proofs: the header and seal from
+    /// the record head, the statements from the statements index (the record is read whole
+    /// only where the index has no entry yet), and the stored size of header, seal and body.
+    /// For readers of statements and rewards: a whole block is hashed as it is read, and a
+    /// cold store pays for every proof byte.
+    pub fn best_block_lean_at(&self, height: u64) -> Option<(BlockId, StoredBlock, usize)> {
+        let (id, r) = self.best_ref(height)?;
+        let (header, seal, _) = self.reader.read_head(r).ok()?;
+        let (_, body) = crate::rpc::statements_of(&self.statements, &self.reader, &id, r)?;
+        Some((id, StoredBlock { header, seal, body }, (r.len as usize).saturating_sub(crate::store::HEAD - z0_mining::header::HEADER_BYTES)))
+    }
+
     /// Blocks below the tip before their proofs may be dropped; `None` on an archive node.
     pub fn prune_depth(&self) -> Option<u64> {
         self.prune_depth

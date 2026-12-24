@@ -461,7 +461,7 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
 
 /// The header and statements body of block `id`, stored at `r`: from the statements index, or
 /// read from the store and added to it.
-fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
     if let Some(entry) = index.get(r.offset, id) {
         return Some(entry);
     }
