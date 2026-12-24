@@ -6,6 +6,11 @@ use p3_field::{Field, PrimeCharacteristicRing};
 use p3_util::log2_strict_usize;
 use tracing::instrument;
 
+#[cfg(feature = "shared-preprocessed")]
+use crate::prover::stacked_pcs::{rs_code_matrix, stacked_matrix, MerkleTree};
+#[cfg(not(feature = "shared-preprocessed"))]
+use crate::prover::stacked_pcs::stacked_commit_with;
+
 use crate::{
     air_builders::symbolic::{
         get_symbolic_builder,
@@ -19,10 +24,7 @@ use crate::{
         VerifierSinglePreprocessedData,
     },
     proof::CODEC_VERSION,
-    prover::{
-        stacked_pcs::{stacked_commit_with, StackedPcsData},
-        ColMajorMatrix, MatrixDimensions,
-    },
+    prover::{stacked_pcs::StackedPcsData, ColMajorMatrix, MatrixDimensions},
     AirRef, AnyAir, StarkProtocolConfig, SystemParams,
 };
 
@@ -369,22 +371,22 @@ fn share_preprocessed<SC: StarkProtocolConfig>(
     if order.is_empty() {
         return pk_per_air;
     }
+    // Each AIR's own copy is released as soon as it is read, and the traces before encoding.
     let traces: Vec<ColMajorMatrix<SC::F>> = order
         .iter()
-        .map(|&i| pk_per_air[i].preprocessed_data.as_ref().unwrap().mat_view(0).to_matrix())
+        .map(|&i| pk_per_air[i].preprocessed_data.take().unwrap().mat_view(0).to_matrix())
         .collect();
     let refs: Vec<&ColMajorMatrix<SC::F>> = traces.iter().collect();
-    let (commit, data) = stacked_commit_with(
-        config.hasher(),
-        params.l_skip,
-        params.n_stack,
-        params.log_blowup,
-        params.k_whir(),
-        params.whir.leaf,
-        &refs,
-    )
-    .expect("shared preprocessed commitment");
-    let data = Arc::new(data);
+    let (q_trace, layout) =
+        stacked_matrix(params.l_skip, params.n_stack, &refs).expect("shared preprocessed matrix");
+    drop(refs);
+    drop(traces);
+    let rs_matrix = rs_code_matrix(params.l_skip, params.log_blowup, &q_trace)
+        .expect("shared preprocessed codeword");
+    let tree = MerkleTree::new(config.hasher(), rs_matrix, 1 << params.k_whir(), params.whir.leaf)
+        .expect("shared preprocessed commitment");
+    let commit = tree.root().expect("shared preprocessed commitment");
+    let data = Arc::new(StackedPcsData::new(layout, q_trace, tree));
     for (mat_idx, &i) in order.iter().enumerate() {
         let pk = &mut pk_per_air[i];
         let v = pk.vk.preprocessed_data.as_mut().unwrap();
@@ -406,6 +408,16 @@ impl<SC: StarkProtocolConfig> PrepKeygenData<SC> {
         let preprocessed_trace = BaseAir::<SC::F>::preprocessed_trace(air);
         let vpdata_opt = preprocessed_trace.map(|trace| {
             let trace = ColMajorMatrix::from_row_major(&trace);
+            // the shared commitment replaces this one: keep the stacked trace only
+            #[cfg(feature = "shared-preprocessed")]
+            let (commit, data) = {
+                let _ = hasher;
+                let (q_trace, layout) =
+                    stacked_matrix(params.l_skip, params.n_stack, &[&trace]).unwrap();
+                let tree = MerkleTree::placeholder(1 << params.k_whir());
+                (SC::Digest::default(), StackedPcsData::new(layout, q_trace, tree))
+            };
+            #[cfg(not(feature = "shared-preprocessed"))]
             let (commit, data) = stacked_commit_with(
                 hasher,
                 params.l_skip,
@@ -417,9 +429,6 @@ impl<SC: StarkProtocolConfig> PrepKeygenData<SC> {
             )
             .unwrap();
             debug_assert_eq!(trace.width(), data.mat_view(0).width());
-            // the shared commitment replaces this one: keep the trace, not its codeword
-            #[cfg(feature = "shared-preprocessed")]
-            let data = data.without_tree();
             let vdata = VerifierSinglePreprocessedData {
                 commit,
                 hypercube_dim: log2_strict_usize(trace.height()) as isize - params.l_skip as isize,
