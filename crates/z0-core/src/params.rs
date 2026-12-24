@@ -49,8 +49,8 @@ pub enum RecipientSlot {
 }
 
 /// Height of the next network upgrade: the emission reset and the parent reward split
-/// activate here, together. Provisional until the upgrade is scheduled.
-pub const UPGRADE_HEIGHT: u64 = 175_200;
+/// activate here, together: 12 January 2027 00:00 UTC on the 30 s schedule.
+pub const UPGRADE_HEIGHT: u64 = 89_280;
 
 /// A restart of a geometric base schedule: from `height` the base subsidy starts over at
 /// `initial_atoms` and drops by `ratio` per interval. The interval and the budget stay the

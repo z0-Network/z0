@@ -11,7 +11,7 @@ const V2: &str = include_str!("../../../research/emission/golden_vectors_v2.csv"
 const DEV_GOLDEN: &str = include_str!("../../../research/emission/golden_vectors.csv");
 const DEV_SCHEDULE: &str = include_str!("../../../research/emission/schedule.csv");
 
-const END: u64 = 21_208_832;
+const END: u64 = 25_421_572;
 
 fn atoms(value: u64) -> Amount {
     Amount::from_atomic(value)
