@@ -2768,22 +2768,6 @@ msgstr "Sao chép ID thanh toán"
 msgid "Copy the note commitment"
 msgstr "Sao chép cam kết của ghi chú"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "ID THANH TOÁN"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "ID thanh toán"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "Sao chép ID thanh toán"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "Xem trong trình khám phá"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "Trình khám phá khối"

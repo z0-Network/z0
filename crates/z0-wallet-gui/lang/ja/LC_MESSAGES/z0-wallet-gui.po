@@ -2768,22 +2768,6 @@ msgstr "支払い ID をコピー"
 msgid "Copy the note commitment"
 msgstr "ノートのコミットメントをコピー"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "支払い ID"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "支払い ID"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "支払い ID をコピー"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "エクスプローラーで表示"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "ブロックエクスプローラー"

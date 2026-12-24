@@ -2772,22 +2772,6 @@ msgstr "Kopiuj identyfikator płatności"
 msgid "Copy the note commitment"
 msgstr "Kopiuj zobowiązanie notatki"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "IDENTYFIKATOR PŁATNOŚCI"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "Identyfikator płatności"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "Kopiuj identyfikator płatności"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "Zobacz w eksploratorze"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "Eksplorator bloków"

@@ -2768,22 +2768,6 @@ msgstr "复制付款 ID"
 msgid "Copy the note commitment"
 msgstr "复制票据承诺"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "付款 ID"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "付款 ID"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "复制付款 ID"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "在区块浏览器中查看"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "区块浏览器"

@@ -2770,22 +2770,6 @@ msgstr "Ödeme kimliğini kopyala"
 msgid "Copy the note commitment"
 msgstr "Not taahhüdünü kopyala"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "ÖDEME KİMLİĞİ"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "Ödeme kimliği"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "Ödeme kimliğini kopyala"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "Gezginde görüntüle"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "Blok gezgini"

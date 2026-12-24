@@ -7,7 +7,7 @@ import { Theme } from "../theme.slint";
 import { WalletState, RecipientCheck, ContactRow, PaymentRequestView } from "../state.slint";
 import { Card, Icon, Heading, Title2, Muted, Caption, FieldLabel, PageHeader, Banner, Amount, Pill, ZButton, ButtonKind,
     IconButton, LinkButton, TextField, Field, Chip, Avatar, KeyValue, Divider, ProgressBar, Emblem, Stepper, Dots,
-    FingerprintText, CopyButton } from "../components.slint";
+    FingerprintText } from "../components.slint";
 
 component SectionTitle2 inherits HorizontalLayout {
     spacing: 10px;
@@ -69,6 +69,7 @@ component ProgressView inherits Card {
     callback retry;
     in property <bool> narrow;
     property <int> st: WalletState.send-state;
+    property <bool> linked: (st == 4 || st == 7) && WalletState.send-id != "";
     // Stage for the stepper: 0 build, 1 prove, 2 submit, 3 done.
     property <int> stage: st == 1 ? 0 : st == 2 ? 1 : st == 3 ? 2 : 3;
     pad: 32px;
@@ -121,48 +122,21 @@ component ProgressView inherits Card {
         padding: 6px;
         Dots { dot: 8px; }
     }
-    Text {
+    if !root.linked : Text {
         text: WalletState.send-text;
         color: root.st == 6 ? Theme.danger : Theme.muted;
         font-size: Theme.size-body;
         horizontal-alignment: center;
         wrap: word-wrap;
     }
-    if (root.st == 4 || root.st == 7) && WalletState.send-id != "" : VerticalLayout {
-        spacing: 8px;
-        padding-top: 4px;
-        FieldLabel { text: @tr("PAYMENT ID"); }
-        Rectangle {
-            height: pid.preferred-height + 20px;
-            background: Theme.surface-alt;
-            border-radius: Theme.radius-small;
-            pid := TextInput {
-                x: 12px;
-                y: 10px;
-                width: parent.width - 24px;
-                text: WalletState.send-id;
-                read-only: true;
-                single-line: false;
-                wrap: char-wrap;
-                font-family: Theme.mono;
-                font-size: 11.5px;
-                color: Theme.text;
-                selection-background-color: Theme.accent-line;
-                selection-foreground-color: Theme.text;
-                accessible-label: @tr("Payment ID");
-            }
-        }
-        HorizontalLayout {
-            alignment: center;
-            spacing: 10px;
-            CopyButton { value: WalletState.send-id; idle-text: @tr("Copy payment ID"); small: true; }
-            ZButton {
-                text: @tr("View in explorer");
-                icon: @image-url("../icons/external.svg");
-                small: true;
-                clicked => { WalletState.open-explorer(WalletState.send-id); }
-            }
-        }
+    // The short payment id opens the payment in the explorer.
+    if root.linked : StyledText {
+        text: WalletState.send-styled;
+        default-color: Theme.muted;
+        default-font-size: Theme.size-body;
+        link-color: Theme.link;
+        horizontal-alignment: center;
+        link-clicked(link) => { WalletState.open-explorer(WalletState.send-id); }
     }
     HorizontalLayout {
         alignment: center;

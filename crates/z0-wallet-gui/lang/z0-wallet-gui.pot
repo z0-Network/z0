@@ -2769,22 +2769,6 @@ msgstr ""
 msgid "Copy the note commitment"
 msgstr ""
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr ""
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr ""
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr ""
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr ""
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr ""

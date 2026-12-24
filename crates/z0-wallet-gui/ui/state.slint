@@ -200,8 +200,10 @@ export global WalletState {
     in property <string> vmexe;
     in property <int> send-state;
     in property <string> send-text;
-    // The payment id of the submitted payment (full hex).
+    // The payment id of the submitted payment (full hex), and send-text with its short form
+    // as a link.
     in property <string> send-id;
+    in property <styled-text> send-styled;
     in property <float> send-progress;
     in property <[FeeTier]> fee-tiers;
     in property <string> tip-height: "";

@@ -2772,22 +2772,6 @@ msgstr "Копіювати ID платежу"
 msgid "Copy the note commitment"
 msgstr "Копіювати зобов'язання ноти"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "ID ПЛАТЕЖУ"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "ID платежу"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "Копіювати ID платежу"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "Переглянути в оглядачі"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "Оглядач блоків"

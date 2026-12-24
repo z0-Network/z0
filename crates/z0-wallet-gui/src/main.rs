@@ -487,7 +487,10 @@ fn apply(ui: &AppWindow, ev: Event) {
         }
         Event::Send(st) => {
             s.set_send_state(st.code());
-            s.set_send_text(i18n::t(&st.label()).into());
+            let label = i18n::t(&st.label());
+            let styled = slint::StyledText::from_markdown(&model::send_markdown(&label, st.payment_id()));
+            s.set_send_styled(styled.unwrap_or_else(|_| slint::StyledText::from_plain_text(&label)));
+            s.set_send_text(label.into());
             s.set_send_id(st.payment_id().into());
             if let SendStatus::Proving { percent, .. } = st {
                 s.set_send_progress(f32::from(percent) / 100.0);

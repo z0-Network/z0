@@ -2768,22 +2768,6 @@ msgstr "결제 ID 복사"
 msgid "Copy the note commitment"
 msgstr "노트 커밋먼트 복사"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "결제 ID"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "결제 ID"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "결제 ID 복사"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "탐색기에서 보기"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "블록 탐색기"

@@ -2770,22 +2770,6 @@ msgstr "Copia l'ID del pagamento"
 msgid "Copy the note commitment"
 msgstr "Copia l'impegno della nota"
 
-#: ui/pages/send.slint
-msgid "PAYMENT ID"
-msgstr "ID PAGAMENTO"
-
-#: ui/pages/send.slint
-msgid "Payment ID"
-msgstr "ID pagamento"
-
-#: ui/pages/send.slint
-msgid "Copy payment ID"
-msgstr "Copia ID pagamento"
-
-#: ui/pages/send.slint
-msgid "View in explorer"
-msgstr "Vedi nell'explorer"
-
 #: ui/pages/settings.slint
 msgid "Block explorer"
 msgstr "Block explorer"

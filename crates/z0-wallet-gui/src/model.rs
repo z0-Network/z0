@@ -728,6 +728,31 @@ impl SendStatus {
     }
 }
 
+/// `text` as markdown, with its first `short` turned into a link to `target`.
+pub fn linked_markdown(text: &str, short: &str, target: &str) -> String {
+    let esc = |s: &str| {
+        s.chars().fold(String::new(), |mut out, c| {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+            out
+        })
+    };
+    match text.split_once(short) {
+        Some((head, tail)) if !short.is_empty() => format!("{}[{}]({target}){}", esc(head), esc(short), esc(tail)),
+        _ => esc(text),
+    }
+}
+
+/// The Send result line as markdown: the payment's short id links to it.
+pub fn send_markdown(text: &str, payment_id: &str) -> String {
+    if payment_id.is_empty() {
+        return linked_markdown(text, "", "");
+    }
+    linked_markdown(text, &format::short_hex(payment_id, 6), "payment")
+}
+
 /// Address book rows matching `query`, in label order.
 pub fn contact_rows(book: &AddressBook, query: &str) -> Vec<ContactRow> {
     book.search(query)
@@ -1329,6 +1354,10 @@ mod tests {
         let st = SendStatus::Submitted { id: "ab".repeat(64), valid_until: 36_250, prove_secs: 12 };
         assert_eq!(st.payment_id(), "ab".repeat(64));
         assert_eq!(SendStatus::Queued { at: 9 }.payment_id(), "");
+        let md = send_markdown(&st.label(), st.payment_id());
+        assert!(md.starts_with("Payment [ababab\u{2026}ababab](payment) submitted after 0m12s"), "{md}");
+        assert!(md.contains("height 36\\,250\\."), "{md}");
+        assert_eq!(linked_markdown("a_b *c* [d]", "", ""), "a\\_b \\*c\\* \\[d\\]");
     }
 
     #[test]
