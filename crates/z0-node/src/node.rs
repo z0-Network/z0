@@ -1,10 +1,11 @@
 //! The node: chain + store, templates and submission.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha3::{Digest, Sha3_512};
 
@@ -698,6 +699,29 @@ impl From<StoreError> for NodeError {
     }
 }
 
+/// What a template selection was made from.
+#[derive(Clone, PartialEq, Eq)]
+struct TemplateKey {
+    tip: BlockId,
+    height: u64,
+    mempool: u64,
+    stake: u64,
+    votes: u64,
+}
+
+/// The transactions of the next block as last selected, with the digests the body root is
+/// built from and the fees they pay.
+#[derive(Clone)]
+struct TemplateSelection {
+    key: TemplateKey,
+    payments: Vec<z0_ledger::PaymentTx>,
+    stake: Vec<StakeTx>,
+    aggregate: Option<z0_ledger::aggregate::AggregateSection>,
+    payment_digests: Vec<TxDigests>,
+    stake_digests: Vec<TxDigests>,
+    fees: u64,
+}
+
 /// A block template for one proof family.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateInfo {
@@ -809,6 +833,9 @@ pub struct Node {
     root_check: Option<Arc<crate::aggregation::RememberingRoot>>,
     /// Payments of disconnected blocks, for `return_folded`.
     folded_back: Vec<z0_ledger::PaymentTx>,
+    /// The transactions the last template took, kept while nothing they were chosen from
+    /// changes: a pool asks for a template per miner on every block.
+    template_cache: Mutex<Option<TemplateSelection>>,
     /// Co-child anchor chains whose relayed tip was last seen too old (`note_relay_ages`).
     stale_relays: std::collections::BTreeSet<u8>,
     /// Blocks below the tip before proofs may be dropped (`crate::prune`); `None`: keep all.
@@ -1197,6 +1224,7 @@ impl Node {
             root_worker: None,
             root_check,
             folded_back: vec![],
+            template_cache: Mutex::new(None),
             stale_relays: Default::default(),
             prune_depth,
             prune_past_checkpoint: false,
@@ -1395,10 +1423,9 @@ impl Node {
             }
         };
         // Fees go to the miner: pick the transactions first, then pay share + their fees.
-        let (payments, stake, aggregate) = self.select_for_block(height);
-        let fees = self.chain.ledger().miner_fees(&payments, &stake);
+        let selection = self.template_selection(height, &tip);
         let (reward_outputs, reward_openings) = issuance(&self.params)?
-            .rewards_for_budget_with_payouts(height, &budget, fees, &miner, &split, &credited, &tip)
+            .rewards_for_budget_with_payouts(height, &budget, selection.fees, &miner, &split, &credited, &tip)
             .map_err(NodeError::Params)?;
         // A note version 3 chain carries compact openings: fixed recipients implied, the miner
         // by handle when its address is registered (about 0.3 KB per block instead of 7.5 KB).
@@ -1409,9 +1436,28 @@ impl Node {
             rewards.0.extend(outputs);
             rewards.1.extend(openings);
         }
-        let mut t = self.template_parts(family, rewards, (payments, aggregate), stake, declared, now)?;
+        let mut t = self.template_parts(family, rewards, selection, declared, now)?;
         t.skipped = skipped;
         Ok(t)
+    }
+
+    /// The transactions of the next block with their digests and fees: the last selection
+    /// while the tip and the pools are as they were, else a fresh one. A selection made before
+    /// the root of its payments was ready is made again once aggregation applies.
+    fn template_selection(&self, height: u64, tip: &BlockId) -> TemplateSelection {
+        let key = TemplateKey { tip: *tip, height, mempool: self.mempool.revision(), stake: self.stake_pool.revision(), votes: self.vote_pool.revision() };
+        let folds = self.root_worker.is_some() && self.chain.ledger().aggregation_rules().is_some_and(|r| r.active_at(height));
+        let mut cache = self.template_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = cache.as_ref().filter(|s| s.key == key && (s.aggregate.is_some() || !folds)) {
+            return s.clone();
+        }
+        let (payments, stake, aggregate) = self.select_for_block(height);
+        let fees = self.chain.ledger().miner_fees(&payments, &stake);
+        let payment_digests = self.mempool.digests_for(&payments);
+        let stake_digests = self.stake_pool.digests_for(&stake);
+        let s = TemplateSelection { key, payments, stake, aggregate, payment_digests, stake_digests, fees };
+        *cache = Some(s.clone());
+        s
     }
 
     /// Parent anchoring: admit headers of anchor chain `chain` from this node's header feed
@@ -1686,16 +1732,15 @@ impl Node {
         (reward_outputs, reward_openings): (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
-        let (payments, stake, aggregate) = self.select_for_block(self.height() + 1);
-        self.template_parts(family, (reward_outputs, reward_openings), (payments, aggregate), stake, &[], now)
+        let selection = self.template_selection(self.height() + 1, &self.chain.ledger().tip_id());
+        self.template_parts(family, (reward_outputs, reward_openings), selection, &[], now)
     }
 
     fn template_parts(
         &self,
         family: ProofFamily,
         (reward_outputs, reward_openings): (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
-        (payments, aggregate): (Vec<z0_ledger::PaymentTx>, Option<z0_ledger::aggregate::AggregateSection>),
-        stake: Vec<z0_ledger::stake::StakeTx>,
+        selection: TemplateSelection,
         declared: &[(u8, u8)],
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
@@ -1705,6 +1750,7 @@ impl Node {
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
+        let TemplateSelection { payments, stake, aggregate, payment_digests, stake_digests, .. } = selection;
         let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate };
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
@@ -1715,7 +1761,10 @@ impl Node {
             return Err(NodeError::FamilyResting { until: time - work.future_limit });
         }
         let relay = self.relay_batches(time);
-        let header = self.chain.template_anchored(&tip, index, &body, &stake, &relay, declared, time).map_err(NodeError::Rejected)?;
+        let header = self
+            .chain
+            .template_from_digests(&tip, index, &body, &stake, &payment_digests, &stake_digests, &relay, declared, time)
+            .map_err(NodeError::Rejected)?;
         body.header_commitment = header.commitment();
         let commitment = header.aux_hash();
         let target_be = header.target_value().to_be_bytes().expect("target < 2^256");
@@ -2563,11 +2612,48 @@ impl Incoming {
 /// The node behind `m`. A thread that panicked while holding it may have left the chain state
 /// half updated, so the process ends instead of going on with it: the next start replays the
 /// store, and the service manager starts it again.
-pub fn lock_node(m: &Mutex<Node>) -> MutexGuard<'_, Node> {
-    m.lock().unwrap_or_else(|_| {
+pub fn lock_node(m: &Mutex<Node>) -> NodeGuard<'_> {
+    let guard = m.lock().unwrap_or_else(|_| {
         eprintln!("z0d: a thread failed while holding the node; exiting, the next start replays the store");
         std::process::exit(70)
-    })
+    });
+    NodeGuard { guard, since: Instant::now() }
+}
+
+/// The node under its lock. With `Z0D_LOCK_TRACE` set to a number of milliseconds, a hold
+/// longer than that is reported with the stack that released it.
+pub struct NodeGuard<'a> {
+    guard: MutexGuard<'a, Node>,
+    since: Instant,
+}
+
+impl Deref for NodeGuard<'_> {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.guard
+    }
+}
+
+impl DerefMut for NodeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Node {
+        &mut self.guard
+    }
+}
+
+impl Drop for NodeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(limit) = lock_trace() {
+            let held = self.since.elapsed();
+            if held >= limit {
+                eprintln!("z0d: node lock held {:.2} s, released at\n{}", held.as_secs_f64(), std::backtrace::Backtrace::force_capture());
+            }
+        }
+    }
+}
+
+fn lock_trace() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("Z0D_LOCK_TRACE").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_millis))
 }
 
 /// Submit a block with the node lock held for validation only: decoding and hashing happen

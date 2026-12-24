@@ -70,6 +70,8 @@ pub const MAX_POOLED_VOTES: usize = 2400;
 pub struct VotePool {
     links: BTreeMap<(u64, u64, Vec<u8>), (VoteLink, BTreeMap<u32, Entry>)>,
     ids: HashMap<Digest64, ((u64, u64, Vec<u8>), u32)>,
+    /// Changes with every admission, prune and embargo change.
+    revision: u64,
 }
 
 fn link_key(l: &VoteLink) -> (u64, u64, Vec<u8>) {
@@ -114,6 +116,7 @@ impl VotePool {
         let weight = ledger.check_vote(&batch).map_err(|r| StakeRefusal::Invalid(StakeReject::Vote(r)))?;
         self.links.entry(key.clone()).or_insert_with(|| (batch.link, BTreeMap::new())).1.insert(index, Entry { id, signature, embargoed: false });
         self.ids.insert(id, (key, index));
+        self.revision += 1;
         let summary = StakeSummary {
             kind: StakeKind::VoteBatch,
             nullifiers: vec![],
@@ -151,11 +154,19 @@ impl VotePool {
         let Some((key, index)) = self.ids.get(id).cloned() else { return false };
         match self.links.get_mut(&key).and_then(|(_, e)| e.get_mut(&index)) {
             Some(e) => {
-                e.embargoed = on;
+                if e.embargoed != on {
+                    e.embargoed = on;
+                    self.revision += 1;
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Changes whenever the batches a template may take change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn is_embargoed(&self, id: &Digest64) -> bool {
@@ -191,6 +202,9 @@ impl VotePool {
                     drop.push((key.clone(), *index, e.id));
                 }
             }
+        }
+        if !drop.is_empty() {
+            self.revision += 1;
         }
         for (key, index, id) in drop {
             self.ids.remove(&id);

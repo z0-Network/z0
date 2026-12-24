@@ -8,6 +8,15 @@ are listed with the height or genesis at which they take effect.
 ### Fixed
 
 - Node: `getblocksummary`, `getpoolshare` and the explorer's block records read the header, seal and statements of a block instead of the whole record with its proofs. A node whose block store is not in memory, as after a restart, spent most of a minute per hundred blocks on those calls with the node locked, and every other RPC call and peer waited.
+- Node: `getblocktemplate` keeps the transactions it selected, with their digests from
+  admission, while the tip and the pools are unchanged. A pool that asks for a template per
+  miner on every block had each call select the payments again, encode them to measure
+  them and hash every proof for the body root, all with the node locked.
+
+### Added
+
+- Node: `Z0D_LOCK_TRACE=<milliseconds>` reports every hold of the node lock longer than that
+  with the stack that released it.
 
 ## [2.0.0] - 2026-12-23
 
