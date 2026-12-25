@@ -80,7 +80,7 @@ pub use archived::ArchiveCounts;
 pub use commitment::ChainState;
 pub use history::HistoryProof;
 pub use registry::{BurnKind, BurnRecord, RegistryEntry, RegistryParams, RegistryReject};
-pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, DurableLedger, JournalError, RecoveryReport};
+pub use journal::{decode_block_body, decode_body, encode_block_body, encode_body, encode_reward_parts, encode_transaction_parts, DurableLedger, JournalError, RecoveryReport};
 pub use stake::{
     decode_stake_context, BondRecord, EvidenceStatement, NoStakeVerifier, SlashRecord, StakeContext, StakeKind, UnbondRecord, StakeParams, StakeProofVerifier, StakeReject,
     StakeSuite, StakeSummary, StakeTx, Tally, VoteRecord, DEFAULT_STAKE_PROOF_SUITE,

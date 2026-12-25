@@ -14,7 +14,7 @@ use z0_ledger::{
     block_id_full, block_id_of_digest, decode_block_body, encode_block_body, encode_body, BlockBody, BlockId, BodyDigest, ChainParams,
     BodySource, LedgerError, PaymentProofVerifier, PaymentTx, RewardPolicy, StakeTx,
 };
-use z0_mining::header::{ChildHeader, TxDigests};
+use z0_mining::header::{body_root_from_digests, ChildHeader, TxDigests};
 use z0_mining::parents::ProofFamily;
 use z0_mining::relay::RelayBatch;
 use z0_mining::{BlockSeal, Chain, ChainError, Submitted};
@@ -711,16 +711,71 @@ struct TemplateKey {
 
 /// The transactions of the next block as last selected, with the digests the body root is
 /// built from and the fees they pay.
-#[derive(Clone)]
 struct TemplateSelection {
     key: TemplateKey,
-    payments: Vec<z0_ledger::PaymentTx>,
+    /// Names these transactions: the body root of a block with them and no rewards.
+    id: Digest64,
+    payments: Vec<Arc<z0_ledger::PaymentTx>>,
     stake: Vec<StakeTx>,
     aggregate: Option<z0_ledger::aggregate::AggregateSection>,
     payment_digests: Vec<TxDigests>,
     stake_digests: Vec<TxDigests>,
     fees: u64,
 }
+
+impl TemplateSelection {
+    /// The body with `rewards` and these transactions, without the bytes of statements and
+    /// proofs: enough for the body root when their digests are supplied.
+    fn outline(&self, (reward_outputs, reward_openings): (Vec<Digest64>, Vec<Vec<u8>>)) -> BlockBody {
+        let bare = |t: &Arc<z0_ledger::PaymentTx>| z0_ledger::PaymentTx { statement: vec![], proof: vec![], reference_height: t.reference_height, proof_suite: t.proof_suite };
+        BlockBody { header_commitment: [0; 64], reward_outputs, payments: self.payments.iter().map(bare).collect(), reward_openings, aggregate: self.aggregate.clone() }
+    }
+}
+
+/// The transactions several templates share (`Node::template_split`).
+#[derive(Clone)]
+pub struct TemplateTxs(Arc<TemplateSelection>);
+
+impl TemplateTxs {
+    pub fn id(&self) -> &Digest64 {
+        &self.0.id
+    }
+
+    pub fn payments(&self) -> usize {
+        self.0.payments.len()
+    }
+
+    pub fn stake(&self) -> usize {
+        self.0.stake.len()
+    }
+
+    /// Bytes of their two parts of the block body.
+    pub fn bytes(&self) -> usize {
+        let s = &self.0;
+        let list = 4 + s.payments.iter().map(|t| 24 + t.statement.len() + t.proof.len()).sum::<usize>();
+        list + self.tail().len()
+    }
+
+    fn tail(&self) -> Vec<u8> {
+        let outline = self.0.outline(Default::default());
+        z0_ledger::encode_transaction_parts(&outline.payments, &self.0.stake, self.0.aggregate.as_ref()).1
+    }
+
+    /// Their two parts of the block body (`z0_ledger::encode_transaction_parts`).
+    pub fn parts(&self) -> (Vec<u8>, Vec<u8>) {
+        let payments: Vec<z0_ledger::PaymentTx> = self.0.payments.iter().map(|t| (**t).clone()).collect();
+        z0_ledger::encode_transaction_parts(&payments, &self.0.stake, self.0.aggregate.as_ref())
+    }
+
+    /// The whole body with the reward parts of one template.
+    pub fn body(&self, head: &[u8], openings: &[u8]) -> Vec<u8> {
+        let (payments, tail) = self.parts();
+        [head, &payments, openings, &tail].concat()
+    }
+}
+
+/// Transactions of handed out split templates kept for `submitblock`.
+const KEPT_TEMPLATE_TXS: usize = 64;
 
 /// A block template for one proof family.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -835,7 +890,10 @@ pub struct Node {
     folded_back: Vec<z0_ledger::PaymentTx>,
     /// The transactions the last template took, kept while nothing they were chosen from
     /// changes: a pool asks for a template per miner on every block.
-    template_cache: Mutex<Option<TemplateSelection>>,
+    template_cache: Mutex<Option<Arc<TemplateSelection>>>,
+    /// The transactions of split templates for the current tip and its parent, oldest first.
+    /// A payment in several of them is held once.
+    template_txs: Mutex<VecDeque<Arc<TemplateSelection>>>,
     /// Co-child anchor chains whose relayed tip was last seen too old (`note_relay_ages`).
     stale_relays: std::collections::BTreeSet<u8>,
     /// Blocks below the tip before proofs may be dropped (`crate::prune`); `None`: keep all.
@@ -1225,6 +1283,7 @@ impl Node {
             root_check,
             folded_back: vec![],
             template_cache: Mutex::new(None),
+            template_txs: Mutex::default(),
             stale_relays: Default::default(),
             prune_depth,
             prune_past_checkpoint: false,
@@ -1399,6 +1458,55 @@ impl Node {
         declared: &[(u8, u8)],
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
+        let (mut t, selection) = self.template_rewards(family, payout, payouts, credits, declared, now)?;
+        t.body.payments = selection.payments.iter().map(|t| (**t).clone()).collect();
+        t.stake = selection.stake.clone();
+        Ok(t)
+    }
+
+    /// As `template_payouts`, with the transactions apart: the body of the template holds the
+    /// rewards only, and templates made while the tip and the pools are unchanged share one
+    /// `TemplateTxs`. `template_txs` finds it again by its id.
+    pub fn template_split(
+        &self,
+        family: ProofFamily,
+        payout: &str,
+        payouts: &[(String, u64)],
+        credits: &[(String, u64)],
+        declared: &[(u8, u8)],
+        now: u64,
+    ) -> Result<(TemplateInfo, TemplateTxs), NodeError> {
+        let (mut t, selection) = self.template_rewards(family, payout, payouts, credits, declared, now)?;
+        t.body.payments.clear();
+        t.body.aggregate = None;
+        let mut kept = self.template_txs.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.iter().any(|s| s.id == selection.id && s.key.tip == selection.key.tip) {
+            let parent = self.chain.header_link(&selection.key.tip).map(|(parent, _)| parent);
+            kept.retain(|s| s.key.tip == selection.key.tip || Some(s.key.tip) == parent);
+            if kept.len() == KEPT_TEMPLATE_TXS {
+                kept.pop_front();
+            }
+            kept.push_back(selection.clone());
+        }
+        Ok((t, TemplateTxs(selection)))
+    }
+
+    /// The transactions of a split template of the current tip or its parent.
+    pub fn template_txs(&self, id: &Digest64) -> Option<TemplateTxs> {
+        let kept = self.template_txs.lock().unwrap_or_else(|e| e.into_inner());
+        kept.iter().find(|s| s.id == *id).cloned().map(TemplateTxs)
+    }
+
+    /// A template whose body holds the rewards and an outline of its transactions.
+    fn template_rewards(
+        &self,
+        family: ProofFamily,
+        payout: &str,
+        payouts: &[(String, u64)],
+        credits: &[(String, u64)],
+        declared: &[(u8, u8)],
+        now: u64,
+    ) -> Result<(TemplateInfo, Arc<TemplateSelection>), NodeError> {
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
         // Epoch staking model: the open staking budgets are reserved before the subsidy is clipped.
@@ -1436,15 +1544,15 @@ impl Node {
             rewards.0.extend(outputs);
             rewards.1.extend(openings);
         }
-        let mut t = self.template_parts(family, rewards, selection, declared, now)?;
+        let mut t = self.template_parts(family, rewards, &selection, declared, now)?;
         t.skipped = skipped;
-        Ok(t)
+        Ok((t, selection))
     }
 
     /// The transactions of the next block with their digests and fees: the last selection
     /// while the tip and the pools are as they were, else a fresh one. A selection made before
     /// the root of its payments was ready is made again once aggregation applies.
-    fn template_selection(&self, height: u64, tip: &BlockId) -> TemplateSelection {
+    fn template_selection(&self, height: u64, tip: &BlockId) -> Arc<TemplateSelection> {
         let key = TemplateKey { tip: *tip, height, mempool: self.mempool.revision(), stake: self.stake_pool.revision(), votes: self.vote_pool.revision() };
         let folds = self.root_worker.is_some() && self.chain.ledger().aggregation_rules().is_some_and(|r| r.active_at(height));
         let mut cache = self.template_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1455,9 +1563,24 @@ impl Node {
         let fees = self.chain.ledger().miner_fees(&payments, &stake);
         let payment_digests = self.mempool.digests_for(&payments);
         let stake_digests = self.stake_pool.digests_for(&stake);
-        let s = TemplateSelection { key, payments, stake, aggregate, payment_digests, stake_digests, fees };
+        let payments = self.shared_payments(payments, &payment_digests);
+        let mut s = TemplateSelection { key, id: [0; 64], payments, stake, aggregate, payment_digests, stake_digests, fees };
+        s.id = body_root_from_digests(&s.outline(Default::default()), &s.stake, &s.payment_digests, &s.stake_digests, None).expect("a digest pair per transaction");
+        let s = Arc::new(s);
         *cache = Some(s.clone());
         s
+    }
+
+    /// `payments`, each as the kept selections hold it where one of them does.
+    fn shared_payments(&self, payments: Vec<z0_ledger::PaymentTx>, digests: &[TxDigests]) -> Vec<Arc<z0_ledger::PaymentTx>> {
+        let kept = self.template_txs.lock().unwrap_or_else(|e| e.into_inner());
+        let held: HashMap<(&Digest64, &Digest64), &Arc<z0_ledger::PaymentTx>> =
+            kept.iter().flat_map(|s| s.payment_digests.iter().zip(&s.payments)).map(|(d, t)| ((&d.statement, &d.proof), t)).collect();
+        let same = |t: z0_ledger::PaymentTx, d: &TxDigests| match held.get(&(&d.statement, &d.proof)) {
+            Some(h) if (h.reference_height, h.proof_suite) == (t.reference_height, t.proof_suite) => (*h).clone(),
+            _ => Arc::new(t),
+        };
+        payments.into_iter().zip(digests).map(|(t, d)| same(t, d)).collect()
     }
 
     /// Parent anchoring: admit headers of anchor chain `chain` from this node's header feed
@@ -1733,14 +1856,17 @@ impl Node {
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
         let selection = self.template_selection(self.height() + 1, &self.chain.ledger().tip_id());
-        self.template_parts(family, (reward_outputs, reward_openings), selection, &[], now)
+        let mut t = self.template_parts(family, (reward_outputs, reward_openings), &selection, &[], now)?;
+        t.body.payments = selection.payments.iter().map(|t| (**t).clone()).collect();
+        t.stake = selection.stake.clone();
+        Ok(t)
     }
 
     fn template_parts(
         &self,
         family: ProofFamily,
-        (reward_outputs, reward_openings): (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
-        selection: TemplateSelection,
+        rewards: (Vec<z0_relation::Digest64>, Vec<Vec<u8>>),
+        selection: &TemplateSelection,
         declared: &[(u8, u8)],
         now: u64,
     ) -> Result<TemplateInfo, NodeError> {
@@ -1750,8 +1876,7 @@ impl Node {
         let index = self.chain.family_index(family).ok_or(NodeError::Rejected(ChainError::BadFamily))?;
         let height = self.height() + 1;
         let tip = self.chain.ledger().tip_id();
-        let TemplateSelection { payments, stake, aggregate, payment_digests, stake_digests, .. } = selection;
-        let mut body = BlockBody { header_commitment: [0; 64], reward_outputs, payments, reward_openings, aggregate };
+        let mut body = selection.outline(rewards);
         // The local clock, or the earliest time the median and the family spacing allow.
         let time = now.max(self.last_time + 1).max(self.chain.min_time(&tip, index).map_err(NodeError::Rejected)?);
         // The family spacing can push the earliest time past the future limit, and such a block
@@ -1763,12 +1888,12 @@ impl Node {
         let relay = self.relay_batches(time);
         let header = self
             .chain
-            .template_from_digests(&tip, index, &body, &stake, &payment_digests, &stake_digests, &relay, declared, time)
+            .template_from_digests(&tip, index, &body, &selection.stake, &selection.payment_digests, &selection.stake_digests, &relay, declared, time)
             .map_err(NodeError::Rejected)?;
         body.header_commitment = header.commitment();
         let commitment = header.aux_hash();
         let target_be = header.target_value().to_be_bytes().expect("target < 2^256");
-        Ok(TemplateInfo { family, height, header, body, stake, commitment, target_be, relay, declared: declared.to_vec(), skipped: vec![] })
+        Ok(TemplateInfo { family, height, header, body, stake: vec![], commitment, target_be, relay, declared: declared.to_vec(), skipped: vec![] })
     }
 
     /// Validate and store a block. Only accepted blocks are written to disk.

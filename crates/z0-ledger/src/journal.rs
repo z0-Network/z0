@@ -319,24 +319,60 @@ fn apply_record(ledger: &mut Ledger, kind: u8, payload: &[u8]) -> Result<(), App
 fn encode_accept(parent: &BlockId, body: &BlockBody, stake: &[StakeTx]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(parent);
+    write_head(&mut out, body);
+    write_payments(&mut out, &body.payments);
+    write_openings(&mut out, body);
+    write_tail(&mut out, &body.payments, stake, body.aggregate.as_ref());
+    out
+}
+
+/// The body encoding in the parts a producer handles apart: the reward parts differ per payout,
+/// the others are the same for every block with these transactions. [`encode_block_body`] is
+/// `head || payments || openings || tail`.
+pub fn encode_reward_parts(body: &BlockBody) -> (Vec<u8>, Vec<u8>) {
+    let (mut head, mut openings) = (Vec::new(), Vec::new());
+    write_head(&mut head, body);
+    write_openings(&mut openings, body);
+    (head, openings)
+}
+
+/// The `payments` and `tail` parts of the body encoding, see [`encode_reward_parts`].
+pub fn encode_transaction_parts(payments: &[PaymentTx], stake: &[StakeTx], aggregate: Option<&crate::aggregate::AggregateSection>) -> (Vec<u8>, Vec<u8>) {
+    let (mut list, mut tail) = (Vec::new(), Vec::new());
+    list.reserve_exact(4 + payments.iter().map(|t| 24 + t.statement.len() + t.proof.len()).sum::<usize>());
+    write_payments(&mut list, payments);
+    write_tail(&mut tail, payments, stake, aggregate);
+    (list, tail)
+}
+
+fn write_head(out: &mut Vec<u8>, body: &BlockBody) {
     out.extend_from_slice(&body.header_commitment);
     out.extend_from_slice(&(body.reward_outputs.len() as u32).to_be_bytes());
     for c in &body.reward_outputs {
         out.extend_from_slice(c);
     }
-    out.extend_from_slice(&(body.payments.len() as u32).to_be_bytes());
-    for tx in &body.payments {
+}
+
+fn write_payments(out: &mut Vec<u8>, payments: &[PaymentTx]) {
+    out.extend_from_slice(&(payments.len() as u32).to_be_bytes());
+    for tx in payments {
         out.extend_from_slice(&(tx.statement.len() as u64).to_be_bytes());
         out.extend_from_slice(&tx.statement);
         out.extend_from_slice(&(tx.proof.len() as u64).to_be_bytes());
         out.extend_from_slice(&tx.proof);
         out.extend_from_slice(&tx.reference_height.to_be_bytes());
     }
+}
+
+fn write_openings(out: &mut Vec<u8>, body: &BlockBody) {
     out.extend_from_slice(&(body.reward_openings.len() as u32).to_be_bytes());
     for o in &body.reward_openings {
         out.extend_from_slice(&(o.len() as u32).to_be_bytes());
         out.extend_from_slice(o);
     }
+}
+
+fn write_tail(out: &mut Vec<u8>, payments: &[PaymentTx], stake: &[StakeTx], aggregate: Option<&crate::aggregate::AggregateSection>) {
     if !stake.is_empty() {
         out.extend_from_slice(&(stake.len() as u32).to_be_bytes());
         for tx in stake {
@@ -350,7 +386,7 @@ fn encode_accept(parent: &BlockId, body: &BlockBody, stake: &[StakeTx]) -> Vec<u
     }
     // Optional payment-suite section (AG-1): present only when a payment is not suite 1, so
     // every pre-suite body keeps its exact bytes. Marker 0xFFFFFFFF (never a stake count).
-    let suites = crate::non_default_suites(&body.payments);
+    let suites = crate::non_default_suites(payments);
     if !suites.is_empty() {
         out.extend_from_slice(&SUITES_MARKER.to_be_bytes());
         out.extend_from_slice(&(suites.len() as u32).to_be_bytes());
@@ -371,11 +407,10 @@ fn encode_accept(parent: &BlockId, body: &BlockBody, stake: &[StakeTx]) -> Vec<u
         }
     }
     // Optional aggregate section, last. Marker 0xFFFFFFFD (never a stake count).
-    if let Some(a) = &body.aggregate {
+    if let Some(a) = aggregate {
         out.extend_from_slice(&AGGREGATE_MARKER.to_be_bytes());
-        a.encode_into(&mut out);
+        a.encode_into(out);
     }
-    out
 }
 
 const SUITES_MARKER: u32 = u32::MAX;

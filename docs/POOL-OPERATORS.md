@@ -80,6 +80,7 @@ Builds a block on the current tip for one family.
 | `payout` | string | yes | z0 address (long or short) or hex recipient capability; receives the miner amount that `payouts` does not assign |
 | `anchors` | array | for a valid block on main and test | `[{"kind": "parent" or "cochild", "chain": <registry id>}]`, at most 8, in the order the seal will carry them |
 | `payouts` | array | no | `[{"to": <address>, "atoms": <integer>, "credit": <bool, optional>}]`, section 10 |
+| `split` | bool | no | `true`: leave the transactions out of the answer (section 3.1.1) |
 
 Request:
 
@@ -132,6 +133,22 @@ Notes:
 4. While the finality conflict alarm is raised (`deployment.md` section 6), no template is given out.
 5. While `cochild_ready` is false, take the template again without the Dogecoin `cochild` declaration and drop Dogecoin from the merged-mining tree (section 6.4).
 
+#### 3.1.1 Templates without their transactions
+
+Templates on one tip carry the same payments and stake transactions whatever their payout. With `"split": true` the answer has these fields in place of `body_hex`:
+
+| Field | Meaning |
+|---|---|
+| `txs_id` | Id of the block's transactions, 64 bytes hex. Equal for every template with the same transactions. |
+| `txs_bytes` | Size of those transactions in the body. |
+| `payments` | Number of payments among them. |
+| `head_hex` | The body up to its payments: the reward outputs of this template. |
+| `openings_hex` | The reward openings, which follow the payments. |
+
+`gettemplatetxs {"txs_id": ...}` returns `{"txs_id", "payments_hex", "tail_hex"}`. Call it once per new `txs_id`. The whole body is `head_hex + payments_hex + openings_hex + tail_hex`.
+
+The node keeps the transactions of templates on its tip and on the block before it, the latest 64 sets. Keep `payments_hex` and `tail_hex` as long as jobs of that `txs_id` are open: a node that restarted or moved on answers `unknown txs_id`, and the block is then submitted with `body_hex`.
+
 ### 3.2 submitblock
 
 | Parameter | Type | Meaning |
@@ -139,6 +156,8 @@ Notes:
 | `header_hex` | hex | From the template, unchanged |
 | `seal_hex` | hex | The block seal (section 8.5) |
 | `body_hex` | hex | From the template, unchanged |
+
+For a split template, `txs_id`, `head_hex` and `openings_hex` replace `body_hex`. On the error `unknown txs_id`, submit the same header and seal with the whole `body_hex`.
 
 ```json
 {"method": "submitblock", "params": {"header_hex": "02000000...", "seal_hex": "03...", "body_hex": "..."}}

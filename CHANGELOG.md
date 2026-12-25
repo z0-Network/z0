@@ -17,6 +17,10 @@ are listed with the height or genesis at which they take effect.
 
 ### Added
 
+- Node: `getblocktemplate` with `split: true` answers with the header, the reward parts of
+  the body and the id of its transactions instead of the whole body. `gettemplatetxs` gives
+  the transactions once per id and `submitblock` takes the id in place of them, so a pool
+  with a template per miner no longer moves the same payments for each one.
 - Node: `Z0D_LOCK_TRACE=<milliseconds>` reports every hold of the node lock longer than that
   with the stack that released it.
 

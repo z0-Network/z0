@@ -76,5 +76,5 @@ pub mod votes;
 pub mod wire;
 pub mod witness;
 
-pub use node::{submit_payment, submit_stake, Node, NodeError, TemplateInfo};
+pub use node::{submit_payment, submit_stake, Node, NodeError, TemplateInfo, TemplateTxs};
 pub use params::NetworkParams;
