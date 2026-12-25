@@ -173,6 +173,32 @@ fn admitted_payment_is_mined_and_spent() {
     assert_eq!(submit(&node, &payment(&node, &[2], 5)).unwrap_err(), "refused: nullifier already spent");
 }
 
+/// A node that rebuilds its explorer index from the block records on disk, where the
+/// statements index keeps the payments without their proofs, still finds a mined payment
+/// by its id.
+#[test]
+fn reopened_node_finds_a_mined_payment_by_id() {
+    let d = dir("reopened");
+    let node = Mutex::new(Node::open_with_verifier(&d, params(), Arc::new(ContextBound)).unwrap().0);
+    let p = payment(&node, &[3, 4], 5);
+    let id = submit(&node, &p).unwrap()["id"].clone();
+    let t = template(&node, T0 + 60);
+    assert_eq!(mine_template(&node, &t, T0 + 60), Submitted::Extended);
+    let status = |node: &Mutex<Node>| rpc::handle(node, &json!({"method": "gettxstatus", "params": {"id": id}}))["result"].clone();
+    let before = status(&node);
+    assert_eq!((before["found"].as_bool(), before["height"].as_u64()), (Some(true), Some(1)));
+    // The statements index has the block now, without proofs.
+    rpc::handle(&node, &json!({"method": "getblocksummary", "params": {"from": 1, "count": 1}}));
+    drop(node);
+    let node = Mutex::new(Node::open_with_verifier(&d, params(), Arc::new(ContextBound)).unwrap().0);
+    let after = status(&node);
+    assert_eq!(after["found"], true, "{after}");
+    assert_eq!(after["height"], 1);
+    assert_eq!(after["block_id"], before["block_id"]);
+    let b = rpc::handle(&node, &json!({"method": "getblockinfo", "params": {"height": 1}}))["result"].clone();
+    assert_eq!(b["payments"][0]["id"], id);
+}
+
 #[test]
 fn refusal_paths() {
     let node = open("refuse");
