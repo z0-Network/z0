@@ -565,7 +565,11 @@ z0-wallet recover-bonds                    # after a restore
   epoch's reward, exactly `floor(D*B_{E-1}/W_elig(E))` (`issuance.md`), to a fresh capability
   of this wallet (derived per bond and epoch) as a `staking` reward note. It matures after the
   reward maturity: 20,160 blocks (about 7 days) on main, 2,880 on test. `sync` finds the notes;
-  `bonds` and the GUI list them. Spending one uses its derived keys automatically.
+  `bonds` and the GUI list them. Spending one uses its derived keys automatically. From block
+  89,280 the attestation names the bond's finality voting key and the reward is that key's share:
+  the full amount when the key voted in every key period of the epoch before, a half when it
+  voted in half of them, nothing when it cast no vote (the daemon then logs `unpaid` and skips
+  the proof). A wallet or voter that is online all the time collects the whole reward.
 * **Unstake.** The unbond request (mined in epoch E, signed by the owner key, no fee) stops the
   bond counting from E + 1; the bond can exit from E + 8, so the coins are back 7 to 8 days after
   the request. `withdraw` returns `denomination - fee` as an ordinary payment note, with no

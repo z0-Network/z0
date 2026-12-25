@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
 use z0_crypto::{AuthorizationKey, Context, RecipientKey, SealedNote};
-use z0_ledger::finality::{VoteLink, VoteSigner};
-use z0_relation::ChainId;
+use z0_ledger::finality::{key_id, VoteLink, VoteSigner};
+use z0_relation::{ChainId, Digest64};
 use zeroize::Zeroizing;
 
 use crate::node::NodeRpc;
@@ -160,6 +160,21 @@ impl VoterKey {
         Zeroizing::new(hash(&[SESSION_DOMAIN, self.0.as_slice(), chain, bond, &week.to_be_bytes()]))
     }
 
+    /// The pairing a signing request is authenticated with; `None` if it carries none or its
+    /// MAC is wrong.
+    fn pairing_of_sign(&self, req: &SignRequest) -> Option<[u8; 8]> {
+        let id: [u8; 8] = hex::decode(req.pairing.as_ref()?).ok()?.try_into().ok()?;
+        let mac = hex::decode(req.mac.as_ref()?).ok()?;
+        same(&mac, &sign_request_mac(&self.pairing_key(&id), req)).then_some(id)
+    }
+
+    /// Sign the claim binding `message` with the weekly key of `bond` for `week`.
+    pub fn sign_binding(&self, chain: &ChainId, bond: &[u8; 32], week: u64, message: &Digest64) -> Result<SignAnswer, WalletError> {
+        let signer = VoteSigner::from_seed(&self.session_seed(chain, bond, week));
+        let signature = signer.sign_binding(message).map_err(WalletError::Keys)?;
+        Ok(SignAnswer { key_id: hex::encode(key_id(&signer.public_key())), signature: hex::encode(signature) })
+    }
+
     /// The sealed and signed public keys for `req`.
     pub fn answer(&self, chain: &ChainId, req: &KeyRequest) -> Result<KeyAnswer, WalletError> {
         if req.chain_id != hex::encode(chain) {
@@ -223,6 +238,32 @@ impl KeyRequest {
 pub struct KeyAnswer {
     pub signing_public_key: String,
     pub sealed: String,
+}
+
+/// A wallet's request that the voter's weekly key of `bond` for `week` sign the claim binding
+/// `message` (`z0_stake::voter_binding_message`, hex), signed by a pairing like a key request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignRequest {
+    pub chain_id: String,
+    pub week: u64,
+    pub bond: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+}
+
+fn sign_request_mac(key: &[u8; 32], req: &SignRequest) -> [u8; 32] {
+    let unsigned = SignRequest { mac: None, ..req.clone() };
+    hash(&[MAC_DOMAIN, b"sign", key, &serde_json::to_vec(&unsigned).expect("request serializes")])
+}
+
+/// The voter's answer: the key's id and its signature (hex).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignAnswer {
+    pub key_id: String,
+    pub signature: String,
 }
 
 /// A request in flight: its KEM key stays with the wallet until the answer is opened.
@@ -496,6 +537,17 @@ impl Pairing {
         Ok(req)
     }
 
+    /// A request that the voter's key of `bond` (ref) for `week` sign the claim binding
+    /// `message`, signed with the pairing secret if there is one.
+    pub fn sign_request(&self, chain: &ChainId, week: u64, bond: [u8; 32], message: &Digest64) -> SignRequest {
+        let mut req = SignRequest { chain_id: hex::encode(chain), week, bond: hex::encode(bond), message: hex::encode(message), pairing: None, mac: None };
+        if let Some(s) = self.secret() {
+            req.pairing = Some(hex::encode(s.id));
+            req.mac = Some(hex::encode(sign_request_mac(&s.key, &req)));
+        }
+        req
+    }
+
     /// The pairing of the wallet at `wallet`, checked under its keystore key `key`. A file that
     /// does not verify counts as no pairing.
     pub fn load(wallet: &Path, key: &[u8; 32]) -> Result<Option<Self>, WalletError> {
@@ -572,9 +624,25 @@ impl Pairing {
 
 /// Ask the voter at `address` (one HTTP request).
 pub fn fetch(address: &str, req: &KeyRequest) -> Result<KeyAnswer, WalletError> {
-    let url = if address.contains("://") { format!("{address}/keys") } else { format!("http://{address}/keys") };
+    post(address, "/keys", serde_json::to_value(req).expect("request serializes"))
+}
+
+/// Ask the voter at `address` for a claim binding signature (`POST /sign`).
+pub fn fetch_signature(address: &str, req: &SignRequest) -> Result<SignAnswer, WalletError> {
+    post(address, "/sign", serde_json::to_value(req).expect("request serializes"))
+}
+
+fn post<T: serde::de::DeserializeOwned>(address: &str, route: &str, body: Value) -> Result<T, WalletError> {
+    let url = if address.contains("://") { format!("{address}{route}") } else { format!("http://{address}{route}") };
     let agent = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(30)).build();
-    let r = agent.post(&url).send_json(serde_json::to_value(req).expect("request serializes")).map_err(|e| WalletError::Node(format!("voter: {e}")))?;
+    let r = agent.post(&url).send_json(body).map_err(|e| match e {
+        // the voter answers a refusal with its reason
+        ureq::Error::Status(code, r) => match r.into_json::<Value>().ok().and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string)) {
+            Some(reason) => WalletError::Node(format!("voter: {reason}")),
+            None => WalletError::Node(format!("voter: {url}: status code {code}")),
+        },
+        e => WalletError::Node(format!("voter: {e}")),
+    })?;
     r.into_json().map_err(|e| WalletError::Node(format!("voter: {e}")))
 }
 
@@ -661,6 +729,23 @@ impl Voter {
             return Err(WalletError::Refused("the request is not signed with a pairing of this voter; pair the wallet again with the voter's current code".into()));
         };
         self.answer_for(&hex::encode(id), req, next_week)
+    }
+
+    /// Sign a claim binding with the weekly key this voter gave out for the request's bond and
+    /// week: only for a request signed by a pairing, and only for a key it has given out.
+    pub fn sign_paired(&self, req: &SignRequest) -> Result<SignAnswer, WalletError> {
+        if self.key.pairing_of_sign(req).is_none() {
+            return Err(WalletError::Refused("the request is not signed with a pairing of this voter; pair the wallet again with the voter's current code".into()));
+        }
+        if req.chain_id != hex::encode(self.chain) {
+            return Err(bad("the request is for another chain"));
+        }
+        let bond: [u8; 32] = hex::decode(&req.bond).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| bad("request: bond"))?;
+        let message: Digest64 = hex::decode(&req.message).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| bad("request: message"))?;
+        if !self.issued.contains(&(bond, req.week)) {
+            return Err(WalletError::Refused(format!("this voter gave out no key of that bond for week {}", req.week)));
+        }
+        self.key.sign_binding(&self.chain, &bond, req.week, &message)
     }
 
     fn answer_for(&mut self, pairing: &str, req: &KeyRequest, next_week: Option<u64>) -> Result<KeyAnswer, WalletError> {
@@ -781,15 +866,20 @@ impl Drop for Slot {
 
 fn answer_connection(mut stream: TcpStream, voter: &Mutex<Voter>, next_week: &AtomicU64) {
     let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
-    let r = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE).and_then(|body| {
+    let r = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE).and_then(|(route, body)| {
+        if route == "/sign" {
+            let k = serde_json::from_slice::<SignRequest>(&body).map_err(|e| (400, format!("request: {e}")))?;
+            let a = voter.lock().unwrap_or_else(|e| e.into_inner()).sign_paired(&k).map_err(|e| (400, e.to_string()))?;
+            return Ok(serde_json::to_value(&a).expect("answer serializes"));
+        }
         let k = serde_json::from_slice::<KeyRequest>(&body).map_err(|e| (400, format!("request: {e}")))?;
         match Some(next_week.load(Ordering::Relaxed)).filter(|w| *w > 0) {
             None => Err((503, "the voter's node has no weekly keys open".to_string())),
-            n => voter.lock().unwrap_or_else(|e| e.into_inner()).answer_paired(&k, n).map_err(|e| (400, e.to_string())),
+            n => voter.lock().unwrap_or_else(|e| e.into_inner()).answer_paired(&k, n).map(|a| serde_json::to_value(&a).expect("answer serializes")).map_err(|e| (400, e.to_string())),
         }
     });
     match r {
-        Ok(a) => respond(&mut stream, 200, &serde_json::to_value(&a).expect("answer serializes")),
+        Ok(a) => respond(&mut stream, 200, &a),
         Err((code, m)) => respond(&mut stream, code, &json!({"error": m})),
     }
 }
@@ -811,9 +901,9 @@ fn respond(stream: &mut TcpStream, code: u16, body: &Value) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-/// The body of a `POST /keys` on `stream`, all of it sent by `deadline`. A body over
-/// [`MAX_REQUEST_BYTES`] is refused by its length, before it is read.
-fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Refusal> {
+/// The route and body of a `POST /keys` or `POST /sign` on `stream`, all of it sent by
+/// `deadline`. A body over [`MAX_REQUEST_BYTES`] is refused by its length, before it is read.
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<(String, Vec<u8>), Refusal> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let end = loop {
@@ -829,9 +919,10 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Re
     let head = std::str::from_utf8(&buf[..end]).map_err(|_| (400, "bad request".to_string()))?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split(' ');
-    if (first.next(), first.next()) != (Some("POST"), Some("/keys")) {
-        return Err((404, "not found".into()));
-    }
+    let route = match (first.next(), first.next()) {
+        (Some("POST"), Some(r @ ("/keys" | "/sign"))) => r.to_string(),
+        _ => return Err((404, "not found".into())),
+    };
     let mut length = None;
     for line in lines {
         let (name, value) = line.split_once(':').unwrap_or((line, ""));
@@ -851,7 +942,7 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Re
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(length as usize);
-    Ok(body)
+    Ok((route, body))
 }
 
 fn read_some(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> Result<usize, Refusal> {
@@ -993,6 +1084,44 @@ mod tests {
         assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
         let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(read.code().unwrap().secret, key.pairing("203.0.113.5:39771"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_paired_wallet_gets_a_claim_binding_signed_by_the_key_the_voter_gave_out() {
+        let dir = std::env::temp_dir().join(format!("z0-voter-sign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chain = [9u8; 32];
+        VoterKey::create(&dir.join("voter.key")).unwrap();
+        let voter = Arc::new(Mutex::new(Voter::open(&dir, Some(chain)).unwrap()));
+        let (fp, secret) = {
+            let v = voter.lock().unwrap();
+            (v.key().fingerprint().unwrap(), v.key().pairing("127.0.0.1:39772"))
+        };
+        let at = serve("127.0.0.1:0", voter.clone(), Arc::new(AtomicU64::new(5))).unwrap();
+        let bond = [0x5A; 32];
+        let mut p = PendingRequest::new(&chain, 5, &[bond]).unwrap();
+        p.authenticate(&secret);
+        let keys = p.open(&chain, &fp, &fetch(&at, &p.request).unwrap()).unwrap();
+        let public_key = keys[0].1.clone();
+        let pairing = Pairing { secret: secret.to_hex(), address: at.clone(), fingerprint: hex::encode(fp), ..Default::default() };
+        let message = z0_stake::voter_binding_message(&chain, 23, &[0x11; 64], &key_id(&public_key));
+
+        let a = fetch_signature(&at, &pairing.sign_request(&chain, 5, bond, &message)).unwrap();
+        assert_eq!(a.key_id, hex::encode(key_id(&public_key)));
+        let sig = hex::decode(&a.signature).unwrap();
+        assert!(z0_ledger::finality::verify_binding(&public_key, &message, &sig));
+        assert!(!z0_ledger::finality::verify_binding(&public_key, &[0x12; 64], &sig), "another message");
+
+        // A bond the voter gave no key for, another week, and a request without the pairing.
+        let e = fetch_signature(&at, &pairing.sign_request(&chain, 5, [0x5B; 32], &message)).unwrap_err();
+        assert!(e.to_string().contains("no key of that bond"), "{e}");
+        let e = fetch_signature(&at, &pairing.sign_request(&chain, 6, bond, &message)).unwrap_err();
+        assert!(e.to_string().contains("no key of that bond"), "{e}");
+        let unsigned = Pairing { address: at.clone(), fingerprint: hex::encode(fp), ..Default::default() };
+        let e = fetch_signature(&at, &unsigned.sign_request(&chain, 5, bond, &message)).unwrap_err();
+        assert!(e.to_string().contains("not signed with a pairing"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

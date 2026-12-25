@@ -17,7 +17,7 @@ use z0_relation::{
 };
 use z0_stake::{
     checkpoint_duty_id, encode_private_transport_attestation, encode_private_transport_bond_create, encode_private_transport_bond_exit,
-    encode_private_transport_unbond, unbond_leave_epoch, AttestationStatement, AttestationWitness, BondCreateStatement,
+    encode_private_transport_unbond, unbond_leave_epoch, AttestationStatement, AttestationWitness, BondCreateStatement, VoterBinding,
     BondCreateWitness, BondExitStatement, BondExitWitness, BondNote, BondParameters, ClaimOpening, EndedSet, EndedWitness, ExitOutputWitness, pinned_ended_root, pinned_ended_witness,
     TransportAttestationContext, TransportBondCreateContext, TransportBondExitContext, TransportStakeOriginWitness,
     TransportUnbondContext, StakeSecret, UnbondStatement, UnbondWitness, OPEN_UNLOCK_EPOCH,
@@ -392,9 +392,28 @@ fn attest_raw(
     ended_root: Option<Digest64>,
     ended: Option<EndedWitness>,
 ) -> (StakeTx, AttestationStatement) {
+    attest_with_voter(net, bond, leaf_index, siblings, context, fresh, duty, ended_root, ended, None, None)
+}
+
+/// [`attest_raw`] naming the finality voting key `voter` (stake statement v4) and claiming
+/// `amount` instead of the full share.
+#[allow(clippy::too_many_arguments)]
+pub fn attest_with_voter(
+    net: &Net,
+    bond: &Bond,
+    leaf_index: u64,
+    siblings: Vec<Digest64>,
+    context: &TransportAttestationContext,
+    fresh: u8,
+    duty: [u8; 32],
+    ended_root: Option<Digest64>,
+    ended: Option<EndedWitness>,
+    voter: Option<VoterBinding>,
+    amount: Option<Amount>,
+) -> (StakeTx, AttestationStatement) {
     let note = bond.note(net);
     let secret = bond.secret();
-    let claim = z0_stake::claim_amount(note.denomination(), context.reward_budget, context.eligible_weight).unwrap();
+    let claim = amount.unwrap_or(z0_stake::claim_amount(note.denomination(), context.reward_budget, context.eligible_weight).unwrap());
     let statement = AttestationStatement {
         ended_root,
         chain_id: net.chain,
@@ -416,6 +435,7 @@ fn attest_raw(
             serial: [fresh; 32],
             blinding: [fresh.wrapping_add(2); 32],
         },
+        voter,
     };
     let ctx = statement.authorization_context().unwrap();
     let msg = statement.authorization_message().unwrap();

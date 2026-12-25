@@ -116,6 +116,7 @@ fn fixture(checkpoint: [u8; 64], bond_serial: u8) -> (AttestationStatement, Atte
             serial: [20; 32],
             blinding: [21; 32],
         },
+        voter: None,
     };
     let witness = AttestationWitness {
         ended: None,

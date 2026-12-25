@@ -207,6 +207,7 @@ fn candidate(
             capability: fixtures::capability(NET.chain, fresh.wrapping_add(1)).to_bytes(),
             amount: claim, serial: [fresh; 32], blinding: [fresh.wrapping_add(2); 32],
         },
+        voter: None,
     };
     (statement, AttestationWitness {
         ended: None,

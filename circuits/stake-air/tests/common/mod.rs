@@ -357,6 +357,7 @@ pub fn attest(spec: &AttestSpec) -> Attest {
             serial: [spec.fresh; 32],
             blinding: [spec.fresh.wrapping_add(2); 32],
         },
+        voter: None,
     };
     let ctx = TransportAttestationContext {
         chain_id: CHAIN,

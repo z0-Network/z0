@@ -590,6 +590,12 @@ impl VoteDuty {
         VoteSigner::from_seed(&self.term_seed(bond, term)).public_key()
     }
 
+    /// The claim binding signature of `bond`'s key for `term` over `message`
+    /// (`z0_stake::voter_binding_message`).
+    pub fn sign_binding(&self, bond: &VoterBond, term: KeyTerm, message: &Digest64) -> Result<Vec<u8>, WalletError> {
+        VoteSigner::from_seed(&self.term_seed(bond, term)).sign_binding(message).map_err(WalletError::Keys)
+    }
+
     /// Sign the node's current vote target with every bond whose key of the target's period is
     /// this installation's registered key.
     pub fn step(&mut self, rpc: &mut dyn NodeRpc, bonds: &[VoterBond]) -> Result<VoteReport, WalletError> {

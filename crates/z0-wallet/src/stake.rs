@@ -557,6 +557,11 @@ pub struct StakingInfo {
     pub open_bonds: bool,
     /// The ended-set root the attestation of `context` names (stake statement v3).
     pub ended_root: Option<[u8; 64]>,
+    /// From this height a claim names the bond's finality voting key and is paid for the key
+    /// periods that key voted in the epoch before (`getstakinginfo.duty_weighted_from`).
+    pub duty_weighted_from: Option<u64>,
+    /// Key periods per staking epoch (`getstakinginfo.vote_periods`; 0 without finality).
+    pub vote_periods: u64,
     /// Epochs from a bond's creation to its activation, and the unlock lag (when the node does
     /// not say: the lag 7 and the delay of the epoch length, 2 on the dev and 1 on main).
     pub activation_epochs: u64,
@@ -630,9 +635,18 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
             Some(Value::String(_)) => Some(h64(v.get("attestation_context").expect("present"), "ended_root")?),
             _ => None,
         },
+        duty_weighted_from: v.get("duty_weighted_from").and_then(Value::as_u64),
+        vote_periods: v.get("vote_periods").and_then(Value::as_u64).unwrap_or(0),
         context,
         late,
     })
+}
+
+impl StakingInfo {
+    /// Whether claims for staking epoch `epoch` name a voting key and are paid by its votes.
+    pub fn duty_weighted(&self, epoch: u64) -> bool {
+        self.duty_weighted_from.is_some_and(|h| epoch >= h / self.epoch_blocks.max(1))
+    }
 }
 
 pub use z0_stake::TransportAttestationContext;

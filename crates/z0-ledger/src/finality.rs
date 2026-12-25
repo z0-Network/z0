@@ -77,7 +77,7 @@
 //! * Messages, not signature bytes, are compared everywhere: hedged ML-DSA gives two different
 //!   signatures on one message, and they count once.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ml_dsa::{Keypair, MlDsa87, Signature, SigningKey, VerifyingKey};
 use sha3::{Digest, Sha3_512};
@@ -125,6 +125,8 @@ pub const FINALITY_VERSION: u32 = 1;
 pub const SIG_SUITE_ML_DSA_87: u8 = 1;
 /// FIPS 204 context string of vote signatures.
 pub const VOTE_CONTEXT: &[u8] = b"z0 finality vote v1";
+/// FIPS 204 context string of a voting key's claim binding (`z0_stake::voter_binding_message`).
+pub const BINDING_CONTEXT: &[u8] = b"z0 finality claim binding v1";
 const VOTE_DOMAIN: &[u8] = b"z0.finality.vote.v1";
 const KEY_ID_DOMAIN: &[u8] = b"z0.finality.session-key.v1";
 const SIG_FACT_DOMAIN: &[u8] = b"z0.ledger.vote-signature-fact.v1";
@@ -740,6 +742,26 @@ impl VoteSigner {
             .map(|s| s.encode().to_vec())
             .map_err(|_| "operating system entropy unavailable".to_string())
     }
+
+    /// Hedged signature on a claim binding message, under [`BINDING_CONTEXT`].
+    pub fn sign_binding(&self, message: &Digest64) -> Result<Vec<u8>, String> {
+        self.0
+            .expanded_key()
+            .sign_randomized(message, BINDING_CONTEXT, &mut getrandom::SysRng)
+            .map(|s| s.encode().to_vec())
+            .map_err(|_| "operating system entropy unavailable".to_string())
+    }
+}
+
+/// Verify a voting key's claim binding signature.
+pub fn verify_binding(public_key: &[u8], message: &Digest64, signature: &[u8]) -> bool {
+    if public_key.len() != SESSION_KEY_BYTES || signature.len() != VOTE_SIGNATURE_BYTES {
+        return false;
+    }
+    let Ok(encoded) = ml_dsa::EncodedVerifyingKey::<MlDsa87>::try_from(public_key) else { return false };
+    let key = VerifyingKey::<MlDsa87>::decode(&encoded);
+    let Ok(sig) = Signature::<MlDsa87>::try_from(signature) else { return false };
+    key.verify_with_context(message, BINDING_CONTEXT, &sig)
 }
 
 /// Verify a vote signature (suite 1).
@@ -815,6 +837,13 @@ pub(crate) struct FinalityState {
     link_count: u64,
     /// Ejected key ids -> height of the evidence.
     ejected: BTreeMap<Digest64, u64>,
+    /// (key period, key id) of every key with a counted vote in that period, from the epoch
+    /// before duty-weighted claims start; kept while a claim may still name the key.
+    voted: BTreeSet<(u64, Digest64)>,
+    /// The public keys of the keys in `voted`.
+    voter_keys: BTreeMap<Digest64, Vec<u8>>,
+    /// (claim epoch, key id) of the voting keys that back an accepted claim.
+    claimed: BTreeSet<(u64, Digest64)>,
 }
 
 #[derive(Default)]
@@ -826,6 +855,9 @@ pub(crate) struct FinalityUndo {
     tallies: Vec<((u64, u64), LinkTally)>,
     links: Vec<(u64, u32)>,
     ejected: Vec<Digest64>,
+    voted: Vec<(u64, Digest64)>,
+    voter_keys: Vec<Digest64>,
+    claimed: Vec<(u64, Digest64)>,
 }
 
 /// Block-local finality effects, checked against the committed state plus the stage.
@@ -841,6 +873,9 @@ pub(crate) struct FinalityStage {
     vote_bytes: usize,
     batches: usize,
     evidence: usize,
+    pub(crate) voted: Vec<(u64, Digest64)>,
+    pub(crate) voter_keys: Vec<(Digest64, Vec<u8>)>,
+    pub(crate) claimed: Vec<(u64, Digest64)>,
 }
 
 fn distinct<'a>(list: impl Iterator<Item = &'a Registration>) -> impl Iterator<Item = &'a Registration> {
@@ -892,7 +927,28 @@ impl FinalityState {
             self.ejected.insert(k, 0);
             undo.ejected.push(k);
         }
+        for v in stage.voted {
+            if self.voted.insert(v) {
+                undo.voted.push(v);
+            }
+        }
+        for (k, pk) in stage.voter_keys {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.voter_keys.entry(k) {
+                e.insert(pk);
+                undo.voter_keys.push(k);
+            }
+        }
+        for c in stage.claimed {
+            if self.claimed.insert(c) {
+                undo.claimed.push(c);
+            }
+        }
         undo
+    }
+
+    /// Key periods in `periods` with a counted vote of `key`.
+    fn voted_in(&self, periods: std::ops::Range<u64>, key: &Digest64) -> u64 {
+        self.voted.range((periods.start, [0; 64])..(periods.end, [0; 64])).filter(|(_, k)| k == key).count() as u64
     }
 
     pub(crate) fn set_heights(&mut self, undo: &FinalityUndo, height: u64) {
@@ -948,20 +1004,37 @@ impl FinalityState {
         for k in undo.ejected {
             self.ejected.remove(&k);
         }
+        for v in undo.voted {
+            self.voted.remove(&v);
+        }
+        for k in undo.voter_keys {
+            self.voter_keys.remove(&k);
+        }
+        for c in undo.claimed {
+            self.claimed.remove(&c);
+        }
     }
 
     /// Drop registrations and per-key links of periods below `period` (they can no longer be
-    /// voted), and the tallies of links whose target slot is below `slot`.
-    pub(crate) fn prune_below(&mut self, period: u64, week: u64, slot: u64) {
+    /// voted), the tallies of links whose target slot is below `slot`, and the counted votes
+    /// of periods below `voted_period` with the claims of epochs below `claim_epoch` (no claim
+    /// can name them any more).
+    pub(crate) fn prune_below(&mut self, period: u64, week: u64, slot: u64, voted_period: u64, claim_epoch: u64) {
         self.registrations = self.registrations.split_off(&period);
         self.weekly = self.weekly.split_off(&week);
         self.links.retain(|(p, _), _| *p >= period);
         self.tallies.retain(|(_, t), _| *t >= slot);
+        self.voted = self.voted.split_off(&(voted_period, [0; 64]));
+        self.claimed = self.claimed.split_off(&(claim_epoch, [0; 64]));
+        let live: HashSet<Digest64> = self.voted.iter().map(|(_, k)| *k).collect();
+        self.voter_keys.retain(|k, _| live.contains(k));
     }
 
     /// Digest of the finality state (state digest v5). `weeks` are the weeks whose weekly keys
-    /// it covers (none before weekly keys start, so the digest stays as it was).
-    fn digest(&self, period: u64, lead: u64, weeks: std::ops::RangeInclusive<u64>) -> Digest64 {
+    /// it covers (none before weekly keys start, so the digest stays as it was); `duty` is the
+    /// first (key period, claim epoch) of the counted votes and claims it covers, once claims
+    /// are duty-weighted (before that the digest is the one of a chain without them).
+    fn digest(&self, period: u64, lead: u64, weeks: std::ops::RangeInclusive<u64>, duty: Option<(u64, u64)>) -> Digest64 {
         let mut h = Sha3_512::new();
         h.update(b"z0.ledger.finality-state.v1");
         for (s, height) in &self.justified {
@@ -1002,6 +1075,20 @@ impl FinalityState {
                 h.update(r.key_id);
                 h.update(r.denomination.to_be_bytes());
                 h.update(r.vote_nullifier);
+            }
+            h.update([0xFF]);
+        }
+        if let Some((from_period, from_epoch)) = duty {
+            h.update(b"voted");
+            for (q, k) in self.voted.range((from_period, [0; 64])..) {
+                h.update(q.to_be_bytes());
+                h.update(k);
+            }
+            h.update([0xFF]);
+            h.update(b"claimed");
+            for (e, k) in self.claimed.range((from_epoch, [0; 64])..) {
+                h.update(e.to_be_bytes());
+                h.update(k);
             }
             h.update([0xFF]);
         }
@@ -1276,7 +1363,9 @@ impl crate::Ledger {
             let below = self.prune_period(height);
             let slot = (height.saturating_sub(p.vote_window) / p.checkpoint_interval).saturating_add(1);
             let week = self.prune_week(below);
-            self.fin.prune_below(below, week, slot);
+            // A claim for epoch E names votes of E - 1 while the window of B_{E-1} is open
+            let keep = self.stake_epoch_of(height).saturating_sub(z0_core::LONG_CLAIM_WINDOW_EPOCHS + 2);
+            self.fin.prune_below(below, week, slot, keep * (self.stake_epoch_blocks() / p.key_period_blocks), keep);
         }
     }
 
@@ -1372,7 +1461,50 @@ impl crate::Ledger {
         let weekly = p.weekly_started(tip, l) && p.weekly_week(last, l);
         let from = if weekly { first.max(p.week_of(p.weekly_from.unwrap_or(0), l)) } else { last + 1 };
         let weeks = from..=last;
-        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode_at(tip, l), &self.fin.digest(period, p.registration_lead(), weeks)]))
+        // Counted votes and claims of the epochs a claim may still reach, once claims are
+        // duty-weighted (everything kept by `prune_finality` and more).
+        let duty = self.emission().duty_weighted_claims_from.filter(|h| tip >= *h).map(|_| {
+            let e = self.stake_epoch_of(tip).saturating_sub(z0_core::LONG_CLAIM_WINDOW_EPOCHS + 1);
+            (e * (l / p.key_period_blocks), e)
+        });
+        Some(crate::hash(b"z0.ledger.finality-digest.v1", &[&p.encode_at(tip, l), &self.fin.digest(period, p.registration_lead(), weeks, duty)]))
+    }
+
+    /// Key periods per staking epoch (`L / K`); 0 without finality.
+    pub fn vote_periods(&self) -> u64 {
+        self.finality_params.as_ref().map_or(0, |p| self.stake_epoch_blocks() / p.key_period_blocks)
+    }
+
+    /// Whether claims for staking epoch `epoch` are weighted by voting duty
+    /// (`EmissionParams::duty_weighted_claims_from`).
+    pub fn duty_weighted(&self, epoch: u64) -> bool {
+        self.emission().duty_weighted(epoch)
+    }
+
+    /// Whether votes in blocks at `height` count towards claims: from the epoch before the
+    /// first duty-weighted one.
+    fn counts_votes(&self, height: u64) -> bool {
+        self.emission().duty_weighted_from_epoch().is_some_and(|e| self.stake_epoch_of(height) + 1 >= e)
+    }
+
+    /// The key periods of staking epoch `epoch` in which the voting key `key` cast a counted
+    /// vote on the active branch (only once votes count towards claims).
+    pub fn voted_periods(&self, epoch: u64, key: &Digest64) -> u64 {
+        let per = self.vote_periods();
+        if per == 0 {
+            return 0;
+        }
+        self.fin.voted_in(epoch * per..(epoch + 1) * per, key)
+    }
+
+    /// The public key of a voting key with a counted vote since votes count towards claims.
+    pub fn voter_key(&self, key: &Digest64) -> Option<&[u8]> {
+        self.fin.voter_keys.get(key).map(Vec::as_slice)
+    }
+
+    /// Whether `key` already backs an accepted claim for `epoch`.
+    pub fn key_claimed(&self, epoch: u64, key: &Digest64) -> bool {
+        self.fin.claimed.contains(&(epoch, *key))
     }
 
     fn sig_verified(&self, key: &Registration, link: &VoteLink, signature: &[u8]) -> bool {
@@ -1435,6 +1567,9 @@ impl crate::Ledger {
         let key = (link.source_slot, link.target_slot);
         let mut added = LinkTally::default();
         let mut new_links: Vec<((u64, u32), (u64, u64))> = vec![];
+        let counting = self.counts_votes(height);
+        let mut new_voted: Vec<(u64, Digest64)> = vec![];
+        let mut new_keys: Vec<(Digest64, Vec<u8>)> = vec![];
         for (index, signature) in &batch.entries {
             let (r, weekly) = *voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
             if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) {
@@ -1474,6 +1609,14 @@ impl crate::Ledger {
                 added.count += 1;
             }
             new_links.push((k, key));
+            // the key's first counted vote of the period counts towards its bond's next claim
+            let entry = (link.period, r.key_id);
+            if counting && !self.fin.voted.contains(&entry) && !stage.finality.voted.contains(&entry) && !new_voted.contains(&entry) {
+                new_voted.push(entry);
+                if !self.fin.voter_keys.contains_key(&r.key_id) && !stage.finality.voter_keys.iter().chain(&new_keys).any(|(x, _)| *x == r.key_id) {
+                    new_keys.push((r.key_id, r.public_key.clone()));
+                }
+            }
         }
         let fs = &mut stage.finality;
         if !added.is_empty() {
@@ -1490,6 +1633,8 @@ impl crate::Ledger {
             entry.weekly_weight += added.weekly_weight;
             entry.weekly_count += added.weekly_count;
             fs.links.extend(new_links);
+            fs.voted.extend(new_voted);
+            fs.voter_keys.extend(new_keys);
             // Either tally alone; a bond may hold a key in both, so they are never added.
             let reached = |w: (u64, u64)| {
                 (p.is_quorum(w.0, total) && self.stake_floor_met(link.period)) || (p.is_quorum(w.1, weekly_total) && self.weekly_stake_floor_met(link.period))
@@ -1660,8 +1805,8 @@ impl crate::Ledger {
         ids
     }
 }
-crate::snap_struct!(FinalityState { registrations, weekly, justified, final_slot, tallies, links, link_count, ejected });
-crate::snap_struct!(FinalityUndo { registrations, weekly, justified, final_slot, tallies, links, ejected });
+crate::snap_struct!(FinalityState { registrations, weekly, justified, final_slot, tallies, links, link_count, ejected, voted, voter_keys, claimed });
+crate::snap_struct!(FinalityUndo { registrations, weekly, justified, final_slot, tallies, links, ejected , voted, voter_keys, claimed });
 crate::snap_struct!(Registration { key_id, public_key, denomination, height, epoch, vote_nullifier, bond });
 crate::snap_struct!(LinkTally { weight, count, weekly_weight, weekly_count });
 

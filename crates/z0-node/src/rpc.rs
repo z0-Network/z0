@@ -140,7 +140,10 @@
 //!     the claim window of each is open), open_epochs: [{epoch, budget, claimed, unclaimed}],
 //!     reserved_staking, total_issued, bonds, slashed, tallies:
 //!     [{epoch, count, weight, eligible_weight}], pool, reward_maturity, activation_epochs,
-//!     unlock_lag_epochs}`. Tallies are information only (S1: no finality). Epochs and delays
+//!     unlock_lag_epochs, duty_weighted_from, duty_weighted, vote_periods}`. Tallies are
+//!     information only (S1: no finality). From `duty_weighted_from` (null: never) a claim
+//!     names the bond's finality voting key and is paid for the key periods, of `vote_periods`
+//!     per epoch, in which that key voted during the epoch before. Epochs and delays
 //!     follow the emission profile (`epoch_blocks`: 1440 dev, 2880 main and test;
 //!     `reward_maturity`: 10,080 dev, 20,160 main, 2,880 test).
 //!   - `getepochinfo` {epoch? (default: the next block's)} -> `{epoch, epoch_blocks, first_height,
@@ -202,6 +205,9 @@
 //!   - `getvotekeys` {period? (default: the next block's), public_keys?: bool} -> `{period,
 //!     week, denominator, weekly_denominator, keys: [{index, key_id, denomination, height, ejected,
 //!     weekly, public_key?}]}`. The period's own keys come first, then its week's weekly keys.
+//!   - `getparticipation` {epoch, key_id} -> `{epoch, key_id, voted, periods, known, claimed}`:
+//!     the key periods of staking epoch `epoch` (of `periods`) in which the voting key cast a
+//!     counted vote, once claims are duty-weighted; `claimed`: it backs a claim for `epoch + 1`.
 //!   - `getvotetarget` -> the `vote_target` of `getfinality` (or null).
 //!   - `submitvote` {link_hex, key_index, signature_hex} or {statement_hex} (a kind 5 batch) ->
 //!     `{key_index, id, weight}` (or `{votes: [...]}` for several). Admission:
@@ -828,6 +834,11 @@ fn staking_info(n: &Node) -> Value {
         "unlock_lag_epochs": l.stake_params().unlock_lag_epochs(),
         "activation_epochs": l.stake_params().activation_delay_epochs(),
         "reward_maturity": l.emission().reward_maturity_blocks,
+        // From `duty_weighted_from` a claim names the bond's finality voting key and is paid for
+        // the key periods (`vote_periods` per epoch) that key voted in the epoch before.
+        "duty_weighted_from": l.emission().duty_weighted_claims_from,
+        "duty_weighted": l.duty_weighted(epoch),
+        "vote_periods": l.vote_periods(),
         "unbond_requests": l.unbonds().len(),
         "ended_count": l.ended_tags(epoch).len(),
         "ended_root": open.then(|| hex::encode(l.ended_root(epoch))),
@@ -1011,6 +1022,22 @@ fn vote_json(n: &Node, p: &Value) -> Result<Value, String> {
             "height": r.height,
         }),
     })
+}
+
+/// `getparticipation`: the key periods of staking epoch `epoch` the voting key `key_id` cast
+/// a counted vote in, and whether it already backs a claim for the epoch after.
+fn participation_json(n: &Node, p: &Value) -> Result<Value, String> {
+    let l = n.chain().ledger();
+    let epoch = p.get("epoch").and_then(Value::as_u64).ok_or("epoch")?;
+    let key = hex64_value(p.get("key_id").unwrap_or(&Value::Null), "key_id")?;
+    Ok(json!({
+        "epoch": epoch,
+        "key_id": hex::encode(key),
+        "voted": l.voted_periods(epoch, &key),
+        "periods": l.vote_periods(),
+        "known": l.voter_key(&key).is_some(),
+        "claimed": l.key_claimed(epoch + 1, &key),
+    }))
 }
 
 /// `submitbond` / `submitexit` / `submitattestation` / `submitevidence`. With a network, the
@@ -1407,6 +1434,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("getcheckpoint") => checkpoint_json(&lock_node(&node), &params),
         Some("getepochroot") => epoch_root_json(&lock_node(&node), &params),
         Some("getvotekeys") => vote_keys_json(&lock_node(&node), &params),
+        Some("getparticipation") => participation_json(&lock_node(&node), &params),
         Some("getvotetarget") => {
             let n = lock_node(&node);
             let chain = n.params().chain().chain_id;

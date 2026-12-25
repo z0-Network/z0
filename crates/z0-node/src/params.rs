@@ -111,6 +111,11 @@ pub struct NetworkParams {
     /// 60,480. Refused with a profile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_long_claim_window: bool,
+    /// DEV ONLY: `dev_long_claim_window` plus duty-weighted staking claims from epoch 22
+    /// (`EmissionParams::dev_upgrade_rehearsal`), to rehearse the 2027 upgrade. Refused with a
+    /// profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_duty_weighted_claims: bool,
     /// The old OpenVM pins of stake suite 1. No longer supported: z0d refuses to start when
     /// they are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -687,6 +692,7 @@ impl NetworkParams {
             parent_split: None,
             dev_stake_native: false,
             dev_long_claim_window: false,
+            dev_duty_weighted_claims: false,
             staking_proofs: None,
             stake_suites: vec![],
             finality: None,

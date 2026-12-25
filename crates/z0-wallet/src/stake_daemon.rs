@@ -88,9 +88,10 @@ use serde_json::{json, Value};
 use sha3::{Digest, Sha3_256};
 use z0_core::Amount;
 use z0_crypto::AuthorizationKey;
+use z0_ledger::finality::{key_id, WEEK_EPOCHS};
 use z0_relation::{ChainId, Digest64, MerklePath};
 use z0_stake::{
-    check_transport_attestation_for_duty, checkpoint_duty_id, claim_amount, decode_transport_attestation_input, encode_private_transport_attestation,
+    check_transport_attestation_for_duty, checkpoint_duty_id, claim_amount, claim_share, voter_binding_message, VoterBinding, decode_transport_attestation_input, encode_private_transport_attestation,
     AttestationContext, AttestationStatement, AttestationWitness, BondNote, ClaimOpening, TransportAttestationContext, StakeSecret,
     EPOCH_BLOCKS,
 };
@@ -271,6 +272,15 @@ pub struct StakingDaemon {
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
 /// the daemon's worker thread, holding the prover slot.
 pub type RegistrationProve = Arc<dyn Fn(&[u8], &[u8; 32], &AtomicBool) -> Result<(Vec<u8>, u16), WalletError> + Send + Sync>;
+
+/// The finality voting key an attestation names, with the key periods it voted in the epoch
+/// before (of `periods`), which set the claim.
+struct ClaimBinding {
+    key_id: Digest64,
+    signature: Vec<u8>,
+    voted: u64,
+    periods: u64,
+}
 
 /// Worker thread -> daemon.
 enum WorkerMsg {
@@ -910,7 +920,7 @@ impl StakingDaemon {
                 None => (w, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
             },
         };
-        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)), false)
+        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)), false, None)
     }
 
     /// Ask the paired voter for the week's public keys of the bonds it has none for yet.
@@ -1083,10 +1093,28 @@ impl StakingDaemon {
             return Ok(false);
         }
 
+        // From the upgrade a claim is paid for the key periods the bond's voting key voted in
+        // the epoch before: without one counted vote there is nothing to claim and no proof.
+        let binding = if info.duty_weighted(epoch) {
+            if self.log.last(hb.index, epoch).is_some_and(|e| e.status == "unpaid") {
+                return Ok(false);
+            }
+            match self.claim_binding(rpc, info, hb, epoch, &vote_nullifier)? {
+                Some(b) => Some(b),
+                None => {
+                    self.event(hb, epoch, "unpaid", &ctx.checkpoint_id, info.height, format!("no counted finality vote of this bond's keys in epoch {}: nothing to claim", epoch - 1));
+                    rep.messages.push(format!("bond #{} epoch {epoch}: its keys cast no finality vote in epoch {}, so there is no reward to claim", hb.index, epoch - 1));
+                    return Ok(true);
+                }
+            }
+        } else {
+            None
+        };
+
         // Build, reserve (fsync), sign, check, submit.
         crate::stake_prover::require_prover(info, self.prover.as_ref())?;
         let slot = self.take_slot(rpc, &ctx)?;
-        let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty, restore_check)?;
+        let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty, restore_check, binding.as_ref())?;
         // OpenVM node: prove the stake guest over the transport (minutes); dev-native: the transport.
         let (proof, suite) =
             crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(duty), &mut |_| {}, cancel)?;
@@ -1116,10 +1144,65 @@ impl StakingDaemon {
         Ok(true)
     }
 
+    /// The finality voting key that backs `hb`'s claim for `epoch`: the bond's key with the
+    /// most counted votes in the epoch before (the paired voter's weekly key, this
+    /// installation's weekly key, then its per-period keys), with that key's signature over
+    /// the claim's binding message. `None` when none of them voted: the claim would be zero.
+    fn claim_binding(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, hb: &HotBond, epoch: u64, vote_nullifier: &Digest64) -> Result<Option<ClaimBinding>, WalletError> {
+        let prev = epoch - 1;
+        let week = prev / WEEK_EPOCHS;
+        let periods = info.vote_periods.max(1);
+        let vb = voter_bond(hb)?;
+        let mut keys: Vec<(Vec<u8>, Option<KeyTerm>)> = vec![];
+        if let Some(pk) = self.pairing.as_ref().and_then(|p| p.key(week, hb.index)) {
+            keys.push((pk, None));
+        }
+        if let Some(duty) = self.votes.as_ref() {
+            keys.push((duty.term_public_key(&vb, KeyTerm::Week(week)), Some(KeyTerm::Week(week))));
+        }
+        // the weekly keys first; per-period keys only when neither of those voted
+        let mut best: Option<(Digest64, u64, Option<KeyTerm>)> = None;
+        for (pk, term) in keys {
+            let kid = key_id(&pk);
+            let voted = voted_periods(rpc, prev, &kid)?;
+            if voted > best.as_ref().map_or(0, |b| b.1) {
+                best = Some((kid, voted, term));
+            }
+        }
+        if best.is_none() {
+            if let Some(duty) = self.votes.as_ref() {
+                for q in prev * periods..(prev + 1) * periods {
+                    let kid = key_id(&duty.term_public_key(&vb, KeyTerm::Period(q)));
+                    let voted = voted_periods(rpc, prev, &kid)?;
+                    if voted > best.as_ref().map_or(0, |b| b.1) {
+                        best = Some((kid, voted, Some(KeyTerm::Period(q))));
+                    }
+                }
+            }
+        }
+        let Some((kid, voted, term)) = best else { return Ok(None) };
+        let message = voter_binding_message(&self.chain, epoch, vote_nullifier, &kid);
+        let signature = match term {
+            Some(t) => self.votes.as_ref().expect("checked").sign_binding(&vb, t, &message)?,
+            None => {
+                let p = self.pairing.as_ref().expect("checked");
+                let voter = p.voter()?;
+                let k: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+                let a = crate::voter::fetch_signature(&p.address, &p.sign_request(&self.chain, week, crate::voter::bond_ref(&k, &voter), &message))?;
+                if a.key_id != hex::encode(kid) {
+                    return Err(WalletError::Refused("the voter signed with another key".into()));
+                }
+                hex::decode(&a.signature).map_err(|_| WalletError::Format("voter: signature".into()))?
+            }
+        };
+        Ok(Some(ClaimBinding { key_id: kid, signature, voted, periods }))
+    }
+
     /// The attestation statement and its signed transport for `hb` in `ctx`; `restored` for an
-    /// epoch at or below the journal's restore barrier that the restore check cleared.
-    fn build(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, secret: &StakeSecret, duty: &[u8; 32], restored: bool) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
-        self.build_for(rpc, ctx, hb, secret, duty, None, restored)
+    /// epoch at or below the journal's restore barrier that the restore check cleared;
+    /// `binding` the voting key a duty-weighted claim names.
+    fn build(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, secret: &StakeSecret, duty: &[u8; 32], restored: bool, binding: Option<&ClaimBinding>) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        self.build_for(rpc, ctx, hb, secret, duty, None, restored, binding)
     }
 
     /// As `build`; with `registration = (q, seed, public key)` a session-key registration: the
@@ -1134,6 +1217,7 @@ impl StakingDaemon {
         duty: &[u8; 32],
         registration: Option<(u64, Zeroizing<[u8; 32]>, Option<Vec<u8>>)>,
         restored: bool,
+        binding: Option<&ClaimBinding>,
     ) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
         let chain = self.chain;
         let epoch = ctx.epoch;
@@ -1207,7 +1291,11 @@ impl StakingDaemon {
             Some(pk) => pk,
             None => AuthorizationKey::from_backup_seed(session_seed).map_err(|e| WalletError::Keys(format!("{e:?}")))?.public_key(),
         };
-        let amount = claim_amount(Amount::from_atomic(hb.denomination), ctx.reward_budget, ctx.eligible_weight).map_err(|e| WalletError::Format(format!("claim: {e}")))?;
+        let amount = match binding {
+            Some(b) => claim_share(Amount::from_atomic(hb.denomination), ctx.reward_budget, ctx.eligible_weight, b.voted, b.periods),
+            None => claim_amount(Amount::from_atomic(hb.denomination), ctx.reward_budget, ctx.eligible_weight),
+        }
+        .map_err(|e| WalletError::Format(format!("claim: {e}")))?;
         let statement = AttestationStatement {
             ended_root: ended.as_ref().map(|(root, _)| *root),
             chain_id: chain,
@@ -1224,6 +1312,7 @@ impl StakingDaemon {
             equivocation_tag: secret.equivocation_tag(&chain, epoch, duty, &ctx.checkpoint_id),
             session_public_key,
             claim: ClaimOpening { capability: claim_capability, amount, serial, blinding },
+            voter: binding.map(|b| VoterBinding { key_id: b.key_id, signature: b.signature.clone() }),
         };
         let note = || BondNote::from_private_bytes(&opening).map_err(|e| WalletError::Format(format!("keystore bond opening: {e}")));
         let bond = note()?;
@@ -1403,6 +1492,12 @@ pub fn snapshot_height(epoch: u64, epoch_blocks: u64) -> u64 {
 
 fn block_count(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
     rpc.call("getblockcount", json!({}))?.as_u64().ok_or_else(|| WalletError::Format("node response: getblockcount".into()))
+}
+
+/// The key periods of staking epoch `epoch` in which the voting key `key` cast a counted vote
+/// (`getparticipation`).
+fn voted_periods(rpc: &mut dyn NodeRpc, epoch: u64, key: &Digest64) -> Result<u64, WalletError> {
+    Ok(rpc.call("getparticipation", json!({"epoch": epoch, "key_id": hex::encode(key)}))?.get("voted").and_then(Value::as_u64).unwrap_or(0))
 }
 
 fn voter_bond(hb: &HotBond) -> Result<VoterBond, WalletError> {

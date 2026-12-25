@@ -5,6 +5,21 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+### Changed
+
+- Staking: from block 89,280 (the 12 January 2027 network upgrade) a claim is paid for the
+  finality votes behind it. The attestation names one of the bond's voting keys, and the
+  reward is at most the full share times the fraction of the epoch's key periods in which
+  that key voted: all of them for the whole reward, none for nothing. A bond whose keys cast
+  no vote in an epoch has nothing to claim for it. Wallets and voters pay the whole reward to
+  stakers that stay online; a wallet opened once a day collects a small part. Because a weekly
+  key votes for the whole week, a bond's votes are grouped under one key for the week, and
+  how many periods each registered key voted in can be read from any node
+  (`getparticipation`).
+- Staking: claims for an epoch stay open for seven epochs from block 60,480, so a wallet
+  opened once a week collects every day's reward.
+- Finality: a weekly key registered during its own week votes from the next epoch.
+
 ### Fixed
 
 - Node: `getblocksummary`, `getpoolshare` and the explorer's block records read the header, seal and statements of a block instead of the whole record with its proofs. A node whose block store is not in memory, as after a restart, spent most of a minute per hundred blocks on those calls with the node locked, and every other RPC call and peer waited.

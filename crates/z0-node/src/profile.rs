@@ -192,6 +192,7 @@ pub fn emission(params: &NetworkParams) -> &'static EmissionParams {
     match params.profile.as_ref().map(|p| p.name.as_str()) {
         Some("test") => EmissionParams::test(),
         Some(_) => EmissionParams::main(),
+        None if params.dev_duty_weighted_claims => EmissionParams::dev_upgrade_rehearsal(),
         None if params.dev_long_claim_window => EmissionParams::dev_long_claim_window(),
         None => EmissionParams::dev(),
     }
@@ -843,8 +844,8 @@ pub fn check(params: &NetworkParams) -> Result<Vec<String>, String> {
     if params.dev_stake_native && !dev_option(params, "native-stake") {
         return fail("native staking (NOT private) needs the `native-stake` dev option".into());
     }
-    if params.dev_long_claim_window {
-        return fail("`dev_long_claim_window` is for dev networks without a profile".into());
+    if params.dev_long_claim_window || params.dev_duty_weighted_claims {
+        return fail("`dev_long_claim_window` and `dev_duty_weighted_claims` are for dev networks without a profile".into());
     }
     let no_suites = dev_option(params, "no-proof-suites");
     // Main and test: only the zero-knowledge suites. Dev with `upstream-suites`: only the upstream

@@ -87,9 +87,9 @@ mod params;
 
 pub use attest::{
     check_attestation_before_signing,
-    check_attestation, claim_amount, extract_equivocation_key, AttestationContext,
+    check_attestation, claim_amount, claim_share, extract_equivocation_key, voter_binding_message, AttestationContext,
     AttestationOutcome, AttestationStatement, AttestationWitness, ClaimOpening,
-    EquivocationEvidence, CLAIM_OPENING_VERSION, STAKING_ROLE,
+    EquivocationEvidence, VoterBinding, CLAIM_OPENING_VERSION, STAKING_ROLE, VOTER_SIGNATURE_BYTES,
 };
 pub use bond::{
     check_bond_creation, check_bond_creation_bound, check_bond_exit, v1_owner_binding, BondCreateContext, BondCreateStatement,

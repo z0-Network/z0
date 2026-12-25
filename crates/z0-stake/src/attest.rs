@@ -25,6 +25,12 @@ const ATTESTATION_VERSION_V3: u16 = 3;
 
 const ATTESTATION_DOMAIN: &[u8] = b"z0.stake.attestation-statement.v2";
 const ATTESTATION_DOMAIN_V3: &[u8] = b"z0.stake.attestation-statement.v3";
+/// Stake statement v4: v2 or v3 plus the finality voting key the claim is weighted by.
+const ATTESTATION_VERSION_V4: u16 = 4;
+const ATTESTATION_DOMAIN_V4: &[u8] = b"z0.stake.attestation-statement.v4";
+const VOTER_BINDING_DOMAIN: &[u8] = b"z0.stake.voter-binding.v1";
+/// ML-DSA-87 signature of a voting key over [`voter_binding_message`].
+pub const VOTER_SIGNATURE_BYTES: usize = 4627;
 const ATTESTATION_AUTH_DOMAIN: &[u8] = b"z0.stake.attestation-authorization.v2";
 const ATTESTATION_CONTEXT_DOMAIN: &[u8] = b"z0.stake.attestation-auth-context.v2";
 const MASK_DOMAIN: &[u8] = b"z0.stake.equivocation-mask.v1";
@@ -168,6 +174,36 @@ pub struct AttestationStatement {
     /// Fresh ML-DSA-87 public key for later fast-lock signatures (proposal section 2.3).
     pub session_public_key: Vec<u8>,
     pub claim: ClaimOpening,
+    /// Stake statement v4: the finality voting key whose counted votes in the epoch before
+    /// weight the claim, with its signature. `None` = statement v2 or v3.
+    pub voter: Option<VoterBinding>,
+}
+
+/// A finality voting key named by an attestation (stake statement v4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoterBinding {
+    /// The key's id as the ledger lists it (`key_id` of its registration).
+    pub key_id: Digest64,
+    /// The key's ML-DSA-87 signature over [`voter_binding_message`].
+    pub signature: Vec<u8>,
+}
+
+/// What a voting key signs to back the claim of the attestation with `vote_nullifier` for
+/// `epoch` on `chain`.
+pub fn voter_binding_message(chain: &ChainId, epoch: u64, vote_nullifier: &Digest64, key_id: &Digest64) -> Digest64 {
+    hash_fields(VOTER_BINDING_DOMAIN, &[chain, &epoch.to_be_bytes(), vote_nullifier, key_id])
+}
+
+/// `floor(D * B * voted / (W_elig * periods))`: the share of a bond whose voting key cast a
+/// counted vote in `voted` of the `periods` key periods of the epoch before. `W_elig` must be
+/// positive and at least `D`, `periods` positive and at least `voted`.
+pub fn claim_share(denomination: Amount, reward_budget: Amount, eligible_weight: Amount, voted: u64, periods: u64) -> Result<Amount, StakeError> {
+    if periods == 0 || voted > periods || eligible_weight == Amount::ZERO || denomination > eligible_weight {
+        return Err(StakeError::InvalidRewardInputs);
+    }
+    let amount = u128::from(denomination.atomic()) * u128::from(reward_budget.atomic()) * u128::from(voted)
+        / (u128::from(eligible_weight.atomic()) * u128::from(periods));
+    Ok(Amount::from_atomic(u64::try_from(amount).map_err(|_| StakeError::AmountOverflow)?))
 }
 
 impl AttestationStatement {
@@ -183,22 +219,38 @@ impl AttestationStatement {
         self.ended_root.is_some()
     }
 
+    /// Statement v4 (it names a voting key).
+    pub const fn is_v4(&self) -> bool {
+        self.voter.is_some()
+    }
+
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, StakeError> {
         let mut bytes = Vec::new();
-        match &self.ended_root {
-            None => {
+        match (&self.ended_root, &self.voter) {
+            (None, None) => {
                 statement_frame(&mut bytes, ATTESTATION_DOMAIN)?;
                 statement_frame(&mut bytes, &ATTESTATION_VERSION.to_be_bytes())?;
             }
-            Some(_) => {
+            (Some(_), None) => {
                 statement_frame(&mut bytes, ATTESTATION_DOMAIN_V3)?;
                 statement_frame(&mut bytes, &ATTESTATION_VERSION_V3.to_be_bytes())?;
+            }
+            (_, Some(v)) => {
+                if v.signature.len() != VOTER_SIGNATURE_BYTES {
+                    return Err(StakeError::InvalidEncoding);
+                }
+                statement_frame(&mut bytes, ATTESTATION_DOMAIN_V4)?;
+                statement_frame(&mut bytes, &ATTESTATION_VERSION_V4.to_be_bytes())?;
             }
         }
         statement_frame(&mut bytes, &self.chain_id)?;
         statement_frame(&mut bytes, &self.protocol_version.to_be_bytes())?;
         statement_frame(&mut bytes, &self.validation_tag)?;
         statement_frame(&mut bytes, &self.snapshot_anchor)?;
+        // v4 says whether it carries the ended-set root; v2 and v3 are told apart by their domain
+        if self.voter.is_some() {
+            statement_frame(&mut bytes, &[u8::from(self.ended_root.is_some())])?;
+        }
         if let Some(root) = &self.ended_root {
             statement_frame(&mut bytes, root)?;
         }
@@ -212,6 +264,10 @@ impl AttestationStatement {
         statement_frame(&mut bytes, &self.equivocation_tag)?;
         statement_frame(&mut bytes, &self.session_public_key)?;
         statement_frame(&mut bytes, &self.claim.to_bytes()?)?;
+        if let Some(v) = &self.voter {
+            statement_frame(&mut bytes, &v.key_id)?;
+            statement_frame(&mut bytes, &v.signature)?;
+        }
         Ok(bytes)
     }
 
@@ -221,16 +277,28 @@ impl AttestationStatement {
             return Err(StakeError::LimitExceeded);
         }
         let mut reader = Reader::new(bytes);
-        let v3 = match (reader.field()?, reader.u16()?) {
-            (d, ATTESTATION_VERSION) if d == ATTESTATION_DOMAIN => false,
-            (d, ATTESTATION_VERSION_V3) if d == ATTESTATION_DOMAIN_V3 => true,
+        let (mut v3, v4) = match (reader.field()?, reader.u16()?) {
+            (d, ATTESTATION_VERSION) if d == ATTESTATION_DOMAIN => (false, false),
+            (d, ATTESTATION_VERSION_V3) if d == ATTESTATION_DOMAIN_V3 => (true, false),
+            (d, ATTESTATION_VERSION_V4) if d == ATTESTATION_DOMAIN_V4 => (false, true),
             _ => return Err(StakeError::UnsupportedEncoding),
         };
+        let chain_id = reader.fixed()?;
+        let protocol_version = reader.u32()?;
+        let validation_tag = reader.fixed()?;
+        let snapshot_anchor = reader.fixed()?;
+        if v4 {
+            v3 = match reader.fixed::<1>()?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(StakeError::InvalidEncoding),
+            };
+        }
         let statement = Self {
-            chain_id: reader.fixed()?,
-            protocol_version: reader.u32()?,
-            validation_tag: reader.fixed()?,
-            snapshot_anchor: reader.fixed()?,
+            chain_id,
+            protocol_version,
+            validation_tag,
+            snapshot_anchor,
             ended_root: if v3 { Some(reader.fixed()?) } else { None },
             epoch: reader.u64()?,
             duty_id: reader.fixed()?,
@@ -248,6 +316,16 @@ impl AttestationStatement {
                 key.to_vec()
             },
             claim: ClaimOpening::from_bytes(reader.field()?)?,
+            voter: if v4 {
+                let key_id = reader.fixed()?;
+                let signature = reader.field()?;
+                if signature.len() != VOTER_SIGNATURE_BYTES {
+                    return Err(StakeError::InvalidEncoding);
+                }
+                Some(VoterBinding { key_id, signature: signature.to_vec() })
+            } else {
+                None
+            },
         };
         reader.finish()?;
         Ok(statement)
@@ -401,7 +479,13 @@ pub fn check_attestation_before_signing(
     if reward == Amount::ZERO {
         return Err(StakeError::ZeroClaim);
     }
-    if statement.claim.amount != reward {
+    // A statement that names its voting key claims at most the full share (the ledger caps it
+    // by that key's votes); any other claims exactly the full share.
+    if statement.voter.is_some() {
+        if statement.claim.amount == Amount::ZERO || statement.claim.amount > reward {
+            return Err(StakeError::ClaimAmountMismatch);
+        }
+    } else if statement.claim.amount != reward {
         return Err(StakeError::ClaimAmountMismatch);
     }
 

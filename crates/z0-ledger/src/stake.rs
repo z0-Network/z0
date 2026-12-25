@@ -1858,10 +1858,43 @@ impl crate::Ledger {
                 if claim == 0 {
                     return Err(StakeReject::BadClaim("claim rounds down to zero".into()));
                 }
-                if s.claim.amount.atomic() != claim {
-                    return Err(StakeReject::BadClaim(format!("claim must be floor(D*B/W_elig) = {claim} atoms")));
-                }
                 let n = s.vote_nullifier;
+                // From `duty_weighted_claims_from` a checkpoint attestation names a finality voting
+                // key and claims at most the share of the key periods that key voted in the epoch
+                // before. A registration, and every attestation before that, claims the full share.
+                let paid = s.claim.amount.atomic();
+                let backed = match (&s.voter, !registers && self.duty_weighted(epoch)) {
+                    (Some(v), true) => {
+                        let voted = self.voted_periods(epoch - 1, &v.key_id) + stage.finality.voted.iter().filter(|(q, k)| *k == v.key_id && q / self.vote_periods().max(1) == epoch - 1).count() as u64;
+                        let key = self.voter_key(&v.key_id).or_else(|| stage.finality.voter_keys.iter().find(|(k, _)| *k == v.key_id).map(|(_, pk)| pk.as_slice()));
+                        let Some(key) = key.filter(|_| voted > 0) else {
+                            return Err(StakeReject::BadClaim(format!("the voting key cast no counted vote in epoch {}: nothing to claim", epoch - 1)));
+                        };
+                        if !crate::finality::verify_binding(key, &z0_stake::voter_binding_message(&self.params.chain_id, epoch, &n, &v.key_id), &v.signature) {
+                            return Err(StakeReject::BadClaim("the voting key's signature does not verify".into()));
+                        }
+                        if self.key_claimed(epoch, &v.key_id) || stage.finality.claimed.contains(&(epoch, v.key_id)) {
+                            return Err(StakeReject::BadClaim(format!("the voting key already backs a claim for epoch {epoch}")));
+                        }
+                        let periods = self.vote_periods();
+                        let cap = z0_stake::claim_share(amount(d), amount(budget), amount(weight), voted, periods).map(Amount::atomic).map_err(|e| StakeReject::BadClaim(format!("{e:?}")))?;
+                        if cap == 0 {
+                            return Err(StakeReject::BadClaim(format!("the claim rounds down to zero for {voted} of {periods} key periods")));
+                        }
+                        if paid == 0 || paid > cap {
+                            return Err(StakeReject::BadClaim(format!("claim must be at most floor(D*B*voted/(W_elig*periods)) = {cap} atoms ({voted} of {periods} key periods voted)")));
+                        }
+                        Some(v.key_id)
+                    }
+                    (None, true) => return Err(StakeReject::BadClaim(format!("claims for epoch {epoch} name the bond's finality voting key"))),
+                    (Some(_), false) => return Err(StakeReject::BadClaim("a voting key binding is not accepted here".into())),
+                    (None, false) => {
+                        if paid != claim {
+                            return Err(StakeReject::BadClaim(format!("claim must be floor(D*B/W_elig) = {claim} atoms")));
+                        }
+                        None
+                    }
+                };
                 let used = match (session_period, week) {
                     (Some(q), _) => self.session_nullifier_used(q, &n) || stage.finality.registrations.iter().any(|(p, r)| *p == q && r.vote_nullifier == n),
                     (None, Some(w)) => self.week_nullifier_used(w, &n) || stage.finality.weekly.iter().any(|(x, r)| *x == w && r.vote_nullifier == n),
@@ -1938,12 +1971,15 @@ impl crate::Ledger {
                 self.verify_stake_fact(tx.kind, suite, (&tx.statement, &tx.proof), digests, &encode_attestation_context(&context), || {
                     verifier.verify_attestation(&tx.statement, &tx.proof, &context)
                 })?;
-                stage.supply.issue_staking_claim(epoch - 1, amount(claim)).map_err(|e| StakeReject::Claim(format!("{e:?}")))?;
+                stage.supply.issue_staking_claim(epoch - 1, amount(paid)).map_err(|e| StakeReject::Claim(format!("{e:?}")))?;
                 stage.leaves.push((commitment, s.protocol_version, OriginKindClaim::Reward));
                 stage.votes.push((
                     n,
-                    VoteRecord { epoch, denomination: d, checkpoint_id: s.checkpoint_id, claim_amount: claim, claim_commitment: commitment, height },
+                    VoteRecord { epoch, denomination: d, checkpoint_id: s.checkpoint_id, claim_amount: paid, claim_commitment: commitment, height },
                 ));
+                if let Some(k) = backed {
+                    stage.finality.claimed.push((epoch, k));
+                }
                 Ok(StakeSummary {
                     kind: tx.kind,
                     nullifiers: vec![],
@@ -1952,7 +1988,7 @@ impl crate::Ledger {
                     bond_commitment: None,
                     epoch: Some(epoch),
                     denomination: d,
-                    claim_amount: claim,
+                    claim_amount: paid,
                     fee: 0,
                 })
             }

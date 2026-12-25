@@ -321,6 +321,16 @@ with one voter at a time: pairing another one replaces the earlier pairing.
 If the voter gives no key by the last epoch of the window, the daemon registers its own. The
 voter runs on 1 vCPU and well under 1 GB beside the staker's own z0d.
 
+**Claims follow the votes.** From height 89,280 (`issuance.md`, "Claims") a bond's attestation
+names one of its finality voting keys and is paid for the key periods of the epoch before in
+which that key voted: all of them for the full reward, none for nothing. The daemon picks the
+bond's key with the most counted votes (`getparticipation`): the paired voter's weekly key,
+whose signature over the claim it fetches from the voter (`POST /sign`, signed by the
+pairing), its own weekly key, or a per-period key. A bond whose keys cast no vote in the epoch
+gets an `unpaid` entry in the daemon log instead of an attestation. Since a weekly key votes for
+the whole week, a bond's votes are grouped under one key for the week, and how many periods
+each registered key voted in is visible to anyone who asks a node.
+
 **Restore barrier.** A new vote or stake journal skips its current epoch's registrations. The
 first epoch after a restore gets no votes.
 
@@ -368,6 +378,7 @@ Signing a vote takes 0.7 to 2.4 ms; verifying one 0.42 to 0.66 ms.
 | `getfinality` | mode, `finalized_height`, the final and justified checkpoints, `depth_hint_height`, `reorg` counters, `offences`, `registration` deadlines, `weekly` (the next week's registration window and context), `vote_target`, `conflict` |
 | `getcheckpoint {slot \| height}` | the checkpoint id, the link votes on the active chain (block heights, key indices, weight) and its status |
 | `getvotekeys {period}` | the registered session keys (index, denomination, registration height, `weekly`), the period's `week` when it has weekly keys, and both denominators |
+| `getparticipation {epoch, key_id}` | the key periods of staking epoch `epoch` (of `periods`) in which the voting key cast a counted vote, whether the node keeps the key and whether it already backs a claim for `epoch + 1` |
 | `getvotetarget` | the link an honest voter signs now |
 | `submitvote {vote}` | admission and relay along the stem |
 | `submitvoteevidence {evidence}` | admission and immediate relay |

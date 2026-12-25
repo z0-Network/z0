@@ -12,7 +12,9 @@
 //!   blocks, split 60/30/10 like every other profile ([`crate::planned_allocation`]);
 //! * from [`UPGRADE_HEIGHT`] (the 2027 upgrade, voted December 2026) the base subsidy restarts
 //!   at 8.92 Z0 and drops 1/75 per interval ([`BaseReset`]). The interval and the budget stay,
-//!   so the cap does not move; the scheduled issuance is piecewise and the clip is unchanged.
+//!   so the cap does not move; the scheduled issuance is piecewise and the clip is unchanged;
+//! * from the same height a staking claim names the bond's finality voting key and is paid
+//!   for the key periods that key voted in the epoch before (`duty_weighted_claims_from`).
 //!
 //! Every amount is a pure function of the height. Block time and every interval are fields of
 //! the profile; the logic never assumes 30 s. Rewards are defined per block, so a change of the
@@ -125,6 +127,11 @@ pub struct EmissionParams {
     /// From this height the staking claim window is [`crate::LONG_CLAIM_WINDOW_EPOCHS`]
     /// epochs; `None` keeps the one-epoch window for ever.
     pub long_claim_window_from: Option<u64>,
+    /// From this height a staking claim is weighted by the finality voting duty of the key the
+    /// attestation names: `floor(D * B * voted / (W_elig * periods))` for the key periods of
+    /// the epoch before in which that key cast a counted vote. `None`: every attestation claims
+    /// the full share.
+    pub duty_weighted_claims_from: Option<u64>,
 }
 
 const DEV: EmissionParams = EmissionParams {
@@ -148,6 +155,7 @@ const DEV: EmissionParams = EmissionParams {
     staking_activation_epochs: 2,
     staking_unlock_lag_epochs: 7,
     long_claim_window_from: None,
+    duty_weighted_claims_from: None,
 };
 
 /// Main's reward maturity and staking activation and unlock lag (blocks, epochs, epochs). The
@@ -191,6 +199,7 @@ const MAIN: EmissionParams = EmissionParams {
     staking_activation_epochs: MAIN_TIMING.1,
     staking_unlock_lag_epochs: MAIN_TIMING.2,
     long_claim_window_from: Some(LONG_CLAIM_WINDOW_FROM),
+    duty_weighted_claims_from: Some(UPGRADE_HEIGHT),
 };
 
 const TEST: EmissionParams = EmissionParams {
@@ -213,6 +222,10 @@ pub(crate) const DEV_PARAMS: &EmissionParams = &DEV;
 /// networks that rehearse the window.
 const DEV_LONG_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window_from: Some(10 * DEV.staking_epoch_blocks), ..DEV };
 
+/// The dev profile with the long claim window from epoch 10 and duty-weighted claims from
+/// epoch 22 (height 31,680): for dev networks that rehearse the 2027 upgrade.
+const DEV_UPGRADE_REHEARSAL: EmissionParams = EmissionParams { duty_weighted_claims_from: Some(22 * DEV.staking_epoch_blocks), ..DEV_LONG_CLAIM_WINDOW };
+
 impl EmissionParams {
     /// Dev networks without a `profile` (also the default of `EpochSupplyState::genesis`).
     pub const fn dev() -> &'static Self {
@@ -222,6 +235,27 @@ impl EmissionParams {
     /// The dev profile with the long claim window from epoch 10.
     pub const fn dev_long_claim_window() -> &'static Self {
         &DEV_LONG_CLAIM_WINDOW
+    }
+
+    /// The dev profile with the long claim window and duty-weighted claims (from epoch 22).
+    pub const fn dev_upgrade_rehearsal() -> &'static Self {
+        &DEV_UPGRADE_REHEARSAL
+    }
+
+    /// The first staking epoch whose claims are weighted by voting duty, if any.
+    pub const fn duty_weighted_from_epoch(&self) -> Option<u64> {
+        match self.duty_weighted_claims_from {
+            Some(h) => Some(h / self.staking_epoch_blocks),
+            None => None,
+        }
+    }
+
+    /// Whether claims for staking epoch `epoch` are weighted by voting duty.
+    pub const fn duty_weighted(&self, epoch: u64) -> bool {
+        match self.duty_weighted_from_epoch() {
+            Some(e) => epoch >= e,
+            None => false,
+        }
     }
 
     /// Mainnet emission v2.

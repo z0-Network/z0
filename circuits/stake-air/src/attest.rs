@@ -214,7 +214,11 @@ pub fn public_attestation(statement_bytes: &[u8], ctx: &TransportAttestationCont
     if reward == Amount::ZERO {
         return Err("zero claim".into());
     }
-    if st.claim.amount != reward {
+    if st.voter.is_some() {
+        if st.claim.amount == Amount::ZERO || st.claim.amount > reward {
+            return Err("claim amount above floor(D*B/W)".into());
+        }
+    } else if st.claim.amount != reward {
         return Err("claim amount differs from floor(D*B/W)".into());
     }
     let session_binding = key_binding(&st.session_public_key).map_err(|e| format!("session key: {e:?}"))?;
