@@ -325,6 +325,30 @@ impl StakeHistory {
         expected_checkpoint: Digest64,
         authorization_message: Digest64,
     ) -> Result<SigningReservation, HistoryError> {
+        self.reserve_inner(key, vote_nullifier, expected_checkpoint, authorization_message, false)
+    }
+
+    /// [`Self::reserve`] for an epoch at or below the restore barrier, once the caller has
+    /// looked the bond's vote up on chain and found none. Everything else is checked as usual:
+    /// an existing reservation with another checkpoint is still a conflict.
+    pub fn reserve_after_restore(
+        &mut self,
+        key: ReservationKey,
+        vote_nullifier: Digest64,
+        expected_checkpoint: Digest64,
+        authorization_message: Digest64,
+    ) -> Result<SigningReservation, HistoryError> {
+        self.reserve_inner(key, vote_nullifier, expected_checkpoint, authorization_message, true)
+    }
+
+    fn reserve_inner(
+        &mut self,
+        key: ReservationKey,
+        vote_nullifier: Digest64,
+        expected_checkpoint: Digest64,
+        authorization_message: Digest64,
+        past_barrier: bool,
+    ) -> Result<SigningReservation, HistoryError> {
         if self.poisoned {
             return Err(HistoryError::Poisoned);
         }
@@ -342,7 +366,7 @@ impl StakeHistory {
             }
             return Ok(SigningReservation { key, binding, tip: self.tip });
         }
-        if self.barrier(&key.chain_id).is_some_and(|b| key.epoch <= b) {
+        if !past_barrier && self.barrier(&key.chain_id).is_some_and(|b| key.epoch <= b) {
             return Err(HistoryError::BelowBarrier);
         }
         if self.votes.contains_key(&vote_identity(key, vote_nullifier)) {

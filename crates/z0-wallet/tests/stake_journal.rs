@@ -61,6 +61,16 @@ fn barrier_refuses_at_or_below_its_epoch_per_chain_and_survives_reopen() {
     reserve(&mut h, key(CHAIN, 9, 1), 0xA1).unwrap();
     // Another checkpoint for it is still a conflict, never a signature.
     assert!(matches!(reserve(&mut h, key(CHAIN, 9, 1), 0xA9), Err(HistoryError::Conflict)));
+    // The restore check reserves below the barrier on purpose, with every other rule intact.
+    let after_restore = |h: &mut StakeHistory, k: ReservationKey, c: u8| {
+        let mut vote = [0u8; 64];
+        vote[..8].copy_from_slice(&k.epoch.to_be_bytes());
+        vote[8] = k.bond_commitment[0];
+        h.reserve_after_restore(k, vote, [c; 64], [c ^ 0x55; 64]).map(drop)
+    };
+    after_restore(&mut h, key(CHAIN, 10, 2), 0xA2).unwrap();
+    assert!(matches!(after_restore(&mut h, key(CHAIN, 10, 2), 0xA8), Err(HistoryError::Conflict)));
+    assert!(matches!(reserve(&mut h, key(CHAIN, 10, 2), 0xA8), Err(HistoryError::Conflict)));
     reserve(&mut h, key(CHAIN, 11, 2), 0xA3).unwrap();
     reserve(&mut h, key(OTHER, 5, 2), 0xA4).unwrap();
     // A barrier never goes down; a barrier key cannot be reserved as a duty.
@@ -190,4 +200,68 @@ fn daemon_journal_start_rule() {
     let (_, s) = start(&t2.wallet(), &mut lagging).unwrap();
     assert_eq!(s.barrier, Some(23));
     assert!(daemon_log_path(&t2.wallet()).exists());
+}
+
+/// A journal the wallet cannot read (a file error, not damage) is kept, not replaced: the start
+/// fails and the next one opens it as before.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_journal_is_kept_and_the_start_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    let w = t.wallet();
+    let mut node = FakeNode { height: 20 * 1440 + 5, genesis_time: far_future() };
+    drop(start(&w, &mut node).unwrap());
+    let jp = journal_path(&w);
+    let before = std::fs::read(&jp).unwrap();
+    std::fs::set_permissions(&jp, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let e = start(&w, &mut node).err().expect("unreadable journal fails the start").to_string();
+    assert!(e.contains("could not be read"), "{e}");
+    std::fs::set_permissions(&jp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(&jp).unwrap(), before, "untouched");
+    assert!(!std::fs::read_dir(&t.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("broken")));
+    let (_, s) = start(&w, &mut node).unwrap();
+    assert!(!s.new_journal, "{}", s.note);
+}
+
+/// The staking files of an earlier wallet (journal, encrypted log and keystore as wallets
+/// 1.1.3 through 2.1.0 write them, under the test key) open in this build as they are: no new
+/// journal, the old barrier, every reservation kept.
+#[test]
+fn earlier_staking_files_open_without_a_new_journal() {
+    let t = Tmp::new();
+    let w = t.wallet();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/staking-files");
+    for name in ["wallet.json.stakesign", "wallet.json.staking-log"] {
+        std::fs::copy(src.join(name), t.0.join(name)).unwrap();
+    }
+    let mut node = FakeNode { height: 30 * 1440 + 5, genesis_time: far_future() };
+    let (d, s) = start(&w, &mut node).unwrap();
+    assert!(!s.new_journal, "{}", s.note);
+    assert_eq!(s.barrier, Some(20), "the barrier the files were made with, far below the current epoch");
+    assert!(s.note.contains("opened (3 records)"), "{}", s.note);
+    drop(d);
+    let mut h = StakeHistory::open_self_anchored(&journal_path(&w)).unwrap();
+    assert!(matches!(reserve(&mut h, key(CHAIN, 22, 1), 0xC2), Err(HistoryError::Conflict)), "the epoch-22 reservation of the files is kept");
+    reserve(&mut h, key(CHAIN, 30, 1), 0xD0).unwrap();
+}
+
+/// Writes the fixture files of the test above from the current code (run by hand when the
+/// format changes on purpose: Z0_WRITE_STAKING_FIXTURES=<dir>).
+#[test]
+fn write_staking_fixture_files() {
+    let Ok(dir) = std::env::var("Z0_WRITE_STAKING_FIXTURES") else { return };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = dir.join("wallet.json");
+    let mut node = FakeNode { height: 20 * 1440 + 5, genesis_time: far_future() };
+    drop(start(&w, &mut node).unwrap());
+    {
+        let mut h = StakeHistory::open_self_anchored(&journal_path(&w)).unwrap();
+        reserve(&mut h, key(CHAIN, 21, 1), 0xB1).unwrap();
+        reserve(&mut h, key(CHAIN, 22, 1), 0xC1).unwrap();
+    }
+    node.height = 22 * 1440 + 100;
+    drop(start(&w, &mut node).unwrap());
+    assert!(daemon_log_path(&w).exists());
 }

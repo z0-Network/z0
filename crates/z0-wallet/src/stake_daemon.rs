@@ -39,10 +39,14 @@
 //!   journal is missing, damaged, or does not contain the tip (rolled back or replaced), it is
 //!   moved aside and a NEW journal is started with a restore barrier at the current epoch
 //!   (the epoch of the node's next block, plus one when the node's tip block is old; never the
-//!   wall clock since genesis): no epoch at or below it is ever
-//!   signed from this journal. An attestation for epoch E is only valid inside E's window, so
-//!   anything an older copy of the keys signed is in the past and can no longer be contradicted.
-//!   The first epoch after such a restart is skipped (no reward).
+//!   wall clock since genesis). A journal that cannot be read at all (a file error, not damage)
+//!   is left in place and the start fails; the next start tries again. An epoch at or below the
+//!   barrier is handled by the restore check: on a chain whose registrations name their bond
+//!   (`bond_forfeit`) it is never signed from this journal; elsewhere the bond's vote for it is
+//!   looked up on chain, a vote means an earlier copy of the keys did it and it is left alone,
+//!   and with no vote it is signed late in its window, after any vote of another copy has had
+//!   time to land, with one more look at the chain right before signing. An attestation for a
+//!   past epoch names a settled checkpoint, so two copies of the keys build the same statement.
 //! * **On-chain check:** before signing, the bond's vote nullifier for E is looked up; a vote on
 //!   the best chain means E is done.
 //! * **Not covered:** the same staking keys running on TWO machines at once. Each has its own
@@ -102,6 +106,8 @@ pub const MAX_EVENTS: usize = 4096;
 
 /// The step message when another installation of the same keys attested a bond.
 pub const ATTESTED_ELSEWHERE: &str = "attested from another computer with these keys; run auto attest on one computer only";
+/// A vote for an epoch at or below the restore barrier is already on chain.
+pub const ATTESTED_BEFORE_RESTORE: &str = "already attested before the restore; not signed again";
 
 /// Daemon policy (not consensus).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -337,6 +343,7 @@ impl StakingDaemon {
                     Some(h)
                 }
                 Err(HistoryError::Busy) => return Err(WalletError::Format("another staking daemon is already running for this wallet (its journal is locked)".into())),
+                Err(HistoryError::Io(e)) => return Err(WalletError::Format(format!("anti-double-sign journal could not be read ({e}); it is kept and tried again next time"))),
                 Err(e) => {
                     let aside = jp.with_extension(format!("stakesign.broken-{}", now_unix()));
                     std::fs::rename(&jp, &aside)?;
@@ -985,6 +992,8 @@ impl StakingDaemon {
             if self.signer.history().reservation(&key).is_none() && self.barrier().is_none_or(|b| epoch > b) && self.elsewhere.get(&hb.index) != Some(&epoch) {
                 self.elsewhere.insert(hb.index, epoch);
                 rep.messages.push(format!("bond #{} epoch {epoch}: {ATTESTED_ELSEWHERE}", hb.index));
+            } else if self.signer.history().reservation(&key).is_none() && self.barrier().is_some_and(|b| epoch <= b) && self.log.last(hb.index, epoch).is_none_or(|e| e.status != "included") {
+                rep.messages.push(format!("bond #{} epoch {epoch}: {ATTESTED_BEFORE_RESTORE}", hb.index));
             }
             if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "included") {
                 self.log.push(AttestEvent {
@@ -1014,7 +1023,11 @@ impl StakingDaemon {
                 return Ok(false);
             }
         }
-        if self.barrier().is_some_and(|b| epoch <= b) && self.signer.history().reservation(&key).is_none() {
+        // At or below the restore barrier with no vote on chain: where registrations name
+        // their bond a double vote forfeits it, so the epoch is left alone; elsewhere it is
+        // signed in the last quarter of the window, after another copy's vote would have landed.
+        let restore_check = self.barrier().is_some_and(|b| epoch <= b) && self.signer.history().reservation(&key).is_none();
+        if restore_check && self.bond_forfeit {
             if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "barrier") {
                 self.event(hb, epoch, "barrier", &ctx.checkpoint_id, info.height, "epoch at or below the restore barrier: skipped (these keys may have signed it elsewhere)");
                 return Ok(true);
@@ -1024,8 +1037,15 @@ impl StakingDaemon {
 
         // Random target inside the window (drawn once per bond and epoch).
         let (first, last) = (info.window_first, info.window_last);
-        let span = ((last - first) as f64 * self.cfg.window_fraction.clamp(0.0, 1.0)) as u64;
-        let (low, span) = if self.elsewhere.get(&hb.index).is_some_and(|e| e + ELSEWHERE_EPOCHS >= epoch) { (first + span, last - first - span) } else { (first, span) };
+        let width = last - first;
+        let span = (width as f64 * self.cfg.window_fraction.clamp(0.0, 1.0)) as u64;
+        let (low, span) = if restore_check {
+            (first + width - width / 4, width / 4)
+        } else if self.elsewhere.get(&hb.index).is_some_and(|e| e + ELSEWHERE_EPOCHS >= epoch) {
+            (first + span, width - span)
+        } else {
+            (first, span)
+        };
         let r = self.rand;
         let target = *self.targets.entry((hb.index, epoch)).or_insert_with(|| low + ((r() * (span + 1) as f64) as u64).min(span));
         self.targets.retain(|(_, e), _| *e >= epoch);
@@ -1040,10 +1060,16 @@ impl StakingDaemon {
             }
         }
 
+        if restore_check && !rpc.call("getvote", json!({"vote_nullifier": hex::encode(vote_nullifier)}))?.is_null() {
+            // Landed meanwhile: an earlier copy of these keys attested this epoch.
+            rep.messages.push(format!("bond #{} epoch {epoch}: {ATTESTED_BEFORE_RESTORE}", hb.index));
+            return Ok(false);
+        }
+
         // Build, reserve (fsync), sign, check, submit.
         crate::stake_prover::require_prover(info, self.prover.as_ref())?;
         let slot = self.take_slot(rpc, &ctx)?;
-        let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty)?;
+        let (statement, transport) = self.build(rpc, &ctx, hb, &secret, duty, restore_check)?;
         // OpenVM node: prove the stake guest over the transport (minutes); dev-native: the transport.
         let (proof, suite) =
             crate::stake_prover::stake_proof_suite(info, self.prover.as_ref(), crate::stake_prover::StakeProgram::Stake, &transport, Some(duty), &mut |_| {}, cancel)?;
@@ -1073,9 +1099,10 @@ impl StakingDaemon {
         Ok(true)
     }
 
-    /// The attestation statement and its signed transport for `hb` in `ctx`.
-    fn build(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, secret: &StakeSecret, duty: &[u8; 32]) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
-        self.build_for(rpc, ctx, hb, secret, duty, None)
+    /// The attestation statement and its signed transport for `hb` in `ctx`; `restored` for an
+    /// epoch at or below the journal's restore barrier that the restore check cleared.
+    fn build(&mut self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext, hb: &HotBond, secret: &StakeSecret, duty: &[u8; 32], restored: bool) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
+        self.build_for(rpc, ctx, hb, secret, duty, None, restored)
     }
 
     /// As `build`; with `registration = (q, seed, public key)` a session-key registration: the
@@ -1089,6 +1116,7 @@ impl StakingDaemon {
         secret: &StakeSecret,
         duty: &[u8; 32],
         registration: Option<(u64, Zeroizing<[u8; 32]>, Option<Vec<u8>>)>,
+        restored: bool,
     ) -> Result<(AttestationStatement, Zeroizing<Vec<u8>>), WalletError> {
         let chain = self.chain;
         let epoch = ctx.epoch;
@@ -1207,9 +1235,12 @@ impl StakingDaemon {
             used_vote_nullifiers: &used,
         };
         // Reserve (fsynced) -> sign -> full native check, all inside the coordinator.
-        let authorized = self
-            .signer
-            .reserve_with_key(&voting, statement, witness, &context)
+        let reserved = if restored {
+            self.signer.reserve_with_key_after_restore(&voting, statement, witness, &context)
+        } else {
+            self.signer.reserve_with_key(&voting, statement, witness, &context)
+        };
+        let authorized = reserved
             .and_then(|r| r.persist_anchor())
             .and_then(|p| p.sign())
             .map_err(signing_err)?;

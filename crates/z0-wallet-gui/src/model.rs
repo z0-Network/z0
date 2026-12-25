@@ -327,7 +327,7 @@ impl DaemonStatus {
                     // `pending`: the node already holds this epoch's vote of the bond.
                     if m.ends_with(" vote: voted") || m.ends_with(" vote: pending") {
                         voted += 1;
-                    } else if m.ends_with(z0_wallet::stake_daemon::ATTESTED_ELSEWHERE) {
+                    } else if m.ends_with(z0_wallet::stake_daemon::ATTESTED_ELSEWHERE) || m.ends_with(z0_wallet::stake_daemon::ATTESTED_BEFORE_RESTORE) {
                         continue;
                     } else if m.contains("per-period keys") {
                         short_keys = true;
@@ -353,7 +353,7 @@ impl DaemonStatus {
                     parts.push("Voting with 3-hour keys until next week's key.".into());
                 }
                 if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
-                    parts.push(format!("Epoch {b} is skipped after a restore."));
+                    parts.push(format!("Restore check on epoch {b}: attested late in its window unless it is already on chain."));
                 }
                 if !s.elsewhere.is_empty() {
                     let bonds = s.elsewhere.iter().map(|b| format!("#{b}")).collect::<Vec<_>>().join(", ");
@@ -1571,7 +1571,7 @@ mod tests {
         // Daemon status lines.
         let r: Result<StepReport, WalletError> = Ok(StepReport { height: 13_000, epoch: 9, submitted: vec![(0, 9, 123_456_789)], ..Default::default() });
         let d = DaemonStatus::from_step(&r, Some(9));
-        assert_eq!(d.text, "Auto attest on. Attested 1 bond in epoch 9. Epoch 9 is skipped after a restore.");
+        assert_eq!(d.text, "Auto attest on. Attested 1 bond in epoch 9. Restore check on epoch 9: attested late in its window unless it is already on chain.");
         assert!(!d.problem);
         let votes = |msgs: &[&str]| StepReport {
             height: 11_846,

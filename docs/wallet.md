@@ -695,10 +695,15 @@ a different checkpoint (or message) for a recorded bond and epoch.
   own encrypted log `<wallet>.staking-log`. At start it opens the journal at that tip; if the
   journal is missing, damaged or does not contain the tip, it is moved aside and a NEW journal
   starts with a **restore barrier** at the current epoch: `max(node epoch, min(clock epoch,
-  node epoch + 1))` (a lagging node cannot pull it down by more than one epoch). No epoch at or
-  below the barrier is ever signed from it. Because an attestation for epoch E is only valid
-  inside E's window, nothing an older copy of the keys signed can be contradicted later. A new
-  journal (first use or after a restore) therefore skips at most the current epoch.
+  node epoch + 1))` (a lagging node cannot pull it down by more than one epoch). A journal the
+  wallet cannot read at all (a file error rather than damage) stays where it is and auto attest
+  starts again later. An epoch at or below the barrier gets the **restore check**: on a chain
+  whose registrations name their bond no such epoch is ever signed from the new journal; on
+  main and test (they do not) the bond's vote for the epoch is looked up on chain, a vote means
+  an earlier copy of the keys attested it and it is left alone, and without one the epoch is
+  signed in the last quarter of its window, after another copy's vote has had time to land,
+  with one more look at the chain right before signing. A restore therefore costs no epoch
+  unless two copies of the keys run at once.
 * **On-chain check:** before signing, the bond's vote nullifier for E is looked up.
 * **An optional independent anchor** (`stake_signer::TrustedAnchorDirectory`, unix) is still
   available to integrations that can keep a second, independently trusted copy of the tip.
@@ -718,8 +723,8 @@ registry (`getbonds`, the bond's denomination and epochs are public), stopping 2
 indices after the last match; it rebuilds the keystore; a rescan then finds every claim. The
 GUI does this during both restores (backup files and 24 words) when the node is reachable. A
 backup made before a bond existed still recovers it. The new machine gets a new journal with a
-restore barrier at the current epoch (above). Not recovered: a bond creation that was submitted
-but never mined (its input note is released again).
+restore barrier at the current epoch and the restore check (above). Not recovered: a bond
+creation that was submitted but never mined (its input note is released again).
 
 ### RPC used
 
@@ -737,10 +742,12 @@ request), `getendedset` (the daemon's ended-set witness), and `getblocks {statem
   (fresh capabilities, rebuildable with derived keys) -> unstake at unlock + 7; plus a crash
   between signing and submitting (identical resubmission), a changed checkpoint for a signed
   epoch (refused, epoch missed, next epoch normal), a restore on another machine (bonds and
-  claims recovered, barrier refuses the current epoch even with the earlier vote hidden), and
-  the one-daemon lock.
-* `crates/z0-wallet/tests/stake_journal.rs`: barrier semantics, self-anchored open, and the
-  daemon's journal start rule (first use, rollback, loss, lagging node).
+  claims recovered; with the earlier vote hidden the current epoch is signed late in its window
+  and the chain refuses the repeat; with the vote visible it is left alone), and the
+  one-daemon lock.
+* `crates/z0-wallet/tests/stake_journal.rs`: barrier semantics, self-anchored open, the
+  daemon's journal start rule (first use, rollback, loss, unreadable file, lagging node), and
+  the staking files of wallets 1.1.3 through 2.1.0 opening in this build without a new journal.
 * `crates/z0-wallet/tests/stake_{history,signer,ledger}.rs`: the journal and signer (fsync
   phases, damage, rollback with an independent anchor, conflicting checkpoints).
 * `crates/z0-node/tests/stake_relay.rs`: P2P relay (stem, fluff, admission at every hop).

@@ -184,7 +184,7 @@ impl RestrictedStakeSigner {
         witness: AttestationWitness,
         context: &'a AttestationContext<'a>,
     ) -> Result<ReservedAttestation<'a>, SigningError> {
-        self.reserve_inner(None, statement, witness, context)
+        self.reserve_inner(None, statement, witness, context, false)
     }
 
     /// As [`reserve`](Self::reserve) with the bond's own voting key (daemon mode).
@@ -195,7 +195,19 @@ impl RestrictedStakeSigner {
         witness: AttestationWitness,
         context: &'a AttestationContext<'a>,
     ) -> Result<ReservedAttestation<'a>, SigningError> {
-        self.reserve_inner(Some(key), statement, witness, context)
+        self.reserve_inner(Some(key), statement, witness, context, false)
+    }
+
+    /// As [`reserve_with_key`](Self::reserve_with_key) for an epoch at or below the journal's
+    /// restore barrier ([`StakeHistory::reserve_after_restore`]).
+    pub fn reserve_with_key_after_restore<'a>(
+        &'a mut self,
+        key: &'a AuthorizationKey,
+        statement: AttestationStatement,
+        witness: AttestationWitness,
+        context: &'a AttestationContext<'a>,
+    ) -> Result<ReservedAttestation<'a>, SigningError> {
+        self.reserve_inner(Some(key), statement, witness, context, true)
     }
 
     fn reserve_inner<'a>(
@@ -204,6 +216,7 @@ impl RestrictedStakeSigner {
         statement: AttestationStatement,
         witness: AttestationWitness,
         context: &'a AttestationContext<'a>,
+        past_barrier: bool,
     ) -> Result<ReservedAttestation<'a>, SigningError> {
         if !witness.authorization.is_empty() {
             return Err(SigningError::ExistingAuthorization);
@@ -228,7 +241,11 @@ impl RestrictedStakeSigner {
             epoch: statement.epoch,
             bond_commitment: witness.bond.commitment(),
         };
-        let reservation = self.history.reserve(key, vote_nullifier, statement.checkpoint_id, message)?;
+        let reservation = if past_barrier {
+            self.history.reserve_after_restore(key, vote_nullifier, statement.checkpoint_id, message)?
+        } else {
+            self.history.reserve(key, vote_nullifier, statement.checkpoint_id, message)?
+        };
         Ok(ReservedAttestation {
             signer: self, external, statement, witness, context, reservation, crypto_context, message,
         })
