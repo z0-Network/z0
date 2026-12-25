@@ -1009,6 +1009,7 @@ fn claims_after_the_upgrade_follow_the_keys_votes() {
     let (claim_b, _) = claim_of(&node, &mut b, 22, 200).expect("B's claim for epoch 22");
     assert_eq!(claim_b, share(&mut rpc, vb));
     assert!(claim_b < claim_a && claim_a < share(&mut rpc, 24));
+    mine(&node, &[]);
     let p = rpc.call("getparticipation", json!({"epoch": 21, "key_id": hex::encode(z0_ledger::finality::key_id(&theirs))})).unwrap();
     assert_eq!((p["known"].as_bool(), p["claimed"].as_bool()), (Some(true), Some(true)), "{p}");
 
