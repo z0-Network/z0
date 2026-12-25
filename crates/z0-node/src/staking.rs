@@ -118,6 +118,8 @@ pub struct StakePool {
     entries: Vec<Entry>,
     keys: HashSet<Digest64>,
     bytes: usize,
+    /// Changes with every admission, prune and embargo change.
+    revision: u64,
 }
 
 /// Identity of a stake transaction: SHA3-512 over kind, statement, proof, reference height.
@@ -193,11 +195,30 @@ impl StakePool {
     pub fn set_embargoed(&mut self, id: &Digest64, on: bool) -> bool {
         match self.entries.iter_mut().find(|e| e.id == *id) {
             Some(e) => {
-                e.embargoed = on;
+                if e.embargoed != on {
+                    e.embargoed = on;
+                    self.revision += 1;
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Changes whenever the set of transactions a template may take changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The statement and proof digests of `txs`: from admission for a transaction held here
+    /// with the same bytes, hashed otherwise (vote batches are built per template).
+    pub fn digests_for(&self, txs: &[StakeTx]) -> Vec<TxDigests> {
+        txs.iter()
+            .map(|tx| match self.entries.iter().find(|e| e.tx.statement == tx.statement && e.tx.proof == tx.proof) {
+                Some(e) => e.digests,
+                None => TxDigests::of(&tx.statement, &tx.proof),
+            })
+            .collect()
     }
 
     pub fn is_embargoed(&self, id: &Digest64) -> bool {
@@ -236,6 +257,7 @@ impl StakePool {
         self.bytes += size;
         let digests = TxDigests::of(&tx.statement, &tx.proof);
         self.entries.push(Entry { id, tx, digests, keys: k, embargoed: false });
+        self.revision += 1;
         Ok((id, summary))
     }
 
@@ -258,6 +280,7 @@ impl StakePool {
         let entries = std::mem::take(&mut self.entries);
         self.keys.clear();
         self.bytes = 0;
+        self.revision += 1;
         for e in entries {
             if ledger.precheck_stake_tx(&e.tx).is_ok() && !e.keys.iter().any(|k| self.keys.contains(k)) {
                 self.keys.extend(e.keys.iter().copied());

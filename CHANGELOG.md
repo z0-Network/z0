@@ -5,6 +5,25 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+### Fixed
+
+- Node: `getblocksummary`, `getpoolshare` and the explorer's block records read the header, seal and statements of a block instead of the whole record with its proofs. A node whose block store is not in memory, as after a restart, spent most of a minute per hundred blocks on those calls with the node locked, and every other RPC call and peer waited.
+- Node: `getblocktemplate` keeps the transactions it selected, with their digests from
+  admission, while the tip and the pools are unchanged. A pool that asks for a template per
+  miner on every block had each call select the payments again, encode them to measure
+  them and hash every proof for the body root, all with the node locked.
+- Node: `gettxstatus` by payment id finds mined payments again. The block records it reads
+  come from the statements index, which has no proofs, and the id binds the proof by digest.
+
+### Added
+
+- Node: `getblocktemplate` with `split: true` answers with the header, the reward parts of
+  the body and the id of its transactions instead of the whole body. `gettemplatetxs` gives
+  the transactions once per id and `submitblock` takes the id in place of them, so a pool
+  with a template per miner no longer moves the same payments for each one.
+- Node: `Z0D_LOCK_TRACE=<milliseconds>` reports every hold of the node lock longer than that
+  with the stack that released it.
+
 ## [2.0.0] - 2026-12-23
 
 The Featherweight release: a network upgrade at block 40,320 (26 December 2026). Nodes,

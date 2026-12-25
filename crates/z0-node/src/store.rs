@@ -56,7 +56,7 @@ pub const MAGIC: &[u8; 16] = b"Z0-BLOCKS-v2\n\0\0\0";
 pub(crate) const KIND_BLOCK: u8 = 1;
 pub(crate) const KIND_STRIPPED: u8 = 2;
 /// Kind, header and seal length: the start of every payload.
-const HEAD: usize = 1 + HEADER_BYTES + 4;
+pub(crate) const HEAD: usize = 1 + HEADER_BYTES + 4;
 /// Pending in-place rewrites of the block store, next to it (`crate::prune`).
 pub const PRUNE_JOURNAL: &str = "blocks.z0.prune";
 /// Upper bound on one record (a block with maximum proofs); refuses absurd lengths early.

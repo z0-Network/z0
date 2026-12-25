@@ -796,3 +796,114 @@ fn a_peer_sending_invalid_payment_proofs_is_dropped_and_banned() {
     wait_until("the honest peer's payment", &|| a.lock().unwrap().mempool().len() == 1);
     assert_eq!(net.peer_count(), 1);
 }
+
+fn call(node: &Mutex<Node>, method: &str, params: Value) -> Value {
+    rpc::handle(node, &json!({"method": method, "params": params}))
+}
+
+/// A template over RPC and its seal.
+fn rpc_template(node: &Mutex<Node>, payout: &str, split: bool) -> (Value, String) {
+    let t = call(node, "getblocktemplate", json!({"family": "qpow", "payout": payout, "split": split}))["result"].clone();
+    let bytes = |k: &str| -> [u8; 32] { hex::decode(t[k].as_str().unwrap()).unwrap().try_into().unwrap() };
+    let header = z0_qpow::test_header(9, TreasuryParams::dev().quantus_rewards_preimage);
+    let seal = Seal::Qpow(z0_qpow::mine(header, bytes("commitment_hex"), &bytes("target_hex"), 1 << 24).unwrap());
+    (t, hex::encode(seal.to_bytes()))
+}
+
+#[test]
+fn a_split_template_is_the_whole_one_in_parts() {
+    let node = open("split");
+    submit(&node, &payment(&node, &[1, 2], 5)).unwrap();
+    submit(&node, &payment(&node, &[3], 9)).unwrap();
+    let n = node.lock().unwrap();
+    let family = ProofFamily::Sha256dAuxPow;
+    let whole = n.template_payouts(family, "miner", &[], &[], &[], T0 + 60).unwrap();
+    let (t, txs) = n.template_split(family, "miner", &[], &[], &[], T0 + 60).unwrap();
+    assert_eq!((t.header.clone(), t.commitment), (whole.header.clone(), whole.commitment));
+    assert_eq!((txs.payments(), txs.stake()), (2, 0));
+    let (head, openings) = z0_ledger::encode_reward_parts(&t.body);
+    assert_eq!(txs.body(&head, &openings), whole.body_bytes());
+    let (payments, tail) = txs.parts();
+    assert_eq!(txs.bytes(), payments.len() + tail.len());
+
+    // Another payout: another header and other rewards, the same transactions.
+    let (other, same) = n.template_split(family, "somebody else", &[], &[], &[], T0 + 60).unwrap();
+    assert_ne!(other.commitment, t.commitment);
+    assert_eq!(same.id(), txs.id());
+    drop(n);
+
+    // Another payment gives other transactions; the earlier ones are still served.
+    submit(&node, &payment(&node, &[4], 7)).unwrap();
+    let n = node.lock().unwrap();
+    let (_, more) = n.template_split(family, "miner", &[], &[], &[], T0 + 60).unwrap();
+    assert_ne!(more.id(), txs.id());
+    assert_eq!(n.template_txs(txs.id()).unwrap().parts(), (payments, tail));
+    assert!(n.template_txs(&[7; 64]).is_none());
+}
+
+#[test]
+fn split_templates_over_rpc() {
+    // RPC templates use the local clock.
+    let p = NetworkParams { genesis_time: rpc::now() - 600, ..params() };
+    let node = Mutex::new(Node::open_with_verifier(&dir("split-rpc"), p, Arc::new(ContextBound)).unwrap().0);
+    submit(&node, &payment(&node, &[1], 5)).unwrap();
+    let (t, seal) = rpc_template(&node, "solo-1", true);
+    assert!(t.get("body_hex").is_none());
+    assert_eq!(t["payments"], 1);
+    let txs = call(&node, "gettemplatetxs", json!({"txs_id": t["txs_id"]}))["result"].clone();
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    assert_eq!(t["txs_bytes"], (text(&txs["payments_hex"]).len() + text(&txs["tail_hex"]).len()) / 2);
+    let block = |id: &Value, head: &Value| json!({"header_hex": t["header_hex"], "seal_hex": seal, "txs_id": id, "head_hex": head, "openings_hex": t["openings_hex"]});
+
+    let unknown = call(&node, "submitblock", block(&json!("07".repeat(64)), &t["head_hex"]));
+    assert_eq!(unknown["error"], "unknown txs_id: its block is no longer next; submit body_hex");
+    let (other, other_seal) = rpc_template(&node, "solo-2", true);
+    assert_eq!(other["txs_id"], t["txs_id"]);
+    assert!(call(&node, "submitblock", block(&t["txs_id"], &other["head_hex"]))["error"].is_string(), "the rewards of another template");
+    assert_eq!(call(&node, "submitblock", block(&t["txs_id"], &t["head_hex"]))["result"], "extended");
+    assert_eq!(mempool(&node)["count"], 0);
+
+    // A block found late on the parent is still put together, here joined by the caller.
+    let body = [&other["head_hex"], &txs["payments_hex"], &other["openings_hex"], &txs["tail_hex"]].map(text).concat();
+    let late = call(&node, "submitblock", json!({"header_hex": other["header_hex"], "seal_hex": other_seal, "body_hex": body}));
+    // Either tip may win: the two blocks have equal work.
+    assert!(late["result"] == "side_branch" || late["result"] == "reorganized", "{late}");
+    assert_eq!(call(&node, "getblocktemplate", json!({"family": "qpow", "payout": "p", "split": 1}))["error"], "split must be true or false");
+}
+
+/// Accepts a proof that starts with the test proof, whatever follows.
+struct Padded;
+impl PaymentProofVerifier for Padded {
+    fn verify(&self, s: &[u8], p: &[u8], c: &TransportContext) -> Result<(), String> {
+        p.starts_with(&proof_for(s, c)).then_some(()).ok_or_else(|| "proof not bound to this context".into())
+    }
+}
+
+/// Time and size of 16 templates, one per payout, on a pool of large payments:
+/// `Z0_TEMPLATE_PAYMENTS` (20) proofs of 1.4 MB.
+#[test]
+#[ignore = "timing"]
+fn template_time() {
+    let count = std::env::var("Z0_TEMPLATE_PAYMENTS").ok().and_then(|v| v.parse().ok()).unwrap_or(20u8);
+    let node = Mutex::new(Node::open_with_verifier(&dir("time"), params(), Arc::new(Padded)).unwrap().0);
+    for i in 0..count {
+        let (s, mut proof) = payment(&node, &[i + 1], 1 << 30);
+        proof.resize(1_400_000, i);
+        submit(&node, &(s, proof)).unwrap();
+    }
+    for split in [false, true] {
+        let start = std::time::Instant::now();
+        let (mut bytes, mut first) = (0, 0.0);
+        for i in 0..16 {
+            let t = call(&node, "getblocktemplate", json!({"family": "qpow", "payout": format!("solo-{i}"), "split": split}));
+            bytes += t.to_string().len();
+            if split && i == 0 {
+                bytes += call(&node, "gettemplatetxs", json!({"txs_id": t["result"]["txs_id"]})).to_string().len();
+            }
+            if i == 0 {
+                first = start.elapsed().as_secs_f64();
+            }
+        }
+        eprintln!("split {split}: 16 templates over {count} payments in {:.3} s (first {first:.3} s), {bytes} bytes of answers", start.elapsed().as_secs_f64());
+    }
+}

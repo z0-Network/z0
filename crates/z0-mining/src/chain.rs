@@ -66,7 +66,7 @@ use z0_qpow::{QuantusSeal, SealError};
 use crate::anchor::{anchor_digest, check_anchors, AnchorCtx, AnchorError, AuxLock, BlockSeal};
 use crate::auxpow::{AuxPow, AuxPowError};
 use crate::big::U320;
-use crate::header::{body_root_anchored, body_root_of_digest, committed_body_root, ChildHeader, HEADER_VERSION};
+use crate::header::{body_root_anchored, body_root_from_digests, body_root_of_digest, committed_body_root, ChildHeader, TxDigests, HEADER_VERSION};
 use crate::headers;
 use crate::governance::{ChainSpecCodec, Registry, RegistryRules};
 use crate::registry::AnchorParams;
@@ -1114,6 +1114,25 @@ impl Chain {
         declared: &[(u8, u8)],
         time: u64,
     ) -> Result<ChildHeader, ChainError> {
+        self.template_from_digests(parent, family, body, stake, &[], &[], relay, declared, time)
+    }
+
+    /// As [`Chain::template_anchored`] with the statement and proof digests of the payments and
+    /// stake transactions supplied (one pair each, in order), so that no proof is hashed; with
+    /// the digests of a different count the transactions are hashed here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn template_from_digests(
+        &self,
+        parent: &BlockId,
+        family: usize,
+        body: &BlockBody,
+        stake: &[StakeTx],
+        payment_digests: &[TxDigests],
+        stake_digests: &[TxDigests],
+        relay: &[RelayBatch],
+        declared: &[(u8, u8)],
+        time: u64,
+    ) -> Result<ChildHeader, ChainError> {
         let digest = anchor_digest(relay, declared);
         if digest.is_some() && self.anchoring.is_none() {
             return Err(ChainError::Anchor(AnchorError::NotEnabled));
@@ -1123,9 +1142,8 @@ impl Chain {
             return Err(ChainError::BadFamily);
         }
         let target = expected_target(&self.work, family, &node.families, reference_time(&self.work, node.time, time));
-        let body_root = self
-            .fold_state(parent, node.height + 1, &body_root_anchored(body, stake, digest.as_ref()))
-            .ok_or(ChainError::Ledger(LedgerError::UnknownBlock))?;
+        let base = body_root_from_digests(body, stake, payment_digests, stake_digests, digest.as_ref()).unwrap_or_else(|| body_root_anchored(body, stake, digest.as_ref()));
+        let body_root = self.fold_state(parent, node.height + 1, &base).ok_or(ChainError::Ledger(LedgerError::UnknownBlock))?;
         Ok(ChildHeader {
             version: HEADER_VERSION,
             family: family as u8,

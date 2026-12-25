@@ -67,6 +67,12 @@
 //!   pays it everything (registering it for free) and skips every entry. An entry with
 //!   `credit: true` (networks with reward accounts, at most 256) is paid to the reward account
 //!   of the address instead of a note.
+//!   With `split: true` the answer has `txs_id`, `txs_bytes`, `payments`, `head_hex` and
+//!   `openings_hex` instead of `body_hex`: the transactions are left out and are the same for
+//!   every template with this `txs_id`.
+//! * `gettemplatetxs` {txs_id} -> {txs_id, payments_hex, tail_hex}: the transactions of a split
+//!   template. The body is `head_hex`, `payments_hex`, `openings_hex`, `tail_hex`, joined in
+//!   this order.
 //! * `getrewardaccount` {address} -> handle, maturity_blocks, total, claimable, credits
 //!   [{height, atoms}]: the unclaimed reward credits of a registered address.
 //! * `claimrewards` {address} -> requested, claimable. This node's templates then claim the
@@ -111,7 +117,9 @@
 //! * `getmemoryinfo` -> {rss_bytes, peak_rss_bytes, ledger: {...}, leaf_index_bytes,
 //!   block_index, mempool_bytes, stake_pool_bytes}: approximate bytes of the larger parts.
 //! * `submitblock` {header_hex, seal_hex, body_hex} -> "extended" | "side_branch" |
-//!   "reorganized" | "reorg_rejected: ..."
+//!   "reorganized" | "reorg_rejected: ...". For a split template: `txs_id`, `head_hex` and
+//!   `openings_hex` instead of `body_hex`. The node keeps the transactions of the split
+//!   templates of its tip and the block below; "unknown txs_id" asks for `body_hex`.
 //! * `submitpayment` {statement_hex, proof_hex, reference_height?} -> `{id, reference_height,
 //!   valid_until_height}`, or `{"error": "refused: <reason>"}`. `reference_height` (default: the
 //!   tip) is the height whose context the proof was made against. Admission against the tip
@@ -268,6 +276,12 @@ fn family(s: &str) -> Option<ProofFamily> {
 
 fn hex_param(p: &Value, k: &str) -> Result<Vec<u8>, String> {
     hex::decode(p.get(k).and_then(Value::as_str).ok_or(format!("missing {k}"))?).map_err(|_| format!("{k}: bad hex"))
+}
+
+/// The transactions `txs_id` names, taken under a short lock.
+fn template_txs(node: &Mutex<Node>, p: &Value) -> Result<crate::node::TemplateTxs, String> {
+    let id: [u8; 64] = hex_param(p, "txs_id")?.try_into().map_err(|_| "txs_id must be 64 bytes")?;
+    lock_node(&node).template_txs(&id).ok_or_else(|| "unknown txs_id: its block is no longer next; submit body_hex".to_string())
 }
 
 /// Most blocks one `getblocks` call returns.
@@ -465,15 +479,21 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
 
 /// The header and statements body of block `id`, stored at `r`: from the statements index, or
 /// read from the store and added to it.
-fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
-    if let Some(entry) = index.get(r.offset, id) {
+pub(crate) fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (header, body) = digest_form_of(index, reader, id, r)?;
+    Some((header, crate::stripped::split(&body)?.0.to_vec()))
+}
+
+/// As [`statements_of`], the body in digest form.
+pub(crate) fn digest_form_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(entry) = index.digest_form(r.offset, id) {
         return Some(entry);
     }
     let (header, body) = crate::statements::entry(reader, r).ok()?;
     if let Err(e) = index.put(r.offset, id, &header, &body) {
         eprintln!("z0d: statements index write failed: {e}");
     }
-    Some((header, crate::stripped::split(&body)?.0.to_vec()))
+    Some((header, body))
 }
 
 /// Most blocks one `getstatements` answer covers.
@@ -1207,28 +1227,53 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             }
             let declared = anchors_param(&params)?;
             let (payouts, credits) = payouts_param(&params)?;
-            let (t, cochild) = {
+            let split = match params.get("split") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool().ok_or("split must be true or false")?,
+            };
+            let (t, txs, cochild) = {
                 let mut n = lock_node(&node);
-                let t = n.template_payouts(fam, payout, &payouts, &credits, &declared, now()).map_err(|e| format!("{e:?}"))?;
+                let (t, txs) = if split {
+                    n.template_split(fam, payout, &payouts, &credits, &declared, now()).map(|(t, txs)| (t, Some(txs)))
+                } else {
+                    n.template_payouts(fam, payout, &payouts, &credits, &declared, now()).map(|t| (t, None))
+                }
+                .map_err(|e| format!("{e:?}"))?;
                 n.note_relay_ages(now());
                 let cochild = n.cochild_readiness(&t);
-                (t, cochild)
+                (t, txs, cochild)
             };
             let mut relay = Vec::new();
             z0_mining::relay::encode_batches(&t.relay, &mut relay);
-            Ok(json!({
+            let mut answer = json!({
                 "relay_hex": hex::encode(relay),
                 "anchors": t.declared.iter().map(|(k, c)| json!({"kind": if *k == 0 { "parent" } else { "cochild" }, "chain": c})).collect::<Vec<_>>(),
                 "height": t.height,
                 "header_hex": hex::encode(t.header.to_bytes()),
-                "body_hex": hex::encode(t.body_bytes()),
-                "stake": t.stake.len(),
+                "stake": txs.as_ref().map_or(t.stake.len(), |x| x.stake()),
                 "commitment_hex": hex::encode(t.commitment),
                 "target_hex": hex::encode(t.target_be),
                 "skipped": t.skipped.iter().map(|s| json!({"to": s.to, "atoms": s.atoms, "credit": s.credit, "reason": s.reason})).collect::<Vec<_>>(),
                 "cochild_ready": cochild.as_ref().map(|c| c.0),
                 "cochild_reason": cochild.and_then(|c| c.1),
-            }))
+            });
+            match txs {
+                None => answer["body_hex"] = json!(hex::encode(t.body_bytes())),
+                Some(txs) => {
+                    let (head, openings) = z0_ledger::encode_reward_parts(&t.body);
+                    answer["txs_id"] = json!(hex::encode(txs.id()));
+                    answer["txs_bytes"] = json!(txs.bytes());
+                    answer["payments"] = json!(txs.payments());
+                    answer["head_hex"] = json!(hex::encode(head));
+                    answer["openings_hex"] = json!(hex::encode(openings));
+                }
+            }
+            Ok(answer)
+        })(),
+        Some("gettemplatetxs") => (|| {
+            let txs = template_txs(node, &params)?;
+            let (payments, tail) = txs.parts();
+            Ok(json!({"txs_id": hex::encode(txs.id()), "payments_hex": hex::encode(payments), "tail_hex": hex::encode(tail)}))
         })(),
         Some("submitparentheaders") => (|| {
             let chain = params.get("chain").and_then(Value::as_u64).and_then(|c| u8::try_from(c).ok()).ok_or("chain must be a registry id")?;
@@ -1283,7 +1328,12 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("submitblock") => (|| {
             let header = hex_param(&params, "header_hex")?;
             let seal = hex_param(&params, "seal_hex")?;
-            let body = hex_param(&params, "body_hex")?;
+            let body = if params.get("txs_id").is_some() {
+                let (head, openings) = (hex_param(&params, "head_hex")?, hex_param(&params, "openings_hex")?);
+                template_txs(node, &params)?.body(&head, &openings)
+            } else {
+                hex_param(&params, "body_hex")?
+            };
             // Before `submit` prunes the pools: their digests spare the announcement a pass
             // over every proof.
             let prepared = net.and_then(|net| net.prepare(&StoredBlock { header: header.clone(), seal: seal.clone(), body: body.clone() }));

@@ -273,11 +273,31 @@ pub struct Mempool {
     seq: u64,
     /// Admitted payments still on the Dandelion stem: not in templates.
     embargoed: HashSet<PaymentId>,
+    /// Changes with every admission, removal, embargo and fee change: what a template
+    /// selection was made from.
+    revision: u64,
 }
 
 impl Mempool {
     pub fn new(limits: MempoolLimits) -> Self {
-        Self { limits, entries: HashMap::new(), pending: HashMap::new(), registering: HashMap::new(), bytes: 0, seq: 0, embargoed: HashSet::new() }
+        Self { limits, entries: HashMap::new(), pending: HashMap::new(), registering: HashMap::new(), bytes: 0, seq: 0, embargoed: HashSet::new(), revision: 0 }
+    }
+
+    /// Changes whenever the set of payments a template may take changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The statement and proof digests of `txs`, from admission where a payment is held with
+    /// the same bytes, hashed here otherwise (a payment selected without its proof, say).
+    pub fn digests_for(&self, txs: &[PaymentTx]) -> Vec<TxDigests> {
+        let by_statement: HashMap<&[u8], &Entry> = self.entries.values().map(|e| (e.tx.statement.as_slice(), e)).collect();
+        txs.iter()
+            .map(|tx| match by_statement.get(tx.statement.as_slice()) {
+                Some(e) if e.tx.proof == tx.proof => e.digests,
+                _ => TxDigests::of(&tx.statement, &tx.proof),
+            })
+            .collect()
     }
 
     /// Mark an admitted payment as on the stem (: kept out of templates) or fluffed.
@@ -286,10 +306,9 @@ impl Mempool {
         if !self.entries.contains_key(id) {
             return false;
         }
-        if on {
-            self.embargoed.insert(*id);
-        } else {
-            self.embargoed.remove(id);
+        let changed = if on { self.embargoed.insert(*id) } else { self.embargoed.remove(id) };
+        if changed {
+            self.revision += 1;
         }
         true
     }
@@ -315,6 +334,7 @@ impl Mempool {
     /// Set the minimum relay fee rate (atoms per MiB; `z0d --min-relay-fee`).
     pub fn set_min_fee_per_mib(&mut self, atoms: u64) {
         self.limits.min_fee_per_mib = atoms;
+        self.revision += 1;
     }
 
     pub fn len(&self) -> usize {
@@ -438,11 +458,13 @@ impl Mempool {
         }
         self.bytes += entry.bytes();
         self.entries.insert(checked.id, entry);
+        self.revision += 1;
         Ok(checked.id)
     }
 
     fn remove(&mut self, id: &PaymentId) {
         self.embargoed.remove(id);
+        self.revision += 1;
         if let Some(e) = self.entries.remove(id) {
             self.bytes -= e.bytes();
             for n in &e.nullifiers {
