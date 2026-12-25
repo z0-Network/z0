@@ -60,6 +60,10 @@
 //! # Finality (S2a)
 //!
 //! When the node reports `getfinality.enabled`, every step also
+//! * registers each active bond's weekly key for the next week in the week before
+//!   (`getfinality.weekly.registration`) and, when the bond has none for this week yet, one
+//!   for this week that votes from the next epoch (`current_registration`): a wallet first
+//!   opened mid-week waits one epoch, not one week
 //! * when a bond's weekly key was ejected (proven double or surround vote), registers its
 //!   per-period keys for the rest of that week, its own even when a paired voter held the
 //!   weekly key, and goes back to weekly keys with the next week's registration
@@ -260,6 +264,8 @@ pub struct StakingDaemon {
     pairing: Option<crate::voter::Pairing>,
     /// Bond -> the last epoch another installation attested it.
     elsewhere: BTreeMap<u32, u64>,
+    /// (bond, week) whose weekly key another installation registered first.
+    weekly_taken: BTreeSet<(u32, u64)>,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -393,7 +399,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new() };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new() };
         d.save_log()?;
         Ok((d, report))
     }
@@ -682,7 +688,8 @@ impl StakingDaemon {
         let fin = rpc.call("getfinality", json!({}))?;
         self.bond_forfeit = names_bond(&fin);
         let next = info.height + 1;
-        if let Some(w) = weekly_window(&fin)?.filter(|w| w.last >= next) {
+        // This week's key (voting from the next epoch) first, then next week's.
+        for w in weekly_windows(&fin)?.into_iter().filter(|w| w.last >= next) {
             let keys = rpc.call("getvotekeys", json!({"period": w.first_period}))?;
             let term = KeyTerm::Week(w.week);
             self.fetch_voter_keys(w.week, active, rep)?;
@@ -697,8 +704,18 @@ impl StakingDaemon {
                 {
                     continue;
                 }
+                // One weekly key per bond and week: a registration already on chain, by another
+                // installation of these keys, closes the week for this one.
+                if self.weekly_taken.contains(&(hb.index, w.week)) {
+                    continue;
+                }
+                if !rpc.call("getvote", json!({"vote_nullifier": hex::encode(registration_nullifier(hb, &self.chain, w.context.epoch, &term)?)}))?.is_null() {
+                    self.weekly_taken.insert((hb.index, w.week));
+                    rep.messages.push(format!("bond #{} {term}: a weekly key of this bond is already registered (from another computer?); this one votes with per-period keys", hb.index));
+                    continue;
+                }
                 if self.pairing.is_some() && theirs.is_none() {
-                    if !last_day {
+                    if !last_day || w.current {
                         continue;
                     }
                     rep.messages.push(format!("bond #{} {term}: no key from the paired voter; registering this wallet's own", hb.index));
@@ -873,7 +890,7 @@ impl StakingDaemon {
         let closed = || WalletError::Format("the attestation window closed while waiting for the prover slot; retried at the next step".into());
         let ctx = match term {
             KeyTerm::Period(_) => now.context.ok_or_else(closed)?,
-            KeyTerm::Week(w) => weekly_window(&rpc.call("getfinality", json!({}))?)?.filter(|x| x.week == w).map(|x| x.context).ok_or_else(closed)?,
+            KeyTerm::Week(w) => weekly_windows(&rpc.call("getfinality", json!({}))?)?.into_iter().find(|x| x.week == w).map(|x| x.context).ok_or_else(closed)?,
         };
         let (hb, vb) = active.iter().zip(voters).find(|(hb, _)| hb.index == bond).ok_or_else(|| WalletError::Format("the bond is no longer active".into()))?;
         let (statement, transport) = self.registration_witness(rpc, &ctx, hb, vb, term)?;
@@ -893,7 +910,7 @@ impl StakingDaemon {
                 None => (w, self.votes.as_ref().expect("checked").term_seed(vb, term), None),
             },
         };
-        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)))
+        self.build_for(rpc, ctx, hb, &secret, &duty, Some((n, seed, public_key)), false)
     }
 
     /// Ask the paired voter for the week's public keys of the bonds it has none for yet.
@@ -1298,26 +1315,40 @@ pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
     barrier.min(first.saturating_sub(1))
 }
 
-/// The next week's weekly key registration (`getfinality.weekly.registration`).
+/// A weekly key registration window (`getfinality.weekly.registration` for the next week,
+/// `current_registration` for this week's key that votes from the next epoch).
 struct WeeklyWindow {
     week: u64,
     first_period: u64,
     first: u64,
     last: u64,
+    current: bool,
     context: TransportAttestationContext,
 }
 
-fn weekly_window(fin: &Value) -> Result<Option<WeeklyWindow>, WalletError> {
-    let Some(r) = fin.get("weekly").and_then(|w| w.get("registration")).filter(|r| r.is_object()) else { return Ok(None) };
-    let Some(c) = r.get("context").filter(|c| c.is_object()) else { return Ok(None) };
-    let num = |k: &str| r.get(k).and_then(Value::as_u64).ok_or_else(|| WalletError::Format(format!("node response: weekly {k}")));
-    Ok(Some(WeeklyWindow {
-        week: num("week")?,
-        first_period: num("first_period")?,
-        first: num("first_height")?,
-        last: num("last_height")?,
-        context: crate::stake::attestation_context(c)?,
-    }))
+fn weekly_windows(fin: &Value) -> Result<Vec<WeeklyWindow>, WalletError> {
+    let mut out = vec![];
+    for (field, current) in [("current_registration", true), ("registration", false)] {
+        let Some(r) = fin.get("weekly").and_then(|w| w.get(field)).filter(|r| r.is_object()) else { continue };
+        let Some(c) = r.get("context").filter(|c| c.is_object()) else { continue };
+        let num = |k: &str| r.get(k).and_then(Value::as_u64).ok_or_else(|| WalletError::Format(format!("node response: weekly {k}")));
+        out.push(WeeklyWindow {
+            week: num("week")?,
+            first_period: num("first_period")?,
+            first: num("first_height")?,
+            last: num("last_height")?,
+            current,
+            context: crate::stake::attestation_context(c)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The vote nullifier of `hb`'s weekly registration for `term`, proven against `epoch`.
+fn registration_nullifier(hb: &HotBond, chain: &ChainId, epoch: u64, term: &KeyTerm) -> Result<Digest64, WalletError> {
+    let bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+    let secret = StakeSecret::from_backup(Zeroizing::new(bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
+    Ok(secret.vote_nullifier(chain, epoch, &term.duty_id()))
 }
 
 /// Whether `public_key` is among the keys of a `getvotekeys` answer.

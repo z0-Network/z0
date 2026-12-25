@@ -359,12 +359,24 @@ impl FinalityParams {
     }
 
     /// The week a weekly registration with duty `duty` in a block at `height` is for, if any:
-    /// the next week, from the 60th block of its registration epoch to the end of this week.
+    /// the next week, from the 60th block of its registration epoch to the end of this week,
+    /// or this week itself in any of its epochs but the last, for a key that votes from the
+    /// next epoch on ([`Self::weekly_active_below`]). Both prove against the same epoch.
     pub fn weekly_registration_week(&self, duty: &[u8; 32], height: u64, epoch_blocks: u64) -> Option<u64> {
-        let week = self.week_of(height, epoch_blocks).checked_add(1)?;
-        let epoch = self.week_registration_epoch(week)?;
-        let open = epoch.checked_mul(epoch_blocks)?.checked_add(ATTESTATION_START_OFFSET)?;
-        (self.weekly_week(week, epoch_blocks) && height >= open && z0_stake::week_key_duty_id(week) == *duty).then_some(week)
+        let this = self.week_of(height, epoch_blocks);
+        let last_epoch = height / epoch_blocks + 1 == (this + 1) * WEEK_EPOCHS;
+        [this.checked_add(1), (!last_epoch).then_some(this)].into_iter().flatten().find(|&week| {
+            let Some(epoch) = self.week_registration_epoch(week) else { return false };
+            let open = epoch.saturating_mul(epoch_blocks).saturating_add(ATTESTATION_START_OFFSET);
+            self.weekly_week(week, epoch_blocks) && height >= open && z0_stake::week_key_duty_id(week) == *duty
+        })
+    }
+
+    /// A weekly key votes in key period `q` when its registration is in a block below this
+    /// height: the first block of the period's epoch. A key registered the week before always
+    /// is; one registered in its own week votes from the next epoch.
+    pub fn weekly_active_below(&self, q: u64, epoch_blocks: u64) -> u64 {
+        q.saturating_mul(self.key_period_blocks) / epoch_blocks * epoch_blocks
     }
 
     /// First height whose blocks may hold weekly data: the start of the week before the first
@@ -831,17 +843,17 @@ pub(crate) struct FinalityStage {
     evidence: usize,
 }
 
-fn distinct(list: Option<&Vec<Registration>>) -> impl Iterator<Item = &Registration> {
+fn distinct<'a>(list: impl Iterator<Item = &'a Registration>) -> impl Iterator<Item = &'a Registration> {
     let mut seen = HashSet::new();
-    list.into_iter().flatten().filter(move |r| seen.insert(r.key_id))
+    list.filter(move |r| seen.insert(r.key_id))
 }
 
 impl FinalityState {
-    /// The voters of period `period`: its own keys, then the keys of `week` (each list without
-    /// repeated keys), flagged weekly.
-    fn voters(&self, period: u64, week: Option<u64>) -> Vec<(&Registration, bool)> {
-        let own = distinct(self.registrations.get(&period)).map(|r| (r, false));
-        let weekly = distinct(week.and_then(|w| self.weekly.get(&w))).map(|r| (r, true));
+    /// The voters of period `period`: its own keys, then the keys of `week` registered below
+    /// the given height (each list without repeated keys), flagged weekly.
+    fn voters(&self, period: u64, week: Option<(u64, u64)>) -> Vec<(&Registration, bool)> {
+        let own = distinct(self.registrations.get(&period).into_iter().flatten()).map(|r| (r, false));
+        let weekly = week.into_iter().flat_map(|(w, below)| distinct(self.weekly.get(&w).into_iter().flatten().filter(move |r| r.height < below))).map(|r| (r, true));
         own.chain(weekly).collect()
     }
 
@@ -1095,7 +1107,9 @@ impl crate::Ledger {
     }
 
     fn period_voters(&self, period: u64) -> Vec<(&Registration, bool)> {
-        self.fin.voters(period, self.voting_week(period))
+        let l = self.stake_epoch_blocks();
+        let week = self.voting_week(period).and_then(|w| Some((w, self.finality_params.as_ref()?.weekly_active_below(period, l))));
+        self.fin.voters(period, week)
     }
 
     /// The voters of key period `period` on the active branch, with their indices: the period's
@@ -1118,7 +1132,12 @@ impl crate::Ledger {
 
     /// Weekly keys registered for week `week` on the active branch (repeated keys once).
     pub fn weekly_key_count(&self, week: u64) -> usize {
-        distinct(self.fin.weekly.get(&week)).count()
+        distinct(self.fin.weekly.get(&week).into_iter().flatten()).count()
+    }
+
+    /// The weekly registration with vote nullifier `n` on the active branch, with its week.
+    pub fn weekly_registration(&self, n: &Digest64) -> Option<(u64, &Registration)> {
+        self.fin.weekly.iter().find_map(|(w, list)| list.iter().find(|r| r.vote_nullifier == *n).map(|r| (*w, r)))
     }
 
     /// Quorum denominator of the weekly keys of key period `period`: `W_elig` of their

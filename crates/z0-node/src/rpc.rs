@@ -190,8 +190,11 @@
 //!     blocks that may carry its registrations (`deadline_height` = `last_height`). `weekly`
 //!     (null without weekly keys): `{from_height, week_blocks, period_keys, denominator,
 //!     stake_floor_met, registration: {week, duty_id, epoch, first_height, last_height,
-//!     first_period, registered, context}}` for the next week. A weekly key votes in every period of its
-//!     week in a tally of its own; either tally alone justifies.
+//!     first_period, registered, context}, current_registration}` for the next week and, in
+//!     every epoch of a week with weekly keys but its last, for this week (same fields; the
+//!     key votes from `first_period`, the first of the next epoch, so the window ends with the
+//!     epoch; null otherwise). A weekly key votes in every period of its week from its
+//!     activation in a tally of its own; either tally alone justifies.
 //!   - `getcheckpoint` {slot? (default: the latest final)} -> `{slot, height, block_id,
 //!     checkpoint_id, justified, justified_by_height, final, links: [{source_slot, target_slot,
 //!     period, weight, count, denominator, quorum}]}`: the certificate is the chain's vote
@@ -992,8 +995,13 @@ fn bonds_json(n: &Node, p: &Value) -> Result<Value, String> {
 /// `getvote` {vote_nullifier}: the accepted attestation on the best chain, or null.
 fn vote_json(n: &Node, p: &Value) -> Result<Value, String> {
     let v = hex64_value(p.get("vote_nullifier").unwrap_or(&Value::Null), "vote_nullifier")?;
-    Ok(match n.chain().ledger().vote(&v) {
-        None => Value::Null,
+    let l = n.chain().ledger();
+    Ok(match l.vote(&v) {
+        // A weekly key registration by its nullifier: the bond holds a key for that week.
+        None => match l.weekly_registration(&v) {
+            Some((week, r)) => json!({"registration": "weekly", "week": week, "denomination": r.denomination, "height": r.height}),
+            None => Value::Null,
+        },
         Some(r) => json!({
             "epoch": r.epoch,
             "denomination": r.denomination,
@@ -1737,6 +1745,29 @@ fn weekly_json(l: &z0_ledger::Ledger, p: &z0_ledger::finality::FinalityParams, p
         "denominator": l.weekly_denominator(period),
         "stake_floor_met": l.weekly_stake_floor_met(period),
         "registration": window,
+        "current_registration": current_week_json(l, p, next),
+    })
+}
+
+/// The registration window for a weekly key of the week `next` is in, voting from the next
+/// epoch: open in every epoch of the week but the last, and only for the rest of this epoch.
+fn current_week_json(l: &z0_ledger::Ledger, p: &z0_ledger::finality::FinalityParams, next: u64) -> Value {
+    let blocks = l.stake_epoch_blocks();
+    let week = p.week_of(next, blocks);
+    let epoch = next / blocks;
+    if !p.weekly_week(week, blocks) || epoch + 1 >= (week + 1) * z0_ledger::finality::WEEK_EPOCHS {
+        return Value::Null;
+    }
+    let Some(proven) = p.week_registration_epoch(week) else { return Value::Null };
+    json!({
+        "week": week,
+        "first_period": p.period_of((epoch + 1) * blocks),
+        "duty_id": hex::encode(z0_stake::week_key_duty_id(week)),
+        "epoch": proven,
+        "first_height": next,
+        "last_height": (epoch + 1) * blocks - 1,
+        "registered": l.weekly_key_count(week),
+        "context": l.week_registration_context(week).map(|c| attestation_context_json(l, &c)),
     })
 }
 

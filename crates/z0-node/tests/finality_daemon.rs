@@ -354,6 +354,50 @@ fn a_weekly_key_votes_all_week() {
     assert!(notice, "no notice for per-period keys");
     let f = fin(&mut rpc);
     assert!(f["finalized_height"].as_u64().unwrap() >= WEEK3 + 3 * 1440, "{f}");
+    // The bond's key for week 3 is on chain, so the second installation registered none.
+    let q: Vec<Value> = std::fs::read(opath.with_extension("registrations")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    assert!(!q.iter().any(|i| i["week"].as_u64() == Some(3)), "{q:?}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A wallet first opened in the middle of week 3 (epoch 22) registers a key for week 3 itself
+/// in the rest of that epoch and votes with it from epoch 23, with no per-period keys; the key
+/// for week 4 is registered as usual. In the week's last epoch only week 4's window is open.
+#[test]
+fn a_wallet_opened_mid_week_votes_from_the_next_epoch() {
+    let (d, node, wpath, key, chain) = weekly_setup("midweek");
+    let mut rpc = Local(&node);
+    mine_to(&node, 22 * 1440 + 70);
+    let w = fin(&mut rpc)["weekly"].clone();
+    let cur = &w["current_registration"];
+    assert_eq!((cur["week"].as_u64(), cur["epoch"].as_u64(), cur["first_period"].as_u64(), cur["last_height"].as_u64()), (Some(3), Some(14), Some(552), Some(23 * 1440 - 1)), "{w}");
+    assert_eq!(w["registration"]["week"].as_u64(), Some(4), "{w}");
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    daemon.step(&mut rpc).unwrap();
+    daemon.step(&mut rpc).unwrap();
+    let queue = wpath.with_extension("registrations");
+    let queued: Vec<Value> = serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap();
+    let items: Vec<(Option<u64>, Option<u64>, Option<u64>)> = queued.iter().map(|q| (q["week"].as_u64(), q["period"].as_u64(), q["deadline_height"].as_u64())).collect();
+    assert!(items.contains(&(Some(3), Some(552), Some(23 * 1440 - 1))), "{queued:?}");
+    assert!(items.contains(&(Some(4), Some(672), Some(WEEK4 - 1))), "{queued:?}");
+    while node.lock().unwrap().height() < 23 * 1440 + 300 {
+        let h = node.lock().unwrap().height();
+        if h % 25 == 0 || h + 100 >= 23 * 1440 {
+            let r = daemon.step(&mut rpc).unwrap();
+            assert!(!r.messages.iter().any(|m| m.contains("per-period")), "{r:?}");
+        }
+        mine(&node, &[]);
+    }
+    assert!(rpc.call("getvotekeys", json!({"period": 551})).unwrap()["keys"].as_array().unwrap().is_empty());
+    let k = rpc.call("getvotekeys", json!({"period": 552})).unwrap();
+    let ks = k["keys"].as_array().unwrap();
+    assert_eq!((ks.len(), ks[0]["weekly"].as_bool()), (1, Some(true)), "{k}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= 23 * 1440 + 100, "{f}");
+    mine_to(&node, 27 * 1440 + 10);
+    let w = fin(&mut rpc)["weekly"].clone();
+    assert!(w["current_registration"].is_null(), "{w}");
+    assert_eq!(w["registration"]["week"].as_u64(), Some(4), "{w}");
     std::fs::remove_dir_all(&d).ok();
 }
 

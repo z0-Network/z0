@@ -223,8 +223,15 @@ fn weekly_parameters_are_checked() {
     let duty = z0_stake::week_key_duty_id(3);
     assert_eq!(p.weekly_registration_week(&duty, 2 * WEEK + 60, L), Some(3));
     assert_eq!(p.weekly_registration_week(&duty, 2 * WEEK + 59, L), None, "before the attestation window of epoch 14");
-    assert_eq!(p.weekly_registration_week(&duty, WEEKLY, L), None, "the week has begun");
+    assert_eq!(p.weekly_registration_week(&duty, WEEKLY, L), Some(3), "the week itself, for a key that votes from its second epoch");
+    assert_eq!(p.weekly_registration_week(&duty, 27 * L - 1, L), Some(3));
+    assert_eq!(p.weekly_registration_week(&duty, 27 * L, L), None, "the last epoch of the week registers the next week only");
+    assert_eq!(p.weekly_registration_week(&z0_stake::week_key_duty_id(4), 27 * L, L), Some(4));
     assert_eq!(p.weekly_registration_week(&z0_stake::week_key_duty_id(2), WEEK + 60, L), None, "before weekly_from");
+    assert_eq!(p.weekly_registration_week(&z0_stake::week_key_duty_id(2), 2 * WEEK + 60, L), None, "the week before weekly_from has no key for itself");
+    // A key registered in week 3 itself votes from the epoch after its block.
+    assert_eq!(p.weekly_active_below(22 * 24, L), 22 * L);
+    assert_eq!(p.weekly_active_below(22 * 24 + 23, L), 22 * L);
     assert_ne!(duty, z0_stake::session_key_duty_id(3));
 }
 
@@ -316,11 +323,59 @@ fn weekly_registrations_outside_their_window_are_refused() {
     let tx = h.with_duty(0, &ctx, 0x90, z0_stake::week_key_duty_id(3)).0;
     assert_eq!(stake_error(h.block(&[], vec![tx])), StakeReject::WrongDuty);
     assert!(h.l.week_registration_context(3).is_none());
-    // Once the week has begun its weekly keys are closed: a proof of epoch 14 in epoch 21.
+    // In the last epoch of the week its weekly keys are closed: a proof of epoch 14 in epoch 27.
     let mut h = H::new(finality());
     let late = h.weekly(0, 0x90).0;
-    h.mine_to(WEEKLY - 1);
+    h.mine_to(27 * L - 1);
     assert_eq!(stake_error(h.block(&[], vec![late])), StakeReject::OutsideAttestationWindow);
+}
+
+/// From the first week with weekly keys a bond can also register a key for the week it is in.
+/// Included in epoch e, the key votes from the first period of epoch e + 1 to the end of the
+/// week; a second key of the bond for the same week has the same nullifier and is refused.
+/// Bonds 0 and 1 registered in week 2; bond 3 registers in epoch 22, the second of week 3.
+#[test]
+fn a_key_registered_in_the_current_week_votes_from_the_next_epoch() {
+    let mut h = H::new(finality());
+    h.register(&[0, 1], &[]);
+    h.mine_to(22 * L + 100);
+    h.block(&[], vec![h.weekly(3, weekly_seed(3)).0]).unwrap();
+    assert_eq!(h.l.weekly_key_count(3), 3);
+    assert_eq!(stake_error(h.block(&[], vec![h.weekly(3, 0x7F).0])), StakeReject::VoteNullifierUsed);
+    let weekly_in = |l: &Ledger, q: u64| l.vote_keys(q).iter().filter(|k| k.weekly).count();
+    assert_eq!((weekly_in(&h.l, 23 * 24 - 1), weekly_in(&h.l, 23 * 24), weekly_in(&h.l, 28 * 24 - 1), weekly_in(&h.l, 28 * 24)), (2, 3, 3, 0));
+    // In the rest of epoch 22 the new key is no voter: an entry at its would-be index is unknown.
+    h.mine_to(22 * L + 130);
+    let early = h.link(ROOT, (22 * L + 120) / 10);
+    let b = VoteBatch { link: early, entries: vec![(2, key(weekly_seed(3)).sign(&NET.chain, &early).unwrap())] };
+    assert_eq!(h.l.check_vote(&b), Err(VoteReject::UnknownKey));
+    // The two older keys alone hold 2k of 4k: no quorum until the third votes in epoch 23.
+    h.block(&[], vec![h.all_vote(&early)]).unwrap();
+    assert_eq!(h.l.link_tally(ROOT, early.target_slot).weekly_count, 2);
+    assert_eq!(h.l.justified_slot(), Some(ROOT));
+    h.mine_to(23 * L + 20);
+    let s = (23 * L + 10) / 10;
+    let l1 = h.link(ROOT, s);
+    h.block(&[], vec![h.all_vote(&l1)]).unwrap();
+    let t = h.l.link_tally(ROOT, s);
+    assert_eq!((t.weight, t.weekly_weight, t.weekly_count), (0, 3 * D1000, 3));
+    assert_eq!(h.l.justified_slot(), Some(s));
+    let (w, r) = h.l.weekly_registration(&h.weekly(3, weekly_seed(3)).1.vote_nullifier).expect("the registration by its nullifier");
+    assert_eq!((w, r.height), (3, 22 * L + 101));
+}
+
+/// In the last epoch of a week only the next week's key can be registered: a key for the
+/// week itself would never get to vote.
+#[test]
+fn the_last_epoch_of_a_week_registers_the_next_week_only() {
+    let mut h = H::new(finality());
+    h.register(&[0, 1], &[]);
+    h.mine_to(27 * L + 100);
+    assert_eq!(stake_error(h.block(&[], vec![h.weekly(2, weekly_seed(2)).0])), StakeReject::OutsideAttestationWindow);
+    let ctx = h.l.week_registration_context(4).unwrap();
+    assert_eq!(ctx.epoch, 21);
+    h.block(&[], vec![h.with_duty(2, &ctx, 0x91, z0_stake::week_key_duty_id(4)).0]).unwrap();
+    assert_eq!((h.l.weekly_key_count(4), h.l.vote_keys(28 * 24 - 1).len(), h.l.vote_keys(28 * 24).len()), (1, 2, 1));
 }
 
 #[test]

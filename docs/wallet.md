@@ -646,8 +646,9 @@ checkpoint**, so the statement for one checkpoint is always the same message), s
 the journal, check it against the relation locally and `submitattestation`. z0d relays it along
 the Dandelion stem, so the submitting node's IP is not trivially linked to the bond.
 
-On networks with weekly keys the daemon registers one voting key per bond for the next week and
-falls back to per-period keys for a week it missed. While the weekly keys of a week fall short
+On networks with weekly keys the daemon registers one voting key per bond for the next week; a
+wallet first opened in the middle of a week also registers a key for that week and votes with
+it from the next epoch. It falls back to per-period keys for a week it missed. While the weekly keys of a week fall short
 of a quorum on their own it registers per-period keys as well, since the two tallies are never
 added. Open the wallet at least once a week,
 or pair a voter on an always-on machine and let the wallet register its keys. A node operator

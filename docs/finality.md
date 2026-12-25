@@ -103,9 +103,13 @@ keys only from the start of that week.
 - **Duty** `week_key_duty_id(w)`. One weekly key per bond and week (its vote nullifier).
 - **Registration.** Proven against the first epoch of the week before, `E_w = 7(w-1)`, and mined
   in any block of week w-1 from `E_w*L + 60`. The proof's budget is that epoch's
-  (`HeightEntry.supply` at `E_w*L`).
-- **Voters.** In every period of week w a weekly key votes after the period's own keys.
-  `getvotekeys` returns both; each key carries `weekly`.
+  (`HeightEntry.supply` at `E_w*L`). From the first week with weekly keys (60,480 on main) the
+  same registration is also accepted in week w itself, in any of its epochs but the last: a
+  key mined in epoch e votes from the first period of epoch e + 1 to the end of the week, so a
+  bond that pairs a voter or misses the week-before window waits one epoch instead of one week.
+  The nullifier is the same, so a bond holds one key per week whichever way it registered.
+- **Voters.** In every period of week w from its activation a weekly key votes after the
+  period's own keys. `getvotekeys` returns both; each key carries `weekly`.
 - **Two tallies.** A bond may hold a per-period key and a weekly key in the same period, so the
   two are never added. A link is justified when the per-period keys reach the quorum of
   `W_elig(E(q))` with the stake floor met, or the weekly keys reach the quorum of
@@ -294,8 +298,11 @@ height along the Dandelion stem, resubmits until the key is on chain, and drops 
 deadline. A wallet that is online early in an epoch covers all of that epoch's periods.
 
 **Weekly keys.** From the week before `weekly_from` the daemon registers one key per bond for
-the next week (`getfinality.weekly.registration`) at a random height of the current week, and
-registers per-period keys only for a week whose weekly key is missing. When a bond still votes
+the next week (`getfinality.weekly.registration`) at a random height of the current week; a
+bond without a key for the week it is in registers one for this week too
+(`current_registration`), in the rest of the current epoch, and votes with it from the next
+epoch. It registers per-period keys only for a week whose weekly key is missing, and leaves a
+week alone when a key of the bond is already on chain (another installation registered it). When a bond still votes
 with per-period keys in a week that has weekly keys, the wallet says so. A staker opens the
 wallet at least once a week, or pairs a `z0-voter` and lets the wallet register its keys.
 
