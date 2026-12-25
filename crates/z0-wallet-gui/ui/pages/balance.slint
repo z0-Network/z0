@@ -292,17 +292,15 @@ component ActivityRow inherits Rectangle {
                     color: Theme.muted;
                     font-size: Theme.size-small;
                 }
-                Text {
-                    text: root.note.commitment;
-                    color: Theme.link;
-                    font-size: Theme.size-small;
+                StyledText {
+                    text: @markdown("[\{root.note.commitment}](explorer)");
+                    default-color: Theme.text;
+                    default-font-size: Theme.size-small;
+                    link-color: Theme.text;
                     accessible-role: button;
                     accessible-label: @tr("Open in the explorer");
                     accessible-action-default => { WalletState.open-explorer(root.note.id); }
-                    link := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { WalletState.open-explorer(root.note.id); }
-                    }
+                    link-clicked(link) => { WalletState.open-explorer(root.note.id); }
                 }
                 Rectangle { horizontal-stretch: 1; }
             }
