@@ -759,9 +759,11 @@ impl StakingDaemon {
             let week = keys.get("week").and_then(Value::as_u64);
             // The weekly and the per-period tallies never add up: while the week's weekly keys
             // (with this wallet's own still queued) are short of a quorum alone, a bond with a
-            // weekly key registers per period too.
+            // weekly key registers per period too. A weekly key registered in its own week
+            // votes from the next epoch, so a queued one covers no period of this epoch.
+            let later = q / info.vote_periods.max(1) > info.epoch;
             let queued: u64 = match (week, self.votes.as_ref().and_then(|d| d.queue())) {
-                (Some(w), Some(qu)) => active.iter().filter(|hb| qu.contains_week(hb.index, w)).map(|hb| hb.denomination).sum(),
+                (Some(w), Some(qu)) if later => active.iter().filter(|hb| qu.contains_week(hb.index, w)).map(|hb| hb.denomination).sum(),
                 _ => 0,
             };
             let weekly_quorum = weekly_quorum(&fin, &keys, queued);
@@ -780,7 +782,7 @@ impl StakingDaemon {
                         if noticed.insert(hb.index) {
                             rep.messages.push(format!("bond #{}: its weekly key for week {w} was ejected; it votes with per-period keys until the week ends, and with a new weekly key from week {}", hb.index, w + 1));
                         }
-                    } else if weekly_quorum && (duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w)) || weekly.iter().flatten().any(|pk| has_key(&keys, pk))) {
+                    } else if weekly_quorum && ((later && duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w))) || weekly.iter().flatten().any(|pk| has_key(&keys, pk))) {
                         continue;
                     }
                 }

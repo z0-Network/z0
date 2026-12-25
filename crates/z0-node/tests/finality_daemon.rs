@@ -361,8 +361,9 @@ fn a_weekly_key_votes_all_week() {
 }
 
 /// A wallet first opened in the middle of week 3 (epoch 22) registers a key for week 3 itself
-/// in the rest of that epoch and votes with it from epoch 23, with no per-period keys; the key
-/// for week 4 is registered as usual. In the week's last epoch only week 4's window is open.
+/// in the rest of that epoch and votes with it from epoch 23; until then it votes with
+/// per-period keys, and from epoch 23 it registers none. The key for week 4 is registered as
+/// usual. In the week's last epoch only week 4's window is open.
 #[test]
 fn a_wallet_opened_mid_week_votes_from_the_next_epoch() {
     let (d, node, wpath, key, chain) = weekly_setup("midweek");
@@ -380,15 +381,20 @@ fn a_wallet_opened_mid_week_votes_from_the_next_epoch() {
     let items: Vec<(Option<u64>, Option<u64>, Option<u64>)> = queued.iter().map(|q| (q["week"].as_u64(), q["period"].as_u64(), q["deadline_height"].as_u64())).collect();
     assert!(items.contains(&(Some(3), Some(552), Some(23 * 1440 - 1))), "{queued:?}");
     assert!(items.contains(&(Some(4), Some(672), Some(WEEK4 - 1))), "{queued:?}");
+    let mut period_keys_used = false;
     while node.lock().unwrap().height() < 23 * 1440 + 300 {
         let h = node.lock().unwrap().height();
         if h % 25 == 0 || h + 100 >= 23 * 1440 {
             let r = daemon.step(&mut rpc).unwrap();
-            assert!(!r.messages.iter().any(|m| m.contains("per-period")), "{r:?}");
+            let per_period = r.messages.iter().any(|m| m.contains("per-period"));
+            assert!(!per_period || h < 23 * 1440, "{r:?}");
+            period_keys_used |= per_period;
         }
         mine(&node, &[]);
     }
-    assert!(rpc.call("getvotekeys", json!({"period": 551})).unwrap()["keys"].as_array().unwrap().is_empty());
+    assert!(period_keys_used, "epoch 22 is voted with per-period keys");
+    let k = rpc.call("getvotekeys", json!({"period": 551})).unwrap();
+    assert!(k["keys"].as_array().unwrap().iter().all(|k| k["weekly"] == json!(false)), "{k}");
     let k = rpc.call("getvotekeys", json!({"period": 552})).unwrap();
     let ks = k["keys"].as_array().unwrap();
     assert_eq!((ks.len(), ks[0]["weekly"].as_bool()), (1, Some(true)), "{k}");
@@ -812,6 +818,7 @@ impl NodeRpc for NoWeekly<'_> {
         let mut v = Local(self.0).call(method, params)?;
         if method == "getfinality" && v["weekly"].is_object() {
             v["weekly"]["registration"] = Value::Null;
+            v["weekly"]["current_registration"] = Value::Null;
         }
         Ok(v)
     }
