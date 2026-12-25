@@ -316,6 +316,15 @@ impl Chain {
         Ok(id)
     }
 
+    /// Another emission profile without a premine (`Ledger::set_emission`), before the first
+    /// block. The genesis id does not change.
+    pub fn set_emission(&mut self, emission: &'static z0_ledger::z0_core::EmissionParams) -> Result<(), LedgerError> {
+        if self.headers.len() != 1 {
+            return Err(LedgerError::Rewards("the emission is set before the first block".into()));
+        }
+        self.ledger.set_emission(emission)
+    }
+
     /// The genesis header commitment (the ledger's genesis `header_commitment`), which seeds
     /// the emission v2 premine notes.
     pub fn genesis_commitment(work: &WorkParams) -> [u8; 64] {

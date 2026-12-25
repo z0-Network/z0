@@ -1317,6 +1317,28 @@ impl crate::Ledger {
         if epoch == 0 || height - epoch * self.stake_epoch_blocks() < ATTESTATION_START_OFFSET {
             return None;
         }
+        self.attestation_context_for(epoch)
+    }
+
+    /// Epochs before the next block's whose attestations the next block still accepts: their
+    /// claim window (the budget of the epoch before each) is open. Ascending.
+    pub fn late_attestation_epochs(&self) -> Vec<u64> {
+        let Some(height) = self.tip_height().checked_add(1) else { return vec![] };
+        let current = self.stake_epoch_of(height);
+        let mut supply = self.epoch_supply();
+        if supply.issue_block(height, Amount::ZERO).is_err() {
+            return vec![];
+        }
+        (1..current).filter(|e| supply.epoch_budget(e - 1).is_some()).collect()
+    }
+
+    /// The context of an attestation for `epoch` included in the next block: the next block's
+    /// own epoch, or an earlier one from [`Self::late_attestation_epochs`].
+    pub fn attestation_context_for(&self, epoch: u64) -> Option<TransportAttestationContext> {
+        let height = self.tip_height().checked_add(1)?;
+        if epoch == 0 || epoch > self.stake_epoch_of(height) {
+            return None;
+        }
         let mut supply = self.epoch_supply();
         supply.issue_block(height, Amount::ZERO).ok()?;
         let budget = supply.epoch_budget(epoch - 1)?.budget();
@@ -1765,12 +1787,16 @@ impl crate::Ledger {
                 self.check_chain(&s.chain_id, s.protocol_version, &s.validation_tag)?;
                 // A weekly registration proves against the first epoch of the week before its
                 // week and may be mined anywhere from there to the end of that week.
-                let week = (s.duty_id != z0_stake::checkpoint_duty_id()).then(|| self.weekly_registration_week(&s.duty_id, height)).flatten();
+                let checkpoint = s.duty_id == z0_stake::checkpoint_duty_id();
+                let week = (!checkpoint).then(|| self.weekly_registration_week(&s.duty_id, height)).flatten();
                 let (epoch, budget_epoch) = match week {
                     Some(w) => {
                         let e = self.finality_params().and_then(|p| p.week_registration_epoch(w)).ok_or(StakeReject::WrongDuty)?;
                         (e, Some(e))
                     }
+                    // A checkpoint attestation for an earlier epoch is accepted at any height
+                    // while the claim window of that epoch's budget is open (the long window).
+                    None if checkpoint && (1..epoch).contains(&s.epoch) && stage.supply.epoch_budget(s.epoch - 1).is_some() => (s.epoch, None),
                     None => (epoch, None),
                 };
                 if epoch == 0 || height.saturating_sub(epoch * self.stake_epoch_blocks()) < ATTESTATION_START_OFFSET || s.epoch != epoch {

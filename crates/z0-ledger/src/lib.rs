@@ -1595,6 +1595,26 @@ impl Ledger {
         Ok(id)
     }
 
+    /// Another emission profile for a fresh ledger with no premine: the dev genesis with that
+    /// profile's epoch length and claim windows (a dev network rehearsing a rule of main). A
+    /// profile with a premine or founders' reward goes through [`Self::set_genesis_emission`].
+    pub fn set_emission(&mut self, emission: &'static EmissionParams) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 || self.chain[0].note_count != 0 {
+            return Err(LedgerError::Rewards("the emission is set once, on a fresh ledger".into()));
+        }
+        if emission.is_v2() {
+            return Err(LedgerError::Rewards("a premine needs the genesis emission".into()));
+        }
+        if let Some(f) = &self.finality_params {
+            f.validate_for(emission.staking_epoch_blocks).map_err(LedgerError::InvalidFinality)?;
+        }
+        let mut supply = EpochSupplyState::genesis_for(emission);
+        supply.issue_block(0, Amount::ZERO).map_err(|e| LedgerError::Rewards(format!("genesis supply: {e:?}")))?;
+        self.chain[0].supply = supply;
+        self.reset_history();
+        Ok(())
+    }
+
     pub fn finalized_height(&self) -> u64 {
         self.finalized
     }

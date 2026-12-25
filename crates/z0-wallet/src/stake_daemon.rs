@@ -593,6 +593,21 @@ impl StakingDaemon {
         };
         for hb in ks.bonds.iter().filter(|b| b.activation_epoch <= epoch && epoch < b.unlock_epoch) {
             rep.active_bonds += 1;
+            // Epochs still open behind the current one first, oldest first, at once: their
+            // windows close soonest and a wallet opened once a week collects them all.
+            for (e, ctx) in info.late.iter().filter(|(e, _)| hb.activation_epoch <= *e && *e < hb.unlock_epoch) {
+                let late = StakingInfo { epoch: *e, context: Some(ctx.clone()), window_first: info.height + 1, window_last: info.height + 1, ..info.clone() };
+                match self.attest_bond(rpc, &late, hb, &duty, &mut rep, cancel) {
+                    Ok(c) => changed |= c,
+                    Err(err) => {
+                        rep.messages.push(format!("bond #{} epoch {e}: {err}", hb.index));
+                        if self.log.last(hb.index, *e).is_none_or(|l| l.status != "failed" || l.detail != err.to_string()) {
+                            self.event(hb, *e, "failed", &ctx.checkpoint_id, info.height, err.to_string());
+                            changed = true;
+                        }
+                    }
+                }
+            }
             match self.attest_bond(rpc, &info, hb, &duty, &mut rep, cancel) {
                 Ok(c) => changed |= c,
                 Err(e) => {

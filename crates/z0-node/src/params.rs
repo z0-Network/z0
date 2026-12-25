@@ -106,6 +106,11 @@ pub struct NetworkParams {
     /// main and test). Absent/false = stake transactions are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dev_stake_native: bool,
+    /// DEV ONLY: the dev emission with the long staking claim window from epoch 10
+    /// (`EmissionParams::dev_long_claim_window`), to rehearse the window main gets at height
+    /// 60,480. Refused with a profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_long_claim_window: bool,
     /// The old OpenVM pins of stake suite 1. No longer supported: z0d refuses to start when
     /// they are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,6 +686,7 @@ impl NetworkParams {
             state_commitments: None,
             parent_split: None,
             dev_stake_native: false,
+            dev_long_claim_window: false,
             staking_proofs: None,
             stake_suites: vec![],
             finality: None,

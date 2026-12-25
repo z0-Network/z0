@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use sha3::{Digest, Sha3_256};
 
-const CHECK: usize = 8;
+pub(crate) const CHECK: usize = 8;
 const PAGE: usize = 64 * 1024;
 const PAGES: usize = 64;
 const SLOT: usize = 16;

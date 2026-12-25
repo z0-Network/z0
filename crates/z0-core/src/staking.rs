@@ -8,8 +8,10 @@
 //!    staking budget `floor(3c/10)` is added to the epoch counter
 //!    `B_e = sum_{h in e} staking_budget(h)`. Nothing is issued and no note exists for it.
 //! 2. Once epoch `e` is closed (the chain has a block in a later epoch), private claims
-//!    for `e` may be issued until the end of epoch `e + K`, where
-//!    `K = STAKING_CLAIM_WINDOW_EPOCHS`. The claims of `e` sum to at most `B_e`.
+//!    for `e` may be issued until the end of epoch `e + K`, where `K` is the epoch's claim
+//!    window: `STAKING_CLAIM_WINDOW_EPOCHS` (one) until the profile's
+//!    `long_claim_window_from`, `LONG_CLAIM_WINDOW_EPOCHS` (seven) from there. The claims
+//!    of `e` sum to at most `B_e`.
 //! 3. When the first block of epoch `e + K + 1` is issued, `B_e - sum claims(e)` is
 //!    discarded. It is never issued, redirected or pooled.
 //!
@@ -35,28 +37,29 @@ use crate::{
 /// Dev epoch length in blocks. Main and test take theirs from the profile (2880, 24 h at 30 s).
 pub const STAKING_EPOCH_BLOCKS: u64 = 1440;
 
-/// Claim window K: claims for epoch `e` are accepted in blocks of epochs `e+1 ..= e+K`.
-///
-/// K must stay `<= U = 7` (the unlock and evidence lag): the bond is locked through
-/// `attestation epoch + U`, so it still exists for every claim, and a claim at the end of the
-/// window matures while equivocation evidence against it can still land.
+/// The opening claim window K: claims for epoch `e` are accepted in blocks of epochs
+/// `e+1 ..= e+K`.
 pub const STAKING_CLAIM_WINDOW_EPOCHS: u64 = 1;
 
-const K: u64 = STAKING_CLAIM_WINDOW_EPOCHS;
-const CLOSED: usize = STAKING_CLAIM_WINDOW_EPOCHS as usize;
-// K must not exceed the unlock/evidence lag U = 7 epochs (= REWARD_MATURITY_BLOCKS = 10080).
-const _: () =
-    assert!(K >= 1 && K * STAKING_EPOCH_BLOCKS <= crate::reward_height::REWARD_MATURITY_BLOCKS);
+/// The claim window from the profile's `long_claim_window_from`: a week of daily epochs, so a
+/// wallet that opens once a week still collects every epoch.
+///
+/// Neither window may exceed `U = 7` (the unlock and evidence lag): the bond is locked through
+/// `attestation epoch + U`, so it still exists for every claim, and a claim at the end of the
+/// window matures while equivocation evidence against it can still land.
+pub const LONG_CLAIM_WINDOW_EPOCHS: u64 = 7;
+
+const CLOSED: usize = LONG_CLAIM_WINDOW_EPOCHS as usize;
+// The windows must not exceed the unlock/evidence lag U = 7 epochs (= REWARD_MATURITY_BLOCKS).
+const _: () = assert!(
+    STAKING_CLAIM_WINDOW_EPOCHS >= 1
+        && STAKING_CLAIM_WINDOW_EPOCHS <= LONG_CLAIM_WINDOW_EPOCHS
+        && LONG_CLAIM_WINDOW_EPOCHS * STAKING_EPOCH_BLOCKS <= crate::reward_height::REWARD_MATURITY_BLOCKS
+);
 
 /// The staking epoch of a block height. Genesis (height 0) is in epoch 0.
 pub const fn staking_epoch(height: u64) -> u64 {
     height / STAKING_EPOCH_BLOCKS
-}
-
-/// The last epoch whose blocks may still carry claims for `epoch`, or `None` if it
-/// would not fit in `u64` (such an epoch never closes).
-pub const fn last_claim_epoch(epoch: u64) -> Option<u64> {
-    epoch.checked_add(K)
 }
 
 /// The budget counter of one open epoch.
@@ -115,7 +118,8 @@ pub struct EpochSupplyState {
     /// `B` of the current epoch, which cannot be claimed yet.
     current_budget: Amount,
     /// `closed[j]` is the counter of epoch `current_epoch - 1 - j`. Entries for epochs
-    /// below zero do not exist; they stay zero and can never be addressed.
+    /// below zero or past their window do not exist; they stay zero and can never be
+    /// addressed.
     closed: [(Amount, Amount); CLOSED],
     /// The emission profile: subsidy schedule, founders' reward, premine and epoch length.
     /// [`Self::genesis`] and [`Self::new`] use the dev profile.
@@ -153,19 +157,47 @@ impl EpochSupplyState {
         current_epoch: u64,
         open: &[EpochStakingBudget],
     ) -> Result<Self, StakingError> {
-        let mut state = Self::new(cumulative_issued, cumulative_burned, current_epoch, open)?;
-        state.params = params;
-        Ok(state)
+        Self::restore(params, cumulative_issued, cumulative_burned, current_epoch, open)
+    }
+
+    /// The claim window of `epoch`: how many epochs after it a claim for it is accepted.
+    /// Epochs whose opening window is still open at the profile's `long_claim_window_from`
+    /// get the long window.
+    pub fn claim_window(self, epoch: u64) -> u64 {
+        self.window(epoch)
+    }
+
+    /// The last epoch whose blocks may still carry claims for `epoch`, or `None` if it
+    /// would not fit in `u64` (such an epoch never closes).
+    pub fn last_claim_epoch(self, epoch: u64) -> Option<u64> {
+        epoch.checked_add(self.window(epoch))
+    }
+
+    fn window(self, epoch: u64) -> u64 {
+        match self.params.long_claim_window_from {
+            Some(from) if epoch.saturating_add(STAKING_CLAIM_WINDOW_EPOCHS) >= self.params.staking_epoch(from) => LONG_CLAIM_WINDOW_EPOCHS,
+            _ => STAKING_CLAIM_WINDOW_EPOCHS,
+        }
     }
 
     /// Restore from authenticated totals.
     ///
     /// `open` lists the counters of the current epoch and of the closed epochs whose
-    /// window is still open (`current_epoch - K ..= current_epoch`). Omitted epochs
-    /// count as zero; duplicates, epochs outside the window and claims against the
-    /// current epoch are refused. Like [`SupplyState::new`], this checks the monetary
-    /// invariants, not the history that produced them.
+    /// window is still open (`current_epoch - K ..= current_epoch`, K each epoch's own
+    /// window). Omitted epochs count as zero; duplicates, epochs outside their window and
+    /// claims against the current epoch are refused. Like [`SupplyState::new`], this checks
+    /// the monetary invariants, not the history that produced them.
     pub fn new(
+        cumulative_issued: Amount,
+        cumulative_burned: Amount,
+        current_epoch: u64,
+        open: &[EpochStakingBudget],
+    ) -> Result<Self, StakingError> {
+        Self::restore(DEV_PARAMS, cumulative_issued, cumulative_burned, current_epoch, open)
+    }
+
+    fn restore(
+        params: &'static EmissionParams,
         cumulative_issued: Amount,
         cumulative_burned: Amount,
         current_epoch: u64,
@@ -177,13 +209,13 @@ impl EpochSupplyState {
             current_epoch,
             current_budget: Amount::ZERO,
             closed: [(Amount::ZERO, Amount::ZERO); CLOSED],
-            params: DEV_PARAMS,
+            params,
         };
         let mut seen = [false; CLOSED + 1];
         for record in open {
             let age = current_epoch
                 .checked_sub(record.epoch)
-                .filter(|age| *age <= K)
+                .filter(|age| *age <= state.window(record.epoch))
                 .ok_or(StakingError::EpochOutsideWindow {
                     epoch: record.epoch,
                     current: current_epoch,
@@ -263,7 +295,7 @@ impl EpochSupplyState {
         let age = self
             .current_epoch
             .checked_sub(epoch)
-            .filter(|age| *age <= K)?;
+            .filter(|age| *age <= self.window(epoch))?;
         Some(if age == 0 {
             EpochStakingBudget {
                 epoch,
@@ -283,7 +315,7 @@ impl EpochSupplyState {
     /// Every existing epoch counter in the window, ascending. Persist these (with the
     /// supply totals and the current epoch) to restore through [`Self::new`].
     pub fn open_epochs(self) -> impl Iterator<Item = EpochStakingBudget> {
-        let first = self.current_epoch.saturating_sub(K);
+        let first = self.current_epoch.saturating_sub(LONG_CLAIM_WINDOW_EPOCHS);
         (first..=self.current_epoch).filter_map(move |epoch| self.epoch_budget(epoch))
     }
 
@@ -357,7 +389,7 @@ impl EpochSupplyState {
         if epoch >= current {
             return Err(StakingError::EpochNotClosed { epoch, current });
         }
-        if current - epoch > K {
+        if current - epoch > self.window(epoch) {
             return Err(StakingError::ClaimWindowClosed { epoch, current });
         }
         if amount == Amount::ZERO {
@@ -440,10 +472,10 @@ impl EpochSupplyState {
         // Slots that receive nothing are epochs in which no block was issued.
         next.closed = [(Amount::ZERO, Amount::ZERO); CLOSED];
         let mut expired = Amount::ZERO;
-        for age in 0..=K {
+        for age in 0..=LONG_CLAIM_WINDOW_EPOCHS {
             let (budget, claimed) = old(age);
             let new_age = shift.saturating_add(age); // >= 1 because shift >= 1
-            if new_age <= K {
+            if new_age <= self.window(current.saturating_sub(age)) {
                 next.closed[new_age as usize - 1] = (budget, claimed);
             } else {
                 expired = expired.checked_add(budget.checked_sub(claimed)?)?;
@@ -557,7 +589,7 @@ pub enum StakingError {
         remaining: Amount,
     },
     ZeroClaim,
-    /// Restored counters outside `current - K ..= current`.
+    /// Restored counters outside their window (`current - K ..= current`).
     EpochOutsideWindow {
         epoch: u64,
         current: u64,

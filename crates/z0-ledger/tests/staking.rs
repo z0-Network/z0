@@ -587,3 +587,103 @@ fn a_recording_ledger_keeps_the_bond_creations_epoch_roots_attest() {
     assert!(!entries[0].context.is_empty());
     assert_eq!(entries[0].context, entries[1].context, "same anchor and reference height");
 }
+
+/// The dev rules with the long claim window from epoch 21, as main has it from height 60,480.
+fn long_window_harness() -> H {
+    let params: &'static z0_core::EmissionParams =
+        Box::leak(Box::new(z0_core::EmissionParams { long_claim_window_from: Some(21 * L), ..*z0_core::EmissionParams::dev() }));
+    let mut h = H::new();
+    h.l.set_emission(params).unwrap();
+    h
+}
+
+/// Across the activation of the long window: the budget whose one-epoch window closed before
+/// it expires as before; the one still open at the activation, and every later one, takes
+/// attestations for seven epochs, at any height, each bond once per epoch.
+#[test]
+fn late_attestations_are_accepted_while_the_long_window_is_open() {
+    let mut h = long_window_harness();
+    assert_eq!(h.l.emission().long_claim_window_from, Some(21 * L));
+    let (ca, cb) = (coin_a(), coin_b());
+    h.block(&[&ca, &cb], vec![]).unwrap();
+    h.mine_to(10_080);
+    let (ta, tb) = (h.create(&bond_a(), &ca, 10_080), h.create(&bond_b(), &cb, 10_080));
+    h.block(&[], vec![ta, tb]).unwrap();
+    let (a, b) = (bond_a(), bond_b());
+
+    // Epoch 19 as before: A attests, B does not. Its budget (B_18) expires with epoch 20.
+    h.mine_to(19 * L + 59);
+    let ctx19 = h.l.attestation_context().unwrap();
+    assert!(h.l.late_attestation_epochs().is_empty());
+    h.block(&[], vec![h.attest(&a, &ctx19, 0x80).0]).unwrap();
+    // Epoch 20: nobody attests. Its budget B_19 has the one-epoch window: closed at 60,480.
+    h.mine_to(20 * L + 59);
+    let ctx20 = h.l.attestation_context().unwrap();
+    let (late20, _) = h.attest(&a, &ctx20, 0x81);
+    h.mine_to(21 * L - 1);
+    assert!(h.l.epoch_supply().epoch_budget(18).is_none() && h.l.epoch_supply().epoch_budget(19).is_some());
+    let issued = h.l.total_issued();
+    h.block(&[], vec![]).unwrap();
+    assert!(h.l.epoch_supply().epoch_budget(19).is_none(), "B_19 expired with the first block of epoch 21");
+    assert_eq!(h.l.total_issued(), issued);
+    assert_eq!(h.l.precheck_stake_tx(&late20), Err(StakeReject::OutsideAttestationWindow));
+    assert!(h.l.late_attestation_epochs().is_empty());
+
+    // Epoch 21: B_20 has the long window (open through epoch 27). Nobody attests in 21.
+    h.mine_to(21 * L + 59);
+    let ctx21 = h.l.attestation_context().unwrap();
+    assert_eq!(ctx21.epoch, 21);
+    let (b21_early, _) = h.attest(&b, &ctx21, 0x90);
+    // Epoch 22: A attests 22 at once; both still owe 21.
+    h.mine_to(22 * L + 59);
+    assert_eq!(h.l.late_attestation_epochs(), vec![21]);
+    assert_eq!(h.l.attestation_context_for(21).unwrap(), ctx21);
+    assert_eq!(h.l.attestation_context_for(22), h.l.attestation_context());
+    assert_eq!(h.l.attestation_context_for(23), None);
+    let ctx22 = h.l.attestation_context().unwrap();
+    h.block(&[], vec![h.attest(&a, &ctx22, 0xa0).0]).unwrap();
+    // Epoch 24, before the +60 offset: A and B attest epoch 21 late; B also attests 22 late.
+    h.mine_to(24 * L + 4);
+    assert_eq!(h.l.late_attestation_epochs(), vec![21, 22, 23]);
+    assert!(h.l.attestation_context().is_none(), "the current epoch is not open yet");
+    let (a21, sa21) = h.attest(&a, &ctx21, 0xb0);
+    assert_eq!(h.l.precheck_stake_tx(&a21).unwrap().kind, StakeKind::Attestation);
+    let b20 = h.l.epoch_supply().epoch_budget(20).unwrap().budget();
+    assert_eq!(sa21.claim.amount.atomic(), b20.atomic() / 2, "floor(D * B_20 / W_elig(21)), W = 2000 Z0");
+    let (b22, sb22) = h.attest(&b, &ctx22, 0xb4);
+    let issued = h.l.total_issued();
+    h.block(&[], vec![a21, b21_early, b22]).unwrap();
+    assert_eq!(h.l.total_issued(), issued + sa21.claim.amount.atomic() * 2 + sb22.claim.amount.atomic());
+    assert_eq!(h.l.epoch_supply().epoch_budget(20).unwrap().claimed(), b20, "B_20 fully claimed, late");
+    let va = h.l.vote(&a.vote_nullifier(&NET, 21)).unwrap().clone();
+    assert_eq!((va.epoch, va.height), (21, 24 * L + 5));
+    assert_eq!(h.l.tally(21).count, 2);
+    // Once per bond and epoch, late or not.
+    assert_eq!(h.l.precheck_stake_tx(&h.attest(&a, &ctx21, 0xb8).0), Err(StakeReject::VoteNullifierUsed));
+    // Epoch 28: B_20 is gone, B_21 (epoch 22) and later still open. A's late 22 is too late.
+    h.mine_to(27 * L + 59);
+    assert_eq!(h.l.late_attestation_epochs(), vec![21, 22, 23, 24, 25, 26]);
+    let (a_fake21, _) = h.attest(&a, &ctx21, 0xc0);
+    h.mine_to(28 * L - 1);
+    let left = h.l.epoch_supply().epoch_budget(20).map(|b| b.unclaimed()).unwrap();
+    assert_eq!(left, Amount::ZERO);
+    h.block(&[], vec![]).unwrap();
+    assert!(h.l.epoch_supply().epoch_budget(20).is_none());
+    assert_eq!(h.l.late_attestation_epochs(), vec![22, 23, 24, 25, 26, 27]);
+    assert_eq!(h.l.precheck_stake_tx(&a_fake21), Err(StakeReject::OutsideAttestationWindow));
+    // A still claims epoch 23 (B_22) at the last moment, in epoch 29.
+    h.mine_to(29 * L + 100);
+    let ctx23 = h.l.attestation_context_for(23).unwrap();
+    assert_eq!(ctx23.epoch, 23);
+    let (a23, sa23) = h.attest(&a, &ctx23, 0xd0);
+    h.block(&[], vec![a23]).unwrap();
+    assert_eq!(h.l.epoch_supply().epoch_budget(22).unwrap().claimed().atomic(), sa23.claim.amount.atomic());
+    h.mine_to(30 * L);
+    assert!(h.l.epoch_supply().epoch_budget(22).is_none(), "B_22 expired after epoch 29");
+    assert_eq!(h.l.attestation_context_for(23), None);
+    // The supply restores from the open counters with the same totals.
+    let s = h.l.epoch_supply();
+    let open: Vec<_> = s.open_epochs().collect();
+    assert_eq!(open.len(), 8);
+    assert_eq!(z0_core::EpochSupplyState::new_for(h.l.emission(), s.cumulative_issued(), s.cumulative_burned(), s.current_epoch(), &open).unwrap(), s);
+}

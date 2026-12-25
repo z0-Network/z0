@@ -659,6 +659,8 @@ pub fn genesis_chain(
         // A note version 3 chain carries the premine opening without its capability.
         let openings = chain.ledger().compact_reward_openings(openings);
         chain.set_genesis_emission(r.emission, outputs, openings).map_err(|e| NodeError::Params(format!("genesis emission: {e:?}")))?;
+    } else if params.dev_long_claim_window {
+        chain.set_emission(params.emission()).map_err(|e| NodeError::Params(format!("emission: {e:?}")))?;
     }
     Ok(chain)
 }

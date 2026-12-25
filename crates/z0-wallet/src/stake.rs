@@ -561,6 +561,9 @@ pub struct StakingInfo {
     /// not say: the lag 7 and the delay of the epoch length, 2 on the dev and 1 on main).
     pub activation_epochs: u64,
     pub unlock_lag_epochs: u64,
+    /// Earlier epochs the next block still accepts attestations for, oldest first, with their
+    /// contexts (the long claim window).
+    pub late: Vec<(u64, z0_stake::TransportAttestationContext)>,
 }
 
 fn h32(v: &Value, k: &str) -> Result<[u8; 32], WalletError> {
@@ -602,6 +605,13 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
     };
     let epoch_blocks = v.get("epoch_blocks").and_then(Value::as_u64).filter(|b| *b > 0).unwrap_or(EPOCH_BLOCKS);
     let unlock_lag_epochs = v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS);
+    let mut late = Vec::new();
+    for item in v.get("late_attestations").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(c) = item.get("context").filter(|c| c.is_object()) {
+            late.push((u(item, "epoch")?, attestation_context(c)?));
+        }
+    }
+    late.sort_by_key(|(e, _)| *e);
     Ok(StakingInfo {
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
         height: u(&v, "height")?,
@@ -621,6 +631,7 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
             _ => None,
         },
         context,
+        late,
     })
 }
 

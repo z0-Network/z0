@@ -30,10 +30,10 @@ pub use emission::{
     ATOMIC_UNITS_PER_Z0, BLOCKS_PER_SUBSIDY_PERIOD, BLOCK_TARGET_SECONDS, FIRST_LONG_TERM_HEIGHT,
     ISSUANCE_CAP, ISSUANCE_CAP_ATOMIC, LONG_TERM_SUBSIDY, SUBSIDY_PERIODS, TICKER,
 };
-pub use params::{BaseReset, BaseSchedule, BlockReward, EmissionParams, RecipientSlot, ScheduledIssuance, ONE_DAY, UPGRADE_HEIGHT};
+pub use params::{BaseReset, BaseSchedule, BlockReward, EmissionParams, RecipientSlot, ScheduledIssuance, LONG_CLAIM_WINDOW_FROM, ONE_DAY, UPGRADE_HEIGHT};
 pub use reward_height::{unverified_reward_blocks_remaining, unverified_reward_blocks_remaining_with, RewardHeightError};
 pub use staking::{
-    last_claim_epoch, staking_epoch, EpochBlockIssuance, EpochStakingBudget, EpochSupplyState,
-    StakingClaim, StakingError, STAKING_CLAIM_WINDOW_EPOCHS, STAKING_EPOCH_BLOCKS,
+    staking_epoch, EpochBlockIssuance, EpochStakingBudget, EpochSupplyState, StakingClaim,
+    StakingError, LONG_CLAIM_WINDOW_EPOCHS, STAKING_CLAIM_WINDOW_EPOCHS, STAKING_EPOCH_BLOCKS,
 };
 pub use table::{PERIOD_SUBSIDIES_ATOMIC, SUBSIDY_TABLE_SHA256};

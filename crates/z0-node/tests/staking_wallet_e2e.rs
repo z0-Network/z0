@@ -723,3 +723,84 @@ fn stale_keystore_bonds_are_skipped_and_pruned() {
     drop((daemon, w, keys));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// On a dev network with the long claim window from epoch 10: a wallet whose daemon was away
+/// for two epochs collects them when it returns, oldest first, before the current epoch, and
+/// the node pays every claim from the budget of the epoch before each.
+#[test]
+fn a_returning_daemon_claims_the_epochs_it_missed() {
+    let d = dir("late");
+    let mut p = params();
+    p.dev_long_claim_window = true;
+    let node = Mutex::new(open_node_with(&d, p));
+    assert_eq!(node.lock().unwrap().params().emission().long_claim_window_from, Some(10 * L));
+    let wpath = d.join("wallet.json");
+    let w = Wallet::create("z0-dev", PASS, KdfParams::insecure_for_tests()).unwrap();
+    w.save_new(&wpath).unwrap();
+    let chain = w.chain_id();
+    let note = RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x33; 32], blinding: [0x69; 32] };
+    mine(&node, &[note]);
+    mine_to(&node, 10_080 + 2 + 70);
+    let mut rpc = Tap::new(&node);
+    let (mut w, keys) = open_wallet(&wpath);
+    sync(&mut w, &mut rpc).unwrap();
+    let created = stake::create_bond(&mut w, &keys, &mut rpc, &wpath, D1000, 30, 0).unwrap();
+    assert_eq!((created.creation_epoch, created.activation_epoch), (7, 9));
+    w.save(&wpath).unwrap();
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    let key = stake::keystore_key(&mut w).unwrap();
+    drop((w, keys));
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key.clone(), chain, &mut rpc, cfg(), instant).unwrap();
+
+    // Epoch 9 as usual.
+    mine_to(&node, 9 * L + 59);
+    assert_eq!(daemon.step(&mut rpc).unwrap().submitted.len(), 1);
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    daemon.step(&mut rpc).unwrap();
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert!(info.late.is_empty());
+
+    // The daemon is away for epochs 10 and 11. Back in epoch 12 before its window opens, the
+    // node still takes attestations for 10 and 11 (budgets 9 and 10 have the long window;
+    // budget 8 closed with epoch 10 as before).
+    mine_to(&node, 12 * L + 4);
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert_eq!(info.late.iter().map(|(e, c)| (*e, c.epoch)).collect::<Vec<_>>(), vec![(10, 10), (11, 11)]);
+    assert!(info.context.is_none());
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.iter().map(|(_, e, _)| *e).collect::<Vec<_>>(), vec![10, 11], "{r:?}");
+    assert_eq!(mine(&node, &[]).stake.len(), 2);
+    daemon.step(&mut rpc).unwrap();
+    assert!(daemon.log().events.iter().filter(|e| e.status == "included").map(|e| e.epoch).eq([9, 10, 11]));
+    let info = stake::staking_info(&mut rpc).unwrap();
+    assert_eq!(info.late.len(), 2, "still open, already voted");
+    assert!(daemon.step(&mut rpc).unwrap().submitted.is_empty(), "once per epoch");
+    // Then the current epoch in its window.
+    mine_to(&node, 12 * L + 59);
+    let r = daemon.step(&mut rpc).unwrap();
+    assert_eq!(r.submitted.iter().map(|(_, e, _)| *e).collect::<Vec<_>>(), vec![12]);
+    assert_eq!(mine(&node, &[]).stake.len(), 1);
+    drop(daemon);
+
+    // Every claim is in the wallet, each paid from its own budget.
+    let (mut w, keys) = open_wallet(&wpath);
+    sync(&mut w, &mut rpc).unwrap();
+    stake::refresh_bonds(&mut w, &mut rpc, &wpath).unwrap();
+    assert_eq!(claim_epochs(&w), vec![9, 10, 11, 12]);
+    let claims: Vec<_> = w.scan().notes.iter().filter(|n| n.role == NoteRole::Staking).cloned().collect();
+    assert_eq!(claims.len(), 4);
+    for c in &claims {
+        let opening = z0_wallet::send::rebuild_opening(&w, &keys, c).unwrap();
+        assert_eq!(hex::encode(opening.commitment()), c.commitment);
+    }
+    let n = node.lock().unwrap();
+    let supply = n.chain().ledger().epoch_supply();
+    for e in [9u64, 10, 11] {
+        let b = supply.epoch_budget(e).unwrap();
+        assert_eq!(b.claimed(), b.budget(), "B_{e} claimed in full by the only bond");
+    }
+    assert_eq!(n.chain().ledger().late_attestation_epochs(), vec![10, 11], "the current epoch is not late");
+    drop(n);
+    let views = stake::bond_views(&w, &stake::staking_info(&mut rpc).unwrap());
+    assert_eq!((views[0].claims, views[0].missed), (4, 0), "nothing missed");
+}

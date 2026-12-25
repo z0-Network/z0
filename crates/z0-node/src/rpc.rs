@@ -135,8 +135,10 @@
 //!   - `getstakinginfo` -> `{enabled, height, epoch, epoch_blocks, next_height, attestation_window:
 //!     {epoch, first_height, last_height}, checkpoint_id, snapshot_anchor, eligible_weight,
 //!     next_epoch_eligible_weight, attestation_context (null outside the window: the exact
-//!     context an attestation in the next block is verified against), open_epochs: [{epoch,
-//!     budget, claimed, unclaimed}], reserved_staking, total_issued, bonds, slashed, tallies:
+//!     context an attestation in the next block is verified against), late_attestations:
+//!     [{epoch, context}] (earlier epochs the next block still takes attestations for, while
+//!     the claim window of each is open), open_epochs: [{epoch, budget, claimed, unclaimed}],
+//!     reserved_staking, total_issued, bonds, slashed, tallies:
 //!     [{epoch, count, weight, eligible_weight}], pool, reward_maturity, activation_epochs,
 //!     unlock_lag_epochs}`. Tallies are information only (S1: no finality). Epochs and delays
 //!     follow the emission profile (`epoch_blocks`: 1440 dev, 2880 main and test;
@@ -804,6 +806,9 @@ fn staking_info(n: &Node) -> Value {
         "eligible_weight": l.eligible_weight(epoch),
         "next_epoch_eligible_weight": l.eligible_weight(epoch + 1),
         "attestation_context": context,
+        // Earlier epochs whose attestations the next block still takes (the long claim window),
+        // each with the context it is verified against.
+        "late_attestations": l.late_attestation_epochs().into_iter().filter_map(|e| l.attestation_context_for(e).map(|c| json!({"epoch": e, "context": attestation_context_json(l, &c)}))).collect::<Vec<_>>(),
         "open_epochs": supply.open_epochs().map(|e| json!({
             "epoch": e.epoch(),
             "budget": amount_json(e.budget()),

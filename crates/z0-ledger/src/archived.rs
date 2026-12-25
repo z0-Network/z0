@@ -9,14 +9,20 @@ use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
-use z0_core::{Amount, EpochStakingBudget, EpochSupplyState, STAKING_CLAIM_WINDOW_EPOCHS};
+use z0_core::{Amount, EpochStakingBudget, EpochSupplyState, LONG_CLAIM_WINDOW_EPOCHS};
 use z0_relation::{Digest64, OriginKindClaim};
 
 use crate::archive::{self, Column, Keyed};
 use crate::{BlockId, HeightEntry, Ledger, LedgerError, NewLeaf, Undo};
 
-const OPEN: usize = STAKING_CLAIM_WINDOW_EPOCHS as usize + 1;
-const HEIGHT_BYTES: usize = 64 * 5 + 8 * 2 + 16 + 8 * 3 + 1 + OPEN * 24;
+const OPEN: usize = LONG_CLAIM_WINDOW_EPOCHS as usize + 1;
+const HEIGHT_HEAD: usize = 64 * 5 + 8 * 2 + 16 + 8 * 3 + 1;
+const HEIGHT_BYTES: usize = HEIGHT_HEAD + OPEN * 24;
+/// The height record before the long claim window held two open budgets.
+const OPEN_V1: usize = 2;
+const HEIGHT_BYTES_V1: usize = HEIGHT_HEAD + OPEN_V1 * 24;
+const HEIGHT_TAG: &[u8] = b"z0.archive.height.v2";
+const HEIGHT_TAG_V1: &[u8] = b"z0.archive.height.v1";
 const LEAF_BYTES: usize = 64 + 8 + 4 + 1;
 
 /// Lengths of the archive columns: what a checkpoint records.
@@ -49,8 +55,9 @@ pub(crate) struct Archived {
 impl Archived {
     fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        widen_heights(dir)?;
         let mut a = Self {
-            heights: Keyed::open(dir, "heights", b"z0.archive.height.v1", HEIGHT_BYTES)?,
+            heights: Keyed::open(dir, "heights", HEIGHT_TAG, HEIGHT_BYTES)?,
             leaves: Keyed::open(dir, "leaves", b"z0.archive.leaf.v1", LEAF_BYTES)?,
             nullifiers: Keyed::open(dir, "nullifiers", b"z0.archive.nullifier.v1", 64)?,
             history: Column::open(&dir.join("history.col"), b"z0.archive.history.v1", 64)?,
@@ -114,6 +121,35 @@ impl Archived {
         r.push(matches!(kind, OriginKindClaim::Reward) as u8);
         self.leaves.push(&r).map(|_| ())
     }
+}
+
+/// Rewrite a heights column written with two open budgets per record into the current eight.
+/// The key index stays: record numbers do not change. A column that is already in the current
+/// format, or empty, is left alone; a partial rewrite is redone on the next open.
+fn widen_heights(dir: &Path) -> io::Result<()> {
+    let path = dir.join("heights.col");
+    let fresh = dir.join("heights.col.v2");
+    let Ok(meta) = std::fs::metadata(&path) else { return Ok(()) };
+    let stride = |width: usize| (width + archive::CHECK) as u64;
+    let (v1, v2) = (meta.len() % stride(HEIGHT_BYTES_V1) == 0, meta.len() % stride(HEIGHT_BYTES) == 0);
+    if meta.len() == 0 || !v1 {
+        return if v2 || meta.len() == 0 { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "heights column of an unknown record size")) };
+    }
+    if v2 && Column::open(&path, HEIGHT_TAG, HEIGHT_BYTES)?.get(0).is_ok() {
+        return Ok(());
+    }
+    let old = Column::open(&path, HEIGHT_TAG_V1, HEIGHT_BYTES_V1)?;
+    let _ = std::fs::remove_file(&fresh);
+    let mut new = Column::open(&fresh, HEIGHT_TAG, HEIGHT_BYTES)?;
+    for i in 0..old.len() {
+        let mut r = old.get(i)?;
+        r.resize(HEIGHT_BYTES, 0);
+        new.push(&r)?;
+    }
+    new.sync()?;
+    drop((old, new));
+    std::fs::rename(&fresh, &path)?;
+    Ok(())
 }
 
 fn word(b: &[u8], at: &mut usize) -> u64 {
@@ -452,5 +488,81 @@ impl Ledger {
 
     pub(crate) fn archive_cache_bytes(&self) -> usize {
         self.archive.as_ref().map_or(0, |a| a.heights.cache_bytes() + a.leaves.cache_bytes() + a.nullifiers.cache_bytes())
+    }
+}
+
+#[cfg(test)]
+mod widen_tests {
+    use super::*;
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("z0-archived-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn record(i: u64, width: usize) -> Vec<u8> {
+        let mut r = vec![0u8; width];
+        r[..8].copy_from_slice(&i.to_le_bytes());
+        r[8..16].copy_from_slice(&(i * 7).to_le_bytes());
+        r[HEIGHT_HEAD - 1] = 2;
+        r[HEIGHT_HEAD..HEIGHT_HEAD + 8].copy_from_slice(&(i + 1).to_le_bytes());
+        r[HEIGHT_HEAD + 24..HEIGHT_HEAD + 32].copy_from_slice(&(i + 2).to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn two_slot_heights_are_widened_once_and_keep_their_keys() {
+        let d = Dir::new("widen");
+        let n = 300u64;
+        {
+            let mut old = Keyed::open(&d.0, "heights", HEIGHT_TAG_V1, HEIGHT_BYTES_V1).unwrap();
+            for i in 0..n {
+                old.push(&record(i, HEIGHT_BYTES_V1)).unwrap();
+            }
+            old.sync().unwrap();
+        }
+        widen_heights(&d.0).unwrap();
+        let k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
+        assert_eq!(k.len(), n);
+        for i in (0..n).step_by(13) {
+            let r = k.get(i).unwrap();
+            assert_eq!(r.len(), HEIGHT_BYTES);
+            assert_eq!(r[..HEIGHT_BYTES_V1], record(i, HEIGHT_BYTES_V1)[..]);
+            assert!(r[HEIGHT_BYTES_V1..].iter().all(|b| *b == 0));
+            let key: [u8; 64] = r[..64].try_into().unwrap();
+            assert_eq!(k.find(&key).unwrap(), Some(i));
+        }
+        drop(k);
+        // A second open leaves the widened column alone.
+        widen_heights(&d.0).unwrap();
+        let k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
+        assert_eq!(k.len(), n);
+        assert!(!d.0.join("heights.col.v2").exists());
+    }
+
+    #[test]
+    fn an_empty_or_current_column_is_left_alone() {
+        let d = Dir::new("widen-empty");
+        widen_heights(&d.0).unwrap();
+        {
+            let mut k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
+            k.push(&record(5, HEIGHT_BYTES)).unwrap();
+            k.sync().unwrap();
+        }
+        widen_heights(&d.0).unwrap();
+        let k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
+        assert_eq!(k.get(0).unwrap(), record(5, HEIGHT_BYTES));
     }
 }

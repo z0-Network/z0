@@ -52,6 +52,12 @@ pub enum RecipientSlot {
 /// activate here, together: 12 January 2027 00:00 UTC on the 30 s schedule.
 pub const UPGRADE_HEIGHT: u64 = 89_280;
 
+/// First height of the long staking claim window on main (2 January 2027, the start of epoch
+/// 21): claims for an epoch stay open for [`crate::LONG_CLAIM_WINDOW_EPOCHS`] epochs instead
+/// of one, so a wallet opened once a week collects every day. An epoch whose one-epoch window
+/// is still open at this height gets the long window too.
+pub const LONG_CLAIM_WINDOW_FROM: u64 = 60_480;
+
 /// A restart of a geometric base schedule: from `height` the base subsidy starts over at
 /// `initial_atoms` and drops by `ratio` per interval. The interval and the budget stay the
 /// profile's, so the series still ends by paying the remainder of the same budget.
@@ -116,6 +122,9 @@ pub struct EmissionParams {
     /// The evidence window: a bond exits no earlier than this many epochs after its last
     /// attested epoch. At most the reward maturity in epochs.
     pub staking_unlock_lag_epochs: u64,
+    /// From this height the staking claim window is [`crate::LONG_CLAIM_WINDOW_EPOCHS`]
+    /// epochs; `None` keeps the one-epoch window for ever.
+    pub long_claim_window_from: Option<u64>,
 }
 
 const DEV: EmissionParams = EmissionParams {
@@ -138,6 +147,7 @@ const DEV: EmissionParams = EmissionParams {
     reward_maturity_blocks: 10_080,
     staking_activation_epochs: 2,
     staking_unlock_lag_epochs: 7,
+    long_claim_window_from: None,
 };
 
 /// Main's reward maturity and staking activation and unlock lag (blocks, epochs, epochs). The
@@ -180,6 +190,7 @@ const MAIN: EmissionParams = EmissionParams {
     reward_maturity_blocks: MAIN_TIMING.0,
     staking_activation_epochs: MAIN_TIMING.1,
     staking_unlock_lag_epochs: MAIN_TIMING.2,
+    long_claim_window_from: Some(LONG_CLAIM_WINDOW_FROM),
 };
 
 const TEST: EmissionParams = EmissionParams {
@@ -198,10 +209,19 @@ const TEST: EmissionParams = EmissionParams {
 /// The dev profile, shared by every state that does not name a profile.
 pub(crate) const DEV_PARAMS: &EmissionParams = &DEV;
 
+/// The dev profile with the long staking claim window from epoch 10 (height 14,400): for dev
+/// networks that rehearse the window.
+const DEV_LONG_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window_from: Some(10 * DEV.staking_epoch_blocks), ..DEV };
+
 impl EmissionParams {
     /// Dev networks without a `profile` (also the default of `EpochSupplyState::genesis`).
     pub const fn dev() -> &'static Self {
         &DEV
+    }
+
+    /// The dev profile with the long claim window from epoch 10.
+    pub const fn dev_long_claim_window() -> &'static Self {
+        &DEV_LONG_CLAIM_WINDOW
     }
 
     /// Mainnet emission v2.
