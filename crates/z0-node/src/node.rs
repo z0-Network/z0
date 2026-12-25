@@ -2418,6 +2418,15 @@ impl Node {
         Some((id, StoredBlock { header, seal, body }, (r.len as usize).saturating_sub(crate::store::HEAD - z0_mining::header::HEADER_BYTES)))
     }
 
+    /// The body of the block at `height` on the best chain without its proofs, and its digests:
+    /// a payment id binds the proof, which `best_block_lean_at` leaves out.
+    pub fn best_body_digests_at(&self, height: u64) -> Option<(BlockId, BlockBody, z0_ledger::BodyDigest)> {
+        let (id, r) = self.best_ref(height)?;
+        let (_, body) = crate::rpc::digest_form_of(&self.statements, &self.reader, &id, r)?;
+        let (body, _, digest) = crate::stripped::decode(&body)?;
+        Some((id, body, digest))
+    }
+
     /// Blocks below the tip before their proofs may be dropped; `None` on an archive node.
     pub fn prune_depth(&self) -> Option<u64> {
         self.prune_depth

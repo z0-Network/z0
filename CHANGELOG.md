@@ -12,6 +12,8 @@ are listed with the height or genesis at which they take effect.
   admission, while the tip and the pools are unchanged. A pool that asks for a template per
   miner on every block had each call select the payments again, encode them to measure
   them and hash every proof for the body root, all with the node locked.
+- Node: `gettxstatus` by payment id finds mined payments again. The block records it reads
+  come from the statements index, which has no proofs, and the id binds the proof by digest.
 
 ### Added
 

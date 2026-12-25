@@ -130,8 +130,7 @@ fn record(n: &Node, h: u64) -> Option<BlockRec> {
     if h == 0 {
         return Some(BlockRec { id: n.chain().ledger().genesis_id(), ..BlockRec::default() });
     }
-    let (id, stored, _) = n.best_block_lean_at(h)?;
-    let (body, _) = decode_block_body(&stored.body)?;
+    let (id, body, digest) = n.best_body_digests_at(h)?;
     let mut r = BlockRec { id, ..BlockRec::default() };
     let budget = n.chain().ledger().epoch_supply_at(h - 1)?.block_budget(h).ok()?;
     r.miner = budget.miner().atomic();
@@ -155,8 +154,8 @@ fn record(n: &Node, h: u64) -> Option<BlockRec> {
             RewardRole::Claim => {}
         }
     }
-    for p in &body.payments {
-        r.payment_ids.push(crate::mempool::payment_id(p));
+    for (p, d) in body.payments.iter().zip(&digest.payments) {
+        r.payment_ids.push(z0_ledger::payment_id_from_digests(&d.statement, &d.proof, d.reference_height, d.suite));
         if let Ok(s) = PaymentStatement::from_bytes(&p.statement) {
             r.payment_fees += s.native_fee.atomic();
             r.nullifiers.extend(s.input_nullifiers.iter().copied());

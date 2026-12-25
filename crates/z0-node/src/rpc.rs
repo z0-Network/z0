@@ -462,14 +462,20 @@ pub fn get_blocks_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksL
 /// The header and statements body of block `id`, stored at `r`: from the statements index, or
 /// read from the store and added to it.
 pub(crate) fn statements_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
-    if let Some(entry) = index.get(r.offset, id) {
+    let (header, body) = digest_form_of(index, reader, id, r)?;
+    Some((header, crate::stripped::split(&body)?.0.to_vec()))
+}
+
+/// As [`statements_of`], the body in digest form.
+pub(crate) fn digest_form_of(index: &StatementsIndex, reader: &BlockReader, id: &z0_ledger::BlockId, r: BlockRef) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(entry) = index.digest_form(r.offset, id) {
         return Some(entry);
     }
     let (header, body) = crate::statements::entry(reader, r).ok()?;
     if let Err(e) = index.put(r.offset, id, &header, &body) {
         eprintln!("z0d: statements index write failed: {e}");
     }
-    Some((header, crate::stripped::split(&body)?.0.to_vec()))
+    Some((header, body))
 }
 
 /// Most blocks one `getstatements` answer covers.
