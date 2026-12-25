@@ -66,6 +66,61 @@ pub(crate) fn coset_leaf_p24(rows: &[&[BabyBear]], salt: &[BabyBear]) -> D16 {
     leaf_sponge().hash_generic(rows.iter().flat_map(|r| r.iter()).chain(salt).copied())
 }
 
+/// The [`coset_leaf_p24`] of `n` groups, hashed in lanes: group `g` has the rows `row(g, t)` of
+/// `width` elements, `t < rows`, and the salt `salt(g)` of `salt_width`.
+pub(crate) fn coset_leaves_p24<'a>(
+    n: usize,
+    rows: usize,
+    width: usize,
+    salt_width: usize,
+    row: impl Fn(usize, usize) -> &'a [BabyBear] + Sync,
+    salt: impl Fn(usize) -> &'a [BabyBear] + Sync,
+) -> Vec<D16> {
+    let _span = tracing::info_span!("p24_cosets").entered();
+    coset_leaves_at(simd_level(), n, rows, width, salt_width, row, salt)
+}
+
+fn coset_leaves_at<'a>(
+    level: Level,
+    n: usize,
+    rows: usize,
+    width: usize,
+    salt_width: usize,
+    row: impl Fn(usize, usize) -> &'a [BabyBear] + Sync,
+    salt: impl Fn(usize) -> &'a [BabyBear] + Sync,
+) -> Vec<D16> {
+    if level != Level::Off && n > 0 {
+        return simd::hash_rows(level, n, rows * width + salt_width, |g, i| match i / width {
+            t if t < rows => row(g, t)[i % width],
+            _ => salt(g)[i - rows * width],
+        });
+    }
+    let sponge = leaf_sponge();
+    let mut out = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; n];
+    out.par_chunks_mut(P::WIDTH).enumerate().for_each(|(chunk, digests)| {
+        let base = chunk * P::WIDTH;
+        if digests.len() < P::WIDTH {
+            for (lane, d) in digests.iter_mut().enumerate() {
+                let g = base + lane;
+                *d = sponge.hash_generic((0..rows).flat_map(|t| row(g, t)).chain(salt(g)).copied());
+            }
+            return;
+        }
+        let lanes = |s: [&'a [BabyBear]; P::WIDTH], len: usize| (0..len).map(move |i| P::from_fn(|lane| s[lane][i]));
+        let packed: [P; P24_DIGEST_SIZE] = sponge.hash_generic(
+            (0..rows)
+                .flat_map(|t| lanes(core::array::from_fn(|lane| row(base + lane, t)), width))
+                .chain(lanes(core::array::from_fn(|lane| salt(base + lane)), salt_width)),
+        );
+        for (lane, digest) in digests.iter_mut().enumerate() {
+            for d in 0..P24_DIGEST_SIZE {
+                digest[d] = packed[d].as_slice()[lane];
+            }
+        }
+    });
+    out
+}
+
 pub(crate) fn compress_p24(a: &D16, b: &D16) -> D16 {
     node_sponge().hash_pair(a, b)
 }
@@ -337,6 +392,21 @@ mod tests {
             assert!(l == Level::Off || simd::self_test(l), "{l:?} self test");
             assert!(rows(l) == want, "rows differ at {l:?}");
             assert!(nodes(l) == want_nodes, "nodes differ at {l:?}");
+        }
+    }
+
+    #[test]
+    fn coset_leaves_match_the_scalar_leaf() {
+        for (n, rows, width, salt_width) in [(37, 8, 5, 3), (16, 4, 10, 0), (3, 2, 7, 10), (1, 8, 1, 1)] {
+            let vals = field(n * rows * width, 3);
+            let salts = field(n * salt_width + 1, 13);
+            let row = |g: usize, t: usize| &vals[(t * n + g) * width..][..width];
+            let salt = |g: usize| &salts[g * salt_width..][..salt_width];
+            let want: Vec<D16> =
+                (0..n).map(|g| coset_leaf_p24(&(0..rows).map(|t| row(g, t)).collect::<Vec<_>>(), salt(g))).collect();
+            for l in simd::available().into_iter().chain([Level::Off]) {
+                assert!(coset_leaves_at(l, n, rows, width, salt_width, row, salt) == want, "{n} cosets of {rows} differ at {l:?}");
+            }
         }
     }
 

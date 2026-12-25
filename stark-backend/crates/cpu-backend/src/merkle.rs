@@ -492,19 +492,14 @@ where
                         }
                     }
                     MerkleLeaf::Coset => {
-                        let digests: Vec<_> = (0..groups)
-                            .into_par_iter()
-                            .map(|y| {
-                                let g = y * blowup + c;
-                                let mut input = Vec::with_capacity(rows_per_query * width + salt_width);
-                                for t in 0..rows_per_query {
-                                    let k = y + t * groups;
-                                    input.extend_from_slice(&vals[k * width..(k + 1) * width]);
-                                }
-                                input.extend_from_slice(&bb_salts[g * salt_width..(g + 1) * salt_width]);
-                                h.hash_slice(&input)
-                            })
-                            .collect();
+                        let digests = crate::p24::coset_leaves_p24(
+                            groups,
+                            rows_per_query,
+                            width,
+                            salt_width,
+                            |y, t| &vals[(y + t * groups) * width..][..width],
+                            |y| &bb_salts[(y * blowup + c) * salt_width..][..salt_width],
+                        );
                         for (y, d) in digests.into_iter().enumerate() {
                             leaves[y * blowup + c] = d;
                         }
@@ -764,8 +759,26 @@ where
     let (salts, salt_width) = sample_group_salts::<F, F>(query_stride, salt_elems)?;
     let rm_vals = &rm_result.values;
     // z0 fork (M5): with coset leaves one leaf per query, the whole coset (rows
-    // `g + t * query_stride`), then the salt. Scalar hashing.
+    // `g + t * query_stride`), then the salt.
     let coset_hashes = (leaf == MerkleLeaf::Coset).then(|| tracing::info_span!("coset_hash").in_scope(|| {
+        #[cfg(feature = "pq128")]
+        if crate::p24::is_p24::<H>() {
+            // SAFETY: H = P24MerkleHasher, so F = BabyBear and H::Digest = [BabyBear; 16].
+            let h = unsafe { &*(hasher as *const H).cast::<openvm_stark_backend::hasher_p24::P24MerkleHasher>() };
+            crate::p24::check_matches_scalar(h);
+            let vals: &[BabyBear] = unsafe { std::slice::from_raw_parts(rm_vals.as_ptr().cast(), rm_vals.len()) };
+            let bb_salts: &[BabyBear] = unsafe { std::slice::from_raw_parts(salts.as_ptr().cast(), salts.len()) };
+            let zero = vec![BabyBear::default(); width];
+            let d = crate::p24::coset_leaves_p24(
+                query_stride,
+                rows_per_query,
+                width,
+                salt_width,
+                |g, t| vals.get((t * query_stride + g) * width..).and_then(|v| v.get(..width)).unwrap_or(&zero),
+                |g| &bb_salts[g * salt_width..][..salt_width],
+            );
+            return unsafe { reinterpret_vec(d) };
+        }
         (0..query_stride)
             .into_par_iter()
             .map(|g| {
