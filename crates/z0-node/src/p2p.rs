@@ -43,8 +43,9 @@
 //! Payments are relayed Dandelion++-style (`crate::dandelion`): a payment this node admitted from
 //! its RPC, or received as `NewStemPayment`, goes to ONE stem relay peer (per epoch: an outbound
 //! peer from the address book, else a configured one, never a seed) or, when the stem ends here,
-//! is fluffed as `NewPayment` to every peer. A stem send that fails tries the other relays. A
-//! stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
+//! is fluffed as `NewPayment` to every peer whose rules are known, apart from the peers it came
+//! from or already went to (kept per transaction for ten minutes). A stem send that fails tries
+//! the other relays. A stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
 //! node's own goes along a second stem through another relay first. A receiving node runs
 //! full admission (including proof verification) and relays only what it admitted. A refused
 //! payment does not disconnect the peer: payments go stale with every new tip.
@@ -560,6 +561,13 @@ pub const SCORE_MALFORMED: u32 = 50;
 /// Points forgotten per second (10 a minute).
 const SCORE_DECAY_PER_SEC: f64 = 1.0 / 6.0;
 const MAX_TRACKED: usize = 65_536;
+/// Transactions whose peers are remembered ([`TxSources`]), and for how long.
+const MAX_TX_SOURCES: usize = 4096;
+const TX_SOURCES_TTL: Duration = Duration::from_secs(600);
+/// How long the address of a peer on other consensus rules is turned away, and how many
+/// such addresses are kept.
+const OTHER_RULES_REFUSAL: Duration = Duration::from_secs(30 * 60);
+const MAX_RULES_REFUSALS: usize = 4096;
 /// Identities remembered for trust-on-first-use logging.
 const MAX_KNOWN_IDENTITIES: usize = 4096;
 /// Peers at one address at once from which it counts as shared: scores and bans then apply
@@ -1040,6 +1048,9 @@ struct PeerTx {
     /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
     /// statements beyond `MAX_STATEMENT_BYTES`, which earlier releases refuse as malformed.
     same_rules: Arc<AtomicBool>,
+    /// The peer said hello and its scheduled rules are known and agree up to the next block:
+    /// transactions are broadcast to it.
+    rules_ok: Arc<AtomicBool>,
     /// One more than the height from which the peer holds every proof ([`DIGEST_SIGNAL`]);
     /// 0 when it did not say.
     digest: Arc<AtomicU64>,
@@ -1505,7 +1516,8 @@ impl Seen {
     }
 }
 
-/// Block relay messages this node sent since it started, and their encoded bytes.
+/// Block relay messages this node sent since it started, with their encoded bytes, and the
+/// payments and stake transactions it sent, with theirs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayStats {
     pub compact_blocks: u64,
@@ -1514,11 +1526,24 @@ pub struct RelayStats {
     pub tx_answers: u64,
     pub block_requests: u64,
     pub bytes: u64,
+    pub payments: u64,
+    pub stakes: u64,
+    pub tx_bytes: u64,
 }
 
 impl RelayStats {
     fn count(&mut self, m: &Out, bytes: usize) {
         let n = match m {
+            Out::Msg(Msg::NewPayment { .. } | Msg::NewStemPayment { .. }) => {
+                self.payments += 1;
+                self.tx_bytes += bytes as u64;
+                return;
+            }
+            Out::Msg(Msg::NewStake { .. } | Msg::NewStemStake { .. }) => {
+                self.stakes += 1;
+                self.tx_bytes += bytes as u64;
+                return;
+            }
             Out::Msg(Msg::CompactBlock(_)) => &mut self.compact_blocks,
             Out::Msg(Msg::NewBlock { .. }) | Out::Block(_) => &mut self.full_blocks,
             Out::Msg(Msg::GetBlockTxs { .. }) => &mut self.tx_requests,
@@ -1528,6 +1553,49 @@ impl RelayStats {
         };
         *n += 1;
         self.bytes += bytes as u64;
+    }
+}
+
+/// The peers that sent, or were sent, each recent transaction: a broadcast skips them. Oldest
+/// first; an entry is forgotten after [`TX_SOURCES_TTL`] or when the table is full.
+#[derive(Default)]
+struct TxSources {
+    peers: HashMap<Digest64, (Vec<PeerId>, Instant)>,
+    order: VecDeque<Digest64>,
+}
+
+impl TxSources {
+    fn note(&mut self, id: Digest64, peer: PeerId, now: Instant) {
+        self.expire(now);
+        if let Some((peers, _)) = self.peers.get_mut(&id) {
+            if !peers.contains(&peer) {
+                peers.push(peer);
+            }
+            return;
+        }
+        if self.order.len() >= MAX_TX_SOURCES {
+            if let Some(old) = self.order.pop_front() {
+                self.peers.remove(&old);
+            }
+        }
+        self.peers.insert(id, (vec![peer], now));
+        self.order.push_back(id);
+    }
+
+    fn peers(&mut self, id: &Digest64, now: Instant) -> Vec<PeerId> {
+        self.expire(now);
+        self.peers.get(id).map(|(p, _)| p.clone()).unwrap_or_default()
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some(id) = self.order.front() {
+            if self.peers.get(id).is_some_and(|(_, at)| now.duration_since(*at) < TX_SOURCES_TTL) {
+                break;
+            }
+            let id = *id;
+            self.order.pop_front();
+            self.peers.remove(&id);
+        }
     }
 }
 
@@ -1611,6 +1679,9 @@ pub struct Network {
     /// Identities of the last inbound handshakes, for dial-back checks.
     inbound_ids: Arc<Mutex<VecDeque<(Fingerprint, Instant)>>>,
     handshaking: Arc<AtomicUsize>,
+    tx_sources: Arc<Mutex<TxSources>>,
+    /// Addresses of peers on other consensus rules, and until when they are turned away.
+    rules_refusals: Arc<Mutex<HashMap<ClientKey, Instant>>>,
 }
 
 impl Network {
@@ -1663,6 +1734,8 @@ impl Network {
             addr_budgets: Arc::default(),
             inbound_ids: Arc::default(),
             handshaking: Arc::default(),
+            tx_sources: Arc::default(),
+            rules_refusals: Arc::default(),
         }
     }
 
@@ -1831,6 +1904,31 @@ impl Network {
         !ip.is_loopback() && self.conduct.lock().unwrap_or_else(|e| e.into_inner()).is_banned(&BanKey::Addr(ClientKey::of(ip)), Instant::now())
     }
 
+    /// Turn inbound connections from `ip` away for [`OTHER_RULES_REFUSAL`]: a peer there
+    /// follows other consensus rules, and would only be dropped again once it said so.
+    fn refuse_for_rules(&self, ip: IpAddr, now: Instant) {
+        if ip.is_loopback() {
+            return;
+        }
+        let mut m = self.rules_refusals.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= MAX_RULES_REFUSALS {
+            m.retain(|_, until| *until > now);
+        }
+        if m.len() < MAX_RULES_REFUSALS {
+            m.insert(ClientKey::of(ip), now + OTHER_RULES_REFUSAL);
+        }
+    }
+
+    /// Whether inbound connections from `ip` are turned away for its rules.
+    pub fn refused_for_rules(&self, ip: IpAddr, now: Instant) -> bool {
+        self.rules_refusals.lock().unwrap_or_else(|e| e.into_inner()).get(&ClientKey::of(ip)).is_some_and(|until| *until > now)
+    }
+
+    /// Remember that `peer` has the transaction `id`: it sent it, or it was sent it.
+    fn note_tx_source(&self, id: Digest64, peer: PeerId) {
+        self.tx_sources.lock().unwrap_or_else(|e| e.into_inner()).note(id, peer, Instant::now());
+    }
+
     /// Score misbehaviour of the peer behind `key`; true when it is to be disconnected (and its
     /// address or identity is now banned).
     fn misbehaved(&self, id: PeerId, key: BanKey, points: u32, why: &str) -> bool {
@@ -1961,6 +2059,12 @@ impl Network {
                 // Bans and inbound caps apply before the (costly) handshake.
                 if let Some(p) = peer.filter(|p| net.is_banned(p.ip())) {
                     net.note_refused(BanKey::Addr(ClientKey::of(p.ip())));
+                    continue;
+                }
+                if let Some(p) = peer.filter(|p| net.refused_for_rules(p.ip(), Instant::now())) {
+                    if let Some(held) = OTHER_RULES_REFUSED.due() {
+                        eprintln!("z0d: inbound {} turned away: other consensus rules{}", p.ip(), held_text(held));
+                    }
                     continue;
                 }
                 let limits = net.limits();
@@ -2938,12 +3042,29 @@ impl Network {
     }
 
     /// FLUFF: broadcast a payment this node admitted to every peer except `except`.
-    pub fn relay_payment(&self, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
+    pub fn relay_payment(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
         let msg = Msg::NewPayment { statement: statement.to_vec(), proof: proof.to_vec(), reference_height, proof_suite };
+        self.broadcast_tx(id, msg, except);
+    }
+
+    /// Send the transaction `id` as `msg` to every peer whose rules are known, apart from
+    /// `except` and the peers it came from or already went to; the peers it goes to now are
+    /// remembered with them.
+    fn broadcast_tx(&self, id: Digest64, msg: Msg, except: Option<PeerId>) {
+        let now = Instant::now();
+        let skip = self.tx_sources.lock().unwrap_or_else(|e| e.into_inner()).peers(&id, now);
+        let mut sent = Vec::new();
         for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if Some(p.info.id) != except {
-                p.tx.send(msg.clone());
+            if Some(p.info.id) == except || skip.contains(&p.info.id) || !p.tx.rules_ok.load(Ordering::SeqCst) {
+                continue;
             }
+            if p.tx.send(msg.clone()) {
+                sent.push(p.info.id);
+            }
+        }
+        let mut sources = self.tx_sources.lock().unwrap_or_else(|e| e.into_inner());
+        for peer in sent {
+            sources.note(id, peer, now);
         }
     }
 
@@ -3010,17 +3131,12 @@ impl Network {
             st.own.remove(&id);
         }
         lock_node(&self.node).set_payment_embargo(&id, false);
-        self.relay_payment(statement, proof, reference_height, proof_suite, except);
+        self.relay_payment(id, statement, proof, reference_height, proof_suite, except);
     }
 
     /// FLUFF: broadcast a stake transaction this node admitted to every peer except `except`.
-    pub fn relay_stake(&self, tx: &StakeTx, except: Option<PeerId>) {
-        let msg = Msg::stake(tx, false);
-        for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if Some(p.info.id) != except {
-                p.tx.send(msg.clone());
-            }
-        }
+    pub fn relay_stake(&self, id: Digest64, tx: &StakeTx, except: Option<PeerId>) {
+        self.broadcast_tx(id, Msg::stake(tx, false), except);
     }
 
     /// Relay a stake transaction this node admitted from its own RPC: attestations and bond
@@ -3085,7 +3201,7 @@ impl Network {
             st.own.remove(&id);
         }
         lock_node(&self.node).set_stake_embargo(&id, false);
-        self.relay_stake(tx, except);
+        self.relay_stake(id, tx, except);
     }
 
     /// Whether this node holds the stake transaction `id` on the stem.
@@ -3397,6 +3513,7 @@ impl Network {
             height: Arc::default(),
             asked_reach: Arc::default(),
             same_rules: Arc::default(),
+            rules_ok: Arc::default(),
             digest: Arc::default(),
             epochs: Arc::default(),
             asked_roots: Arc::default(),
@@ -3466,6 +3583,7 @@ impl Network {
     fn other_rules(&self, conn: &Conn, at: u64) -> String {
         if let Some(a) = conn.addr.filter(|_| conn.kind != PeerKind::Manual && conn.kind != PeerKind::Seed) {
             self.book.lock().unwrap_or_else(|e| e.into_inner()).shun(a, unix_now());
+            self.refuse_for_rules(a.ip(), Instant::now());
         }
         eprintln!("z0d: peer {} follows other consensus rules from height {at} (not upgraded?); disconnecting", conn.id);
         format!("other consensus rules from height {at}")
@@ -3605,6 +3723,9 @@ impl Network {
                 if at <= next.max(peer_height) {
                     return self.other_rules(conn, at);
                 }
+            }
+            if hello_seen && theirs.is_some() {
+                tx.rules_ok.store(true, Ordering::SeqCst);
             }
             if below_finality && conn.kind == PeerKind::Discovered {
                 if let Some(a) = conn.addr {
@@ -4053,14 +4174,16 @@ impl Network {
                     if !may_verify(&proof) {
                         continue;
                     }
-                    match submit_payment(&self.node, statement.clone(), proof.clone(), Some(reference_height), proof_suite) {
-                        Ok((pid, _)) => {
+                    let ptx = PaymentTx { statement, proof, reference_height, proof_suite };
+                    let pid = payment_id(&ptx);
+                    self.note_tx_source(pid, id);
+                    match submit_payment(&self.node, ptx.statement.clone(), ptx.proof.clone(), Some(reference_height), proof_suite) {
+                        Ok(_) => {
                             tx.mark_useful();
-                            self.fluff(pid, &statement, &proof, reference_height, proof_suite, Some(id));
+                            self.fluff(pid, &ptx.statement, &ptx.proof, reference_height, proof_suite, Some(id));
                         }
                         // Seen fluffed while we hold it on the stem: the stem is over, fluff too.
                         Err(PaymentRefusal::Duplicate) => {
-                            let pid = payment_id(&PaymentTx { statement, proof, reference_height, proof_suite });
                             if self.is_embargoed(&pid) {
                                 let tx = lock_node(&self.node).mempool().get(&pid).cloned();
                                 if let Some(tx) = tx {
@@ -4081,10 +4204,13 @@ impl Network {
                     if !may_verify(&proof) {
                         continue;
                     }
-                    match submit_payment(&self.node, statement.clone(), proof.clone(), Some(reference_height), proof_suite) {
-                        Ok((pid, _)) => {
+                    let ptx = PaymentTx { statement, proof, reference_height, proof_suite };
+                    let pid = payment_id(&ptx);
+                    self.note_tx_source(pid, id);
+                    match submit_payment(&self.node, ptx.statement.clone(), ptx.proof.clone(), Some(reference_height), proof_suite) {
+                        Ok(_) => {
                             tx.mark_useful();
-                            self.route_payment(pid, &statement, &proof, reference_height, proof_suite, Some(id));
+                            self.route_payment(pid, &ptx.statement, &ptx.proof, reference_height, proof_suite, Some(id));
                         }
                         Err(PaymentRefusal::Proof(e)) => {
                             if self.invalid_proof(id, key, reference_height, &format!("invalid payment proof: {e}")) {
@@ -4102,16 +4228,17 @@ impl Network {
                         self.misbehaved(id, key, SCORE_MALFORMED, "bad stake transaction encoding");
                         return "bad stake transaction encoding".into();
                     };
+                    let sid = stake_id(&stake);
+                    self.note_tx_source(sid, id);
                     // The proof is verified outside the node lock.
                     let admitted = submit_stake(&self.node, stake.clone());
                     match admitted {
-                        Ok((sid, _)) => {
+                        Ok(_) => {
                             tx.mark_useful();
                             self.fluff_stake(sid, &stake, Some(id));
                         }
                         // Seen fluffed while we hold it on the stem: the stem is over, fluff too.
                         Err(StakeRefusal::Duplicate) => {
-                            let sid = stake_id(&stake);
                             if self.is_stake_embargoed(&sid) {
                                 self.fluff_stake(sid, &stake, Some(id));
                             }
@@ -4134,8 +4261,10 @@ impl Network {
                         self.misbehaved(id, key, SCORE_MALFORMED, "bad stake transaction encoding");
                         return "bad stake transaction encoding".into();
                     };
+                    let sid = stake_id(&stake);
+                    self.note_tx_source(sid, id);
                     match submit_stake(&self.node, stake.clone()) {
-                        Ok((sid, _)) => {
+                        Ok(_) => {
                             tx.mark_useful();
                             if matches!(stake.kind, StakeKind::Evidence | StakeKind::VoteEvidence) {
                                 self.fluff_stake(sid, &stake, Some(id));
@@ -4206,6 +4335,7 @@ impl PeerConn {
 static OUT_OF_FDS: Every = Every::new(Duration::from_secs(60));
 static SEED_ROTATED: Every = Every::new(Duration::from_secs(3600));
 static INBOUND_SHORT: Every = Every::new(Duration::from_secs(60));
+static OTHER_RULES_REFUSED: Every = Every::new(Duration::from_secs(600));
 static NO_THREAD: Every = Every::new(Duration::from_secs(60));
 
 fn limit_text() -> String {
@@ -4353,7 +4483,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -4369,7 +4499,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -4380,7 +4510,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));
@@ -4389,6 +4519,83 @@ mod tests {
         assert!(tx.send(Msg::GetBlocks { locator: vec![] }));
         assert!(tx.send(Msg::GetAddr));
         assert!(!tx.dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_transaction_goes_once_to_each_peer_with_known_rules_and_never_back_to_its_source() {
+        let (net, _addr, dir) = quiet_node("sources", PeerLimits::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let mk = |id: PeerId, rules_ok: bool| {
+            let (sender, rx) = sync_channel(8);
+            let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::new(AtomicBool::new(rules_ok)), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
+            let info = PeerInfo { id, addr: None, target: None, outbound: false, kind: PeerKind::Inbound, identity: Identity::generate().unwrap().fingerprint() };
+            net.peers.lock().unwrap().push(Peer { info, tx, since: Instant::now(), addr_ok: Arc::default() });
+            rx
+        };
+        let (one, two, three, late) = (mk(1, true), mk(2, true), mk(3, true), mk(4, false));
+        let count = |rx: &std::sync::mpsc::Receiver<_>| rx.try_iter().count();
+        let payment = Msg::NewPayment { statement: vec![1], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
+        let id = [7u8; 64];
+        net.note_tx_source(id, 2);
+        net.broadcast_tx(id, payment.clone(), None);
+        assert_eq!((count(&one), count(&two), count(&three), count(&late)), (1, 0, 1, 0), "not back to its source, not to a peer whose rules are unknown");
+        // The peers it went to are remembered: sent again, it goes to nobody.
+        net.broadcast_tx(id, payment.clone(), None);
+        assert_eq!((count(&one), count(&two), count(&three)), (0, 0, 0));
+        // Once the late peer's rules are known it is sent.
+        net.peers.lock().unwrap()[3].tx.rules_ok.store(true, Ordering::SeqCst);
+        net.broadcast_tx(id, payment, None);
+        assert_eq!((count(&one), count(&late)), (0, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transaction_sources_are_forgotten_after_the_window_and_the_table_stays_bounded() {
+        let mut t = TxSources::default();
+        let now = Instant::now();
+        t.note([1; 64], 5, now);
+        t.note([1; 64], 5, now);
+        t.note([1; 64], 6, now);
+        assert_eq!(t.peers(&[1; 64], now), vec![5, 6]);
+        assert_eq!(t.peers(&[1; 64], now + TX_SOURCES_TTL - Duration::from_secs(1)), vec![5, 6]);
+        assert!(t.peers(&[1; 64], now + TX_SOURCES_TTL).is_empty());
+        for i in 0..MAX_TX_SOURCES as u64 + 10 {
+            let mut id = [0; 64];
+            id[..8].copy_from_slice(&i.to_be_bytes());
+            t.note(id, 1, now);
+        }
+        assert_eq!((t.peers.len(), t.order.len()), (MAX_TX_SOURCES, MAX_TX_SOURCES));
+        let mut first = [0; 64];
+        first[..8].copy_from_slice(&0u64.to_be_bytes());
+        assert!(t.peers(&first, now).is_empty(), "the oldest went first");
+    }
+
+    #[test]
+    fn an_address_on_other_rules_is_turned_away_for_half_an_hour() {
+        let (net, _addr, dir) = quiet_node("rules-refusal", PeerLimits::default());
+        let now = Instant::now();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(!net.refused_for_rules(ip, now));
+        net.refuse_for_rules(ip, now);
+        assert!(net.refused_for_rules(ip, now + Duration::from_secs(1)));
+        assert!(!net.refused_for_rules(ip, now + OTHER_RULES_REFUSAL));
+        assert!(!net.refused_for_rules("203.0.113.6".parse().unwrap(), now));
+        // Local peers are never turned away (test networks).
+        net.refuse_for_rules("127.0.0.1".parse().unwrap(), now);
+        assert!(!net.refused_for_rules("127.0.0.1".parse().unwrap(), now));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn transactions_sent_are_counted_apart_from_block_relay() {
+        let mut st = RelayStats::default();
+        st.count(&Out::Msg(Msg::NewPayment { statement: vec![1], proof: vec![2], reference_height: 0, proof_suite: 1 }), 300);
+        st.count(&Out::Msg(Msg::NewStemStake { kind: 0, statement: vec![1], proof: vec![2], reference_height: 0, proof_suite: 1 }), 200);
+        st.count(&Out::Msg(Msg::GetBlockTxs { block: [0; 64], indexes: vec![] }), 100);
+        assert_eq!((st.payments, st.stakes, st.tx_bytes), (1, 1, 500));
+        assert_eq!((st.tx_requests, st.bytes), (1, 100));
     }
 
     #[test]

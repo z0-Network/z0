@@ -15,10 +15,19 @@ are listed with the height or genesis at which they take effect.
 - Node: `gettxstatus` by payment id finds mined payments again. The block records it reads
   come from the statements index, which has no proofs, and the id binds the proof by digest.
 
+- Node: a payment or stake transaction is no longer sent back to the peers it came from, nor
+  to a peer twice, nor to a peer before its consensus rules are known; the peers each recent
+  transaction was seen with are kept for ten minutes. A seed with a hundred peers sent most
+  transactions to every peer that had just sent them.
+- Node: the address of a peer that follows other consensus rules is turned away for half an
+  hour instead of being served a handshake and dropped again on every reconnect.
+
 ### Added
 
 - Node: `Z0D_LOCK_TRACE=<milliseconds>` reports every hold of the node lock longer than that
   with the stack that released it.
+- Node: `getpeerinfo` reports `relay`, the block relay messages and transactions sent since
+  start with their bytes.
 
 ## [2.0.0] - 2026-12-23
 

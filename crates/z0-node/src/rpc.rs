@@ -9,9 +9,10 @@
 //!   tip, per-family block counts (`family_blocks`, named in the same order by `family_names`),
 //!   `peers` ({count, inbound, outbound}, null without a P2P network), genesis time
 //! * `getpeerinfo` -> `{p2p, count, inbound, outbound, addresses, advertised, peers: [{direction,
-//!   kind?, address?}]}`: only an outbound peer's address (as configured or dialed) and kind
+//!   kind?, address?}], relay}`: only an outbound peer's address (as configured or dialed) and kind
 //!   (`peer`, `seed`, `discovered`) are shown, never an inbound peer's; `addresses` counts the
-//!   address book, `advertised` says whether this node advertises itself
+//!   address book, `advertised` says whether this node advertises itself; `relay` counts the
+//!   block relay messages and the transactions sent since start, with their bytes
 //! * `getblockcount` -> best-chain height (number)
 //! * `getstatements` {from: height >= 1, to: height} -> `{tip_height, tip, blocks: [{height,
 //!   id, payment_statements: [hex], stake_statements: [{kind, statement}]}], more, next}` for
@@ -1035,6 +1036,12 @@ fn peer_info(net: Option<&Network>) -> Value {
     v["peers"] = json!(list);
     v["addresses"] = json!(net.address_count());
     v["advertised"] = json!(net.advertised().is_some());
+    let s = net.relay_stats();
+    v["relay"] = json!({
+        "compact_blocks": s.compact_blocks, "full_blocks": s.full_blocks, "tx_requests": s.tx_requests,
+        "tx_answers": s.tx_answers, "block_requests": s.block_requests, "bytes": s.bytes,
+        "payments": s.payments, "stakes": s.stakes, "tx_bytes": s.tx_bytes,
+    });
     v
 }
 
