@@ -929,8 +929,10 @@ fn voted(rpc: &mut Local, epoch: u64, public_key: &[u8]) -> u64 {
 /// floor(D * B * voted / (W * periods)) for a 1k bond from the node's current context.
 fn share(rpc: &mut Local, voted: u64) -> u64 {
     let i = rpc.call("getstakinginfo", json!({})).unwrap();
-    let a = |k: &str| z0_core::Amount::from_atomic(i[k].as_u64().unwrap());
     assert_eq!(i["duty_weighted"], json!(true), "{i}");
+    let c = &i["attestation_context"];
+    assert!(c.is_object(), "inside the attestation window: {i}");
+    let a = |k: &str| z0_core::Amount::from_atomic(c[k].as_u64().unwrap());
     z0_stake::claim_share(z0_core::Amount::from_atomic(D1000), a("reward_budget"), a("eligible_weight"), voted, i["vote_periods"].as_u64().unwrap()).unwrap().atomic()
 }
 
