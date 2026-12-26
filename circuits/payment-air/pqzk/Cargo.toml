@@ -31,6 +31,7 @@ openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", 
 # lets the shared test files (../tests) select code for the zk proof format (cfg feature "pqzk")
 default = ["pqzk"]
 pqzk = []
+shared-sponge = ["payment-air/shared-sponge"]
 
 [dev-dependencies]
 # examples/verify_bench (span timings of the verifier)

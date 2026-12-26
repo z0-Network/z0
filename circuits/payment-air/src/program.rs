@@ -98,6 +98,10 @@ pub struct Program {
     /// narrow sponges whose rows are Keccak-f instances of the proof's Keccak GKR, no Keccak-f
     /// AIRs (`pqzk` builds)
     pub keccak_gkr: bool,
+    /// with `keccak_gkr`: the hashes of every rate but the narrowest share one narrow sponge and
+    /// one digest-bytes AIR at the widest rate (a smaller rate is the same permutation with
+    /// constant zero block bytes past it)
+    pub shared_sponge: bool,
 }
 
 /// `u32` big-endian length frame, as `hash_fields` / `frame` in z0-relation.
@@ -341,6 +345,9 @@ pub fn build(p: &Program, n: &Native) -> Built {
     let mut pres = vec![];
     let mut ids = vec![];
     let mut sponge_parts = vec![];
+    let shared = shared_rates(p, n);
+    let wide = shared.iter().copied().max();
+    let mut one = wide.map(|l| (Prep::new(NarrowLayout { rate_lanes: l }.prep_width()), Vec::new(), 0));
     for (r, rows) in &n.sponge {
         let mut rows = rows.clone();
         let layout = SpongeLayout { rate_lanes: *r };
@@ -352,6 +359,14 @@ pub fn build(p: &Program, n: &Native) -> Built {
         for (i, row) in rows.iter().enumerate() {
             pres.push(row.pre);
             ids.push(base + i as u32);
+        }
+        if let (true, Some(lanes), Some((prep, all, id))) = (shared.contains(r), wide, one.as_mut()) {
+            *id = narrow_sponge_rows(p, *r, lanes, base, prep);
+            all.extend(rows.into_iter().map(|mut row| {
+                row.block.resize(8 * lanes, 0);
+                row
+            }));
+            continue;
         }
         if let Some(x) = &xor {
             let layout = NarrowLayout { rate_lanes: *r };
@@ -366,6 +381,12 @@ pub fn build(p: &Program, n: &Native) -> Built {
             t.values[i * t.width + SpongeLayout::PERM_ID] = F::from_u32(base + i as u32);
         }
         sponge_parts.push((format!("sponge_r{r}"), Arc::new(SpongeAir { layout, id_base: base }), t));
+    }
+    if let (Some(lanes), Some((prep, all, id)), Some(x)) = (wide, one.take(), &xor) {
+        let prep = pad_sponge_prep(prep, id);
+        let layout = NarrowLayout { rate_lanes: lanes };
+        let t = narrow_sponge_trace::<F>(layout, &all, prep.height(), x, true);
+        sponge_parts.push(("sponge".into(), Arc::new(NarrowSpongeAir { layout, prep, gkr: true }) as AirRef<SC>, t));
     }
     // the permutations are spread over one or two Keccak-f instances (less padding); ids stay
     // unique across instances, so the KECCAK_STATE multiset is unchanged
@@ -436,17 +457,32 @@ pub fn build(p: &Program, n: &Native) -> Built {
     }
 
     // ---- digest bytes ----
-    for (r, _) in &n.sponge {
+    let mut groups: Vec<(usize, Vec<usize>)> =
+        n.sponge.iter().filter(|(r, _)| !shared.contains(r)).map(|(r, _)| (*r, vec![*r])).collect();
+    groups.extend(wide.map(|l| (l, shared.clone())));
+    let posts: std::collections::HashMap<(u32, u32), [u64; 25]> =
+        n.sponge.iter().flat_map(|(_, rows)| rows.iter().map(|row| ((row.inst, row.blk), row.post))).collect();
+    for (r, rates) in &groups {
         let rb = 8 * r;
         let mut prep = Prep::new(if p.narrow { 5 + rb } else { 5 });
         let mut main = Vec::new();
-        for (h, spec) in p.hashes.iter().enumerate().filter(|(_, s)| s.rate_lanes == *r) {
+        for (h, spec) in p.hashes.iter().enumerate().filter(|(_, s)| rates.contains(&s.rate_lanes)) {
             let nabs = spec.absorb_blocks();
+            let hb = 8 * spec.rate_lanes;
             for k in 0..spec.out_blocks {
-                let head = [1, h as u32, (nabs - 1 + k) as u32, spec.out_obj, (k * rb) as u32];
-                let bytes = &n.vals[spec.out_obj as usize][k * rb..(k + 1) * rb];
+                let head = [1, h as u32, (nabs - 1 + k) as u32, spec.out_obj, (k * hb) as u32];
+                let out = &n.vals[spec.out_obj as usize][k * hb..(k + 1) * hb];
+                let state: Vec<u8>;
+                let bytes = if rates.len() > 1 {
+                    let post = posts[&(h as u32, (nabs - 1 + k) as u32)];
+                    state = (0..rb).map(|i| (post[i / 8] >> (8 * (i % 8))) as u8).collect();
+                    assert_eq!(&state[..hb], out, "squeeze block of hash {h}");
+                    &state[..]
+                } else {
+                    out
+                };
                 if let Some(x) = &xor {
-                    let mults = (0..rb).map(|i| *byte_tally.get(&(spec.out_obj, k * rb + i)).unwrap_or(&0));
+                    let mults = (0..rb).map(|i| if i < hb { *byte_tally.get(&(spec.out_obj, k * hb + i)).unwrap_or(&0) } else { 0 });
                     prep.push(&head.into_iter().chain(mults).collect::<Vec<u32>>());
                     main.extend(bytes.iter().map(|&b| F::from_u8(b)));
                     for pair in bytes.chunks(2) {
@@ -468,7 +504,7 @@ pub fn build(p: &Program, n: &Native) -> Built {
         let prep = prep.padded();
         let w = if p.narrow { rb } else { 9 * rb };
         main.resize(prep.height() * w, F::ZERO);
-        names.push(format!("digest_bytes_r{r}"));
+        names.push(if rates.len() > 1 { "digest_bytes".into() } else { format!("digest_bytes_r{r}") });
         if p.narrow {
             airs.push(Arc::new(NarrowDigestBytesAir { rate_lanes: *r, prep }));
         } else {
@@ -672,9 +708,17 @@ pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
     let perms = n.sponge.iter().map(|(_, rows)| rows.len()).sum();
     let split = if p.keccak_gkr { vec![] } else { keccakf_split(perms) };
     let mut names: Vec<String> = split.iter().map(|_| "keccakf".into()).collect();
-    names.extend(n.sponge.iter().map(|(r, _)| format!("sponge_r{r}")));
+    let shared = shared_rates(p, n);
+    let own = n.sponge.iter().filter(|(r, _)| !shared.contains(r));
+    names.extend(own.clone().map(|(r, _)| format!("sponge_r{r}")));
+    if !shared.is_empty() {
+        names.push("sponge".into());
+    }
     names.extend(n.asm.iter().filter(|_| !p.narrow).map(|(r, _)| format!("assembler_r{r}")));
-    names.extend(n.sponge.iter().map(|(r, _)| format!("digest_bytes_r{r}")));
+    names.extend(own.map(|(r, _)| format!("digest_bytes_r{r}")));
+    if !shared.is_empty() {
+        names.push("digest_bytes".into());
+    }
     let flags = [
         (has(|k| matches!(k, ObjKind::Blob)), "blob"),
         (has(|k| matches!(k, ObjKind::Public)), "public"),
@@ -690,12 +734,26 @@ pub fn air_names(p: &Program, n: &Native) -> Vec<String> {
     names
 }
 
+/// The rates whose hashes share one sponge ([`Program::shared_sponge`]); empty when not two or more.
+fn shared_rates(p: &Program, n: &Native) -> Vec<usize> {
+    let rates: Vec<usize> = n.sponge.iter().map(|(r, _)| *r).collect();
+    let Some(&low) = rates.iter().min().filter(|_| p.shared_sponge && p.keccak_gkr) else { return vec![] };
+    let shared: Vec<usize> = rates.into_iter().filter(|&r| r != low).collect();
+    if shared.len() < 2 { vec![] } else { shared }
+}
+
 /// Preprocessed rows of the narrow sponge of rate `r` (see [`NarrowSpongeAir`]), from the
 /// program alone: per hash in step order its absorb blocks, then its squeeze blocks.
 fn narrow_sponge_prep(p: &Program, r: usize, base: u32) -> Prep {
+    let mut prep = Prep::new(NarrowLayout { rate_lanes: r }.prep_width());
+    let id = narrow_sponge_rows(p, r, r, base, &mut prep);
+    pad_sponge_prep(prep, id)
+}
+
+/// The rows of the hashes of rate `r` in a sponge of `lanes` lanes (block bytes past the rate are
+/// constant zero); returns the next permutation id.
+fn narrow_sponge_rows(p: &Program, r: usize, lanes: usize, base: u32, prep: &mut Prep) -> u32 {
     let rb = 8 * r;
-    let w = NarrowLayout { rate_lanes: r }.prep_width();
-    let mut prep = Prep::new(w);
     let mut id = base;
     for step in &p.steps {
         let Step::Hash(h) = *step else { continue };
@@ -731,10 +789,18 @@ fn narrow_sponge_prep(p: &Program, r: usize, base: u32) -> Prep {
                     }
                 }
             }
+            for _ in rb..8 * lanes {
+                row.extend_from_slice(&[1, 0, 0, 0, 0]);
+            }
             prep.push(&row);
             id += 1;
         }
     }
+    id
+}
+
+fn pad_sponge_prep(mut prep: Prep, mut id: u32) -> Prep {
+    let w = prep.width;
     let height = prep.height().next_power_of_two().max(1);
     while prep.height() < height {
         let mut row = vec![0; w];

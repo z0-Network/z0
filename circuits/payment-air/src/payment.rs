@@ -440,6 +440,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
     let mut p = Program::new();
     p.narrow = matches!(mode, KeyMode::D2N | KeyMode::D2G);
     p.keccak_gkr = mode == KeyMode::D2G;
+    p.shared_sponge = p.keccak_gkr && cfg!(feature = "shared-sponge");
     // Only the zk engine checks the sponges' Keccak-f instances of D2G (through the key's links).
     assert!(cfg!(feature = "keccak-gkr") || !p.keccak_gkr, "suite pa2-d2g-pqzk needs a build with the Keccak GKR");
     // ---- public objects (this order is the public-value order) ----

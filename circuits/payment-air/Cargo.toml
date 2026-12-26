@@ -50,6 +50,8 @@ pqzk = ["dep:memmap2"]
 jemalloc = ["dep:tikv-jemallocator"]
 # Suite PA2-D2G-PQZK: the engine proves the narrow sponges' Keccak-f instances by its Keccak GKR.
 keccak-gkr = ["pqzk"]
+# D2G circuit with the hashes of the wider rates in one sponge AIR (new keys, not a suite yet)
+shared-sponge = ["keccak-gkr"]
 
 [profile.release]
 debug = 1

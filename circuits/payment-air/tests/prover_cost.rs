@@ -8,7 +8,8 @@
 //! `suite` or `b<log blowup>k<k>h<log height>m<first>r<rest>w<width>[f<log final len>]` for the
 //! circuit of suite `pa2-d2g-pqzk` (`m`, `r`: multiplicity of round 0 and later); `PA2_SEED` fixes the
 //! zero-knowledge randomness; `PA2_TRACE=1` prints span timings, `PA2_RSS=<file>` samples the
-//! resident set every 50 ms,  prints the widths and column openings of each AIR.
+//! resident set every 50 ms, `PA2_AIRS=1` prints the widths and column openings of each AIR.
+//! Built with feature `shared-sponge`, the D2G specs use the circuit of that feature.
 #![cfg(feature = "pqzk")]
 #[path = "common/fixture.rs"]
 mod fixture;
