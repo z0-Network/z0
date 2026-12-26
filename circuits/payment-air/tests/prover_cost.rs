@@ -4,7 +4,9 @@
 //!
 //! `PA2_STAGE=keygen` writes the key, the input and the verifier tree to `PA2_DIR`, then
 //! `PA2_STAGE=prove` (a fresh process) proves from them and prints one `cost` line. `PA2_SPEC` is
-//! `launch` or `b<log blowup>k<k>h<log height>[l<m>][f<log final len>]`; `PA2_SEED` fixes the
+//! `launch` or `b<log blowup>k<k>h<log height>[l<m>][f<log final len>]` for the launch circuit, or
+//! `suite` or `b<log blowup>k<k>h<log height>m<first>r<rest>w<width>[f<log final len>]` for the
+//! circuit of suite `pa2-d2g-pqzk` (`m`, `r`: multiplicity of round 0 and later); `PA2_SEED` fixes the
 //! zero-knowledge randomness; `PA2_TRACE=1` prints span timings, `PA2_RSS=<file>` samples the
 //! resident set every 50 ms.
 #![cfg(feature = "pqzk")]
@@ -23,8 +25,9 @@ use openvm_stark_backend::{
     p3_matrix::Matrix,
     prover::{AirProvingContext, DeviceDataTransporter, ProvingContext},
     soundness::pq::{PqEstimate, PqTarget},
-    StarkEngine, SystemParams, WhirProximityStrategy as Px,
+    MerkleLeaf, StarkEngine, SystemParams, WhirProximityStrategy as Px,
 };
+use openvm_stark_sdk::config::pq::{pq_app_params_tuned, refereed_estimate, WhirTuning};
 use payment_air::{
     payment::{build_payment_v, parse_transport_input, KeyMode, PaymentVerifier, Shape},
     prover::rebuild_preprocessed,
@@ -34,7 +37,19 @@ use payment_air::{
 const MATURITY: u64 = 10_080;
 const NOTE: u16 = 3;
 
+/// The circuit a spec is for.
+fn spec_mode(spec: &str) -> KeyMode {
+    if spec == "suite" || spec.contains('m') {
+        KeyMode::D2G
+    } else {
+        KeyMode::D2
+    }
+}
+
 fn spec_params(spec: &str) -> SystemParams {
+    if spec == "suite" {
+        return payment_air::params_for(KeyMode::D2G, 20);
+    }
     if spec == "launch" {
         return payment_air::params(20);
     }
@@ -42,6 +57,18 @@ fn spec_params(spec: &str) -> SystemParams {
         let at = spec.find(tag)? + 1;
         spec[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
     };
+    if let (Some(first), Some(rest), Some(w_stack)) = (num('m'), num('r'), num('w')) {
+        let t = WhirTuning {
+            log_stacked_height: num('h').unwrap_or(20),
+            log_blowup: num('b').unwrap_or(2),
+            k: num('k').unwrap_or(2),
+            log_final_poly_len: num('f').unwrap_or(10),
+            first,
+            rest,
+            w_stack,
+        };
+        return pq_app_params_tuned(t).unwrap_or_else(|e| panic!("{spec}: {e:?}")).with_leaf(MerkleLeaf::Coset);
+    }
     let px = match num('l') {
         Some(m) => Px::ListDecoding { m },
         None => Px::UniqueDecoding,
@@ -101,7 +128,7 @@ fn shape_cost() {
     let stage = std::env::var("PA2_STAGE").unwrap_or_else(|_| "keygen".into());
     let dir = PathBuf::from(std::env::var("PA2_DIR").unwrap_or_else(|_| format!("/tmp/pa2-cost-{shape}-{spec}")));
     let (n_in, n_out): (usize, usize) = shape.split_once('x').map(|(i, o)| (i.parse().unwrap(), o.parse().unwrap())).unwrap();
-    let params = spec_params(&spec);
+    let (params, mode) = (spec_params(&spec), spec_mode(&spec));
     if spec == "b2k2h20l4" {
         assert_eq!(format!("{params:?}"), format!("{:?}", payment_air::params(20)));
     }
@@ -110,7 +137,7 @@ fn shape_cost() {
         let keys = Keys::generate(n_in, n_out);
         let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
         let a = fixture::build_v(&keys, 61, true, o, MATURITY, fixture::PARENT, NOTE);
-        let built = build_payment_v(&a.fields, &a.fields.context, KeyMode::D2, MATURITY, NOTE).unwrap();
+        let built = build_payment_v(&a.fields, &a.fields.context, mode, MATURITY, NOTE).unwrap();
         let heights: Vec<usize> = built.traces.iter().map(|(t, _)| t.height()).collect();
         let cells: usize = built.traces.iter().map(|(t, _)| t.values.len().max(t.width << 4)).sum();
         eprintln!("{shape}: {} AIRs, {cells} main cells, max height {}", built.airs.len(), heights.iter().max().unwrap());
@@ -119,7 +146,7 @@ fn shape_cost() {
         pk.per_air.iter_mut().for_each(|p| p.preprocessed_data = None);
         std::fs::write(dir.join("pk.bin"), postcard::to_allocvec(&pk).unwrap()).unwrap();
         std::fs::write(dir.join("input.bin"), fixture::encode(&a.fields)).unwrap();
-        PaymentVerifier::from_vk_cached(e, KeyMode::D2, a.fields.shape(), vk, MATURITY, NOTE, Some(&dir.join("prep.bin"))).unwrap();
+        PaymentVerifier::from_vk_cached(e, mode, a.fields.shape(), vk, MATURITY, NOTE, Some(&dir.join("prep.bin"))).unwrap();
         return;
     }
 
@@ -140,7 +167,7 @@ fn shape_cost() {
     let t0 = Instant::now();
     let input = std::fs::read(dir.join("input.bin")).unwrap();
     let fields = parse_transport_input(&input).unwrap();
-    let built = build_payment_v(&fields, &fields.context, KeyMode::D2, MATURITY, NOTE).unwrap();
+    let built = build_payment_v(&fields, &fields.context, mode, MATURITY, NOTE).unwrap();
     mark("traces");
     let e: Engine = StarkEngine::new(params.clone());
     let pk: MultiStarkProvingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("pk.bin")).unwrap()).unwrap();
@@ -154,7 +181,7 @@ fn shape_cost() {
     mark("pk_host_dropped");
     let verifier = PaymentVerifier::from_vk_cached(
         StarkEngine::new(params.clone()),
-        KeyMode::D2,
+        mode,
         Shape::new(n_in, n_out).unwrap(),
         vk.clone(),
         MATURITY,
@@ -188,6 +215,7 @@ fn shape_cost() {
     bad[at] ^= 1;
     assert!(verifier.verify_bytes(&bad, &fields.statement, &fields.context).is_err(), "a flipped byte is refused");
 
+    let refereed = refereed_estimate(&params).security_bits;
     let est = PqEstimate::estimate_for_vk(&vk, openvm_stark_sdk::config::pq::p24_hash_spec(), PqTarget::QROM_128);
     let queries: Vec<usize> = vk.inner.params.whir.rounds.iter().map(|r| r.num_queries).collect();
     let widths: Vec<usize> = proof.whir_proof.initial_round_opened_rows.iter().map(|c| c[0][0].len()).collect();
@@ -199,7 +227,7 @@ fn shape_cost() {
     eprintln!(
         "cost {{\"shape\":\"{shape}\",\"spec\":\"{spec}\",\"bytes\":{},\"load_s\":{load_s:.2},\"prove_s\":{prove_s:.2},\
          \"verify_s\":{verify_s:.3},\"peak_load_kb\":{load_peak},\"peak_prove_kb\":{prove_peak},\"queries\":{queries:?},\
-         \"widths\":{widths:?},\"rbr\":{:.2},\"security\":{:.2},\"met\":{},\"sha3\":\"{}\",\"threads\":{},\"loadavg\":\"{}\"}}",
+         \"widths\":{widths:?},\"rbr\":{:.2},\"security\":{:.2},\"met\":{},\"refereed\":{refereed:.2},\"sha3\":\"{}\",\"threads\":{},\"loadavg\":\"{}\"}}",
         bytes.len(),
         est.rbr_bits,
         est.security_bits,
@@ -218,16 +246,20 @@ fn spec_estimates() {
     use openvm_stark_sdk::config::pq::{estimate, whir_round_query_bits};
     let specs = std::env::var("PA2_SPECS").unwrap_or_else(|_| "launch".into());
     for spec in specs.split_whitespace() {
-        let p = spec_params(spec);
+        let Ok(p) = std::panic::catch_unwind(|| spec_params(spec)) else {
+            eprintln!("spec {spec}: below the target");
+            continue;
+        };
         let est = estimate::<SC>(&p, PqWorkload::app_family(&p), PqTarget::QROM_128);
         let q: Vec<usize> = p.whir.rounds.iter().map(|r| r.num_queries).collect();
         let bits: Vec<String> = whir_round_query_bits(&p).iter().map(|b| format!("{b:.1}")).collect();
         eprintln!(
-            "spec {spec}: queries {q:?} bits [{}] rbr {:.2} security {:.2} met {}",
+            "spec {spec}: queries {q:?} bits [{}] rbr {:.2} security {:.2} met {} refereed {:.2}",
             bits.join(", "),
             est.rbr_bits,
             est.security_bits,
-            est.meets_target()
+            est.meets_target(),
+            refereed_estimate(&p).security_bits
         );
     }
 }
