@@ -776,6 +776,68 @@ fn a_version_2_network_has_no_burns() {
     assert_eq!((supply["circulating"].clone(), supply["burn_address"].is_null()), (supply["issued"].clone(), true));
 }
 
+/// A peer that asked for transaction announcements gets a payment by id and the body on
+/// request; a peer of an earlier release, which never asks, gets the body at once.
+#[test]
+fn a_payment_is_announced_to_a_peer_that_asked_for_it_and_pushed_to_an_older_one() {
+    use std::time::Duration;
+    use z0_node::p2p::{Msg, Network, PeerConn, TX_SIGNAL};
+    use z0_node::transport::Identity;
+    let a = Arc::new(open("announce-a"));
+    let net = Network::new(a.clone(), test_now);
+    net.set_dandelion(z0_node::dandelion::DandelionParams { enabled: false, ..Default::default() });
+    let addr = net.listen("127.0.0.1:0").unwrap();
+    let next = |c: &mut PeerConn| loop {
+        match c.recv().expect("a message") {
+            Msg::Hello { .. } | Msg::Rules { .. } => continue,
+            Msg::GetBlock { block } if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block == TX_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
+            m => return m,
+        }
+    };
+    let mut old = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    old.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut new = PeerConn::dial(addr, &Identity::generate().unwrap(), None).unwrap();
+    new.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let (network, genesis) = {
+        let n = a.lock().unwrap();
+        (n.params().network.clone(), n.chain().ledger().genesis_id())
+    };
+    new.send(&Msg::Hello { network, genesis, height: 0 }).unwrap();
+    new.send(&Msg::GetBlock { block: TX_SIGNAL }).unwrap();
+    wait_until("both peers", &|| net.peer_count() == 2);
+    // The signal is read by the serving thread; give it a moment before the broadcast.
+    std::thread::sleep(Duration::from_millis(300));
+    let (s, p) = payment(&a, &[1], 3);
+    let id = submit_via(&a, &net, &(s.clone(), p.clone()));
+    match next(&mut old) {
+        Msg::NewPayment { statement, proof, .. } => assert_eq!((statement, proof), (s.clone(), p.clone())),
+        m => panic!("the older peer got {m:?}"),
+    }
+    match next(&mut new) {
+        Msg::HaveTx { ids } => assert_eq!(ids, vec![(0, id)]),
+        m => panic!("the announced peer got {m:?}"),
+    }
+    new.send(&Msg::GetTx { ids: vec![(0, id), (1, [7; 64])] }).unwrap();
+    match next(&mut new) {
+        Msg::NewPayment { statement, proof, .. } => assert_eq!((statement, proof), (s, p)),
+        m => panic!("the request was answered with {m:?}"),
+    }
+    // The announced peer announces one of its own: the node asks for it, and only once.
+    let (s2, p2) = payment(&a, &[2], 3);
+    let id2 = z0_node::mempool::payment_id(&z0_ledger::PaymentTx { statement: s2.clone(), proof: p2.clone(), reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE });
+    new.send(&Msg::HaveTx { ids: vec![(0, id2)] }).unwrap();
+    new.send(&Msg::HaveTx { ids: vec![(0, id2)] }).unwrap();
+    assert_eq!(next(&mut new), Msg::GetTx { ids: vec![(0, id2)] });
+    new.send(&Msg::NewPayment { statement: s2, proof: p2, reference_height: 0, proof_suite: z0_ledger::DEFAULT_PROOF_SUITE }).unwrap();
+    wait_until("the second payment", &|| a.lock().unwrap().mempool().len() == 2);
+    // The older peer gets the body; the announcer gets nothing back.
+    assert!(matches!(next(&mut old), Msg::NewPayment { .. }));
+    new.stream().set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert!(new.recv().is_err(), "nothing goes back to the peer it came from");
+    let stats = net.relay_stats();
+    assert_eq!((stats.announced, stats.asked, stats.payments), (1, 1, 3));
+}
+
 /// A peer that sends payments with invalid proofs is scored, then disconnected
 /// and banned (on loopback by its identity); the same identity is refused on reconnecting,
 /// another peer is served as before.

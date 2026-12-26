@@ -225,6 +225,11 @@ impl StakePool {
         self.entries.iter().any(|e| e.id == *id && e.embargoed)
     }
 
+    /// Id, kind, size, reference height and stem state of every entry, arrival order.
+    pub fn entries(&self) -> Vec<(Digest64, z0_ledger::StakeKind, usize, u64, bool)> {
+        self.entries.iter().map(|e| (e.id, e.tx.kind, e.tx.statement.len() + e.tx.proof.len(), e.tx.reference_height, e.embargoed)).collect()
+    }
+
     /// Every admitted transaction with its statement and proof digests, arrival order.
     pub fn iter(&self) -> impl Iterator<Item = (&StakeTx, &TxDigests)> {
         self.entries.iter().map(|e| (&e.tx, &e.digests))
