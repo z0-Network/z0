@@ -588,6 +588,8 @@ const MAX_RULES_REFUSALS: usize = 4096;
 const TX_REQUEST_WAIT: Duration = Duration::from_secs(10);
 const TX_REQUEST_TTL: Duration = Duration::from_secs(120);
 const MAX_TX_REQUESTS: usize = 4096;
+/// Announced transactions asked of one peer at a time, at most.
+const MAX_TX_REQUESTS_PER_PEER: usize = 32;
 /// Transaction kinds in `HaveTx` and `GetTx`.
 const TX_PAYMENT: u8 = 0;
 const TX_STAKE: u8 = 1;
@@ -1653,20 +1655,32 @@ struct TxRequest {
 }
 
 impl TxRequests {
-    /// `peer` announced `id`: the peer to ask now, if any.
-    fn announced(&mut self, kind: u8, id: Digest64, peer: PeerId, now: Instant) -> Option<PeerId> {
+    /// Transactions `peer` was asked for and has not sent yet.
+    fn in_flight(&self, peer: PeerId, now: Instant) -> usize {
+        self.wanted.values().filter(|r| r.asked.is_some_and(|(p, at)| p == peer && now.duration_since(at) < TX_REQUEST_WAIT)).count()
+    }
+
+    /// `peer` announced `id`: whether to ask it now. Not while another peer has been asked
+    /// lately, nor while `peer` has its share of requests open; the entry waits for the next
+    /// announcement or for `peer` to send something.
+    fn announced(&mut self, kind: u8, id: Digest64, peer: PeerId, now: Instant) -> bool {
         if self.wanted.len() >= MAX_TX_REQUESTS {
             self.wanted.retain(|_, r| now.duration_since(r.since) < TX_REQUEST_TTL);
+            if self.wanted.len() >= MAX_TX_REQUESTS {
+                return false;
+            }
         }
+        let open = self.in_flight(peer, now);
         let r = self.wanted.entry(id).or_insert_with(|| TxRequest { kind, announcers: vec![], asked: None, since: now });
         if !r.announcers.contains(&peer) {
             r.announcers.push(peer);
         }
         match r.asked {
-            Some((_, at)) if now.duration_since(at) < TX_REQUEST_WAIT => None,
+            Some((_, at)) if now.duration_since(at) < TX_REQUEST_WAIT => false,
+            _ if open >= MAX_TX_REQUESTS_PER_PEER => false,
             _ => {
                 r.asked = Some((peer, now));
-                Some(peer)
+                true
             }
         }
     }
@@ -1674,6 +1688,17 @@ impl TxRequests {
     /// The transaction arrived (or is pooled): nothing more to ask.
     fn received(&mut self, id: &Digest64) {
         self.wanted.remove(id);
+    }
+
+    /// A transaction `peer` announced that nobody is asked for right now, to ask it once a
+    /// request of its is done.
+    fn next_for(&mut self, peer: PeerId, now: Instant) -> Option<(u8, Digest64)> {
+        if self.in_flight(peer, now) >= MAX_TX_REQUESTS_PER_PEER {
+            return None;
+        }
+        let (id, r) = self.wanted.iter_mut().find(|(_, r)| r.announcers.contains(&peer) && !r.asked.is_some_and(|(_, at)| now.duration_since(at) < TX_REQUEST_WAIT))?;
+        r.asked = Some((peer, now));
+        Some((r.kind, *id))
     }
 
     /// `peer` went away: an announced transaction it was asked for is asked of the next
@@ -3270,7 +3295,7 @@ impl Network {
             if self.has_tx(kind, &id) {
                 continue;
             }
-            if self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).announced(kind, id, peer, now) == Some(peer) {
+            if self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).announced(kind, id, peer, now) {
                 ask.push((kind, id));
             }
         }
@@ -3279,9 +3304,17 @@ impl Network {
         }
     }
 
-    /// The transaction `id` arrived: it is not asked for any more.
-    fn tx_received(&self, id: &Digest64) {
-        self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).received(id);
+    /// The transaction `id` arrived from `peer`: it is not asked for any more, and one the
+    /// peer announced that waited for a free slot is asked now.
+    fn tx_received(&self, id: &Digest64, peer: PeerId, tx: &PeerTx) {
+        let next = {
+            let mut r = self.tx_requests.lock().unwrap_or_else(|e| e.into_inner());
+            r.received(id);
+            r.next_for(peer, Instant::now())
+        };
+        if let Some((kind, id)) = next {
+            tx.send(Msg::GetTx { ids: vec![(kind, id)] });
+        }
     }
 
     /// `peer` is gone: transactions it was asked for are asked of their next announcer.
@@ -4336,8 +4369,12 @@ impl Network {
                     }
                 }
                 Msg::GetTx { ids } => {
-                    for (kind, txid) in ids.into_iter().take(crate::wire::MAX_TX_IDS) {
+                    for (kind, txid) in ids {
                         if let Some(m) = self.pooled_tx(kind, &txid) {
+                            let wait = serve.take_debt(m.wire_size() as f64);
+                            if !wait.is_zero() {
+                                thread::sleep(wait);
+                            }
                             self.note_tx_source(txid, id);
                             if !tx.send(m) {
                                 return "send queue full".into();
@@ -4352,7 +4389,7 @@ impl Network {
                     let ptx = PaymentTx { statement, proof, reference_height, proof_suite };
                     let pid = payment_id(&ptx);
                     self.note_tx_source(pid, id);
-                    self.tx_received(&pid);
+                    self.tx_received(&pid, id, tx);
                     match submit_payment(&self.node, ptx.statement.clone(), ptx.proof.clone(), Some(reference_height), proof_suite) {
                         Ok(_) => {
                             tx.mark_useful();
@@ -4406,7 +4443,7 @@ impl Network {
                     };
                     let sid = stake_id(&stake);
                     self.note_tx_source(sid, id);
-                    self.tx_received(&sid);
+                    self.tx_received(&sid, id, tx);
                     // The proof is verified outside the node lock.
                     let admitted = submit_stake(&self.node, stake.clone());
                     match admitted {
@@ -4736,16 +4773,25 @@ mod tests {
         let mut r = TxRequests::default();
         let now = Instant::now();
         let id = [9u8; 64];
-        assert_eq!(r.announced(TX_STAKE, id, 1, now), Some(1));
+        assert!(r.announced(TX_STAKE, id, 1, now));
         // A second announcer within the wait is remembered, not asked.
-        assert_eq!(r.announced(TX_STAKE, id, 2, now + Duration::from_secs(1)), None);
+        assert!(!r.announced(TX_STAKE, id, 2, now + Duration::from_secs(1)));
         // Once the wait is over the next announcer is asked.
-        assert_eq!(r.announced(TX_STAKE, id, 3, now + TX_REQUEST_WAIT), Some(3));
+        assert!(r.announced(TX_STAKE, id, 3, now + TX_REQUEST_WAIT));
         // The peer asked goes away: the first other announcer is asked at once.
         assert_eq!(r.peer_gone(3, now + TX_REQUEST_WAIT + Duration::from_secs(1)), vec![(1, TX_STAKE, id)]);
         assert!(r.peer_gone(7, now).is_empty());
         r.received(&id);
         assert!(r.wanted.is_empty());
+        // One peer is asked for a bounded number at a time; the rest wait their turn.
+        let ids: Vec<Digest64> = (0..MAX_TX_REQUESTS_PER_PEER as u8 + 2).map(|i| [i; 64]).collect();
+        let asked = ids.iter().filter(|id| r.announced(TX_PAYMENT, **id, 5, now)).count();
+        assert_eq!(asked, MAX_TX_REQUESTS_PER_PEER);
+        assert_eq!(r.next_for(5, now), None);
+        r.received(&ids[0]);
+        let next = r.next_for(5, now).expect("a waiting one");
+        assert!(ids[MAX_TX_REQUESTS_PER_PEER..].contains(&next.1));
+        assert_eq!(r.in_flight(5, now), MAX_TX_REQUESTS_PER_PEER);
     }
 
     #[test]

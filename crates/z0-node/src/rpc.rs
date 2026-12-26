@@ -1374,6 +1374,19 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                 "ready": pool.ids().iter().filter(|id| !pool.is_embargoed(id)).map(hex::encode).collect::<Vec<_>>(),
             }))
         }
+        Some("getstakepool") => {
+            let n = lock_node(&node);
+            let pool = n.stake_pool();
+            let entries = pool.entries();
+            Ok(json!({
+                "count": entries.len(),
+                "bytes": entries.iter().map(|e| e.2).sum::<usize>(),
+                "entries": entries.iter().map(|(id, kind, bytes, reference_height, embargoed)| json!({
+                    "id": hex::encode(id), "kind": format!("{kind:?}").to_lowercase(), "bytes": bytes,
+                    "reference_height": reference_height, "embargoed": embargoed,
+                })).collect::<Vec<_>>(),
+            }))
+        }
         Some(m @ ("getsupply" | "gettxstatus" | "getblockinfo" | "getblocksummary" | "getissuance" | "getdevfund" | "getburns" | "getregistrybucket" | "getregistry" | "resolveaddress")) => {
             crate::explorer::method(&lock_node(&node), m, &params).unwrap_or_else(|| Err("unknown method".into()))
         }

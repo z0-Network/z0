@@ -23,7 +23,9 @@ are listed with the height or genesis at which they take effect.
 - Node: between nodes of this release a transaction is announced by id (`HaveTx`) and sent
   only to the peers that ask for it (`GetTx`); a peer asks the first announcer and the next
   one if the answer does not come. Earlier releases still get every transaction in full. A
-  seed with a hundred peers sent each one every transaction.
+  seed with a hundred peers sent each one every transaction. A peer is asked for at most
+  32 transactions at a time.
+- RPC: `getstakepool` lists the pooled stake transactions with kind, size and stem state.
 
 ### Added
 
