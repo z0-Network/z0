@@ -407,6 +407,12 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
         .best_ref_at(height)
         .and_then(|(_, r)| Some(((r.len as usize).saturating_sub(crate::store::HEAD - z0_mining::header::HEADER_BYTES), n.block_reader().read_head(r).ok()?.2)))
         .unwrap_or((stored.header.len() + stored.seal.len() + stored.body.len(), false));
+    // The id binds the proof, which a block kept in digest form no longer carries.
+    let digests = n.best_body_digests_at(height).map(|(_, _, d)| d.payments);
+    let payment_id = |i: usize, tx: &PaymentTx| match digests.as_ref().and_then(|d| d.get(i)) {
+        Some(d) => z0_ledger::payment_id_from_digests(&d.statement, &d.proof, d.reference_height, d.suite),
+        None => crate::mempool::payment_id(tx),
+    };
     let chain_id = n.params().chain().chain_id;
     let openings = n.chain().ledger().expand_reward_openings(&body.reward_openings).unwrap_or_else(|_| body.reward_openings.clone());
     let founders = n.params().v2_capabilities().ok().flatten().map(|(_, f)| f);
@@ -440,11 +446,12 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
     let payments: Vec<Value> = body
         .payments
         .iter()
-        .map(|tx: &PaymentTx| {
+        .enumerate()
+        .map(|(i, tx): (usize, &PaymentTx)| {
             let s = PaymentStatement::from_bytes(&tx.statement).ok();
             let leaf = z0_ledger::aggregate::leaf_suite(tx.proof_suite);
             let mut p = json!({
-                "id": hex::encode(crate::mempool::payment_id(tx)),
+                "id": hex::encode(payment_id(i, tx)),
                 "fee": s.as_ref().map(|s| s.native_fee.atomic()),
                 "proof_suite": tx.proof_suite,
                 "statement_bytes": tx.statement.len(),
