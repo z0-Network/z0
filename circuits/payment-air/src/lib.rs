@@ -83,6 +83,11 @@ mod config {
         try_params(log_stacked_height)
     }
 
+    /// No other sets in this build.
+    pub fn listed_params(_mode: crate::payment::KeyMode) -> Vec<openvm_stark_backend::SystemParams> {
+        Vec::new()
+    }
+
     /// Peak GPU memory model (bytes): base + per input + per output, from measurements (see
     /// [`super::gpu_peak_bytes`]).
     pub const GPU_PEAK: (u64, u64, u64) = (2 << 30, 256 << 20, 128 << 20);
@@ -151,6 +156,23 @@ mod config {
         }
     }
 
+    /// The WHIR choice a D2G key may carry besides set a: rate 1/16, folding factor 3 and stacked
+    /// height 2^19, multiplicity 3 in round 0 and 6 later (queries 147 91 68).
+    pub const D2G_WIDE_RATE: WhirTuning =
+        WhirTuning { log_stacked_height: 19, log_blowup: 4, k: 3, log_final_poly_len: 10, first: 3, rest: 6, w_stack: 256 };
+
+    /// The parameter sets a key of `mode` may carry besides those of [`try_params_for`].
+    pub fn listed_params(mode: crate::payment::KeyMode) -> Vec<openvm_stark_backend::SystemParams> {
+        match mode {
+            crate::payment::KeyMode::D2G => pq_app_params_tuned(D2G_WIDE_RATE)
+                .ok()
+                .map(|p| p.with_leaf(openvm_stark_backend::MerkleLeaf::Coset))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Peak GPU memory model (bytes): base + per input + per output. Measured on the RTX 4050
     /// (nvidia-smi peak, `serve`, key resident): 1 -> 2 3,361 MiB, 2 -> 2 4,513 MiB (so about
     /// 1.15 GiB per input); 8 -> 8 reached the 6 GiB device limit and proved only with WDDM paging
@@ -177,9 +199,9 @@ mod config {
     pub const SUITE_MATURITY: u64 = crate::payment::MAINNET_MATURITY;
 }
 
-pub use config::{params, params_for, try_params, try_params_for, Engine, EF, PARAMS_ID, SC, SUITE_MATURITY};
+pub use config::{listed_params, params, params_for, try_params, try_params_for, Engine, EF, PARAMS_ID, SC, SUITE_MATURITY};
 #[cfg(feature = "pqzk")]
-pub use config::d2n_tuning;
+pub use config::{d2n_tuning, D2G_WIDE_RATE};
 
 /// Peak GPU memory of one proof of `shape` with this build's configuration (the CUDA prover,
 /// log stacked height 20), with a margin: a prover choosing its device (`--device auto`) proves
@@ -213,17 +235,25 @@ pub const STACKED_HEIGHTS: std::ops::RangeInclusive<usize> = 17..=22;
 /// The launch preset is the 128-bit one only in the pqzk build; elsewhere it is the 100-bit
 /// legacy preset.
 pub fn stacked_height_of(vk: &MultiStarkVerifyingKey<SC>, mode: payment::KeyMode) -> Result<usize, String> {
-    let p = &vk.inner.params;
-    let h = p.l_skip + p.n_stack;
-    match STACKED_HEIGHTS.contains(&h).then(|| try_params_for(mode, h)).flatten() {
-        Some(preset) if preset == *p => Ok(h),
-        _ => Err("the verifying key's parameters are not this build's preset".into()),
-    }
+    let p = params_of(vk, mode)?;
+    Ok(p.l_skip + p.n_stack)
 }
 
-/// The engine for proofs and verification under `vk`, a key of `mode` ([`crate::stacked_height_of`]).
+/// The parameters of `vk`, a key of `mode`: the mode's preset at one of [`STACKED_HEIGHTS`] or one
+/// of its [`listed_params`], else refused.
+pub fn params_of(vk: &MultiStarkVerifyingKey<SC>, mode: payment::KeyMode) -> Result<openvm_stark_backend::SystemParams, String> {
+    let p = &vk.inner.params;
+    let h = p.l_skip + p.n_stack;
+    let preset = STACKED_HEIGHTS.contains(&h).then(|| try_params_for(mode, h)).flatten();
+    if preset.as_ref() == Some(p) || listed_params(mode).contains(p) {
+        return Ok(p.clone());
+    }
+    Err("the verifying key's parameters are not this build's preset".into())
+}
+
+/// The engine for proofs and verification under `vk`, a key of `mode` ([`crate::params_of`]).
 pub fn engine_of(vk: &MultiStarkVerifyingKey<SC>, mode: payment::KeyMode) -> Result<Engine, String> {
-    Ok(engine_for(mode, stacked_height_of(vk, mode)?))
+    Ok(StarkEngine::new(params_of(vk, mode)?))
 }
 
 /// The CPU engine of a key mode's parameters ([`params_for`]).

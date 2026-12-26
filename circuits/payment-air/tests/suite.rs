@@ -305,3 +305,49 @@ fn gkr_suite_verifies_each_shape_with_its_circuit() {
     assert!(e.contains("circuit of this shape"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A D2G key may carry the listed wide-rate set: its proofs verify through the suite, a key with
+/// any other set is refused.
+#[cfg(feature = "pqzk")]
+#[test]
+fn gkr_suite_key_with_the_listed_set() {
+    use openvm_stark_backend::StarkEngine;
+    use openvm_stark_sdk::config::pq::{pq_app_params_tuned, WhirTuning};
+    use payment_air::{listed_params, params_of, payment::PaymentVerifier, D2G_WIDE_RATE};
+
+    let dir = std::env::temp_dir().join(format!("pa2-gkr-wide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&Keys::generate(1, 2), 81, true, o);
+    let b = build(&Keys::generate(1, 2), 82, true, o);
+    let shape = Shape::new(1, 2).unwrap();
+    let params = listed_params(KeyMode::D2G).remove(0);
+    assert_eq!((params.log_blowup, params.l_skip + params.n_stack), (4, 19));
+    let built = build_payment(&a.fields, &a.fields.context, KeyMode::D2G).unwrap();
+    let e = payment_air::Engine::new(params.clone());
+    let (_, vk) = payment_air::keygen(&e, &built.airs);
+    assert_eq!(params_of(&vk, KeyMode::D2G).as_ref(), Ok(&params));
+    assert!(params_of(&vk, KeyMode::D2N).is_err(), "listed for D2G only");
+    for t in [WhirTuning { rest: 8, ..D2G_WIDE_RATE }, WhirTuning { log_stacked_height: 20, ..D2G_WIDE_RATE }] {
+        let mut off = vk.clone();
+        off.inner.params = pq_app_params_tuned(t).unwrap().with_leaf(openvm_stark_backend::MerkleLeaf::Coset);
+        assert!(params_of(&off, KeyMode::D2G).is_err(), "{t:?} is not listed");
+    }
+
+    let bytes = encode_vk(&vk);
+    std::fs::write(dir.join("vk_1x2.bin"), &bytes).unwrap();
+    let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+    std::fs::write(dir.join(MANIFEST), &manifest).unwrap();
+    let s = SuiteVerifier::load(&dir, &sha3_hex(manifest.as_bytes()), KeyMode::D2G).expect("suite loads");
+    let proof = prove_raw(&e, built.airs, built.traces).unwrap();
+    let proof = PaymentVerifier::from_vk(e, KeyMode::D2G, shape, vk).unwrap().encode(&proof).unwrap();
+    let (st, ctx) = (&a.fields.statement, &a.fields.context);
+    s.verify(st, &proof, ctx).expect("proof under the listed set verifies");
+    assert!(s.verify(&b.fields.statement, &proof, &b.fields.context).is_err(), "bound to its statement");
+    for k in [0, proof.len() / 3, proof.len() / 2, proof.len() - 1] {
+        let mut bad = proof.clone();
+        bad[k] ^= 1;
+        assert!(s.verify(st, &bad, ctx).is_err(), "byte {k} flipped");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
