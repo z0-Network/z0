@@ -3,6 +3,8 @@
 extern crate alloc;
 
 mod data_traits;
+#[cfg(all(feature = "z0-pq-ext", target_arch = "x86_64", target_feature = "avx2"))]
+mod decic_avx2;
 pub mod dft;
 mod extension;
 #[cfg(feature = "z0-pq-ext")]
