@@ -26,6 +26,10 @@ are listed with the height or genesis at which they take effect.
   seed with a hundred peers sent each one every transaction. A peer is asked for at most
   32 transactions at a time.
 - RPC: `getstakepool` lists the pooled stake transactions with kind, size and stem state.
+- Node: at start, a node that drops proofs gives the file system back the bytes of every
+  block already kept in digest form. A block store copied with `cp` or restored from a backup
+  holds those bytes again until then. `getblockinfo` reports the stored size of such a block
+  and `proofs_dropped`.
 
 ### Added
 

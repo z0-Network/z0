@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use sha3::{Digest, Sha3_512};
 
 use crate::node::{assumed_valid, checkpoint_height, lock_node, Node};
-use crate::store::{self, KIND_BLOCK, PRUNE_JOURNAL};
+use crate::store::{self, KIND_BLOCK, KIND_STRIPPED, PRUNE_JOURNAL};
 
 const MAGIC: &[u8; 16] = b"z0.prune.v1\0\0\0\0\0";
 /// Records looked at per batch; the node lock is taken once per batch.
@@ -205,6 +205,26 @@ pub fn recover(path: &Path) -> io::Result<()> {
     }
     apply(&store, &rewrites)?;
     write_journal(path, cursor, &[])
+}
+
+/// Give back the unused bytes of every record already in digest form: a store copied without
+/// its holes holds them again. Returns the bytes the file system gave back.
+pub fn reclaim(node: &Mutex<Node>) -> io::Result<u64> {
+    let (path, size) = {
+        let n = lock_node(&node);
+        (n.store_path(), n.store_end())
+    };
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    let before = store::allocated(&file)?;
+    let mut at = store::MAGIC.len() as u64;
+    while let Some((kind, _, whole)) = store::read_head(&file, at, size) {
+        if kind == KIND_STRIPPED {
+            store::reclaim(&file, at, size);
+        }
+        at += whole;
+    }
+    file.sync_data()?;
+    Ok(before.saturating_sub(store::allocated(&file)?))
 }
 
 /// Prune what the limits allow, a batch at a time, without holding the node lock while

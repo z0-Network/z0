@@ -554,6 +554,11 @@ fn main() {
         let node = node.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(60));
+            match z0_node::prune::reclaim(&node) {
+                Ok(b) if b > 0 => eprintln!("z0d: gave back {} MiB left by dropped proofs", b >> 20),
+                Ok(_) => {}
+                Err(e) => eprintln!("z0d: proof pruning: {e}"),
+            }
             loop {
                 match z0_node::prune::run(&node) {
                     Ok(p) if p.records > 0 => eprintln!("z0d: dropped the proofs of {} stored blocks ({} MiB)", p.records, p.freed >> 20),

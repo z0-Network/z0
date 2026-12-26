@@ -242,6 +242,41 @@ fn punch_hole(file: &File, offset: u64, len: u64) {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn punch_hole(_: &File, _: u64, _: u64) {}
 
+/// Bytes the file system holds for `file`, where it tells (Unix); its length elsewhere.
+pub(crate) fn allocated(file: &File) -> io::Result<u64> {
+    let m = file.metadata()?;
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::fs::MetadataExt::blocks(&m) * 512)
+    }
+    #[cfg(not(unix))]
+    Ok(m.len())
+}
+
+/// Give back the unused bytes of the digest-form record whose length field is at `at`, in a
+/// file of `size` bytes: for a store copied without its holes. Returns how many bytes the
+/// record leaves unused, `None` if it is not a digest-form record.
+pub(crate) fn reclaim(file: &File, at: u64, size: u64) -> Option<u64> {
+    let mut len = [0u8; 8];
+    read_at(file, &mut len, at).ok()?;
+    let slot = u64::from_be_bytes(len);
+    if slot > MAX_RECORD || at.checked_add(whole(&len))? > size {
+        return None;
+    }
+    let mut head = vec![0u8; HEAD];
+    read_at(file, &mut head, at + 8).ok()?;
+    if head[0] != KIND_STRIPPED {
+        return None;
+    }
+    let seal_len = u32::from_be_bytes(head[HEAD - 4..].try_into().expect("4 bytes")) as u64;
+    let mut body_len = [0u8; 8];
+    read_at(file, &mut body_len, at + 8 + HEAD as u64 + seal_len).ok()?;
+    let used = (HEAD as u64).checked_add(seal_len)?.checked_add(8)?.checked_add(u64::from_be_bytes(body_len))?;
+    let unused = slot.checked_sub(used)?;
+    punch_hole(file, at + 8 + used, unused);
+    Some(unused)
+}
+
 /// The payload of the record whose length field is at `at` (`len` from that field), up to the
 /// end of its body: unused bytes after a digest-form body are not read.
 fn read_payload(file: &File, at: u64, len: u64) -> io::Result<Vec<u8>> {
@@ -910,6 +945,44 @@ mod tests {
 
     fn record(b: &StoredBlock) -> Record {
         Record::of(b).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rewritten_record_gives_its_bytes_back_and_a_copy_gets_them_back_again() {
+        let path = std::env::temp_dir().join(format!("z0store-holes-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let refs: Vec<BlockRef> = (1..=4).map(|n| store.append(&block(n, 1 << 20)).unwrap()).collect();
+        drop(store);
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let before = allocated(&file).unwrap();
+        for r in &refs {
+            let (slot, payload, check) = strip_record(&file, r.offset - 8, size).unwrap();
+            overwrite(&file, r.offset - 8, slot, &payload, &check).unwrap();
+        }
+        file.sync_all().unwrap();
+        let after = allocated(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size, "the file keeps its length");
+        assert!(before - after > 3 << 20, "allocated {before} -> {after}");
+        // A copy made without holes holds the unused bytes again.
+        let (_, _, payload) = read_raw(&file, refs[0].offset - 8, size).unwrap();
+        write_at(&file, &vec![0u8; (1 << 20) - 1000], refs[0].offset + payload.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        let filled = allocated(&file).unwrap();
+        assert!(filled - after > 1 << 19, "allocated {after} -> {filled}");
+        let unused = reclaim(&file, refs[0].offset - 8, size).unwrap();
+        assert!(unused > (1 << 20) - 4096, "unused {unused}");
+        assert_eq!(reclaim(&file, refs[0].offset - 8 + whole(&(refs[0].len.to_be_bytes())), size), Some(reclaim(&file, refs[1].offset - 8, size).unwrap()));
+        file.sync_all().unwrap();
+        assert!(allocated(&file).unwrap() <= after + 4096);
+        let (store, blocks, truncated) = BlockStore::open(&path).unwrap();
+        assert!(!truncated && blocks.len() == 4);
+        assert!(store.reader().read_loaded(refs[0]).unwrap().stripped);
+        assert_eq!(store.reader().read_statements(refs[3]).unwrap().header, block(4, 1 << 20).header);
+        drop(store);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
