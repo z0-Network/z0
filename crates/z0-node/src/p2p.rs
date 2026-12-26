@@ -3267,7 +3267,7 @@ impl Network {
         let n = lock_node(&self.node);
         match kind {
             TX_PAYMENT => n.mempool().get(id).map(|t| Msg::NewPayment { statement: t.statement.clone(), proof: t.proof.clone(), reference_height: t.reference_height, proof_suite: t.proof_suite }),
-            TX_STAKE => n.stake_pool().get(id).map(|t| Msg::stake(t, false)),
+            TX_STAKE => n.pooled_stake(id).map(|t| Msg::stake(&t, false)),
             _ => None,
         }
     }
@@ -3277,7 +3277,7 @@ impl Network {
         let n = lock_node(&self.node);
         match kind {
             TX_PAYMENT => n.mempool().contains(id),
-            TX_STAKE => n.stake_pool().get(id).is_some(),
+            TX_STAKE => n.pooled_stake(id).is_some(),
             _ => true,
         }
     }

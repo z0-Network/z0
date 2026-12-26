@@ -1381,6 +1381,7 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             Ok(json!({
                 "count": entries.len(),
                 "bytes": entries.iter().map(|e| e.2).sum::<usize>(),
+                "votes": n.vote_pool().len(),
                 "entries": entries.iter().map(|(id, kind, bytes, reference_height, embargoed)| json!({
                     "id": hex::encode(id), "kind": format!("{kind:?}").to_lowercase(), "bytes": bytes,
                     "reference_height": reference_height, "embargoed": embargoed,
