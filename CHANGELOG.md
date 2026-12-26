@@ -16,8 +16,7 @@ are listed with the height or genesis at which they take effect.
   come from the statements index, which has no proofs, and the id binds the proof by digest.
 
 - Node: a payment or stake transaction is no longer sent back to the peers it came from, nor
-  to a peer twice, nor to a peer before its consensus rules are known; the peers each recent
-  transaction was seen with are kept for ten minutes. A seed with a hundred peers sent most
+  to a peer twice; the peers each recent transaction was seen with are kept for ten minutes. A seed with a hundred peers sent most
   transactions to every peer that had just sent them.
 - Node: the address of a peer that follows other consensus rules is turned away for half an
   hour instead of being served a handshake and dropped again on every reconnect.

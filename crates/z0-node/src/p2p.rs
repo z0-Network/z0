@@ -43,9 +43,9 @@
 //! Payments are relayed Dandelion++-style (`crate::dandelion`): a payment this node admitted from
 //! its RPC, or received as `NewStemPayment`, goes to ONE stem relay peer (per epoch: an outbound
 //! peer from the address book, else a configured one, never a seed) or, when the stem ends here,
-//! is fluffed as `NewPayment` to every peer whose rules are known, apart from the peers it came
-//! from or already went to (kept per transaction for ten minutes). A stem send that fails tries
-//! the other relays. A stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
+//! is fluffed as `NewPayment` to every peer apart from the peers it came from or already went to
+//! (kept per transaction for ten minutes). A stem send that fails tries the other relays. A
+//! stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
 //! node's own goes along a second stem through another relay first. A receiving node runs
 //! full admission (including proof verification) and relays only what it admitted. A refused
 //! payment does not disconnect the peer: payments go stale with every new tip.
@@ -1048,9 +1048,6 @@ struct PeerTx {
     /// The peer sent the consensus changes this node schedules (`Rules`): it takes stake
     /// statements beyond `MAX_STATEMENT_BYTES`, which earlier releases refuse as malformed.
     same_rules: Arc<AtomicBool>,
-    /// The peer said hello and its scheduled rules are known and agree up to the next block:
-    /// transactions are broadcast to it.
-    rules_ok: Arc<AtomicBool>,
     /// One more than the height from which the peer holds every proof ([`DIGEST_SIGNAL`]);
     /// 0 when it did not say.
     digest: Arc<AtomicU64>,
@@ -3047,15 +3044,14 @@ impl Network {
         self.broadcast_tx(id, msg, except);
     }
 
-    /// Send the transaction `id` as `msg` to every peer whose rules are known, apart from
-    /// `except` and the peers it came from or already went to; the peers it goes to now are
-    /// remembered with them.
+    /// Send the transaction `id` as `msg` to every peer apart from `except` and the peers it
+    /// came from or already went to; the peers it goes to now are remembered with them.
     fn broadcast_tx(&self, id: Digest64, msg: Msg, except: Option<PeerId>) {
         let now = Instant::now();
         let skip = self.tx_sources.lock().unwrap_or_else(|e| e.into_inner()).peers(&id, now);
         let mut sent = Vec::new();
         for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if Some(p.info.id) == except || skip.contains(&p.info.id) || !p.tx.rules_ok.load(Ordering::SeqCst) {
+            if Some(p.info.id) == except || skip.contains(&p.info.id) {
                 continue;
             }
             if p.tx.send(msg.clone()) {
@@ -3513,7 +3509,6 @@ impl Network {
             height: Arc::default(),
             asked_reach: Arc::default(),
             same_rules: Arc::default(),
-            rules_ok: Arc::default(),
             digest: Arc::default(),
             epochs: Arc::default(),
             asked_roots: Arc::default(),
@@ -3723,9 +3718,6 @@ impl Network {
                 if at <= next.max(peer_height) {
                     return self.other_rules(conn, at);
                 }
-            }
-            if hello_seen && theirs.is_some() {
-                tx.rules_ok.store(true, Ordering::SeqCst);
             }
             if below_finality && conn.kind == PeerKind::Discovered {
                 if let Some(a) = conn.addr {
@@ -4483,7 +4475,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -4499,7 +4491,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -4510,7 +4502,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));
@@ -4522,32 +4514,32 @@ mod tests {
     }
 
     #[test]
-    fn a_transaction_goes_once_to_each_peer_with_known_rules_and_never_back_to_its_source() {
+    fn a_transaction_goes_once_to_each_peer_and_never_back_to_its_source() {
         let (net, _addr, dir) = quiet_node("sources", PeerLimits::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
-        let mk = |id: PeerId, rules_ok: bool| {
+        let mk = |id: PeerId| {
             let (sender, rx) = sync_channel(8);
-            let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), rules_ok: Arc::new(AtomicBool::new(rules_ok)), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
+            let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
             let info = PeerInfo { id, addr: None, target: None, outbound: false, kind: PeerKind::Inbound, identity: Identity::generate().unwrap().fingerprint() };
             net.peers.lock().unwrap().push(Peer { info, tx, since: Instant::now(), addr_ok: Arc::default() });
             rx
         };
-        let (one, two, three, late) = (mk(1, true), mk(2, true), mk(3, true), mk(4, false));
+        let (one, two, three) = (mk(1), mk(2), mk(3));
         let count = |rx: &std::sync::mpsc::Receiver<_>| rx.try_iter().count();
         let payment = Msg::NewPayment { statement: vec![1], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         let id = [7u8; 64];
         net.note_tx_source(id, 2);
         net.broadcast_tx(id, payment.clone(), None);
-        assert_eq!((count(&one), count(&two), count(&three), count(&late)), (1, 0, 1, 0), "not back to its source, not to a peer whose rules are unknown");
+        assert_eq!((count(&one), count(&two), count(&three)), (1, 0, 1), "not back to its source");
         // The peers it went to are remembered: sent again, it goes to nobody.
         net.broadcast_tx(id, payment.clone(), None);
         assert_eq!((count(&one), count(&two), count(&three)), (0, 0, 0));
-        // Once the late peer's rules are known it is sent.
-        net.peers.lock().unwrap()[3].tx.rules_ok.store(true, Ordering::SeqCst);
+        // A peer that joins later gets it.
+        let four = mk(4);
         net.broadcast_tx(id, payment, None);
-        assert_eq!((count(&one), count(&late)), (0, 1));
+        assert_eq!((count(&one), count(&four)), (0, 1));
         let _ = std::fs::remove_dir_all(dir);
     }
 
