@@ -19,7 +19,8 @@
 //!   or `output` for a commitment, `spend` for a payment nullifier, `payment` for a payment id
 //!   (best chain or mempool; a mempool payment adds `reference_height`).
 //! * `getblockinfo` {height} | {id} -> one block: header fields, `target_hex` (the family PoW
-//!   target the block met, big-endian as in `getblocktemplate`), size, `anchors` (from the seal's
+//!   target the block met, big-endian as in `getblocktemplate`), size (as stored, proofs
+//!   included), `proofs_dropped` (the block is kept in digest form: `proof_bytes` are 0), `anchors` (from the seal's
 //!   anchor list: `[{chain, chain_name, kind: "parent"|"cochild", parent_hash, parent_height}]`,
 //!   `parent_hash` in the byte order of `getanchorstate` `tip_hash`, `parent_height` null when
 //!   the header is not relayed), coinbase openings (role, amount, recipient address), and per
@@ -402,6 +403,10 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
     let (id, stored) = n.best_block_at(height).ok_or("block not found")?;
     let header = ChildHeader::from_bytes(&stored.header).ok_or("bad header")?;
     let (body, stake) = decode_block_body(&stored.body).ok_or("bad body")?;
+    let (size, stripped) = n
+        .best_ref_at(height)
+        .and_then(|(_, r)| Some(((r.len as usize).saturating_sub(crate::store::HEAD - z0_mining::header::HEADER_BYTES), n.block_reader().read_head(r).ok()?.2)))
+        .unwrap_or((stored.header.len() + stored.seal.len() + stored.body.len(), false));
     let chain_id = n.params().chain().chain_id;
     let openings = n.chain().ledger().expand_reward_openings(&body.reward_openings).unwrap_or_else(|_| body.reward_openings.clone());
     let founders = n.params().v2_capabilities().ok().flatten().map(|(_, f)| f);
@@ -478,7 +483,8 @@ fn block_info(n: &Node, p: &Value) -> Result<Value, String> {
             "time": header.time,
             "target_hex": target_hex(&header),
             "anchors": anchors_json(n, &stored.seal),
-            "size": stored.header.len() + stored.seal.len() + stored.body.len(),
+            "size": size,
+            "proofs_dropped": stripped,
             "payment_fees": fees,
             "rewards": rewards,
             "payments": payments,
