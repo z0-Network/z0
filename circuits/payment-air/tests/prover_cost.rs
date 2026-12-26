@@ -8,7 +8,7 @@
 //! `suite` or `b<log blowup>k<k>h<log height>m<first>r<rest>w<width>[f<log final len>]` for the
 //! circuit of suite `pa2-d2g-pqzk` (`m`, `r`: multiplicity of round 0 and later); `PA2_SEED` fixes the
 //! zero-knowledge randomness; `PA2_TRACE=1` prints span timings, `PA2_RSS=<file>` samples the
-//! resident set every 50 ms.
+//! resident set every 50 ms,  prints the widths and column openings of each AIR.
 #![cfg(feature = "pqzk")]
 #[path = "common/fixture.rs"]
 mod fixture;
@@ -168,6 +168,7 @@ fn shape_cost() {
     let input = std::fs::read(dir.join("input.bin")).unwrap();
     let fields = parse_transport_input(&input).unwrap();
     let built = build_payment_v(&fields, &fields.context, mode, MATURITY, NOTE).unwrap();
+    let air_names: Vec<String> = built.airs.iter().map(|a| a.name()).collect();
     mark("traces");
     let e: Engine = StarkEngine::new(params.clone());
     let pk: MultiStarkProvingKey<SC> = postcard::from_bytes(&std::fs::read(dir.join("pk.bin")).unwrap()).unwrap();
@@ -215,6 +216,22 @@ fn shape_cost() {
     bad[at] ^= 1;
     assert!(verifier.verify_bytes(&bad, &fields.statement, &fields.context).is_err(), "a flipped byte is refused");
 
+    if std::env::var("PA2_AIRS").as_deref() == Ok("1") {
+        let mut order: Vec<usize> = (0..vk.inner.per_air.len()).filter(|&i| proof.trace_vdata[i].is_some()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(proof.trace_vdata[i].as_ref().unwrap().log_height), i));
+        for (t, &i) in order.iter().enumerate() {
+            let w = &vk.inner.per_air[i].params.width;
+            let parts: Vec<usize> = proof.batch_constraint_proof.column_openings[t].iter().map(|p| p.len()).collect();
+            eprintln!(
+                "air {i} {} log_h {} common {} prep {:?} cached {:?} openings {parts:?}",
+                air_names[i],
+                proof.trace_vdata[i].as_ref().unwrap().log_height,
+                w.common_main,
+                w.preprocessed,
+                w.cached_mains,
+            );
+        }
+    }
     let refereed = refereed_estimate(&params).security_bits;
     let est = PqEstimate::estimate_for_vk(&vk, openvm_stark_sdk::config::pq::p24_hash_spec(), PqTarget::QROM_128);
     let queries: Vec<usize> = vk.inner.params.whir.rounds.iter().map(|r| r.num_queries).collect();
