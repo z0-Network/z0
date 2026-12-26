@@ -551,17 +551,8 @@ fn dandelion_stem_goes_to_one_outbound_peer_and_the_embargo_fluffs_it() {
     let addr_h = hole.local_addr().unwrap();
     let seen: Arc<Mutex<Vec<Msg>>> = Arc::default();
     let seen2 = seen.clone();
-    // It says hello and sends its rules like a node, so it is broadcast to.
-    let (network, genesis) = {
-        let n = a.lock().unwrap();
-        (n.params().network.clone(), n.chain().ledger().genesis_id())
-    };
-    let rules = z0_node::rules::Rules::of(&params()).0;
     std::thread::spawn(move || {
         let mut conn = PeerConn::accept(&hole, &Identity::generate().unwrap()).unwrap();
-        conn.send(&Msg::Hello { network, genesis, height: 0 }).unwrap();
-        conn.send(&Msg::GetBlock { block: z0_node::p2p::ADDR_SIGNAL }).unwrap();
-        conn.send(&Msg::Rules { changes: rules }).unwrap();
         while let Ok(m) = conn.recv() {
             seen2.lock().unwrap().push(m);
         }
