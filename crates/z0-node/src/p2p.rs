@@ -43,9 +43,11 @@
 //! Payments are relayed Dandelion++-style (`crate::dandelion`): a payment this node admitted from
 //! its RPC, or received as `NewStemPayment`, goes to ONE stem relay peer (per epoch: an outbound
 //! peer from the address book, else a configured one, never a seed) or, when the stem ends here,
-//! is fluffed as `NewPayment` to every peer apart from the peers it came from or already went to
-//! (kept per transaction for ten minutes). A stem send that fails tries the other relays. A
-//! stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
+//! is fluffed to every peer apart from the peers it came from or already went to (kept per
+//! transaction for ten minutes): as `NewPayment` in full to a peer of an earlier release, by id
+//! (`HaveTx`) to a peer that sent [`TX_SIGNAL`], which asks the first announcer for the body
+//! (`GetTx`) and the next one if that answer does not come. A stem send that fails tries the
+//! other relays. A stem payment not seen fluffed before its embargo timer fires is fluffed by this node; this
 //! node's own goes along a second stem through another relay first. A receiving node runs
 //! full admission (including proof verification) and relays only what it admitted. A refused
 //! payment does not disconnect the peer: payments go stale with every new tip.
@@ -357,6 +359,19 @@ pub const EPOCH_SIGNAL: BlockKey = {
 };
 
 /// [`DIGEST_SIGNAL`] carrying `full_from`.
+/// The block id a node asks for right after its `Hello` to say it takes transaction
+/// announcements (`HaveTx`) and answers `GetTx`.
+pub const TX_SIGNAL: BlockKey = {
+    let tag = b"z0 transaction announcements, version 1";
+    let mut k = [0u8; 64];
+    let mut i = 0;
+    while i < tag.len() {
+        k[i] = tag[i];
+        i += 1;
+    }
+    k
+};
+
 pub fn digest_signal(full_from: u64) -> BlockKey {
     let mut k = DIGEST_SIGNAL;
     k[56..].copy_from_slice(&full_from.to_be_bytes());
@@ -568,6 +583,14 @@ const TX_SOURCES_TTL: Duration = Duration::from_secs(600);
 /// such addresses are kept.
 const OTHER_RULES_REFUSAL: Duration = Duration::from_secs(30 * 60);
 const MAX_RULES_REFUSALS: usize = 4096;
+/// Announced transactions this node asked for and has not received: how long one peer is given
+/// to answer before the next announcer is asked, how long an entry lives, and how many.
+const TX_REQUEST_WAIT: Duration = Duration::from_secs(10);
+const TX_REQUEST_TTL: Duration = Duration::from_secs(120);
+const MAX_TX_REQUESTS: usize = 4096;
+/// Transaction kinds in `HaveTx` and `GetTx`.
+const TX_PAYMENT: u8 = 0;
+const TX_STAKE: u8 = 1;
 /// Identities remembered for trust-on-first-use logging.
 const MAX_KNOWN_IDENTITIES: usize = 4096;
 /// Peers at one address at once from which it counts as shared: scores and bans then apply
@@ -783,6 +806,7 @@ struct Gone {
 
 impl Drop for Gone {
     fn drop(&mut self) {
+        self.net.tx_asker_gone(self.id);
         self.net.peers.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.info.id != self.id);
         self.net.drop_sync_lead(self.id);
         self.tx.disconnect();
@@ -1055,6 +1079,8 @@ struct PeerTx {
     /// true once it answered: one ask and one answer per epoch.
     epochs: Arc<AtomicBool>,
     asked_roots: Arc<Mutex<std::collections::BTreeMap<u64, bool>>>,
+    /// The peer sent [`TX_SIGNAL`]: transactions are announced to it by id.
+    announces: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
     /// Messages in the channel not written yet, and the channel's size.
     pending: Arc<AtomicUsize>,
@@ -1307,6 +1333,12 @@ pub enum Msg {
     /// that height come without their payment proofs (`stripped::encode_payments`), answered
     /// with `DigestBlocks`.
     GetRootBlocks { locator: Vec<BlockId>, below: u64 },
+    /// Transactions the sender admitted, by kind (0 payment, 1 stake) and id. Only sent to a
+    /// peer that sent [`TX_SIGNAL`]; the peer asks for the ones it lacks with `GetTx`.
+    HaveTx { ids: Vec<(u8, Digest64)> },
+    /// Ask for announced transactions; each one still pooled is answered with `NewPayment` or
+    /// `NewStake`.
+    GetTx { ids: Vec<(u8, Digest64)> },
 }
 
 impl Msg {
@@ -1526,6 +1558,9 @@ pub struct RelayStats {
     pub payments: u64,
     pub stakes: u64,
     pub tx_bytes: u64,
+    /// `HaveTx` and `GetTx` messages sent.
+    pub announced: u64,
+    pub asked: u64,
 }
 
 impl RelayStats {
@@ -1541,11 +1576,19 @@ impl RelayStats {
                 self.tx_bytes += bytes as u64;
                 return;
             }
+            Out::Msg(Msg::HaveTx { .. }) => {
+                self.announced += 1;
+                return;
+            }
+            Out::Msg(Msg::GetTx { .. }) => {
+                self.asked += 1;
+                return;
+            }
             Out::Msg(Msg::CompactBlock(_)) => &mut self.compact_blocks,
             Out::Msg(Msg::NewBlock { .. }) | Out::Block(_) => &mut self.full_blocks,
             Out::Msg(Msg::GetBlockTxs { .. }) => &mut self.tx_requests,
             Out::Msg(Msg::BlockTxs { .. }) | Out::Txs(..) => &mut self.tx_answers,
-            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL && *block != EPOCH_SIGNAL && read_digest_signal(block).is_none() => &mut self.block_requests,
+            Out::Msg(Msg::GetBlock { block }) if *block != ADDR_SIGNAL && *block != EPOCH_SIGNAL && *block != TX_SIGNAL && read_digest_signal(block).is_none() => &mut self.block_requests,
             _ => return,
         };
         *n += 1;
@@ -1593,6 +1636,61 @@ impl TxSources {
             self.order.pop_front();
             self.peers.remove(&id);
         }
+    }
+}
+
+/// Announced transactions this node lacks: who announced each, and whom it asked when.
+#[derive(Default)]
+struct TxRequests {
+    wanted: HashMap<Digest64, TxRequest>,
+}
+
+struct TxRequest {
+    kind: u8,
+    announcers: Vec<PeerId>,
+    asked: Option<(PeerId, Instant)>,
+    since: Instant,
+}
+
+impl TxRequests {
+    /// `peer` announced `id`: the peer to ask now, if any.
+    fn announced(&mut self, kind: u8, id: Digest64, peer: PeerId, now: Instant) -> Option<PeerId> {
+        if self.wanted.len() >= MAX_TX_REQUESTS {
+            self.wanted.retain(|_, r| now.duration_since(r.since) < TX_REQUEST_TTL);
+        }
+        let r = self.wanted.entry(id).or_insert_with(|| TxRequest { kind, announcers: vec![], asked: None, since: now });
+        if !r.announcers.contains(&peer) {
+            r.announcers.push(peer);
+        }
+        match r.asked {
+            Some((_, at)) if now.duration_since(at) < TX_REQUEST_WAIT => None,
+            _ => {
+                r.asked = Some((peer, now));
+                Some(peer)
+            }
+        }
+    }
+
+    /// The transaction arrived (or is pooled): nothing more to ask.
+    fn received(&mut self, id: &Digest64) {
+        self.wanted.remove(id);
+    }
+
+    /// `peer` went away: an announced transaction it was asked for is asked of the next
+    /// announcer, if there is one.
+    fn peer_gone(&mut self, peer: PeerId, now: Instant) -> Vec<(PeerId, u8, Digest64)> {
+        let mut again = vec![];
+        for (id, r) in self.wanted.iter_mut() {
+            r.announcers.retain(|p| *p != peer);
+            if r.asked.is_some_and(|(p, _)| p == peer) {
+                r.asked = None;
+                if let Some(next) = r.announcers.first().copied() {
+                    r.asked = Some((next, now));
+                    again.push((next, r.kind, *id));
+                }
+            }
+        }
+        again
     }
 }
 
@@ -1677,6 +1775,7 @@ pub struct Network {
     inbound_ids: Arc<Mutex<VecDeque<(Fingerprint, Instant)>>>,
     handshaking: Arc<AtomicUsize>,
     tx_sources: Arc<Mutex<TxSources>>,
+    tx_requests: Arc<Mutex<TxRequests>>,
     /// Addresses of peers on other consensus rules, and until when they are turned away.
     rules_refusals: Arc<Mutex<HashMap<ClientKey, Instant>>>,
 }
@@ -1732,6 +1831,7 @@ impl Network {
             inbound_ids: Arc::default(),
             handshaking: Arc::default(),
             tx_sources: Arc::default(),
+            tx_requests: Arc::default(),
             rules_refusals: Arc::default(),
         }
     }
@@ -3041,12 +3141,13 @@ impl Network {
     /// FLUFF: broadcast a payment this node admitted to every peer except `except`.
     pub fn relay_payment(&self, id: PaymentId, statement: &[u8], proof: &[u8], reference_height: u64, proof_suite: u16, except: Option<PeerId>) {
         let msg = Msg::NewPayment { statement: statement.to_vec(), proof: proof.to_vec(), reference_height, proof_suite };
-        self.broadcast_tx(id, msg, except);
+        self.broadcast_tx(TX_PAYMENT, id, msg, except);
     }
 
-    /// Send the transaction `id` as `msg` to every peer apart from `except` and the peers it
-    /// came from or already went to; the peers it goes to now are remembered with them.
-    fn broadcast_tx(&self, id: Digest64, msg: Msg, except: Option<PeerId>) {
+    /// Give the transaction `id` to every peer apart from `except` and the peers it came from
+    /// or already went to: `msg` in full to a peer of an earlier release, its id to one that
+    /// takes announcements. The peers it goes to now are remembered with them.
+    fn broadcast_tx(&self, kind: u8, id: Digest64, msg: Msg, except: Option<PeerId>) {
         let now = Instant::now();
         let skip = self.tx_sources.lock().unwrap_or_else(|e| e.into_inner()).peers(&id, now);
         let mut sent = Vec::new();
@@ -3054,7 +3155,8 @@ impl Network {
             if Some(p.info.id) == except || skip.contains(&p.info.id) {
                 continue;
             }
-            if p.tx.send(msg.clone()) {
+            let m = if p.tx.announces.load(Ordering::SeqCst) { Msg::HaveTx { ids: vec![(kind, id)] } } else { msg.clone() };
+            if p.tx.send(m) {
                 sent.push(p.info.id);
             }
         }
@@ -3132,7 +3234,68 @@ impl Network {
 
     /// FLUFF: broadcast a stake transaction this node admitted to every peer except `except`.
     pub fn relay_stake(&self, id: Digest64, tx: &StakeTx, except: Option<PeerId>) {
-        self.broadcast_tx(id, Msg::stake(tx, false), except);
+        self.broadcast_tx(TX_STAKE, id, Msg::stake(tx, false), except);
+    }
+
+    /// The pooled transaction `id` as a message, if this node still holds it.
+    fn pooled_tx(&self, kind: u8, id: &Digest64) -> Option<Msg> {
+        let n = lock_node(&self.node);
+        match kind {
+            TX_PAYMENT => n.mempool().get(id).map(|t| Msg::NewPayment { statement: t.statement.clone(), proof: t.proof.clone(), reference_height: t.reference_height, proof_suite: t.proof_suite }),
+            TX_STAKE => n.stake_pool().get(id).map(|t| Msg::stake(t, false)),
+            _ => None,
+        }
+    }
+
+    /// Whether this node holds the transaction `id` already, pooled.
+    fn has_tx(&self, kind: u8, id: &Digest64) -> bool {
+        let n = lock_node(&self.node);
+        match kind {
+            TX_PAYMENT => n.mempool().contains(id),
+            TX_STAKE => n.stake_pool().get(id).is_some(),
+            _ => true,
+        }
+    }
+
+    /// `peer` announced transactions: ask it for the ones this node lacks and has not asked
+    /// another peer for lately.
+    fn tx_announced(&self, peer: PeerId, tx: &PeerTx, ids: Vec<(u8, Digest64)>) {
+        let now = Instant::now();
+        let mut ask = vec![];
+        for (kind, id) in ids {
+            if kind != TX_PAYMENT && kind != TX_STAKE {
+                continue;
+            }
+            self.note_tx_source(id, peer);
+            if self.has_tx(kind, &id) {
+                continue;
+            }
+            if self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).announced(kind, id, peer, now) == Some(peer) {
+                ask.push((kind, id));
+            }
+        }
+        if !ask.is_empty() {
+            tx.send(Msg::GetTx { ids: ask });
+        }
+    }
+
+    /// The transaction `id` arrived: it is not asked for any more.
+    fn tx_received(&self, id: &Digest64) {
+        self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).received(id);
+    }
+
+    /// `peer` is gone: transactions it was asked for are asked of their next announcer.
+    fn tx_asker_gone(&self, peer: PeerId) {
+        let again = self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).peer_gone(peer, Instant::now());
+        if again.is_empty() {
+            return;
+        }
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for (next, kind, id) in again {
+            if let Some(p) = peers.iter().find(|p| p.info.id == next) {
+                p.tx.send(Msg::GetTx { ids: vec![(kind, id)] });
+            }
+        }
     }
 
     /// Relay a stake transaction this node admitted from its own RPC: attestations and bond
@@ -3512,6 +3675,7 @@ impl Network {
             digest: Arc::default(),
             epochs: Arc::default(),
             asked_roots: Arc::default(),
+            announces: Arc::default(),
             dropped: Arc::default(),
             pending: pending.clone(),
             capacity: limits.send_queue_messages.max(1),
@@ -3545,6 +3709,7 @@ impl Network {
         };
         tx.send(Msg::GetBlock { block: EPOCH_SIGNAL });
         tx.send(Msg::GetBlock { block: digest_signal(full_from) });
+        tx.send(Msg::GetBlock { block: TX_SIGNAL });
         let key = self.conduct_key(addr, &identity);
         let info = PeerInfo { id, addr, target: target.clone(), outbound, kind, identity };
         let addr_ok = Arc::new(AtomicBool::new(false));
@@ -3732,6 +3897,9 @@ impl Network {
                 if *block == EPOCH_SIGNAL {
                     tx.epochs.store(true, Ordering::SeqCst);
                 }
+                if *block == TX_SIGNAL {
+                    tx.announces.store(true, Ordering::SeqCst);
+                }
             }
             if matches!(msg, Msg::GetEpochRoot { .. } | Msg::EpochRoot { .. } | Msg::GetRootBlocks { .. }) && !tx.epochs.load(Ordering::SeqCst) {
                 continue;
@@ -3755,7 +3923,7 @@ impl Network {
             // a busy peer is never silent long enough for the ping ask: while behind, ask again
             // whenever no request is open or the open one went unanswered.
             // A node that takes digest-form blocks first waits for the signal that follows them.
-            let early = matches!(msg, Msg::Hello { .. }) || signal || matches!(&msg, Msg::GetBlock { block } if *block == EPOCH_SIGNAL);
+            let early = matches!(msg, Msg::Hello { .. }) || signal || matches!(&msg, Msg::GetBlock { block } if *block == EPOCH_SIGNAL || *block == TX_SIGNAL);
             let waits = early && (self.wants_digest_form() || self.wants_roots());
             if hello_seen && !below_finality && peer_height > lock_node(&self.node).height() && !waits && self.take_sync_lead(id) {
                 tx.send(self.get_blocks(tx));
@@ -4162,6 +4330,21 @@ impl Network {
                         }
                     }
                 }
+                Msg::HaveTx { ids } => {
+                    if hello_seen {
+                        self.tx_announced(id, tx, ids);
+                    }
+                }
+                Msg::GetTx { ids } => {
+                    for (kind, txid) in ids.into_iter().take(crate::wire::MAX_TX_IDS) {
+                        if let Some(m) = self.pooled_tx(kind, &txid) {
+                            self.note_tx_source(txid, id);
+                            if !tx.send(m) {
+                                return "send queue full".into();
+                            }
+                        }
+                    }
+                }
                 Msg::NewPayment { statement, proof, reference_height, proof_suite } => {
                     if !may_verify(&proof) {
                         continue;
@@ -4169,6 +4352,7 @@ impl Network {
                     let ptx = PaymentTx { statement, proof, reference_height, proof_suite };
                     let pid = payment_id(&ptx);
                     self.note_tx_source(pid, id);
+                    self.tx_received(&pid);
                     match submit_payment(&self.node, ptx.statement.clone(), ptx.proof.clone(), Some(reference_height), proof_suite) {
                         Ok(_) => {
                             tx.mark_useful();
@@ -4222,6 +4406,7 @@ impl Network {
                     };
                     let sid = stake_id(&stake);
                     self.note_tx_source(sid, id);
+                    self.tx_received(&sid);
                     // The proof is verified outside the node lock.
                     let admitted = submit_stake(&self.node, stake.clone());
                     match admitted {
@@ -4475,7 +4660,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let msg = |n: usize| Msg::Rules { changes: vec![(0, [0; 32]); n / 40 + 1] };
         let payment = Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         // One message always fits an empty queue, even above the byte bound.
@@ -4491,7 +4676,7 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut server, &mut buf).unwrap(), 0, "connection closed");
         // By message count as well.
         let (sender, _rx) = sync_channel(1);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 1 };
         assert!(tx.send(msg(1)));
         assert!(!tx.send(msg(1)));
     }
@@ -4502,7 +4687,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _server = listener.accept().unwrap();
         let (sender, _rx) = sync_channel(4);
-        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 4 };
         let payment = || Msg::NewPayment { statement: vec![0], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         for _ in 0..10 {
             assert!(tx.send(payment()));
@@ -4521,7 +4706,7 @@ mod tests {
         let _server = listener.accept().unwrap();
         let mk = |id: PeerId| {
             let (sender, rx) = sync_channel(8);
-            let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
+            let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: usize::MAX, conn: Arc::new(client.try_clone().unwrap()), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
             let info = PeerInfo { id, addr: None, target: None, outbound: false, kind: PeerKind::Inbound, identity: Identity::generate().unwrap().fingerprint() };
             net.peers.lock().unwrap().push(Peer { info, tx, since: Instant::now(), addr_ok: Arc::default() });
             rx
@@ -4531,16 +4716,36 @@ mod tests {
         let payment = Msg::NewPayment { statement: vec![1], proof: vec![0xab; 10], reference_height: 0, proof_suite: 1 };
         let id = [7u8; 64];
         net.note_tx_source(id, 2);
-        net.broadcast_tx(id, payment.clone(), None);
+        net.broadcast_tx(TX_PAYMENT, id, payment.clone(), None);
         assert_eq!((count(&one), count(&two), count(&three)), (1, 0, 1), "not back to its source");
         // The peers it went to are remembered: sent again, it goes to nobody.
-        net.broadcast_tx(id, payment.clone(), None);
+        net.broadcast_tx(TX_PAYMENT, id, payment.clone(), None);
         assert_eq!((count(&one), count(&two), count(&three)), (0, 0, 0));
-        // A peer that joins later gets it.
-        let four = mk(4);
-        net.broadcast_tx(id, payment, None);
-        assert_eq!((count(&one), count(&four)), (0, 1));
+        // A peer that joins later gets it; one that takes announcements gets the id only.
+        let (four, five) = (mk(4), mk(5));
+        net.peers.lock().unwrap()[4].tx.announces.store(true, Ordering::SeqCst);
+        net.broadcast_tx(TX_PAYMENT, id, payment, None);
+        assert_eq!(count(&one), 0);
+        assert!(matches!(four.try_recv(), Ok((Out::Msg(Msg::NewPayment { .. }), _, _))));
+        assert!(matches!(five.try_recv(), Ok((Out::Msg(Msg::HaveTx { ids }), _, _)) if ids == vec![(TX_PAYMENT, id)]));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_announced_transaction_is_asked_of_one_peer_at_a_time() {
+        let mut r = TxRequests::default();
+        let now = Instant::now();
+        let id = [9u8; 64];
+        assert_eq!(r.announced(TX_STAKE, id, 1, now), Some(1));
+        // A second announcer within the wait is remembered, not asked.
+        assert_eq!(r.announced(TX_STAKE, id, 2, now + Duration::from_secs(1)), None);
+        // Once the wait is over the next announcer is asked.
+        assert_eq!(r.announced(TX_STAKE, id, 3, now + TX_REQUEST_WAIT), Some(3));
+        // The peer asked goes away: the first other announcer is asked at once.
+        assert_eq!(r.peer_gone(3, now + TX_REQUEST_WAIT + Duration::from_secs(1)), vec![(1, TX_STAKE, id)]);
+        assert!(r.peer_gone(7, now).is_empty());
+        r.received(&id);
+        assert!(r.wanted.is_empty());
     }
 
     #[test]

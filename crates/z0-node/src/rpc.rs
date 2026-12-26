@@ -1099,6 +1099,7 @@ fn peer_info(net: Option<&Network>) -> Value {
         "compact_blocks": s.compact_blocks, "full_blocks": s.full_blocks, "tx_requests": s.tx_requests,
         "tx_answers": s.tx_answers, "block_requests": s.block_requests, "bytes": s.bytes,
         "payments": s.payments, "stakes": s.stakes, "tx_bytes": s.tx_bytes,
+        "announced": s.announced, "asked": s.asked,
     });
     v
 }

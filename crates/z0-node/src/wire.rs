@@ -54,6 +54,10 @@ const DIGEST_BLOCKS: u8 = 21;
 const GET_EPOCH_ROOT: u8 = 22;
 const EPOCH_ROOT: u8 = 23;
 const GET_ROOT_BLOCKS: u8 = 24;
+const HAVE_TX: u8 = 25;
+const GET_TX: u8 = 26;
+/// Transaction ids in one `HaveTx` or `GetTx`.
+pub const MAX_TX_IDS: usize = 256;
 
 /// Smallest encodings, for the count check of a list.
 const BLOCK_MIN: usize = 12;
@@ -338,6 +342,14 @@ pub fn encode(m: &Msg) -> Vec<u8> {
                 w.0.extend_from_slice(c);
             }
         }
+        Msg::HaveTx { ids } | Msg::GetTx { ids } => {
+            w.u8(if matches!(m, Msg::HaveTx { .. }) { HAVE_TX } else { GET_TX });
+            w.count(ids.len());
+            for (kind, id) in ids {
+                w.u8(*kind);
+                w.raw(id);
+            }
+        }
     }
     w.0
 }
@@ -399,6 +411,7 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::GetEpochRoot { .. } => 8,
         Msg::EpochRoot { package, .. } => 8 + 4 + package.len(),
         Msg::GetRootBlocks { locator, .. } => 8 + 4 + 64 * locator.len(),
+        Msg::HaveTx { ids } | Msg::GetTx { ids } => 4 + 65 * ids.len(),
     }
 }
 
@@ -468,6 +481,14 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
             let below = r.u64("below")?;
             Msg::GetRootBlocks { locator: r.list(MAX_LOCATOR, 64, "locator", |r| r.key("locator"))?, below }
         }
+        tag @ (HAVE_TX | GET_TX) => {
+            let ids = r.list(MAX_TX_IDS, 65, "transaction ids", |r| Ok((r.u8("transaction kind")?, r.key("transaction id")?)))?;
+            if tag == HAVE_TX {
+                Msg::HaveTx { ids }
+            } else {
+                Msg::GetTx { ids }
+            }
+        }
         _ => return Err(UNKNOWN_TAG),
     };
     if !r.0.is_empty() {
@@ -533,6 +554,9 @@ mod tests {
             Msg::EpochRoot { start: 2880, package: vec![8; 300] },
             Msg::EpochRoot { start: 0, package: vec![] },
             Msg::GetRootBlocks { locator: vec![[7; 64]], below: 5759 },
+            Msg::HaveTx { ids: vec![(0, [13; 64]), (1, [14; 64])] },
+            Msg::GetTx { ids: vec![(1, [14; 64])] },
+            Msg::GetTx { ids: vec![] },
         ]
     }
 
@@ -587,6 +611,7 @@ mod tests {
         let over = |m: Msg, what| assert_eq!(decode(&encode(&m)), Err(Malformed(what)));
         over(Msg::GetBlocks { locator: vec![[0; 64]; MAX_LOCATOR + 1] }, "locator");
         over(Msg::GetBlockTxs { block: [0; 64], indexes: vec![0; MAX_TXS + 1] }, "indexes");
+        over(Msg::HaveTx { ids: vec![(0, [0; 64]); MAX_TX_IDS + 1] }, "transaction ids");
         over(Msg::Blocks { blocks: vec![WireBlock { header: vec![], seal: vec![], body: vec![] }; BATCH + 1], more: false }, "blocks");
         let compact = |payments: usize, stake: usize| {
             Msg::CompactBlock(Compact { header: vec![], seal: vec![], rewards: vec![], payments: vec![[0; 8]; payments], stake: vec![[0; 8]; stake], prefilled: vec![], aggregate: None })
@@ -601,7 +626,7 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[25]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[27]), Err(UNKNOWN_TAG));
         assert_eq!(decode(&[[DIGEST_BLOCKS, 0, 0, 0, 0, 1, 2].as_slice(), &[0; 12]].concat()), Err(Malformed("digest form")));
         let many = Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:1".parse().unwrap(), seen: 0 }; MAX_ADDRS + 1] };
         assert_eq!(decode(&encode(&many)), Err(Malformed("addresses")));

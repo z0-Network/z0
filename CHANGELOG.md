@@ -35,6 +35,10 @@ are listed with the height or genesis at which they take effect.
   transactions to every peer that had just sent them.
 - Node: the address of a peer that follows other consensus rules is turned away for half an
   hour instead of being served a handshake and dropped again on every reconnect.
+- Node: between nodes of this release a transaction is announced by id (`HaveTx`) and sent
+  only to the peers that ask for it (`GetTx`); a peer asks the first announcer and the next
+  one if the answer does not come. Earlier releases still get every transaction in full. A
+  seed with a hundred peers sent each one every transaction.
 
 ### Added
 
