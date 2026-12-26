@@ -30,6 +30,8 @@ are listed with the height or genesis at which they take effect.
   block already kept in digest form. A block store copied with `cp` or restored from a backup
   holds those bytes again until then. `getblockinfo` reports the stored size of such a block
   and `proofs_dropped`.
+- RPC: `getblockinfo` gives the right payment ids for a block kept in digest form; the id
+  binds the proof, which it took from the record instead of the stored digests.
 
 ### Added
 
