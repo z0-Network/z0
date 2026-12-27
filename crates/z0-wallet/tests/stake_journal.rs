@@ -215,6 +215,10 @@ fn an_unreadable_journal_is_kept_and_the_start_fails() {
     let jp = journal_path(&w);
     let before = std::fs::read(&jp).unwrap();
     std::fs::set_permissions(&jp, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&jp).is_ok() {
+        // Root reads a mode-0 file: nothing to test.
+        return;
+    }
     let e = start(&w, &mut node).err().expect("unreadable journal fails the start").to_string();
     assert!(e.contains("could not be read"), "{e}");
     std::fs::set_permissions(&jp, std::fs::Permissions::from_mode(0o600)).unwrap();
