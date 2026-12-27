@@ -52,6 +52,8 @@ jemalloc = ["dep:tikv-jemallocator"]
 keccak-gkr = ["pqzk"]
 # D2G circuit with the hashes of the wider rates in one sponge AIR (new keys, not a suite yet)
 shared-sponge = ["keccak-gkr"]
+# signature hints checked one position per row (new keys, not a suite yet)
+hint-rows = ["pqzk"]
 
 [profile.release]
 debug = 1

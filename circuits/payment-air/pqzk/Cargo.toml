@@ -32,6 +32,7 @@ openvm-cpu-backend = { git = "https://github.com/openvm-org/stark-backend.git", 
 default = ["pqzk"]
 pqzk = []
 shared-sponge = ["payment-air/shared-sponge"]
+hint-rows = ["payment-air/hint-rows"]
 
 [dev-dependencies]
 # examples/verify_bench (span timings of the verifier)

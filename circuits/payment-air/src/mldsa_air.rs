@@ -231,6 +231,70 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for HintAir {
     }
 }
 
+/// Row per hint position under feature `hint-rows`: the masks of [`HintAir`] read down the rows.
+/// Preprocessed `[real, sig_obj, u, k, first, step, last]` (`step` = `k + 1 < omega`). Main: `y`,
+/// `cm[8]`, `acc[8]` (masks summed down to this row), `end[8]`, `s` (same poly as the next row), `d`.
+#[cfg(feature = "hint-rows")]
+#[derive(Clone, Debug)]
+pub struct HintRowsAir {
+    pub prep: Prep,
+}
+#[cfg(feature = "hint-rows")]
+const HR_C: usize = 1;
+#[cfg(feature = "hint-rows")]
+const HR_A: usize = HR_C + K;
+#[cfg(feature = "hint-rows")]
+const HR_E: usize = HR_A + K;
+#[cfg(feature = "hint-rows")]
+const HR_S: usize = HR_E + K;
+#[cfg(feature = "hint-rows")]
+pub const HINT_ROWS_WIDTH: usize = HR_S + 2;
+#[cfg(feature = "hint-rows")]
+base_air!(HintRowsAir, HINT_ROWS_WIDTH, prep);
+
+#[cfg(feature = "hint-rows")]
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for HintRowsAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let m = rows_of::<AB>(&builder.main(), 0);
+        let n = rows_of::<AB>(&builder.main(), 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let one = AB::Expr::ONE;
+        let (real, sig_obj, inst, k) = (p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone());
+        let (first, step, last) = (p[4].clone(), p[5].clone(), p[6].clone());
+        let base = (CTILDE_BYTES + L * 640) as u64;
+        let bb = LookupBus::new(BYTE_BUS);
+        bb.lookup_key(builder, [sig_obj.clone(), k + c(base), m[0].clone()], real.clone());
+        for i in 0..K {
+            bb.lookup_key(builder, [sig_obj.clone(), c(base + (OMEGA + i) as u64), m[HR_E + i].clone()], first.clone());
+        }
+        let cm = |r: &[AB::Expr], i: usize| r[HR_C + i].clone();
+        let in_ = |r: &[AB::Expr], i: usize| if i == 0 { cm(r, 0) } else { cm(r, i) - cm(r, i - 1) };
+        for i in 0..K {
+            builder.assert_bool(cm(&m, i));
+            if i + 1 < K {
+                builder.assert_zero(cm(&m, i) * (one.clone() - cm(&m, i + 1)));
+            }
+            builder.assert_zero(step.clone() * cm(&n, i) * (one.clone() - cm(&m, i)));
+            builder.assert_zero(first.clone() * (m[HR_A + i].clone() - cm(&m, i)));
+            builder.assert_zero(step.clone() * (n[HR_A + i].clone() - m[HR_A + i].clone() - cm(&n, i)));
+            builder.assert_zero(step.clone() * (n[HR_E + i].clone() - m[HR_E + i].clone()));
+            builder.assert_zero(last.clone() * (m[HR_A + i].clone() - m[HR_E + i].clone()));
+        }
+        let used = cm(&m, K - 1);
+        let y = m[0].clone();
+        builder.assert_zero((one.clone() - used.clone()) * y.clone());
+        let same = (0..K).fold(AB::Expr::ZERO, |a, i| a + in_(&m, i) * in_(&n, i));
+        builder.assert_zero(step.clone() * (m[HR_S].clone() - same));
+        let d = m[HR_S + 1].clone();
+        builder.assert_zero(step.clone() * (d.clone() - m[HR_S].clone() * (n[0].clone() - y.clone() - one.clone())));
+        builder.assert_zero((one.clone() - step) * d.clone());
+        range_bus().range_check(d, 8).eval(builder, real.clone());
+        let poly = (0..K).fold(AB::Expr::ZERO, |a, i| a + in_(&m, i) * c(i as u64)) + inst * c(K as u64);
+        PermutationCheckBus::new(HINT_BUS).send(builder, [poly, y], used * real);
+    }
+}
+
 // ==========================================================================================
 // SampleInBall
 
@@ -709,7 +773,7 @@ pub fn build_mldsa_airs(
 
     let mut zd_prep = Prep::new(ZD_PREP);
     let mut zd_vals = vec![];
-    let mut h_prep = Prep::new(3);
+    let mut h_prep = Prep::new(if cfg!(feature = "hint-rows") { 7 } else { 3 });
     let mut h_vals = vec![];
     let mut sg_prep = Prep::new(3);
     let mut sg_vals = vec![];
@@ -806,7 +870,27 @@ pub fn build_mldsa_airs(
             zd_vals.extend(row);
         }
 
-        // ---------------- hint (one row per instance) ----------------
+        // ---------------- hint (rows per instance) ----------------
+        #[cfg(feature = "hint-rows")]
+        for k in 0..OMEGA {
+            let step = k + 1 < OMEGA;
+            h_prep.push(&[1, o_sig, uu, k as u32, (k == 0) as u32, step as u32, !step as u32]);
+            let mut row = vec![F::ZERO; HINT_ROWS_WIDTH];
+            row[0] = F::from_u8(ybytes[k]);
+            for i in 0..K {
+                row[HR_C + i] = F::from_bool(k < ends[i]);
+                row[HR_A + i] = F::from_u64((k + 1).min(ends[i]) as u64);
+                row[HR_E + i] = F::from_u64(ends[i] as u64);
+            }
+            let inm = |i: usize, k: usize| -> bool { k < ends[i] && (i == 0 || k >= ends[i - 1]) };
+            let s = step && (0..K).any(|i| inm(i, k) && inm(i, k + 1));
+            row[HR_S] = F::from_bool(s);
+            let d = if s { ybytes[k + 1] as i64 - ybytes[k] as i64 - 1 } else { 0 };
+            row[HR_S + 1] = fe(d);
+            cnt(rc, d, 8);
+            h_vals.extend(row);
+        }
+        #[cfg(not(feature = "hint-rows"))]
         {
             h_prep.push(&[1, o_sig, uu]);
             let mut row = vec![F::ZERO; HINT_WIDTH];
@@ -1002,9 +1086,18 @@ pub fn build_mldsa_airs(
     // hint, signs: padding rows are all zero with real = 0 (zero masks satisfy every identity)
     {
         let prep = h_prep.padded();
-        h_vals.resize(prep.height() * HINT_WIDTH, F::ZERO);
-        airs.push(Arc::new(HintAir { prep }));
-        traces.push((RowMajorMatrix::new(h_vals, HINT_WIDTH), vec![]));
+        #[cfg(not(feature = "hint-rows"))]
+        {
+            h_vals.resize(prep.height() * HINT_WIDTH, F::ZERO);
+            airs.push(Arc::new(HintAir { prep }));
+            traces.push((RowMajorMatrix::new(h_vals, HINT_WIDTH), vec![]));
+        }
+        #[cfg(feature = "hint-rows")]
+        {
+            h_vals.resize(prep.height() * HINT_ROWS_WIDTH, F::ZERO);
+            airs.push(Arc::new(HintRowsAir { prep }));
+            traces.push((RowMajorMatrix::new(h_vals, HINT_ROWS_WIDTH), vec![]));
+        }
         let prep = sg_prep.padded();
         sg_vals.resize(prep.height() * SIGNS_WIDTH, F::ZERO);
         airs.push(Arc::new(SignsAir { prep }));
