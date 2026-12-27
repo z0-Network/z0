@@ -653,7 +653,7 @@ pub fn owner_binding(mode: KeyMode, pk: &[u8]) -> Result<[u8; 64], String> {
     }
     Ok(match mode {
         KeyMode::V1 => Sha3_512::digest(pk).into(),
-        KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => crate::mldsa::D2Key::from_pk(pk).binding(),
+        KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W => crate::mldsa::D2Key::from_pk(pk).binding(),
     })
 }
 

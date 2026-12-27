@@ -41,21 +41,22 @@ pub const KINDS: [(&str, crate::payment::KeyMode); 2] = [("pa2-v1", crate::payme
 /// the zero-knowledge `pa2-v1-pqzk` / `pa2-d2-pqzk`, and `pa2-d2n-pqzk` (d2 binding, circuit
 /// revision 2).
 #[cfg(feature = "pqzk")]
-pub const KINDS: [(&str, crate::payment::KeyMode); 4] = [
+pub const KINDS: [(&str, crate::payment::KeyMode); 5] = [
     ("pa2-v1-pqzk", crate::payment::KeyMode::V1),
     ("pa2-d2-pqzk", crate::payment::KeyMode::D2),
     ("pa2-d2n-pqzk", crate::payment::KeyMode::D2N),
     ("pa2-d2g-pqzk", crate::payment::KeyMode::D2G),
+    ("pa2-d2w-pqzk", crate::payment::KeyMode::D2W),
 ];
 
 /// The key binding of a suite kind of this build (`None`: a kind of another build or unknown).
-/// `pa2-d2g-pqzk` belongs to builds with the Keccak GKR only.
+/// `pa2-d2g-pqzk` and `pa2-d2w-pqzk` belong to builds with the Keccak GKR only.
 pub fn kind_mode(kind: &str) -> Option<crate::payment::KeyMode> {
     KINDS
         .iter()
         .find(|(k, _)| *k == kind)
         .map(|(_, m)| *m)
-        .filter(|m| cfg!(feature = "keccak-gkr") || *m != crate::payment::KeyMode::D2G)
+        .filter(|m| cfg!(feature = "keccak-gkr") || !m.gkr())
 }
 
 impl ShapeVerifier {
@@ -164,7 +165,7 @@ fn check_circuit(
     #[cfg(feature = "keccak-gkr")]
     {
         let wrong = || format!("the key is not of the {mode:?} circuit of this shape");
-        if mode != KeyMode::D2G {
+        if !mode.gkr() {
             return if vk.inner.keccak.is_empty() { Ok(None) } else { Err(wrong()) };
         }
         let airs = setup_airs(mode, shape, note_version)?;

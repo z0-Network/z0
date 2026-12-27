@@ -115,16 +115,6 @@ impl<F, Digest: Clone> StackedPcsData<F, Digest> {
         self.layout.mat_view(unstacked_mat_idx, &self.matrix)
     }
 
-    /// The same data without the codeword and the Merkle layers below the root.
-    #[cfg(feature = "shared-preprocessed")]
-    pub(crate) fn without_tree(mut self) -> Self {
-        let root = self.tree.digest_layers.pop().unwrap_or_default();
-        self.tree.backing_matrix = ColMajorMatrix::empty();
-        self.tree.digest_layers = vec![root];
-        #[cfg(feature = "hiding-merkle")]
-        self.tree.salts.clear();
-        self
-    }
 }
 
 #[instrument(level = "info", skip_all)]
@@ -618,6 +608,18 @@ impl<EF: Field, Digest> MerkleTree<EF, Digest>
 where
     Digest: Copy + Send + Sync,
 {
+    /// A tree with no codeword and no layers, for data that is committed later as a whole.
+    #[cfg(feature = "shared-preprocessed")]
+    pub(crate) fn placeholder(rows_per_query: usize) -> Self {
+        Self {
+            backing_matrix: ColMajorMatrix::empty(),
+            digest_layers: Vec::new(),
+            rows_per_query,
+            #[cfg(feature = "hiding-merkle")]
+            salts: Vec::new(),
+        }
+    }
+
     #[instrument(name = "merkle_tree", skip_all)]
     pub fn new<H: MerkleHasher<Digest = Digest>>(
         hasher: &H,

@@ -87,12 +87,25 @@ pub enum KeyMode {
     /// revision 2 with the Keccak-f instances of the sponges proven by the Keccak GKR instead of
     /// Keccak-f AIRs (suite `pa2-d2g-pqzk`, keys of their own; builds with feature `keccak-gkr` only)
     D2G,
+    /// D2G with one shared sponge for the wide rates and the ML-DSA hint and pointwise and ML-KEM
+    /// base multiplication AIRs in the row layout (suite `pa2-d2w-pqzk`, keys of their own)
+    D2W,
 }
 
 impl KeyMode {
     /// The owner binding is the d2 binding.
     pub fn d2(self) -> bool {
-        matches!(self, KeyMode::D2 | KeyMode::D2N | KeyMode::D2G)
+        matches!(self, KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W)
+    }
+
+    /// The ML-DSA and ML-KEM AIRs use the row layout.
+    pub fn rows(self) -> bool {
+        self == KeyMode::D2W
+    }
+
+    /// The Keccak-f instances of the sponges are proven by the Keccak GKR.
+    pub fn gkr(self) -> bool {
+        matches!(self, KeyMode::D2G | KeyMode::D2W)
     }
 }
 
@@ -438,10 +451,11 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
     let ct_len = envelope_ct(note_version);
     let commitment = commitment_domain(note_version);
     let mut p = Program::new();
-    p.narrow = matches!(mode, KeyMode::D2N | KeyMode::D2G);
-    p.keccak_gkr = mode == KeyMode::D2G;
+    p.narrow = matches!(mode, KeyMode::D2N | KeyMode::D2G | KeyMode::D2W);
+    p.keccak_gkr = mode.gkr();
+    p.shared_sponge = mode == KeyMode::D2W;
     // Only the zk engine checks the sponges' Keccak-f instances of D2G (through the key's links).
-    assert!(cfg!(feature = "keccak-gkr") || !p.keccak_gkr, "suite pa2-d2g-pqzk needs a build with the Keccak GKR");
+    assert!(cfg!(feature = "keccak-gkr") || !p.keccak_gkr, "suites pa2-d2g-pqzk and pa2-d2w-pqzk need the Keccak GKR");
     // ---- public objects (this order is the public-value order) ----
     let chain = p.public(32);
     let pv = p.public(4);
@@ -467,7 +481,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
         let osibs: Vec<ObjId> = (0..DEPTH).map(|_| p.blob(64)).collect();
         let (pk, tr_d2, ca, ct_d2) = match mode {
             KeyMode::V1 => (p.blob(PK_BYTES), 0, 0, 0),
-            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => (0, p.blob(64), p.external(64), p.external(64)),
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W => (0, p.blob(64), p.external(64), p.external(64)),
         };
         let s = p.framed(commitment, &[p.whole(op)]);
         let commit = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
@@ -516,7 +530,7 @@ pub fn payment_program_v(mode: KeyMode, shape: Shape, note_version: u16) -> (Pro
                 let tr = Seg::Obj(v.tr, 0, 64);
                 (Some(v), tr)
             }
-            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W => {
                 let s = p.framed(D2_BINDING_DOMAIN, &[p.whole(tr_d2), p.whole(ca), p.whole(ct_d2)]);
                 let b = p.hash(RATE_SHA3_512, SHA3_DOMAIN, s, 1);
                 p.assert_eq(b, 0, op, opening::OWNER_BINDING, 64);
@@ -685,7 +699,7 @@ pub fn build_payment_v(
             KeyMode::V1 => {
                 w.bytes.insert(ii.pk, f.pk.clone());
             }
-            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
+            KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W => {
                 w.bytes.insert(ii.tr_d2, key.tr.to_vec());
                 w.bytes.insert(ii.ca, key.commit_a().to_vec());
                 w.bytes.insert(ii.ct_d2, key.commit_t().to_vec());
@@ -763,7 +777,7 @@ fn assemble(
             dsa_trs.extend(trs);
             crate::mldsa_air::NTT_OUT
         }
-        KeyMode::D2 | KeyMode::D2N | KeyMode::D2G => {
+        KeyMode::D2 | KeyMode::D2N | KeyMode::D2G | KeyMode::D2W => {
             let ks: Vec<_> = ids.ins.iter().zip(keys).enumerate().map(|(u, (i, k))| (u, k, i.ca, i.ct_d2)).collect();
             let (a, t) = build_d2_commit_air(&ks, &mult, &rc);
             airs.push(Arc::new(a));
@@ -782,13 +796,13 @@ fn assemble(
             stream: &streams[u],
         })
         .collect();
-    let (a, t, trs) = build_mldsa_airs(&dins, &mult, &rc, t_stage);
+    let (a, t, trs) = build_mldsa_airs(&dins, &mult, &rc, t_stage, mode.rows());
     airs.extend(a);
     traces.extend(t);
     dsa_trs.extend(trs);
     let kouts: Vec<KemOut<'_>> =
         (0..shape.n_out).map(|j| KemOut { o: j, objs: &ids.outs[j].kem, en: &encs[j], m: &ms[j] }).collect();
-    let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc);
+    let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc, mode.rows());
     airs.extend(a);
     traces.extend(t);
     let specs: Vec<GcmSpec> = ids.outs.iter().map(|o| o.gcm.clone()).collect();

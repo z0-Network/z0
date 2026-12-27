@@ -49,8 +49,15 @@ fn case(seed: u64) -> Case {
     Case { key: D2Key::from_pk(&pk), pk, ctx, msg, sig }
 }
 
+/// Both hint and pointwise layouts give the same answer.
 fn run(c: &Case, mprime: &[u8], sig: &[u8], binding: [u8; 64]) -> bool {
-    let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, mprime, sig, binding);
+    let plain = run_in(c, mprime, sig, binding, false);
+    assert_eq!(plain, run_in(c, mprime, sig, binding, true), "the row layout disagrees");
+    plain
+}
+
+fn run_in(c: &Case, mprime: &[u8], sig: &[u8], binding: [u8; 64], rows: bool) -> bool {
+    let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, mprime, sig, binding, rows);
     let eng = engine(20);
     match catch_unwind(AssertUnwindSafe(|| prove_raw(&eng, airs, traces))) {
         Ok(Ok(_)) => true,
@@ -161,19 +168,24 @@ fn wrong_binding_rejected() {
 fn debug_valid() {
     let c = case(1);
     let m = authorization_bytes(&c.ctx, &c.msg);
-    let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, &m, &c.sig, c.key.binding());
-    for (i, a) in airs.iter().enumerate() {
-        eprintln!("air {i}: {}", a.name());
+    for rows in [false, true] {
+        let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, &m, &c.sig, c.key.binding(), rows);
+        for (i, a) in airs.iter().enumerate() {
+            eprintln!("air {i}: {}", a.name());
+        }
+        payment_air::debug_raw(&engine(20), airs, traces);
     }
-    payment_air::debug_raw(&engine(20), airs, traces);
 }
+
+/// Layout of the debug run below.
+const ROWS: bool = true;
 
 /// Which AIR / bus refuses each negative case (the backend debugger's first failure).
 #[test]
 #[ignore]
 fn debug_refusal_reasons() {
     let reason = |c: &Case, m: &[u8], s: &[u8], b: [u8; 64]| -> String {
-        let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, m, s, b);
+        let (airs, traces) = build_mldsa_d2(&c.key, SIGNATURE_CONTEXT, m, s, b, ROWS);
         let r = catch_unwind(AssertUnwindSafe(|| payment_air::debug_raw(&engine(20), airs, traces)));
         match r {
             Ok(()) => "no failure".into(),

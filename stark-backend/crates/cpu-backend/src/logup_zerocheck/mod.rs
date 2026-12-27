@@ -27,7 +27,7 @@ use openvm_stark_backend::{
     proof::{column_openings_by_rot_cols, BatchConstraintProof, GkrProof},
     prover::{
         error::LogupZerocheckError,
-        fractional_sumcheck_gkr::{fractional_sumcheck, Frac},
+        fractional_sumcheck_gkr::{fractional_sumcheck_owned, Frac},
         poly::{eq_sharp_uni_poly, evals_eq_hypercubes},
         stacked_pcs::StackedLayout,
         sumcheck::sumcheck_round0_deg,
@@ -1848,9 +1848,9 @@ where
                     _ => Frac::new(p1[i >> 1].into(), q1[i >> 1]),
                 })
                 .collect();
+            drop((p0, p1, q0, q1));
             let (frac_sum_proof, xi) =
-                fractional_sumcheck::<SC, _>(transcript, &gkr_input_evals, true)?;
-            drop(gkr_input_evals);
+                fractional_sumcheck_owned::<SC, _>(transcript, gkr_input_evals, true)?;
             (Some(frac_sum_proof), xi)
         }
     };

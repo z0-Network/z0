@@ -28,6 +28,8 @@ where
             4 => quartic_mul_packed(a, b, res),
             5 => quintic_mul_packed(a, b, res),
             8 => octic_mul_packed(a, b, res),
+            #[cfg(all(feature = "z0-pq-ext", target_arch = "x86_64", target_feature = "avx2"))]
+            10 => crate::decic_avx2::mul(a, b, res),
             #[cfg(feature = "z0-pq-ext")]
             _ => z0_generic_binomial_mul::<FP, WIDTH>(a, b, res),
             #[cfg(not(feature = "z0-pq-ext"))]
@@ -82,6 +84,11 @@ where
     #[inline(always)]
     fn binomial_base_mul(lhs: [Self; WIDTH], rhs: Self) -> [Self; WIDTH] {
         let mut res = [Self::ZERO; WIDTH];
+        #[cfg(all(feature = "z0-pq-ext", target_arch = "x86_64", target_feature = "avx2"))]
+        if WIDTH == 10 {
+            crate::decic_avx2::base_mul(&lhs, rhs, &mut res);
+            return res;
+        }
         base_mul_packed(lhs, rhs, &mut res);
         res
     }

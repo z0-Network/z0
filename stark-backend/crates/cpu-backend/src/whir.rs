@@ -425,6 +425,25 @@ where
 
     // z0 fork (M5): with coset leaves one leaf per query, the whole coset, then the salt.
     let coset_hashes = (leaf == MerkleLeaf::Coset).then(|| tracing::info_span!("merkle_tree").in_scope(|| {
+        #[cfg(feature = "pq128")]
+        if crate::p24::is_p24::<SC::Hasher>() {
+            // SAFETY: as for the packed rows below.
+            let h = unsafe { &*(hasher as *const SC::Hasher).cast::<openvm_stark_backend::hasher_p24::P24MerkleHasher>() };
+            crate::p24::check_matches_scalar(h);
+            let vals: &[BabyBear] = unsafe { std::slice::from_raw_parts(g_rs.as_ptr().cast(), height * ef_width) };
+            let bb_salts: &[BabyBear] = unsafe { std::slice::from_raw_parts(salts.as_ptr().cast(), salts.len() * ef_width) };
+            let zero = vec![BabyBear::default(); ef_width];
+            let salt_len = salt_width * ef_width;
+            let d = crate::p24::coset_leaves_p24(
+                query_stride,
+                rows_per_query,
+                ef_width,
+                salt_len,
+                |g, t| vals.get((t * query_stride + g) * ef_width..).and_then(|v| v.get(..ef_width)).unwrap_or(&zero),
+                |g| &bb_salts[g * salt_len..][..salt_len],
+            );
+            return unsafe { reinterpret_vec(d) };
+        }
         (0..query_stride)
             .into_par_iter()
             .map(|g| {

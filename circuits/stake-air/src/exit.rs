@@ -537,12 +537,12 @@ fn assemble(p: Program, ids: ExitIds, nv: &Native, key: &D2Key, nat: &MldsaNativ
     traces.extend(t);
     let stream = nv.vals[ids.dsa.stream as usize].clone();
     let din = MldsaIn { u: 0, objs: &ids.dsa, nat, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream };
-    let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT);
+    let (a, t, trs) = build_mldsa_airs(&[din], &mult, &rc, NTT_OUT, false);
     airs.extend(a);
     traces.extend(t);
     dsa_trs.extend(trs);
     let kouts = [KemOut { o: 0, objs: &ids.out.kem, en, m }];
-    let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc);
+    let (a, t, kem_trs) = build_kem_airs(&kouts, &mult, &rc, false);
     airs.extend(a);
     traces.extend(t);
     let (a, t) = build_gcm_airs(std::slice::from_ref(&ids.out.gcm), &nv.vals, &mult, &rc);

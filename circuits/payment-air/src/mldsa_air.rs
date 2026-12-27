@@ -231,6 +231,62 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for HintAir {
     }
 }
 
+/// Row per hint position in the row layout: the masks of [`HintAir`] read down the rows.
+/// Preprocessed `[real, sig_obj, u, k, first, step, last]` (`step` = `k + 1 < omega`). Main: `y`,
+/// `cm[8]`, `acc[8]` (masks summed down to this row), `end[8]`, `s` (same poly as the next row), `d`.
+#[derive(Clone, Debug)]
+pub struct HintRowsAir {
+    pub prep: Prep,
+}
+const HR_C: usize = 1;
+const HR_A: usize = HR_C + K;
+const HR_E: usize = HR_A + K;
+const HR_S: usize = HR_E + K;
+pub const HINT_ROWS_WIDTH: usize = HR_S + 2;
+base_air!(HintRowsAir, HINT_ROWS_WIDTH, prep);
+
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for HintRowsAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let m = rows_of::<AB>(&builder.main(), 0);
+        let n = rows_of::<AB>(&builder.main(), 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let one = AB::Expr::ONE;
+        let (real, sig_obj, inst, k) = (p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone());
+        let (first, step, last) = (p[4].clone(), p[5].clone(), p[6].clone());
+        let base = (CTILDE_BYTES + L * 640) as u64;
+        let bb = LookupBus::new(BYTE_BUS);
+        bb.lookup_key(builder, [sig_obj.clone(), k + c(base), m[0].clone()], real.clone());
+        for i in 0..K {
+            bb.lookup_key(builder, [sig_obj.clone(), c(base + (OMEGA + i) as u64), m[HR_E + i].clone()], first.clone());
+        }
+        let cm = |r: &[AB::Expr], i: usize| r[HR_C + i].clone();
+        let in_ = |r: &[AB::Expr], i: usize| if i == 0 { cm(r, 0) } else { cm(r, i) - cm(r, i - 1) };
+        for i in 0..K {
+            builder.assert_bool(cm(&m, i));
+            if i + 1 < K {
+                builder.assert_zero(cm(&m, i) * (one.clone() - cm(&m, i + 1)));
+            }
+            builder.assert_zero(step.clone() * cm(&n, i) * (one.clone() - cm(&m, i)));
+            builder.assert_zero(first.clone() * (m[HR_A + i].clone() - cm(&m, i)));
+            builder.assert_zero(step.clone() * (n[HR_A + i].clone() - m[HR_A + i].clone() - cm(&n, i)));
+            builder.assert_zero(step.clone() * (n[HR_E + i].clone() - m[HR_E + i].clone()));
+            builder.assert_zero(last.clone() * (m[HR_A + i].clone() - m[HR_E + i].clone()));
+        }
+        let used = cm(&m, K - 1);
+        let y = m[0].clone();
+        builder.assert_zero((one.clone() - used.clone()) * y.clone());
+        let same = (0..K).fold(AB::Expr::ZERO, |a, i| a + in_(&m, i) * in_(&n, i));
+        builder.assert_zero(step.clone() * (m[HR_S].clone() - same));
+        let d = m[HR_S + 1].clone();
+        builder.assert_zero(step.clone() * (d.clone() - m[HR_S].clone() * (n[0].clone() - y.clone() - one.clone())));
+        builder.assert_zero((one.clone() - step) * d.clone());
+        range_bus().range_check(d, 8).eval(builder, real.clone());
+        let poly = (0..K).fold(AB::Expr::ZERO, |a, i| a + in_(&m, i) * c(i as u64)) + inst * c(K as u64);
+        PermutationCheckBus::new(HINT_BUS).send(builder, [poly, y], used * real);
+    }
+}
+
 // ==========================================================================================
 // SampleInBall
 
@@ -469,6 +525,71 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for PointwiseAir {
     }
 }
 
+/// Row per coefficient index and row `r` of A in the row layout. Preprocessed
+/// `[i, u, real, r, first, step]` (`first` = `r == 0`, `step` = `r + 1 < K`). Main: `z_s` and `c`
+/// (received on the first row, carried down), `A[r][s]`, `t1[r]` as `[x, x0, x1]`, the `L + 1`
+/// products and the sum of row `r`.
+#[derive(Clone, Debug)]
+pub struct PointwiseRowsAir {
+    pub prep: Prep,
+    pub t_stage: u32,
+}
+const PR_IN: usize = 2 * L + 2;
+pub const PR_WIDTH: usize = INW * PR_IN + MULW * (L + 1) + SUMW;
+base_air!(PointwiseRowsAir, PR_WIDTH, prep);
+
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for PointwiseRowsAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let m = rows_of::<AB>(&builder.main(), 0);
+        let n = rows_of::<AB>(&builder.main(), 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let idx = p[0].clone();
+        let poff = p[1].clone() * c(DSA_INST as u64);
+        let (real, r, first, step) = (p[2].clone(), p[3].clone(), p[4].clone(), p[5].clone());
+        let rb = range_bus();
+        let pb = PermutationCheckBus::new(POLY_BUS);
+        // inputs 0..L: z_s, L: c, L+1..2L+1: A[r][s], 2L+1: t1[r]
+        for j in 0..PR_IN {
+            let (x, x0, x1) = (m[INW * j].clone(), m[INW * j + 1].clone(), m[INW * j + 2].clone());
+            builder.assert_eq(x.clone(), x0.clone() + x1.clone() * c(4096));
+            let once = j <= L;
+            let count = if once { first.clone() } else { real.clone() };
+            rb.range_check(x0.clone(), 12).eval(builder, count.clone());
+            rb.range_check(x1.clone(), 11).eval(builder, count.clone());
+            if once {
+                builder.assert_zero(step.clone() * (n[INW * j + 1].clone() - x0));
+                builder.assert_zero(step.clone() * (n[INW * j + 2].clone() - x1));
+            }
+            let (poly, stage) = if j < L {
+                (c((POLY_Z + j as u32) as u64), NTT_OUT)
+            } else if j == L {
+                (c(POLY_C as u64), NTT_OUT)
+            } else if j < 2 * L + 1 {
+                (c((D2_POLY_A + (j - L - 1) as u32) as u64) + r.clone() * c(L as u64), D2_STAGE)
+            } else {
+                (c(D2_POLY_T as u64) + r.clone(), self.t_stage)
+            };
+            pb.receive(builder, [poly + poff.clone(), c(stage as u64), idx.clone(), x], count);
+        }
+        let limbs = |j: usize| -> [AB::Expr; 2] { [m[INW * j + 1].clone(), m[INW * j + 2].clone()] };
+        let pbase = INW * PR_IN;
+        let sbase = pbase + MULW * (L + 1);
+        let mut acc = AB::Expr::ZERO;
+        for s in 0..L {
+            let g = &m[pbase + MULW * s..pbase + MULW * (s + 1)];
+            acc += eval_mul(builder, limbs(L + 1 + s), limbs(s), g, real.clone());
+        }
+        let g = &m[pbase + MULW * L..pbase + MULW * (L + 1)];
+        let u = eval_mul(builder, limbs(L), limbs(2 * L + 1), g, real.clone());
+        let sg = &m[sbase..sbase + SUMW];
+        builder.assert_eq(sg[1].clone(), acc + c(Q) - u - sg[0].clone() * c(Q));
+        rb.range_check(sg[0].clone(), 3).eval(builder, real.clone());
+        eval_canon(builder, MP, sg[1].clone(), &sg[2..6], real.clone());
+        pb.send(builder, [c(POLY_W as u64) + r + poff, c(0), idx, sg[1].clone()], real);
+    }
+}
+
 // ==========================================================================================
 // UseHint + w1Encode
 
@@ -680,6 +801,30 @@ pub fn dsa_poly(u: usize, id: u32) -> u32 {
 
 /// Pad to a power of two by repeating row 0 with the preprocessed `real` column set to 0 (the
 /// AIR gates every interaction by `real` and has no transition constraints).
+/// Product gadget values of `a*b = k*q + t` into `g` (range counts included); returns `t`.
+fn pw_mul(rc: &VariableRangeCheckerChip, g: &mut [F], a: u64, b: u64) -> u64 {
+    let prod = a * b;
+    let (k, t) = (prod / Q, prod % Q);
+    let (a0, a1, b0, b1) = ((a & 4095) as i64, (a >> 12) as i64, (b & 4095) as i64, (b >> 12) as i64);
+    let (k0, k1, t0, t1) = ((k & 4095) as i64, (k >> 12) as i64, (t & 4095) as i64, (t >> 12) as i64);
+    let (q0, q1) = ((Q & 4095) as i64, (Q >> 12) as i64);
+    let c0 = (a0 * b0 - k0 * q0 - t0) / 4096;
+    let c1 = (a0 * b1 + a1 * b0 - k0 * q1 - k1 * q0 - t1 + c0) / 4096;
+    cnt(rc, k0, 12);
+    cnt(rc, k1, 11);
+    cnt(rc, c0 + 4096, 13);
+    cnt(rc, c1 + 8192, 14);
+    let cg = canon_count(rc, t);
+    g[0] = fe(k0);
+    g[1] = fe(k1);
+    for x in 0..4 {
+        g[2 + x] = F::from_u64(cg[x]);
+    }
+    g[6] = fe(c0);
+    g[7] = fe(c1);
+    t
+}
+
 fn pad_rows(prep: &mut Prep, vals: &mut Vec<F>, width: usize, real_col: usize) {
     let h = prep.height();
     let target = h.next_power_of_two().max(1);
@@ -702,6 +847,7 @@ pub fn build_mldsa_airs(
     mult: &dyn Fn(u32, usize) -> u32,
     rc: &VariableRangeCheckerChip,
     t_stage: u32,
+    rows: bool,
 ) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>, Vec<Transform>) {
     let mut airs: Vec<AirRef<SC>> = vec![];
     let mut traces = vec![];
@@ -709,7 +855,7 @@ pub fn build_mldsa_airs(
 
     let mut zd_prep = Prep::new(ZD_PREP);
     let mut zd_vals = vec![];
-    let mut h_prep = Prep::new(3);
+    let mut h_prep = Prep::new(if rows { 7 } else { 3 });
     let mut h_vals = vec![];
     let mut sg_prep = Prep::new(3);
     let mut sg_vals = vec![];
@@ -717,7 +863,7 @@ pub fn build_mldsa_airs(
     let mut sib_vals = vec![];
     let mut cm_prep = Prep::new(3);
     let mut cm_vals = vec![];
-    let mut pw_prep = Prep::new(3);
+    let mut pw_prep = Prep::new(if rows { 6 } else { 3 });
     let mut pw_vals = vec![];
     let mut uh_prep = Prep::new(UH_PREP);
     let mut uh_vals = vec![];
@@ -806,8 +952,27 @@ pub fn build_mldsa_airs(
             zd_vals.extend(row);
         }
 
-        // ---------------- hint (one row per instance) ----------------
-        {
+        // ---------------- hint (rows per instance) ----------------
+        if rows {
+            for k in 0..OMEGA {
+                let step = k + 1 < OMEGA;
+                h_prep.push(&[1, o_sig, uu, k as u32, (k == 0) as u32, step as u32, !step as u32]);
+                let mut row = vec![F::ZERO; HINT_ROWS_WIDTH];
+                row[0] = F::from_u8(ybytes[k]);
+                for i in 0..K {
+                    row[HR_C + i] = F::from_bool(k < ends[i]);
+                    row[HR_A + i] = F::from_u64((k + 1).min(ends[i]) as u64);
+                    row[HR_E + i] = F::from_u64(ends[i] as u64);
+                }
+                let inm = |i: usize, k: usize| -> bool { k < ends[i] && (i == 0 || k >= ends[i - 1]) };
+                let s = step && (0..K).any(|i| inm(i, k) && inm(i, k + 1));
+                row[HR_S] = F::from_bool(s);
+                let d = if s { ybytes[k + 1] as i64 - ybytes[k] as i64 - 1 } else { 0 };
+                row[HR_S + 1] = fe(d);
+                cnt(rc, d, 8);
+                h_vals.extend(row);
+            }
+        } else {
             h_prep.push(&[1, o_sig, uu]);
             let mut row = vec![F::ZERO; HINT_WIDTH];
             for k in 0..OMEGA + K {
@@ -907,70 +1072,116 @@ pub fn build_mldsa_airs(
         }
 
         // ---------------- pointwise ----------------
-        for i in 0..256 {
-            pw_prep.push(&[i as u32, uu, 1]);
-            let mut row = vec![F::ZERO; PW_WIDTH];
-            let mut input = vec![0u64; PW_IN];
-            for s in 0..L {
-                input[in_z(s)] = z_hat[s][i];
+        if rows {
+            for i in 0..256 {
+                for r in 0..K {
+                    pw_prep.push(&[i as u32, uu, 1, r as u32, (r == 0) as u32, (r + 1 < K) as u32]);
+                    let mut row = vec![F::ZERO; PR_WIDTH];
+                    let mut input = vec![0u64; PR_IN];
+                    for s in 0..L {
+                        input[s] = z_hat[s][i];
+                        input[L + 1 + s] = inp.a_hat[r][s][i];
+                    }
+                    input[L] = c_hat[i];
+                    input[2 * L + 1] = inp.t1_2d_hat[r][i];
+                    for (j, &x) in input.iter().enumerate() {
+                        let l = if j > L || r == 0 {
+                            split(rc, x as i64, 11)
+                        } else {
+                            [(x & 4095) as i64, (x >> 12) as i64]
+                        };
+                        row[INW * j] = F::from_u64(x);
+                        row[INW * j + 1] = fe(l[0]);
+                        row[INW * j + 2] = fe(l[1]);
+                    }
+                    let pbase = INW * PR_IN;
+                    let mut acc = 0u64;
+                    for s in 0..L {
+                        let g = &mut row[pbase + MULW * s..pbase + MULW * (s + 1)];
+                        acc += pw_mul(rc, g, input[L + 1 + s], input[s]);
+                    }
+                    let g = &mut row[pbase + MULW * L..pbase + MULW * (L + 1)];
+                    let uu2 = pw_mul(rc, g, input[L], input[2 * L + 1]);
+                    let total = acc + Q - uu2;
+                    let (kk, wv) = (total / Q, total % Q);
+                    debug_assert_eq!(wv, w_in[r][i]);
+                    cnt(rc, kk as i64, 3);
+                    let cg = canon_count(rc, wv);
+                    let g = &mut row[pbase + MULW * (L + 1)..];
+                    g[0] = F::from_u64(kk);
+                    g[1] = F::from_u64(wv);
+                    for x in 0..4 {
+                        g[2 + x] = F::from_u64(cg[x]);
+                    }
+                    pw_vals.extend(row);
+                }
             }
-            input[in_c()] = c_hat[i];
-            for r in 0..K {
+        } else {
+            for i in 0..256 {
+                pw_prep.push(&[i as u32, uu, 1]);
+                let mut row = vec![F::ZERO; PW_WIDTH];
+                let mut input = vec![0u64; PW_IN];
                 for s in 0..L {
-                    input[in_a(r, s)] = inp.a_hat[r][s][i];
+                    input[in_z(s)] = z_hat[s][i];
                 }
-                input[in_t(r)] = inp.t1_2d_hat[r][i];
+                input[in_c()] = c_hat[i];
+                for r in 0..K {
+                    for s in 0..L {
+                        input[in_a(r, s)] = inp.a_hat[r][s][i];
+                    }
+                    input[in_t(r)] = inp.t1_2d_hat[r][i];
+                }
+                for (j, &x) in input.iter().enumerate() {
+                    let l = split(rc, x as i64, 11);
+                    row[INW * j] = F::from_u64(x);
+                    row[INW * j + 1] = fe(l[0]);
+                    row[INW * j + 2] = fe(l[1]);
+                }
+                let pbase = INW * PW_IN;
+                let sbase = pbase + MULW * PW_PROD;
+                let mul = |row: &mut Vec<F>, slot: usize, a: u64, b: u64| -> u64 {
+                    let prod = a * b;
+                    let (k, t) = (prod / Q, prod % Q);
+                    let (a0, a1, b0, b1) = ((a & 4095) as i64, (a >> 12) as i64, (b & 4095) as i64, (b >> 12) as i64);
+                    let (k0, k1, t0, t1) = ((k & 4095) as i64, (k >> 12) as i64, (t & 4095) as i64, (t >> 12) as i64);
+                    let (q0, q1) = ((Q & 4095) as i64, (Q >> 12) as i64);
+                    let c0 = (a0 * b0 - k0 * q0 - t0) / 4096;
+                    let c1 = (a0 * b1 + a1 * b0 - k0 * q1 - k1 * q0 - t1 + c0) / 4096;
+                    cnt(rc, k0, 12);
+                    cnt(rc, k1, 11);
+                    cnt(rc, c0 + 4096, 13);
+                    cnt(rc, c1 + 8192, 14);
+                    let cg = canon_count(rc, t);
+                    let g = &mut row[pbase + MULW * slot..pbase + MULW * (slot + 1)];
+                    g[0] = fe(k0);
+                    g[1] = fe(k1);
+                    for x in 0..4 {
+                        g[2 + x] = F::from_u64(cg[x]);
+                    }
+                    g[6] = fe(c0);
+                    g[7] = fe(c1);
+                    t
+                };
+                for r in 0..K {
+                    let mut acc = 0u64;
+                    for s in 0..L {
+                        acc += mul(&mut row, prod_az(r, s), input[in_a(r, s)], input[in_z(s)]);
+                    }
+                    let uu2 = mul(&mut row, prod_ct(r), input[in_c()], input[in_t(r)]);
+                    let total = acc + Q - uu2;
+                    let (kk, wv) = (total / Q, total % Q);
+                    debug_assert_eq!(wv, w_in[r][i]);
+                    cnt(rc, kk as i64, 3);
+                    let cg = canon_count(rc, wv);
+                    let g = &mut row[sbase + SUMW * r..sbase + SUMW * (r + 1)];
+                    g[0] = F::from_u64(kk);
+                    g[1] = F::from_u64(wv);
+                    for x in 0..4 {
+                        g[2 + x] = F::from_u64(cg[x]);
+                    }
+                }
+                pw_vals.extend(row);
             }
-            for (j, &x) in input.iter().enumerate() {
-                let l = split(rc, x as i64, 11);
-                row[INW * j] = F::from_u64(x);
-                row[INW * j + 1] = fe(l[0]);
-                row[INW * j + 2] = fe(l[1]);
-            }
-            let pbase = INW * PW_IN;
-            let sbase = pbase + MULW * PW_PROD;
-            let mul = |row: &mut Vec<F>, slot: usize, a: u64, b: u64| -> u64 {
-                let prod = a * b;
-                let (k, t) = (prod / Q, prod % Q);
-                let (a0, a1, b0, b1) = ((a & 4095) as i64, (a >> 12) as i64, (b & 4095) as i64, (b >> 12) as i64);
-                let (k0, k1, t0, t1) = ((k & 4095) as i64, (k >> 12) as i64, (t & 4095) as i64, (t >> 12) as i64);
-                let (q0, q1) = ((Q & 4095) as i64, (Q >> 12) as i64);
-                let c0 = (a0 * b0 - k0 * q0 - t0) / 4096;
-                let c1 = (a0 * b1 + a1 * b0 - k0 * q1 - k1 * q0 - t1 + c0) / 4096;
-                cnt(rc, k0, 12);
-                cnt(rc, k1, 11);
-                cnt(rc, c0 + 4096, 13);
-                cnt(rc, c1 + 8192, 14);
-                let cg = canon_count(rc, t);
-                let g = &mut row[pbase + MULW * slot..pbase + MULW * (slot + 1)];
-                g[0] = fe(k0);
-                g[1] = fe(k1);
-                for x in 0..4 {
-                    g[2 + x] = F::from_u64(cg[x]);
-                }
-                g[6] = fe(c0);
-                g[7] = fe(c1);
-                t
-            };
-            for r in 0..K {
-                let mut acc = 0u64;
-                for s in 0..L {
-                    acc += mul(&mut row, prod_az(r, s), input[in_a(r, s)], input[in_z(s)]);
-                }
-                let uu2 = mul(&mut row, prod_ct(r), input[in_c()], input[in_t(r)]);
-                let total = acc + Q - uu2;
-                let (kk, wv) = (total / Q, total % Q);
-                debug_assert_eq!(wv, w_in[r][i]);
-                cnt(rc, kk as i64, 3);
-                let cg = canon_count(rc, wv);
-                let g = &mut row[sbase + SUMW * r..sbase + SUMW * (r + 1)];
-                g[0] = F::from_u64(kk);
-                g[1] = F::from_u64(wv);
-                for x in 0..4 {
-                    g[2 + x] = F::from_u64(cg[x]);
-                }
-            }
-            pw_vals.extend(row);
         }
     }
 
@@ -1002,9 +1213,15 @@ pub fn build_mldsa_airs(
     // hint, signs: padding rows are all zero with real = 0 (zero masks satisfy every identity)
     {
         let prep = h_prep.padded();
-        h_vals.resize(prep.height() * HINT_WIDTH, F::ZERO);
-        airs.push(Arc::new(HintAir { prep }));
-        traces.push((RowMajorMatrix::new(h_vals, HINT_WIDTH), vec![]));
+        if rows {
+            h_vals.resize(prep.height() * HINT_ROWS_WIDTH, F::ZERO);
+            airs.push(Arc::new(HintRowsAir { prep }));
+            traces.push((RowMajorMatrix::new(h_vals, HINT_ROWS_WIDTH), vec![]));
+        } else {
+            h_vals.resize(prep.height() * HINT_WIDTH, F::ZERO);
+            airs.push(Arc::new(HintAir { prep }));
+            traces.push((RowMajorMatrix::new(h_vals, HINT_WIDTH), vec![]));
+        }
         let prep = sg_prep.padded();
         sg_vals.resize(prep.height() * SIGNS_WIDTH, F::ZERO);
         airs.push(Arc::new(SignsAir { prep }));
@@ -1041,9 +1258,22 @@ pub fn build_mldsa_airs(
         traces.push((RowMajorMatrix::new(cm_vals, 3), vec![]));
     }
     {
-        pad_rows(&mut pw_prep, &mut pw_vals, PW_WIDTH, 2);
-        airs.push(Arc::new(PointwiseAir { prep: pw_prep, t_stage }));
-        traces.push((RowMajorMatrix::new(pw_vals, PW_WIDTH), vec![]));
+        if rows {
+            // padding repeats the first row with real, first and step off
+            let h = pw_prep.height();
+            let prow: Vec<u32> = pw_prep.values[..pw_prep.width].to_vec();
+            let mrow: Vec<F> = pw_vals[..PR_WIDTH].to_vec();
+            for _ in h..h.next_power_of_two() {
+                pw_prep.push(&[prow[0], prow[1], 0, prow[3], 0, 0]);
+                pw_vals.extend_from_slice(&mrow);
+            }
+            airs.push(Arc::new(PointwiseRowsAir { prep: pw_prep, t_stage }));
+            traces.push((RowMajorMatrix::new(pw_vals, PR_WIDTH), vec![]));
+        } else {
+            pad_rows(&mut pw_prep, &mut pw_vals, PW_WIDTH, 2);
+            airs.push(Arc::new(PointwiseAir { prep: pw_prep, t_stage }));
+            traces.push((RowMajorMatrix::new(pw_vals, PW_WIDTH), vec![]));
+        }
     }
     {
         let h = uh_prep.height();
@@ -1066,6 +1296,7 @@ pub fn build_mldsa_d2(
     msg: &[u8],
     sig: &[u8],
     expected_binding: [u8; 64],
+    rows: bool,
 ) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
     let rc = VariableRangeCheckerChip::new(range_bus());
     let nat_dsa = MldsaNative::new(&key.a_hat, &key.t1_2d_hat, sig);
@@ -1101,7 +1332,7 @@ pub fn build_mldsa_d2(
     airs.push(Arc::new(p2air));
     traces.push((p2trace, vec![]));
     let ins = [MldsaIn { u: 0, objs: &objs, nat: &nat_dsa, a_hat: &key.a_hat, t1_2d_hat: &key.t1_2d_hat, stream: &stream }];
-    let (a, t, trs) = build_mldsa_airs(&ins, &mult, &rc, D2_STAGE);
+    let (a, t, trs) = build_mldsa_airs(&ins, &mult, &rc, D2_STAGE, rows);
     airs.extend(a);
     traces.extend(t);
     let (air, t) = ntt_air(MP, &trs, &rc);
@@ -1139,5 +1370,5 @@ pub fn bench_mldsa(path: &str) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<
     let m = &f[crate::mldsa::PK_BYTES + SIG_BYTES + 4..];
     let key = D2Key::from_pk(pk);
     let binding = key.binding();
-    build_mldsa_d2(&key, SIGNATURE_CONTEXT, m, sig, binding)
+    build_mldsa_d2(&key, SIGNATURE_CONTEXT, m, sig, binding, false)
 }

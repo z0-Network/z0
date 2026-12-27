@@ -8,8 +8,15 @@ use payment_air::{engine, kem_air::build_kem_check, prove_raw};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use z0_crypto::RecipientKey;
 
+/// Both base multiplication layouts give the same answer.
 fn accepted(cases: &[(Vec<u8>, [u8; 32], Vec<u8>)]) -> bool {
-    let (airs, traces) = build_kem_check(cases);
+    let plain = accepted_in(cases, false);
+    assert_eq!(plain, accepted_in(cases, true), "the row layout disagrees");
+    plain
+}
+
+fn accepted_in(cases: &[(Vec<u8>, [u8; 32], Vec<u8>)], rows: bool) -> bool {
+    let (airs, traces) = build_kem_check(cases, rows);
     match catch_unwind(AssertUnwindSafe(|| prove_raw(&engine(20), airs, traces))) {
         Ok(Ok(_)) => true,
         Ok(Err(e)) => {
@@ -73,9 +80,11 @@ fn invalid_ek_rejected() {
 #[ignore]
 fn debug_refusal_reasons() {
     let run = |label: &str, cases: Vec<(Vec<u8>, [u8; 32], Vec<u8>)>| {
-        let (airs, traces) = build_kem_check(&cases);
-        let r = catch_unwind(AssertUnwindSafe(|| payment_air::debug_raw(&engine(20), airs, traces)));
-        eprintln!("CASE {label}: {}", if r.is_ok() { "no failure" } else { "refused" });
+        for rows in [false, true] {
+            let (airs, traces) = build_kem_check(&cases, rows);
+            let r = catch_unwind(AssertUnwindSafe(|| payment_air::debug_raw(&engine(20), airs, traces)));
+            eprintln!("CASE {label} rows={rows}: {}", if r.is_ok() { "no failure" } else { "refused" });
+        }
     };
     let mut c = case(3);
     c.2[700] ^= 0x10;

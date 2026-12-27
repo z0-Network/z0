@@ -22,6 +22,8 @@
 #   network/payment-suites/pa2-test-d2g/  the same for the test network (with --pa2-fork-test-keys)
 #   network/payment-suites/pa2-main-d2g8/ the key package of the next fork's suite (with --pa2-batch-keys)
 #   network/payment-suites/pa2-test-d2g8/ the same for the test network (with --pa2-batch-test-keys)
+#   network/payment-suites/pa2-main-d2w/ the key package of the 2027 upgrade's suite (with --pa2-rows-keys)
+#   network/payment-suites/pa2-test-d2w/ the same for the test network (with --pa2-rows-test-keys)
 #   network/genesis.json               once the chain is launched
 #   network/test/genesis.json          the test network's
 #
@@ -48,6 +50,9 @@
 #   --pa2-batch-test-keys <dir>  the same for the test network [Z0_PA2_BATCH_TEST_KEYS] (optional)
 #                           Suite 4 has suite 3's circuit: the fork cache, made from the suite 4
 #                           package, serves both.
+#   --pa2-rows-keys <dir>   key package of the 2027 upgrade's payment suite (suite 5), main [Z0_PA2_ROWS_KEYS] (optional)
+#   --pa2-rows-test-keys <dir>  the same for the test network [Z0_PA2_ROWS_TEST_KEYS] (optional)
+#   --pa2-rows-cache <dir>  proving keys of suite 5, made by pa2-cache.sh with Z0_PA2_KIND=pa2-d2w-pqzk [Z0_PA2_ROWS_CACHE]
 #   --pa2-cache <dir>       proving keys of the payment shapes, made by pa2-cache.sh [Z0_PA2_CACHE]
 #   --sa2-cache <dir>       proving keys of the stake programs, made by sa2-cache.sh [Z0_SA2_CACHE]
 #   --prep "<shapes>"       payment shapes whose verifier tree (prep_<shape>.bin, 47-113 MB each)
@@ -83,6 +88,9 @@ pa2_fork_test_keys="${Z0_PA2_FORK_TEST_KEYS:-}"
 pa2_fork_cache="${Z0_PA2_FORK_CACHE:-}"
 pa2_batch_keys="${Z0_PA2_BATCH_KEYS:-}"
 pa2_batch_test_keys="${Z0_PA2_BATCH_TEST_KEYS:-}"
+pa2_rows_keys="${Z0_PA2_ROWS_KEYS:-}"
+pa2_rows_test_keys="${Z0_PA2_ROWS_TEST_KEYS:-}"
+pa2_rows_cache="${Z0_PA2_ROWS_CACHE:-}"
 pa2_cache="${Z0_PA2_CACHE:-}"
 sa2_cache="${Z0_SA2_CACHE:-}"
 network="${Z0_NETWORK:-}"
@@ -103,6 +111,9 @@ while [ $# -gt 0 ]; do
         --pa2-fork-cache) pa2_fork_cache="$2"; shift 2 ;;
         --pa2-batch-keys) pa2_batch_keys="$2"; shift 2 ;;
         --pa2-batch-test-keys) pa2_batch_test_keys="$2"; shift 2 ;;
+        --pa2-rows-keys) pa2_rows_keys="$2"; shift 2 ;;
+        --pa2-rows-test-keys) pa2_rows_test_keys="$2"; shift 2 ;;
+        --pa2-rows-cache) pa2_rows_cache="$2"; shift 2 ;;
         --pa2-cache) pa2_cache="$2"; shift 2 ;;
         --sa2-cache) sa2_cache="$2"; shift 2 ;;
         --network) network="$2"; shift 2 ;;
@@ -280,7 +291,7 @@ ship_cache() {
     local k s
     for k in "$2"/*/; do
         # the proving keys of the fork suite differ and are made on first use
-        case "$k" in *-d2g/|*-d2g8/) continue ;; esac
+        case "$k" in *-d2g/|*-d2g8/|*-d2w/) continue ;; esac
         mkdir -p "$k/cache"
         cp "$1"/pk2_*.bin "$1"/pk2_*.sha3 "$k/cache/"
     done
@@ -291,7 +302,7 @@ ship_cache() {
 
 # The network bundle in $1.
 stage_network() {
-    for k in "$pa2_keys" "$sa2_keys" $pa2_test_keys $sa2_test_keys $pa2_fork_keys $pa2_fork_test_keys $pa2_batch_keys $pa2_batch_test_keys; do
+    for k in "$pa2_keys" "$sa2_keys" $pa2_test_keys $sa2_test_keys $pa2_fork_keys $pa2_fork_test_keys $pa2_batch_keys $pa2_batch_test_keys $pa2_rows_keys $pa2_rows_test_keys; do
         [ -f "$k/manifest.txt" ] || { echo "build.sh: no manifest.txt in key package $k" >&2; exit 2; }
     done
     mkdir -p "$1/payment-suites" "$1/stake-suites"
@@ -312,6 +323,22 @@ stage_network() {
     fi
     if [ -n "$pa2_batch_test_keys" ]; then
         cp -rL "$pa2_batch_test_keys" "$1/payment-suites/pa2-test-d2g8"
+    fi
+    if [ -n "$pa2_rows_keys" ]; then
+        cp -rL "$pa2_rows_keys" "$1/payment-suites/pa2-main-d2w"
+    fi
+    if [ -n "$pa2_rows_test_keys" ]; then
+        cp -rL "$pa2_rows_test_keys" "$1/payment-suites/pa2-test-d2w"
+    fi
+    if [ -n "$pa2_rows_cache" ] && [ "$no_cache" != 1 ]; then
+        for k in "$1"/payment-suites/*-d2w; do
+            [ -d "$k" ] || continue
+            mkdir -p "$k/cache"
+            cp "$pa2_rows_cache"/pk2_*.bin "$pa2_rows_cache"/pk2_*.sha3 "$k/cache/"
+        done
+        for s in $prep; do
+            [ -d "$1/payment-suites/pa2-main-d2w" ] && [ -s "$pa2_rows_cache/prep_$s.bin" ] && cp "$pa2_rows_cache/prep_$s.bin" "$1/payment-suites/pa2-main-d2w/cache/"
+        done
     fi
     if [ -n "$pa2_fork_cache" ] && [ "$no_cache" != 1 ]; then
         for k in "$1"/payment-suites/*-d2g "$1"/payment-suites/*-d2g8; do
@@ -366,9 +393,9 @@ EOF
 
 # The archive $1 holds the key packages under the prefix $2.
 check_archive() {
-    python3 - "$1" "$2" "${pa2_test_keys:+test}" "${pa2_fork_keys:+fork}" "${pa2_batch_keys:+batch}" <<'EOF'
+    python3 - "$1" "$2" "${pa2_test_keys:+test}" "${pa2_fork_keys:+fork}" "${pa2_batch_keys:+batch}" "${pa2_rows_keys:+rows}" <<'EOF'
 import sys, tarfile, zipfile
-path, prefix, test, fork, batch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+path, prefix, test, fork, batch, rows = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 names = zipfile.ZipFile(path).namelist() if path.endswith(".zip") else tarfile.open(path).getnames()
 packages = ["payment-suites/pa2-main", "stake-suites/sa2-main"]
 if test:
@@ -377,6 +404,8 @@ if fork:
     packages += ["payment-suites/pa2-main-d2g"]
 if batch:
     packages += ["payment-suites/pa2-main-d2g8"]
+if rows:
+    packages += ["payment-suites/pa2-main-d2w"]
 for k in packages:
     files = [n for n in names if n.startswith(f"{prefix}/{k}/") and n.endswith(".bin")]
     if f"{prefix}/{k}/manifest.txt" not in names or not files:
@@ -475,5 +504,5 @@ macos)
     archive_sums
     echo "$dist/$z.zip";;
 *)
-    echo "usage: $0 linux|windows|macos [--pa2-keys DIR] [--sa2-keys DIR] [--pa2-test-keys DIR] [--sa2-test-keys DIR] [--pa2-fork-keys DIR] [--pa2-fork-test-keys DIR] [--pa2-fork-cache DIR] [--pa2-batch-keys DIR] [--pa2-batch-test-keys DIR] [--pa2-cache DIR] [--sa2-cache DIR] [--network DIR] [--test-network DIR] [--target-dir DIR] [--pa2-cuda FILE | --no-gpu] [--prep SHAPES] [--no-cache]" >&2; exit 2;;
+    echo "usage: $0 linux|windows|macos [--pa2-keys DIR] [--sa2-keys DIR] [--pa2-test-keys DIR] [--sa2-test-keys DIR] [--pa2-fork-keys DIR] [--pa2-fork-test-keys DIR] [--pa2-fork-cache DIR] [--pa2-batch-keys DIR] [--pa2-batch-test-keys DIR] [--pa2-rows-keys DIR] [--pa2-rows-test-keys DIR] [--pa2-rows-cache DIR] [--pa2-cache DIR] [--sa2-cache DIR] [--network DIR] [--test-network DIR] [--target-dir DIR] [--pa2-cuda FILE | --no-gpu] [--prep SHAPES] [--no-cache]" >&2; exit 2;;
 esac

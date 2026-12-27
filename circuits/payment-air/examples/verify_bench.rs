@@ -36,6 +36,7 @@ fn main() {
         "d2" => KeyMode::D2,
         "d2n" => KeyMode::D2N,
         "d2g" => KeyMode::D2G,
+        "d2w" => KeyMode::D2W,
         m => {
             eprintln!("unknown key mode {m} (v1, d2 or d2n)");
             std::process::exit(2);
