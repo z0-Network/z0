@@ -232,19 +232,20 @@ Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` 
 
 Addresses, subaddresses, the API and confirmations stay the same.
 
-## 12. Upgrading to the January 2027 release
+## 13. Upgrading to the January 2027 release
 
-The upgrade at block 60,480 adds payment suite 5 (smaller proofs, same shapes). Withdrawals
-cross it in two steps, as at 2.0.0:
+The upgrade at block 60,480 adds payment suite 5 (smaller proofs, same shapes). The node accepts
+suite 4 payments until block 70,560, seven days later. One step, any time before block 60,480:
 
-1. Before block 60,480: replace the binaries and copy the suite directories as above. Add
-   `--pa2-suite 4` to the wallet server so a restart before the next step keeps the current suite.
-2. After block 60,480 and before block 60,960: restart the wallet server with
-   `--pa2-keys <payment-suites>/pa2-main-d2w`, a new `--pa2-cache` directory and without
-   `--pa2-suite`. It then proves with suite 5. From block 60,960 the node refuses suite 4
-   payments.
+Replace the binaries, copy the suite directories as above and start the wallet server with
+`--pa2-next-keys <payment-suites>/pa2-main-d2w` next to the current
+`--pa2-keys <payment-suites>/pa2-main-d2g8`, without `--pa2-suite`. Its start-up line names
+both suites. It proves with suite 4 until block 60,480 and with suite 5 from there, with no
+restart. The proving keys of suite 5 go to `pa2-cache-pa2-main-d2w`, next to `--pa2-cache` when it is
+given, else next to the key directory.
+Remote provers (`--prover-remote`) prove suite 4 only; suite 5 proofs are made on this machine.
 
-## 12. Upgrading to 1.2.0
+## 14. Upgrading to 1.2.0
 
 Replace `z0d` with the 1.2.0 binary before block 60,000 and restart it. Nothing else changes for
 exchanges: addresses, subaddresses, the wallet server, its API and confirmations stay the same.

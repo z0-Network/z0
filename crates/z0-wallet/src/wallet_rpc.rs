@@ -171,6 +171,25 @@ pub fn provers_from_config(cfg: crate::ProverConfig, n: usize, remotes: &[String
     Ok((seats, suite, check))
 }
 
+/// The provers of a later payment suite, its id and its check against the node.
+type Later = (Arc<Seats>, u16, Option<SuiteCheck>);
+
+/// The provers and suite of the next proof: the newest configured suite whose check passes. When
+/// none does, the main suite's error.
+fn pick_suite<'a>(pv: &'a Proving, rpc: &mut dyn NodeRpc) -> Result<(&'a Arc<Seats>, u16), WalletError> {
+    let mut later: Vec<&Later> = pv.later.iter().filter(|l| l.1 > pv.suite).collect();
+    later.sort_by_key(|l| std::cmp::Reverse(l.1));
+    for (seats, suite, check) in later {
+        if check.as_ref().is_none_or(|c| c(rpc).is_ok()) {
+            return Ok((seats, *suite));
+        }
+    }
+    if let Some(check) = &pv.check {
+        check(rpc)?;
+    }
+    Ok((&pv.seats, pv.suite))
+}
+
 /// One prover of the service.
 #[derive(Clone)]
 pub struct Seat {
@@ -228,6 +247,7 @@ struct Proving {
     cancel: Arc<AtomicBool>,
     suite: u16,
     check: Option<SuiteCheck>,
+    later: Vec<Later>,
     /// How often a job looks whether its merges are spendable.
     poll: Duration,
     /// Seconds a merged note must be in the chain before the job spends it (0: as soon as the
@@ -366,6 +386,8 @@ pub struct WalletService {
     /// The payment suite the prover's proofs are for (1: the OpenVM prover).
     suite: u16,
     suite_check: Option<SuiteCheck>,
+    /// Later payment suites (a suite fork): a proof is made for the newest one the node takes.
+    later: Vec<Later>,
     /// Most inputs of one proof (the prover's memory): larger transfers and merges go in steps.
     input_cap: usize,
     /// Confirmations after which a transfer is `safe` while finality is off (0: final only).
@@ -495,11 +517,9 @@ fn job_send(
     let merge = notes.is_some();
     // The prover must prove for a suite the node accepts in the next block, with the node's keys
     // and parameter set: refuse here, before any note is locked or any witness leaves the wallet.
-    if let Some(check) = &pv.check {
-        check(rpc)?;
-    }
-    let taken = pv.seats.take(&pv.cancel)?;
-    let prover = &pv.seats.all[taken.index];
+    let (seats, suite) = pick_suite(pv, rpc)?;
+    let taken = seats.take(&pv.cancel)?;
+    let prover = &seats.all[taken.index];
     if !merge {
         set_job(state, job, |j| "proving".clone_into(&mut j.status));
     }
@@ -552,7 +572,7 @@ fn job_send(
             }
         };
         // Recorded under the id the node will give it, and saved, before it is sent.
-        let expected = expected_submitted(&prepared, &proof, pv.suite);
+        let expected = expected_submitted(&prepared, &proof, suite);
         record_pending(&mut st.wallet, &prepared, &expected, now_unix());
         if let Some(j) = st.wallet.scan_mut().jobs.get_mut(&job) {
             if merge {
@@ -577,7 +597,7 @@ fn job_send(
         }
         (proof, expected)
     };
-    let outcome = submit_outcome(rpc, &prepared, &proof, pv.suite);
+    let outcome = submit_outcome(rpc, &prepared, &proof, suite);
     let mut g = state.lock().unwrap();
     let st = &mut *g;
     match &outcome {
@@ -1018,6 +1038,7 @@ impl WalletService {
             own_spend_wait: 0,
             suite: z0_ledger::DEFAULT_PROOF_SUITE,
             suite_check: None,
+            later: vec![],
             input_cap: MAX_MULTI_INPUTS,
             credit_depth: transfers::CREDIT_DEPTH,
             job_keep: REQUEST_ID_KEEP_SECS,
@@ -1070,6 +1091,16 @@ impl WalletService {
         self
     }
 
+    /// Also prove for the later payment suite `suite` with `seats`: before each proof the newest
+    /// configured suite the node accepts in the next block is taken, so the server crosses a
+    /// suite fork without a restart.
+    pub fn with_later_suite(mut self, seats: Vec<Seat>, suite: u16, check: Option<SuiteCheck>) -> Self {
+        if !seats.is_empty() {
+            self.later.push((Arc::new(Seats::new(seats)), suite, check));
+        }
+        self
+    }
+
     fn proving(&self) -> Option<Proving> {
         let seats = self.seats.clone()?;
         Some(Proving {
@@ -1079,6 +1110,7 @@ impl WalletService {
             cancel: self.cancel.clone(),
             suite: self.suite,
             check: self.suite_check.clone(),
+            later: self.later.clone(),
             poll: self.poll,
             own_spend_wait: self.own_spend_wait,
             syncer: self.syncer.clone(),

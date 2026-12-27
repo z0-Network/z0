@@ -485,7 +485,7 @@ pub mod rules {
         Some(h) => &[
             PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)),
             PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW)),
-            PaymentForkRule::rows(ROWS_HEIGHT, Some(ROWS_HEIGHT + PAYMENT_WINDOW)),
+            PaymentForkRule::rows(ROWS_HEIGHT, Some(ROWS_HEIGHT + ROWS_OVERLAP)),
         ],
         None => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))],
     };
@@ -496,6 +496,9 @@ pub mod rules {
 
     /// First height of payment suite 5: the rules height of the 2027 upgrade.
     pub const ROWS_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
+    /// Blocks suite 4 stays accepted after suite 5 starts: seven days at 60 s, so a wallet or
+    /// exchange that updates late still pays.
+    pub const ROWS_OVERLAP: u64 = 10_080;
 
     /// The aggregation rule of main and test: the root suite, its key packages, its
     /// activation height and size cap, and the leaf suites the root key covers.

@@ -411,6 +411,14 @@ pub fn key_shapes(keys: &Path) -> Result<Vec<(usize, usize)>, WalletError> {
         .collect())
 }
 
+/// SHA3-512 of the key package's `manifest.txt`: the digest the node pins for its suite.
+pub fn key_manifest_digest(keys: &Path) -> Result<String, WalletError> {
+    use sha3::{Digest, Sha3_512};
+    let path = keys.join("manifest.txt");
+    let bytes = std::fs::read(&path).map_err(|e| WalletError::Format(format!("{}: {e}", path.display())))?;
+    Ok(hex::encode(Sha3_512::digest(&bytes)))
+}
+
 /// A payment-air suite kind: `pa2-` and a name of lower-case letters, digits and dashes. Which
 /// kinds exist is the node's business ([`check_suite`]) and the prover's (`serve --kind`).
 pub fn is_pa2_kind(kind: &str) -> bool {
@@ -426,7 +434,8 @@ pub struct Pa2Options {
     pub keys: PathBuf,
     /// Proving-key cache (default: `pa2-cache` next to the key directory).
     pub cache: Option<PathBuf>,
-    /// Suite id; `None`: the newest payment-air suite the node accepts in the next block.
+    /// Suite id; `None`: the suite the node pins for the key directory's manifest, else the
+    /// newest payment-air suite the node accepts in the next block.
     pub suite: Option<u16>,
     /// Suite kind; `None`: the node's kind for that suite.
     pub kind: Option<String>,
@@ -454,12 +463,25 @@ impl Pa2Options {
         let kind_of = |s: &serde_json::Value| s.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let s = match self.suite {
             Some(n) => suites.iter().find(|s| id(s) == Some(u64::from(n))).ok_or_else(|| WalletError::Format(format!("the node has no payment suite {n}")))?,
-            None => suites
-                .iter()
-                .filter(|s| is_pa2_kind(&kind_of(s)) && s.get("active_next").and_then(|x| x.as_bool()) == Some(true))
-                .filter(|s| self.kind.as_ref().is_none_or(|k| *k == kind_of(s)))
-                .max_by_key(|s| id(s))
-                .ok_or_else(|| WalletError::Format("the node accepts no payment-air suite in the next block (getpaymentsuites); pass --pa2-suite to name one".into()))?,
+            None => {
+                let own = match &self.manifest_sha3_512 {
+                    Some(m) => Some(m.trim().to_ascii_lowercase()),
+                    None => key_manifest_digest(&self.keys).ok(),
+                };
+                let pinned = suites
+                    .iter()
+                    .filter(|s| is_pa2_kind(&kind_of(s)) && self.kind.as_ref().is_none_or(|k| *k == kind_of(s)))
+                    .find(|s| own.is_some() && s.get("manifest_sha3_512").and_then(|x| x.as_str()) == own.as_deref());
+                match pinned {
+                    Some(s) => s,
+                    None => suites
+                        .iter()
+                        .filter(|s| is_pa2_kind(&kind_of(s)) && s.get("active_next").and_then(|x| x.as_bool()) == Some(true))
+                        .filter(|s| self.kind.as_ref().is_none_or(|k| *k == kind_of(s)))
+                        .max_by_key(|s| id(s))
+                        .ok_or_else(|| WalletError::Format("the node accepts no payment-air suite in the next block (getpaymentsuites); pass --pa2-suite to name one".into()))?,
+                }
+            }
         };
         let suite = id(s).and_then(|n| u16::try_from(n).ok()).ok_or_else(|| WalletError::Format("getpaymentsuites: bad suite id".into()))?;
         let manifest = match &self.manifest_sha3_512 {

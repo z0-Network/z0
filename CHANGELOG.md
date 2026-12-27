@@ -13,7 +13,11 @@ are listed with the height or genesis at which they take effect.
   1,607 KB for eight. The circuit hashes the wider sponge rates in one sponge and lays the
   ML-DSA and ML-KEM products out down the rows; the proofs use rate 1/16 with folding factor 3.
   The security target, keys, addresses and notes are unchanged, and proving takes no longer
-  than with suite 4. Suite 4 payments are refused from block 60,960.
+  than with suite 4. Suite 4 payments stay accepted for seven days, until block 70,560.
+- Exchange wallet server: `--pa2-next-keys` takes the key directory of a later payment suite.
+  Each proof is made for the newest configured suite the node accepts, so the server crosses
+  a suite fork without a restart. Without `--pa2-suite` the suite is the one the node pins for
+  the keys of `--pa2-keys`.
 - Staking: from block 63,360 (epoch 22, 3 January 2027) a claim is paid for the finality
   votes behind it, counted from block 60,480 (the 2 January 2027 network upgrade). The attestation names one of the bond's voting keys, and the
   reward is at most the full share times the fraction of the epoch's key periods in which

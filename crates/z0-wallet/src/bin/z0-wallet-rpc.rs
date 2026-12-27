@@ -10,7 +10,9 @@
 //! runs the payment-air prover (`pa2-prover serve`, kept running between proofs). The suite, its
 //! kind and its key manifest are read from the node unless given, so a new suite kind (for
 //! example the zero-knowledge build, `pa2-d2-pqzk`) needs another `pa2-prover` and key directory
-//! and no other change. `--prover-kind openvm` with `--prover`, `--openvm-toml` and `--vmexe` runs
+//! and no other change. `--pa2-next-keys` adds the key directory of a later suite: the server
+//! then proves with the newest suite the node accepts and crosses a suite fork without a
+//! restart. `--prover-kind openvm` with `--prover`, `--openvm-toml` and `--vmexe` runs
 //! the OpenVM prover (suite 1). `auto` (the default) takes whichever is configured.
 
 use std::path::PathBuf;
@@ -23,7 +25,7 @@ use zeroize::Zeroizing;
 use z0_wallet::store::write_private;
 use z0_wallet::prover_slot::ProverSlot;
 use z0_wallet::wallet_rpc::{provers_from_config, serve, NodeFactory, Seat, SuiteCheck, WalletService};
-use z0_wallet::{HttpNode, NodeRpc, Pa2Options, ProverConfig, Wallet, WalletError};
+use z0_wallet::{key_manifest_digest, HttpNode, NodeRpc, Pa2Options, ProverConfig, Wallet, WalletError};
 
 #[derive(Parser)]
 #[command(name = "z0-wallet-rpc", version, about = "z0 exchange wallet JSON-RPC server")]
@@ -68,7 +70,8 @@ struct Cli {
     /// The suite's key directory (manifest.txt + verifying keys, as pinned by the node).
     #[arg(long, env = "Z0_PA2_KEYS")]
     pa2_keys: Option<PathBuf>,
-    /// Payment suite id. Default: the newest payment-air suite the node accepts in the next block.
+    /// Payment suite id. Default: the suite the node pins for the keys of `--pa2-keys`, else the
+    /// newest payment-air suite the node accepts in the next block.
     #[arg(long, env = "Z0_PA2_SUITE")]
     pa2_suite: Option<u16>,
     /// Suite kind (`pa2-v1`, `pa2-d2`, `pa2-d2-pqzk`, ...). Default: the node's kind for the suite.
@@ -81,6 +84,11 @@ struct Cli {
     /// Proving-key cache directory (default: <keys>/../pa2-cache).
     #[arg(long, env = "Z0_PA2_CACHE")]
     pa2_cache: Option<PathBuf>,
+    /// Key directory of a later payment suite (a suite fork; repeatable). Each proof is made for
+    /// the newest configured suite the node accepts in the next block: the old one before the
+    /// fork, the new one from it. Its proving-key cache is `pa2-cache-<directory name>` beside it.
+    #[arg(long, env = "Z0_PA2_NEXT_KEYS", value_delimiter = ',')]
+    pa2_next_keys: Vec<PathBuf>,
     /// Where the payment-air prover runs: `auto` (the graphics card when the shape fits its
     /// memory, else the processor), `gpu` or `cpu`.
     #[arg(long, env = "Z0_PROVER_DEVICE")]
@@ -158,8 +166,34 @@ struct Cli {
 
 /// The prover the options describe: what proves, the payment suite of its proofs, the check
 /// against the node before each proof, a line for the start-up message, the most inputs of one
-/// proof and the shapes its keys pin. `None`: no prover.
-type Prover = (Vec<Seat>, u16, Option<SuiteCheck>, String, usize, Vec<(usize, usize)>);
+/// proof, the shapes its keys pin and the provers of later suites. `None`: no prover.
+type Prover = (Vec<Seat>, u16, Option<SuiteCheck>, String, usize, Vec<(usize, usize)>, Vec<Later>);
+/// The provers of a later payment suite, its id and its check against the node.
+type Later = (Vec<Seat>, u16, Option<SuiteCheck>);
+
+/// The suite the node pins for the keys in `dir`, a later one than `after`, with a prover build
+/// for its parameter set.
+fn later_suite(cli: &Cli, node: &NodeFactory, exe: &std::path::Path, dir: &std::path::Path, after: u16) -> Result<z0_wallet::Pa2Config, WalletError> {
+    let bad = |m: String| WalletError::Format(m);
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let cache = cli.pa2_cache.as_ref().map(|c| c.with_file_name(format!("pa2-cache-{name}"))).unwrap_or_else(|| dir.parent().unwrap_or(dir).join(format!("pa2-cache-{name}")));
+    let own = key_manifest_digest(dir)?;
+    let options = Pa2Options { exe: exe.to_path_buf(), keys: dir.to_path_buf(), cache: Some(cache), suite: None, kind: None, manifest_sha3_512: None };
+    let p = options.resolve(node().as_mut()).map_err(|e| bad(format!("--pa2-next-keys {}: reading the payment suites from z0d: {e}", dir.display())))?;
+    if p.manifest_sha3_512 != own {
+        return Err(bad(format!("--pa2-next-keys {}: z0d pins no payment suite with these keys (update z0d or the key directory)", dir.display())));
+    }
+    if p.suite <= after {
+        return Err(bad(format!("--pa2-next-keys {}: suite {} is not later than suite {after}", dir.display(), p.suite)));
+    }
+    let v = node().call("getpaymentsuites", serde_json::json!({}))?;
+    let want = v["suites"].as_array().and_then(|a| a.iter().find(|s| s["suite"].as_u64() == Some(u64::from(p.suite)))).and_then(|s| s["params_id"].as_str()).map(str::to_string);
+    let have = z0_wallet::prover::prover_info(&p)?.params_id;
+    if let Some(want) = want.filter(|w| *w != have) {
+        return Err(bad(format!("pa2-prover proves params {have} but payment suite {} uses {want} (update pa2-prover)", p.suite)));
+    }
+    Ok(p)
+}
 
 fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Prover>, WalletError> {
     let bad = |m: String| WalletError::Format(m);
@@ -171,6 +205,9 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
         k @ ("pa2" | "openvm") => k,
         other => return Err(bad(format!("--prover-kind must be auto, pa2 or openvm, not `{other}`"))),
     };
+    if kind == "openvm" && !cli.pa2_next_keys.is_empty() {
+        return Err(bad("--pa2-next-keys needs --prover-kind pa2".into()));
+    }
     let mut cfg = if kind == "pa2" {
         let exe = cli.pa2_prover.clone().ok_or_else(|| bad("--prover-kind pa2 needs --pa2-prover (or Z0_PA2_PROVER)".into()))?;
         let keys = cli.pa2_keys.clone().ok_or_else(|| bad("--prover-kind pa2 needs --pa2-keys (or Z0_PA2_KEYS)".into()))?;
@@ -189,14 +226,30 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
         cfg.nice = None;
     }
     cfg.check()?;
-    let cap = cfg.max_inputs();
-    let shapes = cfg.shapes();
-    let what = match &cfg.pa2 {
+    let mut cap = cfg.max_inputs();
+    let mut shapes = cfg.shapes();
+    let mut what = match &cfg.pa2 {
         Some(p) => format!("payment-air prover, suite {} ({})", p.suite, p.kind),
         None => "OpenVM prover, suite 1".to_string(),
     };
     if cli.provers == 0 {
         return Err(bad("--provers must be at least 1".into()));
+    }
+    let mut later = vec![];
+    if let Some(main) = cfg.pa2.clone() {
+        for dir in &cli.pa2_next_keys {
+            let p = later_suite(cli, node, &main.exe, dir, main.suite)?;
+            what = format!("{what}, then suite {} ({})", p.suite, p.kind);
+            let mut c = cfg.clone();
+            c.pa2 = Some(p);
+            c.check()?;
+            cap = cap.min(c.max_inputs());
+            let pinned = c.shapes();
+            shapes.retain(|s| pinned.contains(s));
+            // Remote provers serve the main suite: a later one proves on this machine.
+            let (seats, suite, check) = provers_from_config(c, cli.provers, &[], std::time::Duration::from_secs(cli.prover_remote_timeout), slot)?;
+            later.push((seats, suite, check));
+        }
     }
     let (seats, suite, check) = provers_from_config(cfg, cli.provers, &cli.prover_remote, std::time::Duration::from_secs(cli.prover_remote_timeout), slot)?;
     let what = match (seats.len(), seats.iter().filter(|s| !s.local).count()) {
@@ -213,7 +266,7 @@ fn prover(cli: &Cli, node: &NodeFactory, slot: &ProverSlot) -> Result<Option<Pro
             Err(e) => return Err(e),
         }
     }
-    Ok(Some((seats, suite, check, what, cap, shapes)))
+    Ok(Some((seats, suite, check, what, cap, shapes, later)))
 }
 
 fn run(cli: &Cli) -> Result<(), WalletError> {
@@ -253,17 +306,19 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
     let prover = if watch { None } else { prover(cli, &node, &slot)? };
     let how = match &prover {
         _ if watch => String::new(),
-        Some((_, _, _, what, _, _)) => format!(", {what}"),
+        Some((_, _, _, what, _, _, _)) => format!(", {what}"),
         None => ", transfers disabled: no prover configured".to_string(),
     };
-    let (seats, suite, check, cap, shapes) = match prover {
-        Some((p, s, c, _, cap, shapes)) => (p, s, c, cap, shapes),
-        None => (vec![], 1, None, z0_wallet::MAX_MULTI_INPUTS, z0_wallet::ProverConfig::default().shapes()),
+    let (seats, suite, check, cap, shapes, later) = match prover {
+        Some((p, s, c, _, cap, shapes, later)) => (p, s, c, cap, shapes, later),
+        None => (vec![], 1, None, z0_wallet::MAX_MULTI_INPUTS, z0_wallet::ProverConfig::default().shapes(), vec![]),
     };
+    let mut service = WalletService::new(wallet, cli.wallet.clone(), keys, node, seats.first().map(|s| s.prove.clone())).with_provers(seats).with_suite(suite, check);
+    for (seats, suite, check) in later {
+        service = service.with_later_suite(seats, suite, check);
+    }
     let service = Arc::new(
-        WalletService::new(wallet, cli.wallet.clone(), keys, node, seats.first().map(|s| s.prove.clone()))
-            .with_provers(seats)
-            .with_suite(suite, check)
+        service
             .with_slot(slot)
             .with_own_spend_wait(cli.own_spend_wait)
             .with_credit_depth(cli.credit_depth)

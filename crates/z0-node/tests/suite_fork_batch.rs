@@ -179,7 +179,7 @@ fn a_node_without_the_second_fork_never_takes_suite_4() {
 #[test]
 fn the_release_table_adds_suite_4_at_the_weekly_keys_height() {
     let first = rules::PaymentForkRule::d2g(rules::FORK_HEIGHT, Some(rules::FORK_HEIGHT + rules::PAYMENT_WINDOW));
-    let rows = rules::PaymentForkRule::rows(rules::ROWS_HEIGHT, Some(rules::ROWS_HEIGHT + rules::PAYMENT_WINDOW));
+    let rows = rules::PaymentForkRule::rows(rules::ROWS_HEIGHT, Some(rules::ROWS_HEIGHT + rules::ROWS_OVERLAP));
     let expected = match rules::WEEKLY_KEYS_FROM {
         Some(h) => vec![first, rules::PaymentForkRule::batch(h, Some(h + rules::PAYMENT_WINDOW)), rows],
         None => vec![first],
@@ -187,7 +187,7 @@ fn the_release_table_adds_suite_4_at_the_weekly_keys_height() {
     assert_eq!(rules::PAYMENT_FORKS, expected.as_slice());
     assert_eq!((rows.suite, rows.kind, rows.retires), (5, "pa2-d2w-pqzk", 4));
     assert_eq!(rows.activation_height, z0_ledger::z0_core::RULES_HEIGHT);
-    assert_eq!(rows.retirement_height, Some(z0_ledger::z0_core::RULES_HEIGHT + rules::PAYMENT_WINDOW));
+    assert_eq!(rows.retirement_height, Some(z0_ledger::z0_core::RULES_HEIGHT + 10_080));
     // The table of a release that sets the height passes the startup checks.
     let h = 4 * 20_160;
     let batch = rules::PaymentForkRule::batch(h, Some(h + rules::PAYMENT_WINDOW));
