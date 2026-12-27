@@ -497,6 +497,7 @@ pub mod rules {
     pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
     /// Fork-choice tie rank for QPoW tips (`z0_mining::headers::tie_rank`).
     pub const TIE_RANK_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
+    const _: () = assert!(matches!(WEEKLY_KEYS_FROM, Some(h) if h + 7 * 2880 == z0_ledger::z0_core::RULES_HEIGHT), "weekly keys start with the 2027 rules");
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.

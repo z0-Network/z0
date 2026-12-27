@@ -29,7 +29,7 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 
 | Parameter | Value |
 |---|---|
-| Epoch length L | 1,440 blocks |
+| Epoch length L | 2,880 blocks |
 | Checkpoint interval N (`checkpoint_interval`) | 5 blocks |
 | Key period K (`key_period_blocks`) | 360 blocks |
 | Vote delay d (`vote_delay`) | 1 block |
@@ -46,7 +46,7 @@ Code: `z0-ledger/src/finality.rs`, `z0-ledger/src/stake.rs` (registrations),
 | `bond_forfeit` | off |
 | Weekly keys from (`weekly_from`) | 60,480, registered from 40,320 (release 2.0.0) |
 
-K must divide 1,440 and be a multiple of N. The `finality` object in network.json carries
+K must divide L and be a multiple of N. The `finality` object in network.json carries
 `version`, `activation_height`, `checkpoint_interval`, `key_period_blocks`, `vote_delay`,
 `vote_window`, `quorum_numerator`, `quorum_denominator`, an optional `deactivation_height` and
 an optional `weekly_from` (dev networks; main and test have it compiled in, outside the
@@ -77,7 +77,7 @@ validation tag).
   (`h >= E*L + 60`). `E(q)` is the latest epoch with at least K attestation heights before q
   starts.
 - **Window.** A registration for q is accepted in blocks `(q - R)*K <= h < q*K` of its
-  registration epoch. R is at least `1 + ceil(60/K)` and at most `1440/K + 1 + ceil(60/K)`. A
+  registration epoch. R is at least `1 + ceil(60/K)` and at most `L/K + 1 + ceil(60/K)`. A
   registration in a block of any other epoch is refused (`WrongDuty`). A registration for a
   period in epoch E + 1 must be mined before E ends; `getfinality.registration[].deadline_height`
   gives that last height.
