@@ -223,9 +223,9 @@ fn mainnet_rules_profile_pages() {
     assert_eq!(sup["roles"].as_array().unwrap().iter().map(|r| r["role"].as_str().unwrap()).collect::<Vec<_>>(), ["miners", "stakers", "development", "premine"]);
     assert_eq!((sup["roles"][3]["amount"].as_u64(), sup["cap"].as_u64()), (Some(1_890_000 * Z0), Some(63_000_000 * Z0)));
     assert_eq!(sup["roles"].as_array().unwrap().iter().map(|r| r["amount"].as_u64().unwrap()).sum::<u64>() + 2 * 9000 * 39_954_338, sup["issued"].as_u64().unwrap());
-    // docs/issuance.md: 15,343,451.168844 Z0 scheduled after one year (the fourth quarter-year point).
-    assert_eq!(sup["schedule"]["points"][4]["total"].as_u64(), Some(1_534_345_116_884_400));
-    assert_eq!(sup["schedule"]["emission_end_height"].as_u64(), Some(76_238_800));
+    // docs/issuance.md: 11,955,327.29664777 Z0 scheduled after one year (the fourth quarter-year point).
+    assert_eq!(sup["schedule"]["points"][4]["total"].as_u64(), Some(1_195_532_729_664_777));
+    assert_eq!(sup["schedule"]["emission_end_height"].as_u64(), Some(25_421_572));
     let page = html(&ex, "/supply", "");
     for text in ["1,890,000.00", "63,000,000.00", "Premine (launch reserve)", "Emission schedule", "13.10918227"] {
         assert!(page.contains(text), "supply: {text}");

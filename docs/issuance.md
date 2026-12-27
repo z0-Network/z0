@@ -32,7 +32,7 @@ The base subsidy splits per block:
 
 1. The base block reward starts at 13.37671661 Z0 and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. There is no halving and no sudden step.
 2. After one year a block pays 10.50 Z0, after five years 3.98 Z0, after ten 1.18 Z0.
-3. About 24% of the cap exists after one year, 72% after five, 92% after ten and 99% after twenty. The last block reward is paid about 72.5 years after launch, and the total is then exactly 63,000,000 Z0.
+3. About 19% of the cap exists after one year, 60% after five, 83% after ten and 98% after twenty. The last block reward is paid about 24.2 years after launch (block 25,421,572), and the total is then exactly 63,000,000 Z0.
 4. The chart counts the whole staking share. Staking budget that nobody claims is never issued, so the real supply can stay below the curve.
 5. `scripts/emission-chart.py` draws the chart from the same integer rules as `z0-core`.
 
@@ -210,8 +210,9 @@ Every amount is a pure function of the height (`EmissionParams::block_reward(h)`
 - `s_0 = 1,337,671,661` atoms (13.37671661 Z0); `s_{k+1} = floor(s_k * 49 / 50)` (iterated floor, integers only).
 - With `S(h) = M * Sum_{j<k} s_j + ((h - 1) - k*M) * s_k` (the base scheduled before `h`), the base subsidy is `min(s_k, 58,590,000 Z0 - S(h))`, and 0 once that is <= 0. The block that would cross the budget pays the remainder; every later block pays 0.
 - **Choice of `s_0`.** The real series `M * s_0 * Sum 0.98^k = 50 * M * s_0` equals the budget for `s_0 = 1,337,671,232.88` atoms. The iterated floors lose a little in each period, so `s_0` is the **smallest integer whose iterated-floor series reaches the budget**: 1,337,671,661 atoms (428 atoms more). `s_0 - 1` falls short (test `v2_initial_subsidy_is_the_smallest_that_reaches_the_budget`). The base issuance therefore reaches exactly 58,590,000 Z0.
-- **End of emission.** The base reaches its budget at height **76,238,800** (period 870, `s_870 = 6` atoms; about 72.5 years at 30 s). The last block pays the remaining 6 atoms exactly. Total issuance is then exactly 63,000,000 Z0, and every later block pays nothing.
-- The tail is tiny: 99.27% of the cap is scheduled by year 20 and 99.94% by year 30. From period 827 (year 68.9) the subsidy is below 50 atoms, and below 10 atoms the development share is 0 (the existing "zero share has no note" rule).
+- **Reset at block 89,280** (the 2027 upgrade, voted December 2026; `BaseReset`). From height 89,280 the subsidy starts over at `r_0 = 892,000,000` atoms (8.92 Z0) and `r_{j+1} = floor(r_j * 74 / 75)`, one step per interval `M` counted from the reset height. Block 89,279 pays 13.10918227 Z0, block 89,280 pays 8.92 Z0. The interval and the 58,590,000 Z0 budget stay, so the cap does not move: the series still ends by paying the remainder of the same budget.
+- **End of emission.** With the reset the base reaches its budget at height **25,421,572** (about 24.2 years at 30 s), while the subsidy is still 0.15570211 Z0: that block pays the remainder exactly. Total issuance is then exactly 63,000,000 Z0, and every later block pays nothing. Without the reset the series would have run to height 76,238,800 (about 72.5 years).
+- 98.16% of the cap is scheduled by year 20.
 
 ### Initial rewards per block (height 1)
 
@@ -243,20 +244,19 @@ A block is sealed by one proof family (SHA256d, Scrypt or QPoW), and its miner r
 - 1,890,000 Z0 (189,000,000,000,000 atoms), issued by the genesis block (height 0) to the launch reserve, unlocked. `EpochSupplyState::issue_block(0, 0)` issues it.
 - Recipient: the launch-reserve capability of `genesis.json` (`z0d genesis --premine`). It is one capability. The protocol places no lock, vesting or spending rule on this output, and the code states no purpose for it beyond the name.
 
-### Cumulative issuance (main, scheduled)
+### Cumulative issuance (main, scheduled, with the reset at 89,280)
 
 | Years (30 s) | Height | Total issued (Z0) | Share of cap | Base part (Z0) | Each founder (Z0) | Base subsidy then (atoms) |
 |---|---:|---:|---:|---:|---:|---:|
 | genesis | 0 | 1,890,000.00000000 | 3.00% | 0 | 0 | 0 |
-| 1 | 1,051,200 | 15,343,451.16884400 | 24.35% | 12,613,451.16673200 | 420,000.00105600 | 1,071,115,632 |
-| 2 | 2,102,400 | 26,081,437.19004000 | 41.40% | 22,511,437.18578000 | 840,000.00211200 | 840,522,343 |
-| 3 | 3,153,600 | 34,688,552.28678000 | 55.06% | 30,278,552.28678000 | 1,260,000 | 659,571,934 |
-| 5 | 5,256,000 | 45,566,374.01974800 | 72.33% | 41,156,374.01974800 | 1,260,000 | 406,151,419 |
-| 8 | 8,409,600 | 54,575,851.88445600 | 86.63% | 50,165,851.88445600 | 1,260,000 | 196,257,686 |
-| 10 | 10,512,000 | 57,812,581.57236000 | 91.77% | 53,402,581.57236000 | 1,260,000 | 120,851,614 |
-| 20 | 21,024,000 | 62,540,730.07628400 | 99.27% | 58,130,730.07628400 | 1,260,000 | 10,699,922 |
-| 30 | 31,536,000 | 62,959,347.99987600 | 99.94% | 58,549,347.99987600 | 1,260,000 | 947,324 |
-| ~72.5 (end) | 76,238,800 | 63,000,000.00000000 | 100% | 58,590,000 | 1,260,000 | 6 |
+| 1 | 1,051,200 | 11,955,327.29664777 | 18.98% | 9,225,327.29453577 | 420,000.00105600 | 779,954,764 |
+| 2 | 2,102,400 | 20,319,198.32096292 | 32.25% | 16,749,198.31673892 | 840,000.00211200 | 663,918,679 |
+| 3 | 3,153,600 | 27,563,721.67709306 | 43.75% | 23,153,721.67709306 | 1,260,000 | 565,145,613 |
+| 5 | 5,256,000 | 37,656,064.63322278 | 59.77% | 33,246,064.63322278 | 1,260,000 | 409,497,545 |
+| 8 | 8,409,600 | 47,831,145.38470109 | 75.92% | 43,421,145.38470109 | 1,260,000 | 252,573,456 |
+| 10 | 10,512,000 | 52,341,589.84366822 | 83.08% | 47,931,589.84366822 | 1,260,000 | 183,011,609 |
+| 20 | 21,024,000 | 61,838,023.21993057 | 98.16% | 57,428,023.21993057 | 1,260,000 | 36,553,844 |
+| ~24.2 (end) | 25,421,572 | 63,000,000.00000000 | 100% | 58,590,000 | 1,260,000 | 15,570,211 |
 
 "Scheduled" counts the whole 30% staking share. Staking budget that nobody claims is never issued (no pool, no redirection, as today), so a chain's issued counter can stay below these numbers and below 63M for ever; the schedule is never stretched to make up for it.
 
