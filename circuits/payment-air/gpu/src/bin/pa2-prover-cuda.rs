@@ -163,6 +163,14 @@ fn gpu_memory() -> (u64, u64) {
     }
 }
 
+/// Stacked height of the suite keys of `mode`.
+fn stacked_height(mode: payment_air::payment::KeyMode) -> usize {
+    match mode {
+        payment_air::payment::KeyMode::D2W => 19,
+        _ => 20,
+    }
+}
+
 fn gib(b: u64) -> String {
     format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
 }
@@ -206,7 +214,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     let auto = device == "auto";
     let started = gpu_ok().and_then(|()| {
-        std::panic::catch_unwind(|| GpuEngine::new(payment_air::params_for(p.mode, 20)))
+        std::panic::catch_unwind(|| GpuEngine::new(payment_air::params_for(p.mode, stacked_height(p.mode))))
             .map_err(|_| "the CUDA engine could not start".to_string())
     });
     let engine = match started {
