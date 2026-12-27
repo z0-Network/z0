@@ -233,6 +233,53 @@ fn shape_cost() {
             );
         }
     }
+    if std::env::var("PA2_PARTS").as_deref() == Ok("1") {
+        use openvm_stark_backend::{pruned_paths, verifier::verify_queries, StarkProtocolConfig};
+        let queries = verify_queries(e.config(), &vk, &proof, &mut e.initial_transcript()).unwrap();
+        let sib = pruned_paths::sent_siblings(&proof, e.config().hasher(), params.whir.leaf, &queries, true).unwrap();
+        let w = &proof.whir_proof;
+        let rows: Vec<usize> = w
+            .initial_round_opened_rows
+            .iter()
+            .enumerate()
+            .map(|(c, q)| if c == pruned_paths::PREP_COMMIT { 0 } else { q.iter().flatten().map(Vec::len).sum() })
+            .collect();
+        let salts: Vec<usize> = w.initial_round_salts.iter().map(|q| q.iter().map(Vec::len).sum()).collect();
+        let later: Vec<usize> = w.codeword_opened_values.iter().map(|r| r.iter().map(Vec::len).sum()).collect();
+        let later_salts: Vec<usize> = w.codeword_salts.iter().map(|r| r.iter().map(Vec::len).sum()).collect();
+        let openings: usize = proof.batch_constraint_proof.column_openings.iter().flatten().map(Vec::len).sum();
+        let qn: Vec<usize> = queries.iter().map(Vec::len).collect();
+        eprintln!(
+            "parts queries {qn:?} rows_base {rows:?} salts_base {salts:?} later_ext {later:?} later_salts_ext {later_salts:?} \
+             siblings {sib:?} openings_ext {openings} sumcheck {} ood {}",
+            w.whir_sumcheck_polys.len(),
+            w.ood_values.len(),
+        );
+        let polys = |r: &Vec<Vec<_>>| r.iter().map(Vec::len).sum::<usize>();
+        let z = &proof.zk;
+        let (k_steps, k_polys, k_claims) = z.keccak.as_ref().map_or((0, 0, 0), |k| {
+            (k.steps.len(), k.steps.iter().map(|s| polys(&s.round_polys)).sum(), k.steps.iter().map(|s| s.claims.len()).sum())
+        });
+        let g_polys: usize = z.gkr_steps.iter().map(|s| polys(&s.round_polys)).sum();
+        let g_claims: usize = z.gkr_steps.iter().map(|s| s.claims.len() + 2).sum();
+        let b = &proof.batch_constraint_proof;
+        let st = &proof.stacking_proof;
+        eprintln!(
+            "parts2 keccak steps {k_steps} polys_ext {k_polys} claims_ext {k_claims} logup steps {} polys_ext {g_polys} \
+             claims_ext {g_claims} batch terms_ext {} univ_ext {} polys_ext {} stack univ_ext {} polys_ext {} openings_ext {}",
+            z.gkr_steps.len(),
+            b.numerator_term_per_air.len() + b.denominator_term_per_air.len(),
+            b.univariate_round_coeffs.len(),
+            polys(&b.sumcheck_round_polys),
+            st.univariate_round_coeffs.len(),
+            st.sumcheck_round_polys.len() * 2,
+            polys(&st.stacking_openings),
+        );
+        if let Some(k) = &z.keccak {
+            let per: Vec<String> = k.steps.iter().map(|s| format!("{}x{}+{}", s.round_polys.len(), s.round_polys.first().map_or(0, Vec::len), s.claims.len())).collect();
+            eprintln!("parts3 keccak {}", per.join(" "));
+        }
+    }
     let refereed = refereed_estimate(&params).security_bits;
     let est = PqEstimate::estimate_for_vk(&vk, openvm_stark_sdk::config::pq::p24_hash_spec(), PqTarget::QROM_128);
     let queries: Vec<usize> = vk.inner.params.whir.rounds.iter().map(|r| r.num_queries).collect();
