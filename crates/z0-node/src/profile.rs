@@ -423,6 +423,26 @@ pub mod rules {
     #[cfg(feature = "one-day")]
     pub const PA2_MAIN_D2G8: SuitePackage = SuitePackage { name: "PA2-MAIN-D2G8", keys: "payment-suites/pa2-main-d2g8", manifest_sha3_512: PA2_TEST_D2G8.manifest_sha3_512 };
 
+    /// PA2-MAIN-D2W: the suite 4 shapes on the circuit of kind `pa2-d2w-pqzk` (one sponge for
+    /// the wide rates, the ML-DSA and ML-KEM product AIRs in the row layout) with rate 1/16 and
+    /// folding factor 3 at stacked height 2^19. Export:
+    /// `export_keys d2w <dir> --maturity 20160 --note 3 <suite 4 shapes, each @19>`.
+    #[cfg(not(feature = "one-day"))]
+    pub const PA2_MAIN_D2W: SuitePackage = SuitePackage {
+        name: "PA2-MAIN-D2W",
+        keys: "payment-suites/pa2-main-d2w",
+        manifest_sha3_512: "f55e033526f3d5b5b84a471d112c928f753d1aebfe17848620d46b28517de493b08ed2455bbad70167f14d9f4a9d4dbaa2a95bdec8ef43edb3eb3bd8a2243574",
+    };
+    /// PA2-TEST-D2W: the same shapes with test's reward maturity 2,880.
+    pub const PA2_TEST_D2W: SuitePackage = SuitePackage {
+        name: "PA2-TEST-D2W",
+        keys: "payment-suites/pa2-test-d2w",
+        manifest_sha3_512: "2a4a016cec46d4bd0660f50290a2420260d907430a171e5a7e912cedc05f7bb4243e08c558ce64231ff2097f7c6450d2e77067319d690836c80f8344ded03338",
+    };
+    /// One-day build: main takes the PA2-TEST-D2W package under the main names.
+    #[cfg(feature = "one-day")]
+    pub const PA2_MAIN_D2W: SuitePackage = SuitePackage { name: "PA2-MAIN-D2W", keys: "payment-suites/pa2-main-d2w", manifest_sha3_512: PA2_TEST_D2W.manifest_sha3_512 };
+
     /// A payment suite fork of main and test: the new suite, its key packages, its activation
     /// height and the retirement height of the suite it replaces. A release that ships a fork
     /// appends it to [`PAYMENT_FORKS`] with heights above the tip at release time.
@@ -449,19 +469,33 @@ pub mod rules {
         pub const fn batch(activation_height: u64, retirement_height: Option<u64>) -> Self {
             Self { suite: 4, kind: "pa2-d2g-pqzk", main: PA2_MAIN_D2G8, test: PA2_TEST_D2G8, activation_height, retires: 3, retirement_height }
         }
+
+        /// The fork to suite 5: the suite 4 shapes on the row layout circuit (PA2-MAIN-D2W),
+        /// replacing suite 4.
+        pub const fn rows(activation_height: u64, retirement_height: Option<u64>) -> Self {
+            Self { suite: 5, kind: "pa2-d2w-pqzk", main: PA2_MAIN_D2W, test: PA2_TEST_D2W, activation_height, retires: 4, retirement_height }
+        }
     }
 
     /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
     /// payment window later; suite 4 from the height of release 2.0.0 ([`WEEKLY_KEYS_FROM`]),
-    /// suite 3 retired one payment window after it.
+    /// suite 3 retired one payment window after it; suite 5 from the rules of the 2027 upgrade
+    /// ([`ROWS_HEIGHT`]), suite 4 retired one payment window after it.
     pub const PAYMENT_FORKS: &[PaymentForkRule] = match WEEKLY_KEYS_FROM {
-        Some(h) => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)), PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW))],
+        Some(h) => &[
+            PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)),
+            PaymentForkRule::batch(h, Some(h + PAYMENT_WINDOW)),
+            PaymentForkRule::rows(ROWS_HEIGHT, Some(ROWS_HEIGHT + PAYMENT_WINDOW)),
+        ],
         None => &[PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW))],
     };
 
     /// The height of the hard fork: the payment suite fork (suite 3 accepted from here, suite 2
     /// retired one payment window later) and the merged-mining lock start together.
     pub const FORK_HEIGHT: u64 = 18_750;
+
+    /// First height of payment suite 5: the rules height of the 2027 upgrade.
+    pub const ROWS_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
 
     /// The aggregation rule of main and test: the root suite, its key packages, its
     /// activation height and size cap, and the leaf suites the root key covers.
@@ -508,7 +542,7 @@ pub mod rules {
 
     /// What is not final about the proofs of this build. Printed by z0d at start.
     pub const PROOF_NOTICE: &str =
-        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 1.6 MB each (suite 3), not aggregated";
+        "proofs are zero-knowledge, PQ128 (fork-pq128-zk-m5pre-k2-list4) under the list-decoding bound of BCHKS25, not yet refereed, about 117 bits under refereed bounds, 1.4 to 1.6 MB each (suite 4), 1.0 to 1.4 MB from block 60,480 (suite 5), not aggregated";
 }
 
 /// The pinned payment and stake packages of main ([`rules::PA2_MAIN`], [`rules::SA2_MAIN`]) and

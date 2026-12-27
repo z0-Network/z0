@@ -202,7 +202,7 @@ fn fork_schedule_checks() {
 #[test]
 fn main_and_test_take_forks_only_from_the_release() {
     let table = z0_node::profile::rules::PAYMENT_FORKS;
-    assert_eq!(table.len(), 1 + usize::from(z0_node::profile::rules::WEEKLY_KEYS_FROM.is_some()));
+    assert_eq!(table.len(), 1 + 2 * usize::from(z0_node::profile::rules::WEEKLY_KEYS_FROM.is_some()));
     assert_eq!((table[0].suite, table[0].activation_height), (3, z0_node::profile::rules::FORK_HEIGHT));
     assert_eq!(z0_node::profile::rules::AUX_LOCK_HEIGHT, Some(z0_node::profile::rules::FORK_HEIGHT), "one height for both rules");
     assert_eq!(z0_node::profile::fork_pins(z0_node::profile::Profile::Main).len(), table.len());

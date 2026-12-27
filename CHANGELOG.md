@@ -7,6 +7,13 @@ are listed with the height or genesis at which they take effect.
 
 ### Changed
 
+- Payments: suite 5 (package `PA2-MAIN-D2W`, kind `pa2-d2w-pqzk`) from block 60,480 (the 2 January 2027 network upgrade) with the
+  shapes of suite 4 and smaller proofs: 987 KB instead of 1,373 KB for a payment to one
+  recipient with change, 1,072 KB instead of 1,431 KB for two inputs, 1,433 KB instead of
+  1,607 KB for eight. The circuit hashes the wider sponge rates in one sponge and lays the
+  ML-DSA and ML-KEM products out down the rows; the proofs use rate 1/16 with folding factor 3.
+  The security target, keys, addresses and notes are unchanged, and proving takes no longer
+  than with suite 4. Suite 4 payments are refused from block 60,960.
 - Staking: from block 63,360 (epoch 22, 3 January 2027) a claim is paid for the finality
   votes behind it, counted from block 60,480 (the 2 January 2027 network upgrade). The attestation names one of the bond's voting keys, and the
   reward is at most the full share times the fraction of the epoch's key periods in which

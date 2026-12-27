@@ -232,6 +232,18 @@ Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` 
 
 Addresses, subaddresses, the API and confirmations stay the same.
 
+## 12. Upgrading to the January 2027 release
+
+The upgrade at block 60,480 adds payment suite 5 (smaller proofs, same shapes). Withdrawals
+cross it in two steps, as at 2.0.0:
+
+1. Before block 60,480: replace the binaries and copy the suite directories as above. Add
+   `--pa2-suite 4` to the wallet server so a restart before the next step keeps the current suite.
+2. After block 60,480 and before block 60,960: restart the wallet server with
+   `--pa2-keys <payment-suites>/pa2-main-d2w`, a new `--pa2-cache` directory and without
+   `--pa2-suite`. It then proves with suite 5. From block 60,960 the node refuses suite 4
+   payments.
+
 ## 12. Upgrading to 1.2.0
 
 Replace `z0d` with the 1.2.0 binary before block 60,000 and restart it. Nothing else changes for
