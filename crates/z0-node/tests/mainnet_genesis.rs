@@ -64,9 +64,11 @@ fn weekly_keys_on_main_are_a_compiled_rule_outside_the_tag() {
     with.finality.as_mut().unwrap().weekly_from = Some(fork + week);
     assert_eq!(hex(&with.validation_tag()), MAIN_TAG);
     assert!(profile::check(&with).is_err());
-    // Suite 4 starts at the upgrade too, above the fork floor, outside the tag.
+    // Suite 4 starts at the upgrade too and suite 5 with the 2027 rules, above the fork floor,
+    // outside the tag.
     let forks = main.payment_forks().unwrap();
-    assert_eq!(forks.last().map(|f| (f.suite.suite, f.suite.activation_height)), Some((4, fork)));
+    let at = |n| forks.iter().find(|f| f.suite.suite == n).map(|f| f.suite.activation_height);
+    assert_eq!((at(4), at(5)), (Some(fork), Some(z0_ledger::z0_core::RULES_HEIGHT)));
     assert!(forks.iter().all(|f| f.suite.activation_height > rules::FORK_FLOOR));
     // Dev networks keep the file's value.
     let mut dev = NetworkParams::dev(1_900_000_000);
