@@ -311,6 +311,66 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BasemulAir {
     }
 }
 
+/// Row per pair index and output polynomial under feature `basemul-rows`. Preprocessed
+/// `[p, gamma_p, real, first, step, a_id, a_stride, out_id, pid_base(o)]`: the row multiplies the inputs of POLY
+/// ids `a_id + a_stride * j` (row `out` of A^T, or t^) by y^, received on the first of the five rows
+/// of each pair and carried down. Main: `y[4][2]`, `a[4][2]`, the four products, the output.
+#[cfg(feature = "basemul-rows")]
+#[derive(Clone, Debug)]
+pub struct BasemulRowsAir {
+    pub prep: Prep,
+}
+#[cfg(feature = "basemul-rows")]
+pub const BR_WIDTH: usize = 16 + BM_PRODW * KK + BM_OUTW;
+#[cfg(feature = "basemul-rows")]
+const BR_PREP: usize = 9;
+#[cfg(feature = "basemul-rows")]
+base_air!(BasemulRowsAir, BR_WIDTH);
+
+#[cfg(feature = "basemul-rows")]
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BasemulRowsAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let m = rows_of::<AB>(&builder.main(), 0);
+        let n = rows_of::<AB>(&builder.main(), 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let (pp, gam, real, first, step) = (p[0].clone(), p[1].clone(), p[2].clone(), p[3].clone(), p[4].clone());
+        let (a_id, a_stride, out_id, pbase) = (p[5].clone(), p[6].clone(), p[7].clone(), p[8].clone());
+        let idx = |e: usize| pp.clone() * c(2) + c(e as u64);
+        let pb = PermutationCheckBus::new(POLY_BUS);
+        let rb = range_bus();
+        let y = |j: usize, e: usize| m[2 * j + e].clone();
+        let a = |j: usize, e: usize| m[8 + 2 * j + e].clone();
+        for j in 0..KK {
+            for e in 0..2 {
+                pb.receive(builder, [pbase.clone() + c((pid_y(0, j) - pid_base(0)) as u64), c(KEM_NTT_OUT as u64), idx(e), y(j, e)], first.clone());
+                builder.assert_zero(step.clone() * (n[2 * j + e].clone() - y(j, e)));
+                let id = a_id.clone() + a_stride.clone() * c(j as u64);
+                pb.receive(builder, [id, c(0), idx(e), a(j, e)], real.clone());
+            }
+        }
+        let (mut s0, mut s1) = (AB::Expr::ZERO, AB::Expr::ZERO);
+        for j in 0..KK {
+            let g = &m[16 + BM_PRODW * j..16 + BM_PRODW * (j + 1)];
+            builder.assert_eq(a(j, 1) * y(j, 1), g[0].clone() * c(Q) + g[1].clone());
+            rb.range_check(g[0].clone(), 12).eval(builder, real.clone());
+            eval_canon(builder, MP, g[1].clone(), &g[2..6], real.clone());
+            s0 += a(j, 0) * y(j, 0) + g[1].clone() * gam.clone();
+            s1 += a(j, 0) * y(j, 1) + a(j, 1) * y(j, 0);
+        }
+        let g = &m[16 + BM_PRODW * KK..];
+        builder.assert_eq(s0, (g[0].clone() + g[1].clone() * c(256)) * c(Q) + g[2].clone());
+        builder.assert_eq(s1, (g[3].clone() + g[4].clone() * c(256)) * c(Q) + g[5].clone());
+        for x in [0, 1, 3, 4] {
+            rb.range_check(g[x].clone(), 8).eval(builder, real.clone());
+        }
+        eval_canon(builder, MP, g[2].clone(), &g[6..10], real.clone());
+        eval_canon(builder, MP, g[5].clone(), &g[10..14], real.clone());
+        pb.send(builder, [out_id.clone(), c(0), idx(0), g[2].clone()], real.clone());
+        pb.send(builder, [out_id, c(0), idx(1), g[5].clone()], real);
+    }
+}
+
 // ------------------------------------------------------------------------------------------
 // Compress + ByteEncode: row per 8 coefficients of one polynomial.
 // Per coefficient: [w, e, kx, xg(4), y, rem, rem2, inv, wy, bits(d)] (+ x = xg[0]).
@@ -647,7 +707,73 @@ pub fn build_kem_airs(
         traces.push((RowMajorMatrix::new(vals, CBD_WIDTH), vec![]));
     }
 
-    // basemul
+    // basemul, one row per pair index and output polynomial
+    #[cfg(feature = "basemul-rows")]
+    {
+        let mut prep = Prep::new(BR_PREP);
+        let mut vals = vec![];
+        for out in outs {
+            let (o, en) = (out.o, out.en);
+            for pp in 0..128 {
+                let gm = gamma(pp);
+                for out in 0..5 {
+                    let (a_id, a_stride, out_id) =
+                        if out < 4 { (pid_a(o, 0, out), 4, pid_u(o, out)) } else { (pid_t(o, 0), 1, pid_v(o)) };
+                    prep.push(&[pp as u32, gm as u32, 1, (out == 0) as u32, (out < 4) as u32, a_id, a_stride, out_id, pid_base(o)]);
+                    let mut row = vec![F::ZERO; BR_WIDTH];
+                    let (mut s0, mut s1) = (0u64, 0u64);
+                    for j in 0..KK {
+                        let (b0, b1) = (en.y_hat[j][2 * pp], en.y_hat[j][2 * pp + 1]);
+                        let (a0, a1) = if out < 4 {
+                            (en.a_hat[j][out][2 * pp], en.a_hat[j][out][2 * pp + 1])
+                        } else {
+                            (en.t_hat[j][2 * pp], en.t_hat[j][2 * pp + 1])
+                        };
+                        row[2 * j] = F::from_u64(b0);
+                        row[2 * j + 1] = F::from_u64(b1);
+                        row[8 + 2 * j] = F::from_u64(a0);
+                        row[8 + 2 * j + 1] = F::from_u64(a1);
+                        let pr = a1 * b1;
+                        let (k, t) = (pr / Q, pr % Q);
+                        cnt(rc, k as i64, 12);
+                        let g = 16 + BM_PRODW * j;
+                        row[g] = F::from_u64(k);
+                        row[g + 1] = F::from_u64(t);
+                        let cg = canon_small(rc, t);
+                        row[g + 2..g + 6].copy_from_slice(&cg);
+                        s0 += a0 * b0 + t * gm;
+                        s1 += a0 * b1 + a1 * b0;
+                    }
+                    let g = 16 + BM_PRODW * KK;
+                    let (k0, c0, k1, c1) = (s0 / Q, s0 % Q, s1 / Q, s1 % Q);
+                    for (x, v) in [(0, k0 & 255), (1, k0 >> 8), (3, k1 & 255), (4, k1 >> 8)] {
+                        row[g + x] = F::from_u64(v);
+                        cnt(rc, v as i64, 8);
+                    }
+                    row[g + 2] = F::from_u64(c0);
+                    row[g + 5] = F::from_u64(c1);
+                    let cg0 = canon_small(rc, c0);
+                    let cg1 = canon_small(rc, c1);
+                    row[g + 6..g + 10].copy_from_slice(&cg0);
+                    row[g + 10..g + 14].copy_from_slice(&cg1);
+                    let want = if out < 4 { &en.u_hat[out] } else { &en.v_hat };
+                    debug_assert_eq!((c0, c1), (want[2 * pp], want[2 * pp + 1]));
+                    vals.extend(row);
+                }
+            }
+        }
+        // padding repeats the first row with real, first and step off
+        let h = prep.height();
+        let prow: Vec<u32> = prep.values[..BR_PREP].to_vec();
+        let mrow: Vec<F> = vals[..BR_WIDTH].to_vec();
+        for _ in h..h.next_power_of_two() {
+            prep.push(&[prow[0], prow[1], 0, 0, 0, prow[5], prow[6], prow[7], prow[8]]);
+            vals.extend_from_slice(&mrow);
+        }
+        airs.push(Arc::new(BasemulRowsAir { prep }));
+        traces.push((RowMajorMatrix::new(vals, BR_WIDTH), vec![]));
+    }
+    #[cfg(not(feature = "basemul-rows"))]
     {
         let mut prep = Prep::new(BM_PREP);
         let mut vals = vec![];

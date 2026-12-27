@@ -34,6 +34,7 @@ pqzk = []
 shared-sponge = ["payment-air/shared-sponge"]
 hint-rows = ["payment-air/hint-rows"]
 pointwise-rows = ["payment-air/pointwise-rows"]
+basemul-rows = ["payment-air/basemul-rows"]
 
 [dev-dependencies]
 # examples/verify_bench (span timings of the verifier)
