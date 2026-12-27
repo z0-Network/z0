@@ -533,6 +533,76 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for PointwiseAir {
     }
 }
 
+/// Row per coefficient index and row `r` of A under feature `pointwise-rows`. Preprocessed
+/// `[i, u, real, r, first, step]` (`first` = `r == 0`, `step` = `r + 1 < K`). Main: `z_s` and `c`
+/// (received on the first row, carried down), `A[r][s]`, `t1[r]` as `[x, x0, x1]`, the `L + 1`
+/// products and the sum of row `r`.
+#[cfg(feature = "pointwise-rows")]
+#[derive(Clone, Debug)]
+pub struct PointwiseRowsAir {
+    pub prep: Prep,
+    pub t_stage: u32,
+}
+#[cfg(feature = "pointwise-rows")]
+const PR_IN: usize = 2 * L + 2;
+#[cfg(feature = "pointwise-rows")]
+pub const PR_WIDTH: usize = INW * PR_IN + MULW * (L + 1) + SUMW;
+#[cfg(feature = "pointwise-rows")]
+base_air!(PointwiseRowsAir, PR_WIDTH, prep);
+
+#[cfg(feature = "pointwise-rows")]
+impl<AB: InteractionBuilder + PairBuilder> Air<AB> for PointwiseRowsAir {
+    fn eval(&self, builder: &mut AB) {
+        let p = rows_of::<AB>(&builder.preprocessed(), 0);
+        let m = rows_of::<AB>(&builder.main(), 0);
+        let n = rows_of::<AB>(&builder.main(), 1);
+        let c = |v: u64| AB::Expr::from_u64(v);
+        let idx = p[0].clone();
+        let poff = p[1].clone() * c(DSA_INST as u64);
+        let (real, r, first, step) = (p[2].clone(), p[3].clone(), p[4].clone(), p[5].clone());
+        let rb = range_bus();
+        let pb = PermutationCheckBus::new(POLY_BUS);
+        // inputs 0..L: z_s, L: c, L+1..2L+1: A[r][s], 2L+1: t1[r]
+        for j in 0..PR_IN {
+            let (x, x0, x1) = (m[INW * j].clone(), m[INW * j + 1].clone(), m[INW * j + 2].clone());
+            builder.assert_eq(x.clone(), x0.clone() + x1.clone() * c(4096));
+            let once = j <= L;
+            let count = if once { first.clone() } else { real.clone() };
+            rb.range_check(x0.clone(), 12).eval(builder, count.clone());
+            rb.range_check(x1.clone(), 11).eval(builder, count.clone());
+            if once {
+                builder.assert_zero(step.clone() * (n[INW * j + 1].clone() - x0));
+                builder.assert_zero(step.clone() * (n[INW * j + 2].clone() - x1));
+            }
+            let (poly, stage) = if j < L {
+                (c((POLY_Z + j as u32) as u64), NTT_OUT)
+            } else if j == L {
+                (c(POLY_C as u64), NTT_OUT)
+            } else if j < 2 * L + 1 {
+                (c((D2_POLY_A + (j - L - 1) as u32) as u64) + r.clone() * c(L as u64), D2_STAGE)
+            } else {
+                (c(D2_POLY_T as u64) + r.clone(), self.t_stage)
+            };
+            pb.receive(builder, [poly + poff.clone(), c(stage as u64), idx.clone(), x], count);
+        }
+        let limbs = |j: usize| -> [AB::Expr; 2] { [m[INW * j + 1].clone(), m[INW * j + 2].clone()] };
+        let pbase = INW * PR_IN;
+        let sbase = pbase + MULW * (L + 1);
+        let mut acc = AB::Expr::ZERO;
+        for s in 0..L {
+            let g = &m[pbase + MULW * s..pbase + MULW * (s + 1)];
+            acc += eval_mul(builder, limbs(L + 1 + s), limbs(s), g, real.clone());
+        }
+        let g = &m[pbase + MULW * L..pbase + MULW * (L + 1)];
+        let u = eval_mul(builder, limbs(L), limbs(2 * L + 1), g, real.clone());
+        let sg = &m[sbase..sbase + SUMW];
+        builder.assert_eq(sg[1].clone(), acc + c(Q) - u - sg[0].clone() * c(Q));
+        rb.range_check(sg[0].clone(), 3).eval(builder, real.clone());
+        eval_canon(builder, MP, sg[1].clone(), &sg[2..6], real.clone());
+        pb.send(builder, [c(POLY_W as u64) + r + poff, c(0), idx, sg[1].clone()], real);
+    }
+}
+
 // ==========================================================================================
 // UseHint + w1Encode
 
@@ -744,6 +814,31 @@ pub fn dsa_poly(u: usize, id: u32) -> u32 {
 
 /// Pad to a power of two by repeating row 0 with the preprocessed `real` column set to 0 (the
 /// AIR gates every interaction by `real` and has no transition constraints).
+/// Product gadget values of `a*b = k*q + t` into `g` (range counts included); returns `t`.
+#[cfg(feature = "pointwise-rows")]
+fn pw_mul(rc: &VariableRangeCheckerChip, g: &mut [F], a: u64, b: u64) -> u64 {
+    let prod = a * b;
+    let (k, t) = (prod / Q, prod % Q);
+    let (a0, a1, b0, b1) = ((a & 4095) as i64, (a >> 12) as i64, (b & 4095) as i64, (b >> 12) as i64);
+    let (k0, k1, t0, t1) = ((k & 4095) as i64, (k >> 12) as i64, (t & 4095) as i64, (t >> 12) as i64);
+    let (q0, q1) = ((Q & 4095) as i64, (Q >> 12) as i64);
+    let c0 = (a0 * b0 - k0 * q0 - t0) / 4096;
+    let c1 = (a0 * b1 + a1 * b0 - k0 * q1 - k1 * q0 - t1 + c0) / 4096;
+    cnt(rc, k0, 12);
+    cnt(rc, k1, 11);
+    cnt(rc, c0 + 4096, 13);
+    cnt(rc, c1 + 8192, 14);
+    let cg = canon_count(rc, t);
+    g[0] = fe(k0);
+    g[1] = fe(k1);
+    for x in 0..4 {
+        g[2 + x] = F::from_u64(cg[x]);
+    }
+    g[6] = fe(c0);
+    g[7] = fe(c1);
+    t
+}
+
 fn pad_rows(prep: &mut Prep, vals: &mut Vec<F>, width: usize, real_col: usize) {
     let h = prep.height();
     let target = h.next_power_of_two().max(1);
@@ -781,7 +876,7 @@ pub fn build_mldsa_airs(
     let mut sib_vals = vec![];
     let mut cm_prep = Prep::new(3);
     let mut cm_vals = vec![];
-    let mut pw_prep = Prep::new(3);
+    let mut pw_prep = Prep::new(if cfg!(feature = "pointwise-rows") { 6 } else { 3 });
     let mut pw_vals = vec![];
     let mut uh_prep = Prep::new(UH_PREP);
     let mut uh_vals = vec![];
@@ -991,6 +1086,45 @@ pub fn build_mldsa_airs(
         }
 
         // ---------------- pointwise ----------------
+        #[cfg(feature = "pointwise-rows")]
+        for i in 0..256 {
+            for r in 0..K {
+                pw_prep.push(&[i as u32, uu, 1, r as u32, (r == 0) as u32, (r + 1 < K) as u32]);
+                let mut row = vec![F::ZERO; PR_WIDTH];
+                let mut input = vec![0u64; PR_IN];
+                for s in 0..L {
+                    input[s] = z_hat[s][i];
+                    input[L + 1 + s] = inp.a_hat[r][s][i];
+                }
+                input[L] = c_hat[i];
+                input[2 * L + 1] = inp.t1_2d_hat[r][i];
+                for (j, &x) in input.iter().enumerate() {
+                    let l = if j > L || r == 0 { split(rc, x as i64, 11) } else { [(x & 4095) as i64, (x >> 12) as i64] };
+                    row[INW * j] = F::from_u64(x);
+                    row[INW * j + 1] = fe(l[0]);
+                    row[INW * j + 2] = fe(l[1]);
+                }
+                let pbase = INW * PR_IN;
+                let mut acc = 0u64;
+                for s in 0..L {
+                    acc += pw_mul(rc, &mut row[pbase + MULW * s..pbase + MULW * (s + 1)], input[L + 1 + s], input[s]);
+                }
+                let uu2 = pw_mul(rc, &mut row[pbase + MULW * L..pbase + MULW * (L + 1)], input[L], input[2 * L + 1]);
+                let total = acc + Q - uu2;
+                let (kk, wv) = (total / Q, total % Q);
+                debug_assert_eq!(wv, w_in[r][i]);
+                cnt(rc, kk as i64, 3);
+                let cg = canon_count(rc, wv);
+                let g = &mut row[pbase + MULW * (L + 1)..];
+                g[0] = F::from_u64(kk);
+                g[1] = F::from_u64(wv);
+                for x in 0..4 {
+                    g[2 + x] = F::from_u64(cg[x]);
+                }
+                pw_vals.extend(row);
+            }
+        }
+        #[cfg(not(feature = "pointwise-rows"))]
         for i in 0..256 {
             pw_prep.push(&[i as u32, uu, 1]);
             let mut row = vec![F::ZERO; PW_WIDTH];
@@ -1134,9 +1268,25 @@ pub fn build_mldsa_airs(
         traces.push((RowMajorMatrix::new(cm_vals, 3), vec![]));
     }
     {
-        pad_rows(&mut pw_prep, &mut pw_vals, PW_WIDTH, 2);
-        airs.push(Arc::new(PointwiseAir { prep: pw_prep, t_stage }));
-        traces.push((RowMajorMatrix::new(pw_vals, PW_WIDTH), vec![]));
+        #[cfg(not(feature = "pointwise-rows"))]
+        {
+            pad_rows(&mut pw_prep, &mut pw_vals, PW_WIDTH, 2);
+            airs.push(Arc::new(PointwiseAir { prep: pw_prep, t_stage }));
+            traces.push((RowMajorMatrix::new(pw_vals, PW_WIDTH), vec![]));
+        }
+        #[cfg(feature = "pointwise-rows")]
+        {
+            // padding repeats the first row with real, first and step off
+            let h = pw_prep.height();
+            let prow: Vec<u32> = pw_prep.values[..pw_prep.width].to_vec();
+            let mrow: Vec<F> = pw_vals[..PR_WIDTH].to_vec();
+            for _ in h..h.next_power_of_two() {
+                pw_prep.push(&[prow[0], prow[1], 0, prow[3], 0, 0]);
+                pw_vals.extend_from_slice(&mrow);
+            }
+            airs.push(Arc::new(PointwiseRowsAir { prep: pw_prep, t_stage }));
+            traces.push((RowMajorMatrix::new(pw_vals, PR_WIDTH), vec![]));
+        }
     }
     {
         let h = uh_prep.height();

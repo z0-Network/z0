@@ -54,6 +54,8 @@ keccak-gkr = ["pqzk"]
 shared-sponge = ["keccak-gkr"]
 # signature hints checked one position per row (new keys, not a suite yet)
 hint-rows = ["pqzk"]
+# pointwise products one row of A per row (new keys, not a suite yet)
+pointwise-rows = ["pqzk"]
 
 [profile.release]
 debug = 1
