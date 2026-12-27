@@ -7,8 +7,8 @@ are listed with the height or genesis at which they take effect.
 
 ### Changed
 
-- Staking: from block 89,280 (the 12 January 2027 network upgrade) a claim is paid for the
-  finality votes behind it. The attestation names one of the bond's voting keys, and the
+- Staking: from block 63,360 (epoch 22, 3 January 2027) a claim is paid for the finality
+  votes behind it, counted from block 60,480 (the 2 January 2027 network upgrade). The attestation names one of the bond's voting keys, and the
   reward is at most the full share times the fraction of the epoch's key periods in which
   that key voted: all of them for the whole reward, none for nothing. A bond whose keys cast
   no vote in an epoch has nothing to claim for it. Wallets and voters pay the whole reward to
@@ -19,6 +19,9 @@ are listed with the height or genesis at which they take effect.
 - Staking: claims for an epoch stay open for seven epochs from block 60,480, so a wallet
   opened once a week collects every day's reward.
 - Finality: a weekly key registered during its own week votes from the next epoch.
+- Fork choice: from block 60,480 an equal score between two QPoW tips goes to the one on the
+  newer Quantus parent (`TIE_RANK_HEIGHT`); the emission reset and the parent split stay at
+  block 89,280.
 
 ### Fixed
 

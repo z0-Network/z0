@@ -933,6 +933,10 @@ impl NetworkParams {
                 _ => 0,
             },
             parent_split_height: self.parent_split_height().ok().flatten().unwrap_or(0),
+            tie_rank_height: match self.profile.as_ref().map(|p| p.name.as_str()) {
+                Some("main" | "test") => crate::profile::rules::TIE_RANK_HEIGHT,
+                _ => self.parent_split_height().ok().flatten().unwrap_or(0),
+            },
             aux_chain_id: self.aux_chain_id,
             // 60 s on dev rules; 30 s (90 s per family) on mainnet rules.
             block_spacing: self.emission().block_target_seconds,

@@ -260,9 +260,9 @@ impl HeaderChain {
     /// From the states a wallet file holds ([`Self::saved`]); `None` when they are not a
     /// chain under these rules (the caller starts again at the genesis).
     pub fn restore(rules: LightRules, saved: &[String]) -> Option<Self> {
-        let split = rules.work.parent_split_height;
-        // Version 3 states carry no tie rank: kept only below the parent split height.
-        let decode = |b: Vec<u8>| HeaderState::from_bytes(&b).filter(|s| b[0] != 3 || split == 0 || s.height < split);
+        let from = rules.work.tie_rank_height;
+        // Version 3 states carry no tie rank: kept only below the tie rank height.
+        let decode = |b: Vec<u8>| HeaderState::from_bytes(&b).filter(|s| b[0] != 3 || from == 0 || s.height < from);
         let states: Vec<HeaderState> = saved.iter().map(|s| hex::decode(s).ok().and_then(decode)).collect::<Option<_>>()?;
         let first = states.first()?;
         let n = rules.work.families.len();

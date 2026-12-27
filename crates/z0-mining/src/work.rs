@@ -130,6 +130,9 @@ pub struct WorkParams {
     /// First height of the parent reward split (`treasury::split_miner_ppm`): from it the parent
     /// miners keep a rising share and the treasury the rest. 0 = no split.
     pub parent_split_height: u64,
+    /// First height of the fork-choice tie rank (`headers::tie_rank`): from it an equal score
+    /// between two QPoW tips goes to the newer Quantus parent. 0 = never.
+    pub tie_rank_height: u64,
     /// External-revenue treasury rule (SOAP: 100% of the parent miner revenue, see `treasury`).
     pub treasury: TreasuryParams,
 }

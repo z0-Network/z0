@@ -46,6 +46,7 @@ fn params() -> WorkParams {
         rules_v2_height: 0,
         treasury_end_height: 0,
         parent_split_height: 0,
+        tie_rank_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }

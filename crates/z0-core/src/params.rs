@@ -13,8 +13,9 @@
 //! * from [`UPGRADE_HEIGHT`] (the 2027 upgrade, voted December 2026) the base subsidy restarts
 //!   at 8.92 Z0 and drops 1/75 per interval ([`BaseReset`]). The interval and the budget stay,
 //!   so the cap does not move; the scheduled issuance is piecewise and the clip is unchanged;
-//! * from the same height a staking claim names the bond's finality voting key and is paid
-//!   for the key periods that key voted in the epoch before (`duty_weighted_claims_from`).
+//! * from [`RULES_HEIGHT`] the claim window is seven epochs, and from the epoch after it a
+//!   staking claim names the bond's finality voting key and is paid for the key periods that
+//!   key voted in the epoch before (`duty_weighted_claims_from`).
 //!
 //! Every amount is a pure function of the height. Block time and every interval are fields of
 //! the profile; the logic never assumes 30 s. Rewards are defined per block, so a change of the
@@ -50,15 +51,20 @@ pub enum RecipientSlot {
     Capability(&'static [u8]),
 }
 
-/// Height of the next network upgrade: the emission reset and the parent reward split
-/// activate here, together: 12 January 2027 00:00 UTC on the 30 s schedule.
+/// Height of the emission reset and the parent reward split: 12 January 2027 00:00 UTC on the
+/// 30 s schedule.
 pub const UPGRADE_HEIGHT: u64 = 89_280;
 
-/// First height of the long staking claim window on main (2 January 2027, the start of epoch
-/// 21): claims for an epoch stay open for [`crate::LONG_CLAIM_WINDOW_EPOCHS`] epochs instead
-/// of one, so a wallet opened once a week collects every day. An epoch whose one-epoch window
-/// is still open at this height gets the long window too.
-pub const LONG_CLAIM_WINDOW_FROM: u64 = 60_480;
+/// Height of the other rules of the 2027 upgrade: 2 January 2027 00:00 UTC, the start of epoch
+/// 21 and of the first week with weekly keys. The long claim window, votes counted towards
+/// claims, the fork-choice tie rank and the new payment circuit start here.
+pub const RULES_HEIGHT: u64 = 60_480;
+
+/// First height of the long staking claim window on main: claims for an epoch stay open for
+/// [`crate::LONG_CLAIM_WINDOW_EPOCHS`] epochs instead of one, so a wallet opened once a week
+/// collects every day. An epoch whose one-epoch window is still open at this height gets the
+/// long window too.
+pub const LONG_CLAIM_WINDOW_FROM: u64 = RULES_HEIGHT;
 
 /// A restart of a geometric base schedule: from `height` the base subsidy starts over at
 /// `initial_atoms` and drops by `ratio` per interval. The interval and the budget stay the
@@ -199,7 +205,8 @@ const MAIN: EmissionParams = EmissionParams {
     staking_activation_epochs: MAIN_TIMING.1,
     staking_unlock_lag_epochs: MAIN_TIMING.2,
     long_claim_window_from: Some(LONG_CLAIM_WINDOW_FROM),
-    duty_weighted_claims_from: Some(UPGRADE_HEIGHT),
+    // Epoch 22: its claims pay for the votes of epoch 21, the first counted.
+    duty_weighted_claims_from: Some(RULES_HEIGHT + 2880),
 };
 
 const TEST: EmissionParams = EmissionParams {

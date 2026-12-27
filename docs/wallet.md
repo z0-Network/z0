@@ -566,7 +566,7 @@ z0-wallet recover-bonds                    # after a restore
   of this wallet (derived per bond and epoch) as a `staking` reward note. It matures after the
   reward maturity: 20,160 blocks (about 7 days) on main, 2,880 on test. `sync` finds the notes;
   `bonds` and the GUI list them. Spending one uses its derived keys automatically. From block
-  89,280 the attestation names the bond's finality voting key and the reward is that key's share:
+  63,360 (epoch 22, paying for votes counted from 60,480) the attestation names the bond's finality voting key and the reward is that key's share:
   the full amount when the key voted in every key period of the epoch before, a half when it
   voted in half of them, nothing when it cast no vote (the daemon then logs `unpaid` and skips
   the proof). A wallet or voter that is online all the time collects the whole reward.

@@ -187,6 +187,7 @@ fn chain(parent_split_height: u64) -> Chain {
         rules_v2_height: 0,
         treasury_end_height: 0,
         parent_split_height,
+        tie_rank_height: parent_split_height,
         treasury: tp(),
     };
     let lp = ChainParams { chain_id: [1; 32], protocol_version: 1, validation_tag: [2; 32], anchor_window: 100, payment_window: 100 };

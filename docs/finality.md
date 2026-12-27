@@ -321,7 +321,7 @@ with one voter at a time: pairing another one replaces the earlier pairing.
 If the voter gives no key by the last epoch of the window, the daemon registers its own. The
 voter runs on 1 vCPU and well under 1 GB beside the staker's own z0d.
 
-**Claims follow the votes.** From height 89,280 (`issuance.md`, "Claims") a bond's attestation
+**Claims follow the votes.** From height 63,360, for votes counted from 60,480 (`issuance.md`, "Claims") a bond's attestation
 names one of its finality voting keys and is paid for the key periods of the epoch before in
 which that key voted: all of them for the full reward, none for nothing. The daemon picks the
 bond's key with the most counted votes (`getparticipation`): the paired voter's weekly key,

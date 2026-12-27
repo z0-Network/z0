@@ -495,6 +495,8 @@ pub mod rules {
     /// upgrade height of the emission reset, so both change together.
     pub const SPLIT_HEIGHT: u64 = z0_ledger::z0_core::UPGRADE_HEIGHT;
     pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
+    /// Fork-choice tie rank for QPoW tips (`z0_mining::headers::tie_rank`).
+    pub const TIE_RANK_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
 
     /// No entry of [`PAYMENT_FORKS`] activates or retires a suite at or below this height:
     /// history below it was validated under the old suites and has to replay unchanged.

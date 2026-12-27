@@ -55,6 +55,7 @@ fn parameters_are_the_approved_ones() {
     assert_eq!(dev.last_claim_epoch(4), Some(5));
     assert_eq!(dev.last_claim_epoch(u64::MAX), None);
     assert_eq!(EmissionParams::main().long_claim_window_from, Some(60_480));
+    assert_eq!(EmissionParams::main().duty_weighted_from_epoch(), Some(22));
     assert_eq!(EmissionParams::dev().long_claim_window_from, None);
 }
 

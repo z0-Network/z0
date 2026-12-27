@@ -44,6 +44,7 @@ fn params(bits: [u32; 3]) -> WorkParams {
         rules_v2_height: 0,
         treasury_end_height: 0,
         parent_split_height: 0,
+        tie_rank_height: 0,
         treasury: TreasuryParams::dev(),
     }
 }
@@ -59,7 +60,7 @@ fn chain() -> Chain {
 
 fn chain_split(parent_split_height: u64) -> Chain {
     let lp = ChainParams { chain_id: [0x31; 32], protocol_version: 1, validation_tag: [0x42; 32], anchor_window: 1440, payment_window: 480 };
-    let work = WorkParams { parent_split_height, ..params([250; 3]) };
+    let work = WorkParams { parent_split_height, tie_rank_height: parent_split_height, ..params([250; 3]) };
     Chain::new(lp, work, Box::new(RejectProofs), Box::new(TestRewards)).unwrap()
 }
 

@@ -166,6 +166,7 @@ fn work_params(parent_split_height: u64) -> WorkParams {
         rules_v2_height: 0,
         treasury_end_height: 0,
         parent_split_height,
+        tie_rank_height: parent_split_height,
         treasury: TreasuryParams::dev(),
     }
 }
