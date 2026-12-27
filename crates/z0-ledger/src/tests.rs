@@ -1523,6 +1523,7 @@ fn deep_reorganizations_rebuild_the_tree_frontiers_from_compact_undo() {
 }
 
 mod fee_floor;
+mod free_registration;
 mod miner_registration;
 mod reward_accounts;
 mod split_coinbase;

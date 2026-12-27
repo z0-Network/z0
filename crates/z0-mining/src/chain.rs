@@ -617,6 +617,11 @@ impl Chain {
         self.ledger.set_registry(params)
     }
 
+    /// Free registration rules, before the first block (see `Ledger::set_free_registration`).
+    pub fn set_free_registration(&mut self, params: z0_ledger::freereg::FreeRegParams) -> Result<(), LedgerError> {
+        self.ledger.set_free_registration(params)
+    }
+
     /// Fee floor of payments, before the first block (see `Ledger::set_fee_floor`).
     pub fn set_fee_floor(&mut self, floor: z0_ledger::FeeFloor) -> Result<(), LedgerError> {
         self.ledger.set_fee_floor(floor)

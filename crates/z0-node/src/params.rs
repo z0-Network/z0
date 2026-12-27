@@ -150,6 +150,11 @@ pub struct NetworkParams {
     /// `note_version` 3. Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryPins>,
+    /// Free address registration (docs/short-addresses.md). Absent = none. Needs `registry`.
+    /// Main and test use the profile's compiled rule. Consensus: every node of a network must
+    /// agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_registration: Option<FreeRegPins>,
     /// Fee floor of payments (docs/payments.md). Absent = none. Needs `note_version` 3.
     /// Consensus: every node of a network must agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +325,23 @@ pub struct RegistryPins {
 impl RegistryPins {
     pub fn params(&self) -> z0_ledger::RegistryParams {
         z0_ledger::RegistryParams { activation_height: self.activation_height, burn: self.burn, max_per_block: self.max_per_block }
+    }
+}
+
+/// network.json `free_registration`: the rules of `z0_ledger::freereg::FreeRegParams`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeRegPins {
+    /// First block height that may carry free registrations.
+    pub activation_height: u64,
+    /// Argon2id memory per evaluation, KiB.
+    pub memory_kib: u32,
+    /// The work value must be below this.
+    pub target: u64,
+}
+
+impl FreeRegPins {
+    pub fn params(&self) -> z0_ledger::freereg::FreeRegParams {
+        z0_ledger::freereg::FreeRegParams { activation_height: self.activation_height, memory_kib: self.memory_kib, target: self.target }
     }
 }
 
@@ -705,6 +727,7 @@ impl NetworkParams {
             profile: None,
             note_version: None,
             registry: None,
+            free_registration: None,
             fee_floor: None,
             reward_accounts: None,
             protocol: None,
@@ -725,6 +748,15 @@ impl NetworkParams {
         Ok(match crate::profile::Profile::of(self)? {
             p @ (crate::profile::Profile::Main | crate::profile::Profile::Test) => crate::profile::fork_pins(p),
             crate::profile::Profile::Dev => self.payment_forks.clone(),
+        })
+    }
+
+    /// The free registration rule in force: the profile's compiled rule on main and test, else
+    /// the file's.
+    pub fn free_registration_pins(&self) -> Result<Option<FreeRegPins>, String> {
+        Ok(match crate::profile::Profile::of(self)? {
+            crate::profile::Profile::Main | crate::profile::Profile::Test => Some(crate::profile::rules::FREE_REGISTRATION),
+            crate::profile::Profile::Dev => self.free_registration,
         })
     }
 

@@ -436,6 +436,10 @@ pub struct Core {
     catching_up: bool,
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
+    /// The free registration running on another thread, and the short address it was started
+    /// for this session (one try per session).
+    free_reg: Option<FreeRegRun>,
+    free_reg_tried: Option<String>,
     held: Option<Held>,
     /// The keystore of the open wallet was checked this session.
     bonds_searched: bool,
@@ -554,6 +558,12 @@ fn peerless(rpc: &mut dyn z0_wallet::NodeRpc) -> Option<String> {
     (n == 0).then(|| crate::platform::node::connecting(n))
 }
 
+/// A free registration in progress: set `cancel` to stop it; `result` holds its outcome.
+struct FreeRegRun {
+    cancel: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<Option<String>, String>>>>,
+}
+
 /// The payment that registers the short address, when the wallet's funds allow it
 /// ([`z0_wallet::auto_register_when_funded`], best effort). `suite`: a prover whose keys must
 /// be the ones the node pins.
@@ -643,6 +653,8 @@ impl Core {
             local_due: Instant::now(),
             catching_up: false,
             reg_ready: None,
+            free_reg: None,
+            free_reg_tried: None,
             held: None,
             bonds_searched: false,
             registry_seen: None,
@@ -1058,6 +1070,9 @@ impl Core {
     /// Drop the open wallet (its data key is zeroized with it) and the address book. The
     /// staking daemon is not touched here (the idle auto-lock keeps it running).
     fn sign_out(&mut self, out: &mut Vec<Event>) {
+        if let Some(run) = self.free_reg.take() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
         self.yield_tidy();
         self.requeue_proving();
         self.cancel_job();
@@ -1380,6 +1395,45 @@ impl Core {
     /// Report this wallet's short address as the node's registry has it (`rpc` `None`: no node
     /// could be reached). Without a usable answer the state is "status unavailable", never
     /// "not created", except that an address already seen final stays final.
+    /// Register the short address with proof of work while the wallet has no coins to pay for
+    /// it: once a session, on another thread, with automatic registration on. A wallet with
+    /// spendable notes registers with its first payment instead.
+    fn tick_free_registration(&mut self) {
+        if let Some(run) = &self.free_reg {
+            let done = run.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match done {
+                None => return,
+                Some(Ok(Some(id))) => crate::log::line(&format!("free registration submitted: {id}")),
+                Some(Ok(None)) => {}
+                Some(Err(e)) => crate::log::line(&format!("free registration failed: {e}")),
+            }
+            self.free_reg = None;
+            return;
+        }
+        if !self.settings.auto_register {
+            return;
+        }
+        let Some(o) = self.open.as_ref() else { return };
+        let Some(short) = o.wallet.short_address(0) else { return };
+        if self.free_reg_tried.as_deref() == Some(short.as_str()) || self.reg_ready.as_deref() == Some(short.as_str()) {
+            return;
+        }
+        let scan = o.wallet.scan();
+        if scan.notes.iter().any(|n| scan.is_spendable(n)) {
+            return;
+        }
+        let Ok(connector) = self.provider.connector(&self.settings.node) else { return };
+        let (chain, capability) = (o.wallet.chain_id(), o.wallet.capability().to_vec());
+        let run = FreeRegRun { cancel: Arc::new(AtomicBool::new(false)), result: Arc::new(Mutex::new(None)) };
+        let (cancel, result) = (run.cancel.clone(), run.result.clone());
+        std::thread::spawn(move || {
+            let r = connector().and_then(|mut rpc| z0_wallet::free_register(&chain, &capability, rpc.as_mut(), &cancel, &mut |_, _| {}));
+            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.map_err(|e| e.to_string()));
+        });
+        self.free_reg = Some(run);
+        self.free_reg_tried = Some(short);
+    }
+
     fn refresh_registration(&mut self, rpc: Option<&mut dyn z0_wallet::NodeRpc>, out: &mut Vec<Event>) {
         let Some(o) = self.open.as_ref() else { return };
         let Some(short) = o.wallet.short_address(0) else { return };
@@ -2689,6 +2743,9 @@ impl Core {
             if let Some(o) = &self.open {
                 let _ = stake::set_aside_chain_files(&o.path);
             }
+        }
+        if ok && registration.is_none() {
+            self.tick_free_registration();
         }
         if let Some(prepared) = registration {
             if self.start_prove(prepared, &mut out).is_ok() {

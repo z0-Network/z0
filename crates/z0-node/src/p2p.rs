@@ -4462,6 +4462,12 @@ impl Network {
                                 return "invalid stake proofs".into();
                             }
                         }
+                        Err(StakeRefusal::Invalid(StakeReject::FreeRegistration(z0_ledger::freereg::FreeRegReject::Work))) => {
+                            let anchor = z0_ledger::freereg::FreeRegistration::from_bytes(&stake.statement).map_or(0, |r| r.anchor_height);
+                            if self.invalid_proof(id, key, anchor, "invalid free registration work") {
+                                return "invalid free registrations".into();
+                            }
+                        }
                         // Refused (stale, conflicting): not relayed. Stake transactions go stale
                         // with every tip, so such a refusal does not disconnect the peer.
                         Err(_) => {}
@@ -4489,6 +4495,12 @@ impl Network {
                         Err(StakeRefusal::Invalid(StakeReject::Proof(e))) => {
                             if self.invalid_proof(id, key, reference_height, &format!("invalid stake proof: {e}")) {
                                 return "invalid stake proofs".into();
+                            }
+                        }
+                        Err(StakeRefusal::Invalid(StakeReject::FreeRegistration(z0_ledger::freereg::FreeRegReject::Work))) => {
+                            let anchor = z0_ledger::freereg::FreeRegistration::from_bytes(&stake.statement).map_or(0, |r| r.anchor_height);
+                            if self.invalid_proof(id, key, anchor, "invalid free registration work") {
+                                return "invalid free registrations".into();
                             }
                         }
                         Err(_) => {}

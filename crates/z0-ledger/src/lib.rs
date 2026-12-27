@@ -69,6 +69,7 @@ pub mod history;
 mod journal;
 pub mod issuance;
 pub mod paths;
+pub mod freereg;
 pub mod registry;
 pub mod snap;
 pub mod stake;
@@ -712,6 +713,8 @@ pub struct Ledger {
     note_version: u16,
     /// Address registry rules (`set_registry`); `None`: no registry.
     registry_params: Option<RegistryParams>,
+    /// Free registration rules (`set_free_registration`); `None`: none on this chain.
+    free_registration: Option<freereg::FreeRegParams>,
     fee_floor: Option<FeeFloor>,
     account_params: Option<accounts::RewardAccountParams>,
     accounts: accounts::AccountState,
@@ -815,6 +818,7 @@ impl Ledger {
             fin: finality::FinalityState::default(),
             note_version: RECIPIENT_NOTE_VERSION,
             registry_params: None,
+            free_registration: None,
             fee_floor: None,
             account_params: None,
             accounts: accounts::AccountState::default(),
@@ -1098,6 +1102,69 @@ impl Ledger {
 
     pub fn registry_params(&self) -> Option<&RegistryParams> {
         self.registry_params.as_ref()
+    }
+
+    /// Allow free registrations (`freereg`) from `params.activation_height`. Only before the
+    /// first block, on a chain with the address registry.
+    pub fn set_free_registration(&mut self, params: freereg::FreeRegParams) -> Result<(), LedgerError> {
+        if self.chain.len() != 1 || self.blocks.len() != 1 {
+            return Err(LedgerError::RulesLocked);
+        }
+        if self.registry_params.is_none() {
+            return Err(LedgerError::InvalidRules("free registration needs the address registry".into()));
+        }
+        if params.target == 0 || !(8..=(1 << 20)).contains(&params.memory_kib) {
+            return Err(LedgerError::InvalidRules("free registration: target above 0 and memory 8 KiB to 1 GiB".into()));
+        }
+        self.free_registration = Some(params);
+        Ok(())
+    }
+
+    pub fn free_registration(&self) -> Option<&freereg::FreeRegParams> {
+        self.free_registration.as_ref()
+    }
+
+    /// Check one free registration statement for a block at `height` (parent = tip) against
+    /// the branch and the block's earlier free registrations `staged`. Returns its entry.
+    pub(crate) fn stage_free_registration(
+        &self,
+        height: u64,
+        statement: &[u8],
+        staged: &[(z0_relation::RegistryHandle, Vec<u8>)],
+    ) -> Result<(z0_relation::RegistryHandle, Vec<u8>), freereg::FreeRegReject> {
+        use freereg::FreeRegReject as R;
+        let params = self.free_registration.filter(|p| p.active_at(height)).ok_or(R::NotActive)?;
+        self.registry_params.filter(|p| height >= p.activation_height).ok_or(R::NotActive)?;
+        let reg = freereg::FreeRegistration::from_bytes(statement).ok_or(R::Decode)?;
+        let capability = z0_relation::RecipientCapability::from_bytes(&reg.capability, self.params.chain_id).map_err(|_| R::Decode)?;
+        if capability.version() != z0_relation::TAGGED_CAPABILITY_VERSION || capability.to_bytes() != reg.capability {
+            return Err(R::Decode);
+        }
+        let handle = capability.registry_handle();
+        if self.registry.get(&handle).is_some() {
+            return Err(R::AlreadyRegistered);
+        }
+        if staged.iter().any(|(h, _)| *h == handle) {
+            return Err(R::RepeatedInBlock);
+        }
+        if staged.len() >= freereg::MAX_BLOCK_FREE_REGISTRATIONS {
+            return Err(R::TooManyInBlock);
+        }
+        if reg.anchor_height >= height || height - reg.anchor_height > freereg::ANCHOR_WINDOW {
+            return Err(R::AnchorOutOfWindow);
+        }
+        let anchor_id = self.block_at(reg.anchor_height).ok_or(R::AnchorOutOfWindow)?;
+        let fact = freereg::fact(&anchor_id, statement);
+        if !self.stake_facts.lock().map(|mut f| f.contains(&fact)).unwrap_or(false) {
+            let value = freereg::work_value(params.memory_kib, &self.params.chain_id, &anchor_id, &reg.capability, reg.nonce).map_err(|_| R::Work)?;
+            if value >= params.target {
+                return Err(R::Work);
+            }
+            if let Ok(mut f) = self.stake_facts.lock() {
+                f.insert(fact);
+            }
+        }
+        Ok((handle, reg.capability))
     }
 
     /// Set the fee floor of payments. Only before the first block. The floor is burned, and
@@ -2331,14 +2398,15 @@ impl Ledger {
                 self.proof_facts.insert(fact);
             }
         }
-        if let Some(capability) = self.miner_capability_in_full(&note_openings) {
-            self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
-        }
-
         // Stake section, in order, against the parent state plus everything staged before it.
         let mut stage = stake::StakeStage::new(supply);
         for (index, tx) in held.stake.iter().enumerate() {
             self.stage_stake_tx(height, tx, Some(&held.digest.stake[index]), &mut stage, &mut seen).map_err(|reason| LedgerError::Stake { index, reason })?;
+        }
+        // Free registrations after the payments' ones, then the miner's.
+        self.registry.stage_free(&stage.free_registrations, &mut registrations);
+        if let Some(capability) = self.miner_capability_in_full(&note_openings) {
+            self.registry.stage_miner(self.registry_params.as_ref(), self.params.chain_id, height, &capability, &mut registrations);
         }
         staged_nullifiers.extend_from_slice(&stage.nullifiers);
         fees = fees.checked_add(stage.fees).ok_or(LedgerError::Capacity)?;

@@ -681,6 +681,73 @@ fn assert_burns(ex: &Exchange, registrations: u64, outputs: u64) {
 /// customer then gets a short address with their own tag, deposits are credited by tag (also
 /// by a watch-only server), and a transfer to the burn address takes coins out of circulation
 /// where the node's `getsupply` and `getburns` show it.
+/// A wallet with no coins registers its short address with proof of work
+/// (`z0_wallet::free_register` over the node's RPC): the next block takes it, and work the
+/// node cannot verify is refused.
+#[test]
+fn a_wallet_without_coins_registers_its_short_address_for_free() {
+    let mut p = params_v3();
+    p.free_registration = Some(z0_node::params::FreeRegPins { activation_height: 2, memory_kib: 8, target: u64::MAX / 4 });
+    let mut ex = Exchange::start_on("freereg", p, CapabilityForm::V3(None));
+    let early = ex.node_rpc("getfreeregistration", json!({}));
+    assert_eq!(early["active_next"], false, "not before height 2");
+    // Work done before the activation height is refused by the node until then.
+    let w = Wallet::open(&ex.hot_path, PASS).unwrap();
+    let rule = z0_ledger::freereg::FreeRegParams { activation_height: 2, memory_kib: 8, target: u64::MAX / 4 };
+    let reg_for = |cap: &[u8], anchor: u64, anchor_hex: &str| {
+        let id: [u8; 64] = hex::decode(anchor_hex).unwrap().try_into().unwrap();
+        let nonce = z0_ledger::freereg::search(&rule, &ex.chain_id, &id, cap, 0, &AtomicBool::new(false), &mut |_| {}).unwrap().unwrap();
+        hex::encode(z0_ledger::freereg::FreeRegistration { anchor_height: anchor, nonce, capability: cap.to_vec() }.to_bytes())
+    };
+    let too_early = reg_for(w.capability(), 0, early["anchor_id"].as_str().unwrap());
+    let refused = http(&ex.node_url, NODE_TOKEN, "submitfreeregistration", json!({"registration_hex": too_early})).unwrap_err();
+    assert!(refused.contains("NotActive"), "{refused}");
+    ex.mine(2);
+    let info = ex.node_rpc("getfreeregistration", json!({}));
+    assert_eq!((info["active_next"].as_bool(), info["max_per_block"].as_u64()), (Some(true), Some(8)), "{info}");
+    // Blocks without free registrations stay valid after the activation (old templates).
+    ex.mine(2);
+
+    let short = ex.hot("get_address", json!({}))["short_address"].as_str().unwrap().to_string();
+    assert_eq!(ex.node_rpc("resolveaddress", json!({"address": short}))["found"], false);
+    assert_eq!(ex.hot("get_balance", json!({}))["balance"].as_u64(), Some(0), "no coins");
+    let mut rpc = HttpNode::new(&ex.node_url, NODE_TOKEN);
+    let cancel = AtomicBool::new(false);
+    let id = z0_wallet::free_register(&w.chain_id(), w.capability(), &mut rpc, &cancel, &mut |_, _| {}).unwrap();
+    assert!(id.is_some());
+    ex.mine(1);
+    assert_eq!(ex.node_rpc("resolveaddress", json!({"address": short}))["found"], true, "registered by the next block");
+    assert_eq!(z0_wallet::free_register(&w.chain_id(), w.capability(), &mut rpc, &cancel, &mut |_, _| {}).unwrap(), None, "nothing left to do");
+
+    // Work the node cannot verify is refused and not relayed.
+    let (other, _) = Wallet::create_with_phrase_as(V3_NETWORK, PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
+    let anchor = ex.tip();
+    let anchor_id: [u8; 64] = hex::decode(ex.node_rpc("getfreeregistration", json!({}))["anchor_id"].as_str().unwrap()).unwrap().try_into().unwrap();
+    let nonce = (0..).find(|n| z0_ledger::freereg::work_value(8, &ex.chain_id, &anchor_id, other.capability(), *n).unwrap() >= u64::MAX / 4).unwrap();
+    let bad = z0_ledger::freereg::FreeRegistration { anchor_height: anchor, nonce, capability: other.capability().to_vec() };
+    let refused = http(&ex.node_url, NODE_TOKEN, "submitfreeregistration", json!({"registration_hex": hex::encode(bad.to_bytes())})).unwrap_err();
+    assert!(refused.contains("Work"), "{refused}");
+
+    // A flood of free registrations: a block takes eight of them, and the payment waiting with
+    // them is mined in the same block; the rest follow in the next one.
+    let others: Vec<Wallet> = (0..12).map(|_| Wallet::create_with_phrase_as(V3_NETWORK, PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap().0).collect();
+    let now = ex.node_rpc("getfreeregistration", json!({}));
+    for o in &others {
+        let hexed = reg_for(o.capability(), now["anchor_height"].as_u64().unwrap(), now["anchor_id"].as_str().unwrap());
+        ex.node_rpc("submitfreeregistration", json!({"registration_hex": hexed}));
+    }
+    let long = ex.hot("get_address", json!({}))["address"].as_str().unwrap().to_string();
+    ex.addresses.insert(0, long.clone());
+    ex.pay_unmined(&[(long, 1_000_000)]);
+    assert_eq!(ex.node_rpc("getmempool", json!({}))["count"].as_u64(), Some(1));
+    ex.mine(1);
+    let registered = |ws: &[Wallet]| ws.iter().filter(|o| ex.node_rpc("resolveaddress", json!({"handle": hex::encode(z0_relation::registry_handle(&ex.chain_id, o.capability()))}))["found"] == true).count();
+    assert_eq!(registered(&others), 8, "eight free registrations a block");
+    assert_eq!(ex.node_rpc("getmempool", json!({}))["count"].as_u64(), Some(0), "the payment was not pushed out");
+    ex.mine(1);
+    assert_eq!(registered(&others), 12);
+}
+
 #[test]
 fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     let mut ex = Exchange::start_v3("v3");

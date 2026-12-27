@@ -18,6 +18,7 @@ z0-core = { path = "../z0-core" }
 z0-stake = { path = "../z0-stake" }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 sha3 = { version = "=0.12.0", default-features = false }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
 # Finality vote signatures (S2a): ML-DSA-87 with the FIPS 204 context "z0 finality vote v1",
 # the same pinned versions as z0-crypto.
 ml-dsa = { version = "=0.1.1", default-features = false, features = ["alloc", "rand_core", "zeroize"] }

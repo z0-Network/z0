@@ -161,6 +161,9 @@ pub(crate) struct RegistryStage {
     pub(crate) output_burned: u64,
     /// The part of `fee_burned` that is fee floors.
     floor_burned: u64,
+    /// How many of `new` are free registrations (`crate::freereg`): they do not count against
+    /// `max_per_block`.
+    free: usize,
 }
 
 pub(crate) struct RegistryUndo {
@@ -242,7 +245,7 @@ impl RegistryState {
         let mut needed = 0u64;
         if !handles.is_empty() {
             let params = params.filter(|p| height >= p.activation_height).ok_or(RegistryReject::NotActive)?;
-            if stage.new.len() + handles.len() > params.max_per_block as usize {
+            if stage.new.len() - stage.free + handles.len() > params.max_per_block as usize {
                 return Err(RegistryReject::TooManyInBlock);
             }
             needed = params.burn.checked_mul(handles.len() as u64).ok_or(RegistryReject::BurnNotCovered { needed: u64::MAX, fee: payment.fee })?;
@@ -299,7 +302,7 @@ impl RegistryState {
         let Some(params) = params.filter(|p| height >= p.activation_height) else {
             return false;
         };
-        if capability.version() != TAGGED_CAPABILITY_VERSION || capability.chain_id() != chain_id || stage.new.len() >= params.max_per_block as usize {
+        if capability.version() != TAGGED_CAPABILITY_VERSION || capability.chain_id() != chain_id || stage.new.len() - stage.free >= params.max_per_block as usize {
             return false;
         }
         let h = capability.registry_handle();
@@ -309,6 +312,19 @@ impl RegistryState {
         stage.seen.insert(h);
         stage.new.push((h, capability.to_bytes()));
         true
+    }
+
+    /// Stage a block's free registrations after its payments: an entry whose handle a payment
+    /// of the block registers already is skipped. The ledger checked each against the branch
+    /// and the block's earlier free registrations.
+    pub(crate) fn stage_free(&self, entries: &[(RegistryHandle, Vec<u8>)], stage: &mut RegistryStage) {
+        for (h, c) in entries {
+            if self.entries.contains_key(h) || !stage.seen.insert(*h) {
+                continue;
+            }
+            stage.new.push((*h, c.clone()));
+            stage.free += 1;
+        }
     }
 
     /// Apply a block's staged registrations and burns. Cannot fail on a staged block: the tree

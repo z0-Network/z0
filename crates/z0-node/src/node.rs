@@ -640,6 +640,9 @@ pub fn genesis_chain(
     if let Some(r) = &params.registry {
         chain.set_registry(r.params()).map_err(|e| NodeError::Params(format!("registry: {e:?}")))?;
     }
+    if let Some(f) = params.free_registration_pins().map_err(NodeError::Params)? {
+        chain.set_free_registration(f.params()).map_err(|e| NodeError::Params(format!("free_registration: {e:?}")))?;
+    }
     if let Some(f) = &params.fee_floor {
         chain.set_fee_floor(f.params()).map_err(|e| NodeError::Params(format!("fee_floor: {e:?}")))?;
     }

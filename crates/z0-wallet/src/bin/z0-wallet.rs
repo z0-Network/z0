@@ -528,6 +528,13 @@ enum Command {
         #[command(flatten)]
         node: NodeOpts,
     },
+    /// Note version 3 networks: register the short address with proof of work, without coins
+    /// (a few seconds to a minute here; the node checks it). Usable once a block takes it and
+    /// it is final.
+    RegisterFree {
+        #[command(flatten)]
+        node: NodeOpts,
+    },
     /// Scan the node's best chain for this wallet's notes (the passphrase decrypts the wallet
     /// file; received payments are found by `receive`, which also unseals the keys).
     Sync {
@@ -1221,6 +1228,23 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                 println!("address ({} characters):\n{}", a.address.len(), a.address);
                 println!("short address ({} characters, usable once registered):\n{}", a.short.len(), a.short);
                 println!("capability ({} bytes, hex):\n{}", a.capability.len(), hex::encode(&a.capability));
+            }
+        }
+        Command::RegisterFree { node } => {
+            let w = open(cli)?;
+            if w.short_address(0).is_none() {
+                return Err(WalletError::Format("this wallet has no short address (note version 3 networks only)".into()));
+            }
+            let mut rpc = node.connect()?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut report = |n: u64, expected: u64| {
+                if n % 100 == 0 {
+                    eprintln!("working: {n} tries (about {expected} expected)");
+                }
+            };
+            match z0_wallet::free_register(&w.chain_id(), w.capability(), &mut rpc, &cancel, &mut report)? {
+                Some(id) => println!("submitted {id}: the short address is usable once the registration is final"),
+                None => println!("nothing to do: the short address is registered already, or the network takes no free registration now"),
             }
         }
         Command::Address { hex, request, amount, label, message, node, .. } => {

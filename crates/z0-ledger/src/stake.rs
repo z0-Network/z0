@@ -171,6 +171,8 @@ pub enum StakeKind {
     RegistryUpdate = 7,
     /// Unbond request of an open-ended bond (stake statement v3).
     Unbond = 8,
+    /// Address registration paid with proof of work (`crate::freereg`).
+    FreeRegistration = 9,
 }
 
 impl StakeKind {
@@ -184,6 +186,7 @@ impl StakeKind {
             6 => Some(Self::VoteEvidence),
             7 => Some(Self::RegistryUpdate),
             8 => Some(Self::Unbond),
+            9 => Some(Self::FreeRegistration),
             _ => None,
         }
     }
@@ -198,6 +201,7 @@ impl StakeKind {
             Self::VoteEvidence => "vote_evidence",
             Self::RegistryUpdate => "registry_update",
             Self::Unbond => "unbond_request",
+            Self::FreeRegistration => "free_registration",
         }
     }
 }
@@ -590,6 +594,8 @@ pub enum StakeReject {
     Vote(crate::finality::VoteReject),
     /// A registry update was refused (`crate::governance`).
     Governance(crate::governance::GovernanceReject),
+    /// A free registration was refused (`crate::freereg`).
+    FreeRegistration(crate::freereg::FreeRegReject),
     /// An unbond request on a chain without open-ended bonds (note version 2), or a fixed-term
     /// creation on a chain with them.
     NoOpenBonds,
@@ -943,6 +949,8 @@ pub(crate) struct StakeStage {
     pub(crate) unbonds: Vec<UnbondRecord>,
     /// End tags of the open-ended bonds the block's exits release.
     pub(crate) exited: Vec<Digest64>,
+    /// Free registrations of the block, in order: (handle, capability bytes).
+    pub(crate) free_registrations: Vec<(z0_relation::RegistryHandle, Vec<u8>)>,
 }
 
 impl StakeStage {
@@ -959,6 +967,7 @@ impl StakeStage {
             governance: vec![],
             unbonds: vec![],
             exited: vec![],
+            free_registrations: vec![],
         }
     }
 }
@@ -1047,7 +1056,7 @@ fn expected_claim(d: u64, b: u64, w: u64) -> Option<u64> {
 
 /// Per-kind and total stake limits of one block.
 pub fn within_block_limits(stake: &[StakeTx]) -> bool {
-    let mut counts = [0usize; 6];
+    let mut counts = [0usize; 7];
     let mut vote_bytes = 0usize;
     for tx in stake {
         counts[limit_class(tx.kind)] += 1;
@@ -1062,6 +1071,7 @@ pub fn within_block_limits(stake: &[StakeTx]) -> bool {
         && counts[3] <= crate::finality::MAX_BLOCK_VOTE_BATCHES
         && counts[4] <= crate::finality::MAX_BLOCK_VOTE_EVIDENCE
         && counts[5] <= crate::governance::MAX_BLOCK_GOVERNANCE_UPDATES
+        && counts[6] <= crate::freereg::MAX_BLOCK_FREE_REGISTRATIONS
         && vote_bytes <= crate::finality::MAX_BLOCK_VOTE_BYTES
 }
 
@@ -1073,6 +1083,7 @@ fn limit_class(kind: StakeKind) -> usize {
         StakeKind::VoteBatch => 3,
         StakeKind::VoteEvidence => 4,
         StakeKind::RegistryUpdate => 5,
+        StakeKind::FreeRegistration => 6,
     }
 }
 
@@ -1099,7 +1110,7 @@ pub fn stake_leaf(tx: &StakeTx) -> Result<Option<(Digest64, bool, u32)>, String>
             }
             Ok(Some((s.claim_commitment().map_err(|e| format!("{e}"))?, true, s.protocol_version)))
         }
-        StakeKind::Evidence | StakeKind::VoteBatch | StakeKind::VoteEvidence | StakeKind::RegistryUpdate | StakeKind::Unbond => Ok(None),
+        StakeKind::Evidence | StakeKind::VoteBatch | StakeKind::VoteEvidence | StakeKind::RegistryUpdate | StakeKind::Unbond | StakeKind::FreeRegistration => Ok(None),
     }
 }
 
@@ -1611,6 +1622,25 @@ impl crate::Ledger {
         stage: &mut StakeStage,
         seen: &mut HashSet<Digest64>,
     ) -> Result<StakeSummary, StakeReject> {
+        if tx.kind == StakeKind::FreeRegistration {
+            // Proof of work only, no stake verifier: allowed on chains without staking.
+            if !tx.proof.is_empty() || tx.reference_height != 0 || tx.proof_suite != DEFAULT_STAKE_PROOF_SUITE || tx.statement.len() > MAX_STAKE_STATEMENT_BYTES {
+                return Err(StakeReject::FreeRegistration(crate::freereg::FreeRegReject::Decode));
+            }
+            let entry = self.stage_free_registration(height, &tx.statement, &stage.free_registrations).map_err(StakeReject::FreeRegistration)?;
+            stage.free_registrations.push(entry);
+            return Ok(StakeSummary {
+                kind: tx.kind,
+                nullifiers: vec![],
+                vote_nullifier: None,
+                exit_tag: None,
+                bond_commitment: None,
+                epoch: None,
+                denomination: 0,
+                claim_amount: 0,
+                fee: 0,
+            });
+        }
         if tx.kind == StakeKind::RegistryUpdate {
             // Signatures only, no stake verifier: allowed on chains without staking.
             let record = self.stage_governance(height, tx, &stage.governance).map_err(StakeReject::Governance)?;
@@ -1656,6 +1686,7 @@ impl crate::Ledger {
         let open = self.stake_params().open_bonds();
         match tx.kind {
             StakeKind::RegistryUpdate => Err(StakeReject::Governance(crate::governance::GovernanceReject::Transport)),
+            StakeKind::FreeRegistration => Err(StakeReject::FreeRegistration(crate::freereg::FreeRegReject::Decode)),
             StakeKind::VoteBatch => self.stage_vote_batch(height, tx, stage, false),
             StakeKind::VoteEvidence => self.stage_vote_evidence(height, tx, stage),
             StakeKind::BondCreate => {
@@ -2130,7 +2161,8 @@ pub fn stake_fees(txs: &[StakeTx]) -> u128 {
             | StakeKind::VoteBatch
             | StakeKind::VoteEvidence
             | StakeKind::RegistryUpdate
-            | StakeKind::Unbond => {}
+            | StakeKind::Unbond
+            | StakeKind::FreeRegistration => {}
         }
     }
     total

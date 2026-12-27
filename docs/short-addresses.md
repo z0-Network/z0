@@ -151,6 +151,26 @@ block's paid registrations already reach the limit of 32. It counts against that
 the registry tree and the state digest like any entry, and leaves with the block in a reorg.
 A block with several miner notes names every miner by handle, so it registers nobody.
 
+**Free registration (proof of work).** From block 60,480 on main and test a capability can
+also be registered with no payment and no burn: kind 9 of the stake section
+(`z0_ledger::freereg`, `submitfreeregistration`) carries the capability, an anchor height and a
+nonce. Nodes accept it when:
+
+* the capability is a canonical version 3 capability of the chain and its handle is new;
+* the anchor is one of the last 2,880 blocks (two days) of the branch;
+* Argon2id with 16 MiB, one pass and one lane over the capability and the nonce, salted with
+  the chain id and the anchor block id, gives a value below the target (about 300 evaluations
+  on average: a few seconds on a computer, 20 to 30 s on a phone);
+* the block holds at most 8 free registrations. They do not count against the 32 paid ones,
+  and a free entry for a handle a payment of the same block registers is skipped.
+
+The entries join the same registry map and tree as paid ones and leave with their block in a
+reorganisation. Eight entries a block bound the registry to about 20 MB a day even if every slot
+is filled all day; the work prices a slot and the cap bounds the chain. `getfreeregistration`
+reports the rule and the anchor to use. Nodes hold at most 64 free registrations in their pool.
+The desktop wallet registers this way once a session while auto registration is on and it holds
+no spendable notes; the CLI does it with `z0-wallet register-free`.
+
 **Showing a short address.** A wallet shows both forms from the start, the short one marked
 not usable until its registration is final. The CLI prints both at `create` and `address`, the
 wallet server returns both with `short_usable`, and the desktop wallet shows a "Not usable yet"

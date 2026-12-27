@@ -7738,6 +7738,7 @@ dependencies = [
 name = "z0-ledger"
 version = "2.0.0"
 dependencies = [
+ "argon2",
  "getrandom 0.4.3",
  "ml-dsa",
  "sha3 0.12.0",

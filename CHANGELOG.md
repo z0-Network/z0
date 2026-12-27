@@ -14,6 +14,11 @@ are listed with the height or genesis at which they take effect.
   ML-DSA and ML-KEM products out down the rows; the proofs use rate 1/16 with folding factor 3.
   The security target, keys, addresses and notes are unchanged, and proving takes no longer
   than with suite 4. Suite 4 payments stay accepted for seven days, until block 70,560.
+- Address registry: free registration from block 60,480. A wallet with no coins registers its
+  short address with a memory-hard proof of work (Argon2id, 16 MiB, a few seconds on a computer,
+  20 to 30 s on a phone) instead of a payment and burn. At most 8 a block besides the 32 paid
+  ones. The desktop wallet does it on its own while auto registration is on; the CLI has
+  `register-free`; nodes add `getfreeregistration` and `submitfreeregistration`.
 - Exchange wallet server: `--pa2-next-keys` takes the key directory of a later payment suite.
   Each proof is made for the newest configured suite the node accepts, so the server crosses
   a suite fork without a restart. Without `--pa2-suite` the suite is the one the node pins for

@@ -237,8 +237,9 @@ impl StakePool {
 
     /// Full admission against the ledger tip (proof verified by the ledger's stake verifier).
     pub fn admit(&mut self, ledger: &Ledger, tx: StakeTx, payment_spends: impl Fn(&Digest64) -> bool) -> Result<(Digest64, StakeSummary), StakeRefusal> {
-        // Registry updates (kind 7) carry signatures only: accepted on chains without staking.
-        if !ledger.stake_enabled() && tx.kind != z0_ledger::StakeKind::RegistryUpdate {
+        // Registry updates (kind 7) carry signatures only, free registrations (kind 9) proof of
+        // work only: accepted on chains without staking.
+        if !ledger.stake_enabled() && !matches!(tx.kind, z0_ledger::StakeKind::RegistryUpdate | z0_ledger::StakeKind::FreeRegistration) {
             return Err(StakeRefusal::Disabled);
         }
         let size = tx.statement.len() + tx.proof.len();
@@ -249,6 +250,10 @@ impl StakePool {
         let id = stake_id(&tx);
         if self.entries.iter().any(|e| e.id == id) {
             return Err(StakeRefusal::Duplicate);
+        }
+        // Before the work is checked: a full pool costs no Argon2 evaluation.
+        if tx.kind == z0_ledger::StakeKind::FreeRegistration && self.entries.iter().filter(|e| e.tx.kind == tx.kind).count() >= MAX_POOL_FREE_REGISTRATIONS {
+            return Err(StakeRefusal::PoolFull);
         }
         let summary = ledger.precheck_stake_tx(&tx).map_err(StakeRefusal::Invalid)?;
         let k = keys(&summary);
@@ -295,6 +300,10 @@ impl StakePool {
         }
     }
 }
+
+/// Free registrations held at once: a few blocks' worth, so they cannot crowd out stake
+/// transactions.
+pub const MAX_POOL_FREE_REGISTRATIONS: usize = 64;
 
 #[cfg(test)]
 mod tests {

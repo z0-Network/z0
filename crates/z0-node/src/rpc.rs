@@ -1050,6 +1050,7 @@ fn submit_stake(node: &Mutex<Node>, kind: StakeKind, p: &Value, net: Option<&Net
             frame_pair(&hex_param(p, "first_proof_hex")?, &hex_param(p, "second_proof_hex")?),
         ),
         (StakeKind::RegistryUpdate, _) => (hex_param(p, "update_hex")?, vec![]),
+        (StakeKind::FreeRegistration, _) => (hex_param(p, "registration_hex")?, vec![]),
         _ => (hex_param(p, "statement_hex")?, hex_param(p, "proof_hex")?),
     };
     let reference_height = match kind {
@@ -1451,6 +1452,25 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
         Some("submitvote") => submit_vote(node, &params, net),
         Some("submitvoteevidence") => submit_stake(node, StakeKind::VoteEvidence, &params, net),
         Some("submitregistryupdate") => submit_stake(node, StakeKind::RegistryUpdate, &params, net),
+        Some("submitfreeregistration") => submit_stake(node, StakeKind::FreeRegistration, &params, net),
+        Some("getfreeregistration") => {
+            let n = lock_node(&node);
+            let l = n.chain().ledger();
+            let next = l.tip_height() + 1;
+            Ok(match l.free_registration() {
+                None => json!({"active_next": false}),
+                Some(f) => json!({
+                    "active_next": f.active_at(next) && l.registry_params().is_some_and(|r| next >= r.activation_height),
+                    "activation_height": f.activation_height,
+                    "memory_kib": f.memory_kib,
+                    "target": f.target.to_string(),
+                    "anchor_window": z0_ledger::freereg::ANCHOR_WINDOW,
+                    "anchor_height": l.tip_height(),
+                    "anchor_id": hex::encode(l.tip_id()),
+                    "max_per_block": z0_ledger::freereg::MAX_BLOCK_FREE_REGISTRATIONS,
+                }),
+            })
+        }
         Some("getmempool") => {
             let n = lock_node(&node);
             let pool = n.mempool();
