@@ -4629,7 +4629,7 @@ mod tests {
                 assert_eq!(decode_stake(kind, statement, proof, reference_height, proof_suite), Some(tx));
             }
         }
-        assert_eq!(decode_stake(9, vec![1], vec![2], 0, 1), None, "unknown kind");
+        assert_eq!(decode_stake(10, vec![1], vec![2], 0, 1), None, "unknown kind");
     }
 
     #[test]
