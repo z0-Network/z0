@@ -215,10 +215,11 @@ fn serve(args: &[String]) -> Result<(), String> {
         Err(e) => return Err(format!("{e}; refusing to serve on the GPU")),
     };
     let (free, total) = gpu_memory();
-    // D2N and D2G shapes are sized against the memory free at start (a display may share the
+    // D2N, D2G and D2W shapes are sized against the memory free at start (a display may share the
     // device); D2 keeps the device size it was measured against
     let budget = match p.mode {
-        payment_air::payment::KeyMode::D2N | payment_air::payment::KeyMode::D2G => free,
+        payment_air::payment::KeyMode::D2N => free,
+        m if m.gkr() => free,
         _ => total,
     };
     let ready = format!(

@@ -1,5 +1,5 @@
 //! Export a suite key directory (DESIGN 15): one verifying key per shape and the manifest.
-//! Usage: export_keys <v1|d2|d2n|d2g> <out dir> [--maturity <blocks>] [--note <2|3>] <n_in>x<n_out>[@<h>|@l<i>] [...]
+//! Usage: export_keys <v1|d2|d2n|d2g|d2w> <out dir> [--maturity <blocks>] [--note <2|3>] <n_in>x<n_out>[@<h>|@l<i>] [...]
 //! (prints SHA3-512 of the manifest). `@<h>` sets the stacked height of the mode's preset, `@l<i>`
 //! takes the mode's listed parameter set `i`. The maturity (default `SUITE_MATURITY`: 10,080 for
 //! the build, 20,160 for `pqzk`) is the suite's, fixed here: a `maturity` line heads the manifest unless it is
@@ -21,8 +21,9 @@ fn main() {
         "d2" => KeyMode::D2,
         "d2n" => KeyMode::D2N,
         "d2g" => KeyMode::D2G,
+        "d2w" => KeyMode::D2W,
         m => {
-            eprintln!("unknown key mode {m} (v1, d2, d2n or d2g)");
+            eprintln!("unknown key mode {m} (v1, d2, d2n, d2g or d2w)");
             std::process::exit(2);
         }
     };

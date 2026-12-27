@@ -311,23 +311,18 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BasemulAir {
     }
 }
 
-/// Row per pair index and output polynomial under feature `basemul-rows`. Preprocessed
+/// Row per pair index and output polynomial in the row layout. Preprocessed
 /// `[p, gamma_p, real, first, step, a_id, a_stride, out_id, pid_base(o)]`: the row multiplies the inputs of POLY
 /// ids `a_id + a_stride * j` (row `out` of A^T, or t^) by y^, received on the first of the five rows
 /// of each pair and carried down. Main: `y[4][2]`, `a[4][2]`, the four products, the output.
-#[cfg(feature = "basemul-rows")]
 #[derive(Clone, Debug)]
 pub struct BasemulRowsAir {
     pub prep: Prep,
 }
-#[cfg(feature = "basemul-rows")]
 pub const BR_WIDTH: usize = 16 + BM_PRODW * KK + BM_OUTW;
-#[cfg(feature = "basemul-rows")]
 const BR_PREP: usize = 9;
-#[cfg(feature = "basemul-rows")]
 base_air!(BasemulRowsAir, BR_WIDTH);
 
-#[cfg(feature = "basemul-rows")]
 impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BasemulRowsAir {
     fn eval(&self, builder: &mut AB) {
         let p = rows_of::<AB>(&builder.preprocessed(), 0);
@@ -544,6 +539,7 @@ pub fn build_kem_airs(
     outs: &[KemOut<'_>],
     byte_mult: &dyn Fn(u32, usize) -> u32,
     rc: &VariableRangeCheckerChip,
+    rows: bool,
 ) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>, Vec<Transform>) {
     let mut airs: Vec<AirRef<SC>> = vec![];
     let mut traces = vec![];
@@ -708,8 +704,7 @@ pub fn build_kem_airs(
     }
 
     // basemul, one row per pair index and output polynomial
-    #[cfg(feature = "basemul-rows")]
-    {
+    if rows {
         let mut prep = Prep::new(BR_PREP);
         let mut vals = vec![];
         for out in outs {
@@ -772,9 +767,7 @@ pub fn build_kem_airs(
         }
         airs.push(Arc::new(BasemulRowsAir { prep }));
         traces.push((RowMajorMatrix::new(vals, BR_WIDTH), vec![]));
-    }
-    #[cfg(not(feature = "basemul-rows"))]
-    {
+    } else {
         let mut prep = Prep::new(BM_PREP);
         let mut vals = vec![];
         for out in outs {
@@ -925,7 +918,10 @@ pub fn ct_bytes(en: &Encaps) -> Vec<u8> {
 
 /// Standalone check of `cases` = (ek, m, public KEM ciphertext): program (hashes, equality),
 /// encapsulation AIRs per case, one shared NTT AIR (q = 3329) and the range table.
-pub fn build_kem_check(cases: &[(Vec<u8>, [u8; 32], Vec<u8>)]) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
+pub fn build_kem_check(
+    cases: &[(Vec<u8>, [u8; 32], Vec<u8>)],
+    rows: bool,
+) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>)>) {
     use crate::program::{build, evaluate, Witness};
     let mut p = Program::new();
     let mut objs = vec![];
@@ -952,7 +948,7 @@ pub fn build_kem_check(cases: &[(Vec<u8>, [u8; 32], Vec<u8>)]) -> (Vec<AirRef<SC
     let mut trs = vec![];
     let outs: Vec<KemOut<'_>> =
         objs.iter().zip(&ens).zip(cases).enumerate().map(|(o, ((objs, en), (_, m, _)))| KemOut { o, objs, en, m }).collect();
-    let (a, t, tr) = build_kem_airs(&outs, &mult, &rc);
+    let (a, t, tr) = build_kem_airs(&outs, &mult, &rc, rows);
     airs.extend(a);
     traces.extend(t);
     trs.extend(tr);
@@ -975,5 +971,5 @@ pub fn bench_kem(path: &str) -> (Vec<AirRef<SC>>, Vec<(RowMajorMatrix<F>, Vec<F>
             (ek.clone(), m, ct)
         })
         .collect();
-    build_kem_check(&cases)
+    build_kem_check(&cases, false)
 }

@@ -9,7 +9,8 @@
 //! circuit of suite `pa2-d2g-pqzk` (`m`, `r`: multiplicity of round 0 and later); `PA2_SEED` fixes the
 //! zero-knowledge randomness; `PA2_TRACE=1` prints span timings, `PA2_RSS=<file>` samples the
 //! resident set every 50 ms, `PA2_AIRS=1` prints the widths and column openings of each AIR.
-//! Built with feature `shared-sponge`, the D2G specs use the circuit of that feature.
+//! `PA2_MODE=d2w` takes the circuit of suite `pa2-d2w-pqzk` for those specs (`suite`: its preset
+//! at stacked height 19).
 #![cfg(feature = "pqzk")]
 #[path = "common/fixture.rs"]
 mod fixture;
@@ -41,7 +42,11 @@ const NOTE: u16 = 3;
 /// The circuit a spec is for.
 fn spec_mode(spec: &str) -> KeyMode {
     if spec == "suite" || spec.contains('m') {
-        KeyMode::D2G
+        if std::env::var("PA2_MODE").as_deref() == Ok("d2w") {
+            KeyMode::D2W
+        } else {
+            KeyMode::D2G
+        }
     } else {
         KeyMode::D2
     }
@@ -49,7 +54,10 @@ fn spec_mode(spec: &str) -> KeyMode {
 
 fn spec_params(spec: &str) -> SystemParams {
     if spec == "suite" {
-        return payment_air::params_for(KeyMode::D2G, 20);
+        return match spec_mode(spec) {
+            KeyMode::D2W => payment_air::params_for(KeyMode::D2W, 19),
+            m => payment_air::params_for(m, 20),
+        };
     }
     if spec == "launch" {
         return payment_air::params(20);

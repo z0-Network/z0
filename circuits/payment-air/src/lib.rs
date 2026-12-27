@@ -141,7 +141,7 @@ mod config {
     }
 
     /// The parameters of a key mode: the launch preset for V1 and D2; for D2N and D2G set a with one
-    /// Merkle leaf per opened coset.
+    /// Merkle leaf per opened coset; for D2W the wide-rate choice at the given stacked height.
     pub fn params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> openvm_stark_backend::SystemParams {
         try_params_for(mode, log_stacked_height).expect("the key mode's preset meets its target")
     }
@@ -150,6 +150,9 @@ mod config {
     pub fn try_params_for(mode: crate::payment::KeyMode, log_stacked_height: usize) -> Option<openvm_stark_backend::SystemParams> {
         match mode {
             crate::payment::KeyMode::D2N | crate::payment::KeyMode::D2G => pq_app_params_tuned(d2n_tuning(log_stacked_height))
+                .ok()
+                .map(|p| p.with_leaf(openvm_stark_backend::MerkleLeaf::Coset)),
+            crate::payment::KeyMode::D2W => pq_app_params_tuned(WhirTuning { log_stacked_height, ..D2G_WIDE_RATE })
                 .ok()
                 .map(|p| p.with_leaf(openvm_stark_backend::MerkleLeaf::Coset)),
             _ => try_params(log_stacked_height),
@@ -212,8 +215,8 @@ pub fn gpu_peak_bytes(shape: payment::Shape) -> u64 {
 
 /// [`gpu_peak_bytes`] for the keys of `mode`.
 pub fn gpu_peak_bytes_for(mode: payment::KeyMode, shape: payment::Shape) -> u64 {
-    // D2G is sized by the D2N model
-    if matches!(mode, payment::KeyMode::D2N | payment::KeyMode::D2G) {
+    // D2G and D2W are sized by the D2N model
+    if matches!(mode, payment::KeyMode::D2N | payment::KeyMode::D2G | payment::KeyMode::D2W) {
         return config::gpu_peak_d2n(shape);
     }
     let (base, per_in, per_out) = config::GPU_PEAK;

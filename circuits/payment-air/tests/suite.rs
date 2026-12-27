@@ -306,6 +306,45 @@ fn gkr_suite_verifies_each_shape_with_its_circuit() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Suite `pa2-d2w-pqzk` (1x2, its preset at stacked height 19): its own proofs verify, a D2G proof
+/// of the same payment is refused, and the D2G suite refuses the D2W proof.
+#[cfg(feature = "pqzk")]
+#[test]
+fn row_layout_suite_verifies_its_own_circuit() {
+    use payment_air::{engine_for, payment::PaymentVerifier};
+
+    let dir = std::env::temp_dir().join(format!("pa2-d2w-suite-{}", std::process::id()));
+    assert_eq!(payment_air::suite::kind_mode("pa2-d2w-pqzk"), Some(KeyMode::D2W));
+    let shape = Shape::new(1, 2).unwrap();
+    let o = Opts { reward: false, fee: 2, multi_asset: false, skew: 0 };
+    let a = build(&Keys::generate(1, 2), 91, true, o);
+    let mut proofs = vec![];
+    for (mode, h) in [(KeyMode::D2W, 19), (KeyMode::D2G, 20)] {
+        let out = dir.join(format!("{mode:?}"));
+        std::fs::create_dir_all(&out).unwrap();
+        let built = build_payment(&a.fields, &a.fields.context, mode).unwrap();
+        let e = engine_for(mode, h);
+        let (_, vk) = payment_air::keygen(&e, &built.airs);
+        let bytes = encode_vk(&vk);
+        std::fs::write(out.join("vk_1x2.bin"), &bytes).unwrap();
+        let manifest = format!("1 2 {} vk_1x2.bin\n", sha3_hex(&bytes));
+        std::fs::write(out.join(MANIFEST), &manifest).unwrap();
+        let proof = prove_raw(&e, built.airs, built.traces).unwrap();
+        let v = PaymentVerifier::from_vk(e, mode, shape, vk).unwrap();
+        let s = SuiteVerifier::load(&out, &sha3_hex(manifest.as_bytes()), mode).expect("suite loads");
+        proofs.push((v.encode(&proof).unwrap(), s));
+    }
+    let (st, ctx) = (&a.fields.statement, &a.fields.context);
+    proofs[0].1.verify(st, &proofs[0].0, ctx).unwrap_or_else(|e| panic!("its own circuit verifies: {e}"));
+    assert!(proofs[0].1.verify(st, &proofs[1].0, ctx).is_err(), "a D2G proof is refused");
+    assert!(proofs[1].1.verify(st, &proofs[0].0, ctx).is_err(), "the D2G suite refuses it");
+    let mut bad = proofs[0].0.clone();
+    let k = bad.len() / 2;
+    bad[k] ^= 1;
+    assert!(proofs[0].1.verify(st, &bad, ctx).is_err(), "tampered proof");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A D2G key may carry the listed wide-rate set: its proofs verify through the suite, a key with
 /// any other set is refused.
 #[cfg(feature = "pqzk")]
