@@ -417,8 +417,8 @@ const UNSTICK_CALM: usize = 2;
 pub const PROTECT_TX_PEERS: usize = 8;
 /// An inbound peer this many blocks below the tip counts as behind for the eviction.
 const BEHIND_BLOCKS: u64 = 30;
-/// A newcomer must begin its handshake within this.
-const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// A newcomer must begin its handshake within this: long, for links that filter or delay it.
+const HELLO_WAIT: Duration = Duration::from_secs(30);
 /// Longest wait between two dials of a configured peer or seed.
 const MAX_REDIAL: Duration = Duration::from_secs(300);
 /// The address book is saved this often (and when the node stops).
@@ -1244,7 +1244,7 @@ impl Drop for Served {
 /// batch before it reads its next message.
 pub const SERVED_PATIENCE: u32 = 10;
 /// Time allowed for the transport handshake ([`PeerLimits::handshake_timeout`]).
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// TCP connect timeout, direct and through the proxy (Tor circuits take a while).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
