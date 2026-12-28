@@ -30,6 +30,8 @@ where
             8 => octic_mul_packed(a, b, res),
             #[cfg(all(feature = "z0-pq-ext", target_arch = "x86_64", target_feature = "avx2"))]
             10 => crate::decic_avx2::mul(a, b, res),
+            #[cfg(all(feature = "z0-pq-ext", target_arch = "aarch64", target_feature = "neon"))]
+            10 => crate::decic_neon::mul(a, b, res),
             #[cfg(feature = "z0-pq-ext")]
             _ => z0_generic_binomial_mul::<FP, WIDTH>(a, b, res),
             #[cfg(not(feature = "z0-pq-ext"))]
@@ -87,6 +89,11 @@ where
         #[cfg(all(feature = "z0-pq-ext", target_arch = "x86_64", target_feature = "avx2"))]
         if WIDTH == 10 {
             crate::decic_avx2::base_mul(&lhs, rhs, &mut res);
+            return res;
+        }
+        #[cfg(all(feature = "z0-pq-ext", target_arch = "aarch64", target_feature = "neon"))]
+        if WIDTH == 10 {
+            crate::decic_neon::base_mul(&lhs, rhs, &mut res);
             return res;
         }
         base_mul_packed(lhs, rhs, &mut res);

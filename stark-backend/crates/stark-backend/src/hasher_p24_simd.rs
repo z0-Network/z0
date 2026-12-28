@@ -11,10 +11,12 @@ use p3_baby_bear::{
     default_babybear_poseidon2_24, BabyBear, BABYBEAR_RC24_EXTERNAL_FINAL, BABYBEAR_RC24_EXTERNAL_INITIAL,
     BABYBEAR_RC24_INTERNAL,
 };
-use p3_field::{Field, PrimeCharacteristicRing, PrimeField32};
+use p3_field::{Field, PackedValue, PrimeCharacteristicRing, PrimeField32};
 use p3_maybe_rayon::prelude::*;
 
 use crate::hasher_p24::{P24Digest, P24Sponge, P24_DIGEST_SIZE, P24_RATE, P24_WIDTH};
+
+type Packed = <BabyBear as Field>::Packing;
 
 const MAX_LANES: usize = 16;
 /// Lane groups per parallel task.
@@ -200,6 +202,38 @@ fn batch(
                 for d in 0..P24_DIGEST_SIZE {
                     o[d] = BabyBear::from_u32(res[d * lanes + lane]);
                 }
+            }
+        }
+    });
+    out
+}
+
+/// [`hash_rows`] in the lanes of `BabyBear::Packing`, for targets whose SIMD is always on.
+pub fn hash_rows_packed(n: usize, len: usize, elem: impl Fn(usize, usize) -> BabyBear + Sync) -> Vec<P24Digest> {
+    let sponge = P24Sponge::new(default_babybear_poseidon2_24(), P24Sponge::LEAF_TAG);
+    batch_packed(n, |rows| sponge.hash_generic((0..len).map(|col| Packed::from_fn(|lane| elem(rows(lane), col)))))
+}
+
+/// [`compress`] in the lanes of `BabyBear::Packing`.
+pub fn compress_packed(n: usize, pair: impl Fn(usize) -> (P24Digest, P24Digest) + Sync) -> Vec<P24Digest> {
+    let sponge = P24Sponge::new(default_babybear_poseidon2_24(), P24Sponge::NODE_TAG);
+    batch_packed(n, |nodes| {
+        let pairs: [_; Packed::WIDTH] = core::array::from_fn(|lane| pair(nodes(lane)));
+        let left = core::array::from_fn(|d| Packed::from_fn(|lane| pairs[lane].0[d]));
+        let right = core::array::from_fn(|d| Packed::from_fn(|lane| pairs[lane].1[d]));
+        sponge.hash_pair(&left, &right)
+    })
+}
+
+/// Digests `0..n`, one group of lanes at a time; the last group repeats its last index.
+fn batch_packed(n: usize, hash: impl Fn(&dyn Fn(usize) -> usize) -> [Packed; P24_DIGEST_SIZE] + Sync) -> Vec<P24Digest> {
+    let mut out = vec![[BabyBear::ZERO; P24_DIGEST_SIZE]; n];
+    out.par_chunks_mut(Packed::WIDTH * GROUPS).enumerate().for_each(|(ci, chunk)| {
+        for (gi, group) in chunk.chunks_mut(Packed::WIDTH).enumerate() {
+            let base = (ci * GROUPS + gi) * Packed::WIDTH;
+            let res = hash(&|lane| (base + lane).min(n - 1));
+            for (lane, o) in group.iter_mut().enumerate() {
+                *o = core::array::from_fn(|d| res[d].as_slice()[lane]);
             }
         }
     });
@@ -596,6 +630,27 @@ mod tests {
             for i in 0..45 {
                 let (a, b) = pair(i);
                 assert_eq!(got[i], t.hash_pair(&a, &b), "{l:?} node {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_lanes_match_the_scalar_sponge() {
+        let s = P24Sponge::new(default_babybear_poseidon2_24(), P24Sponge::LEAF_TAG);
+        let t = P24Sponge::new(default_babybear_poseidon2_24(), P24Sponge::NODE_TAG);
+        let elem = |r: usize, c: usize| BabyBear::from_usize(r * 7919 + c * 31 + 1);
+        for (n, len) in [(1, 5), (7, 8), (300, 13)] {
+            let got = hash_rows_packed(n, len, elem);
+            for r in 0..n {
+                assert_eq!(got[r], s.hash_generic((0..len).map(|c| elem(r, c))), "row {r}");
+            }
+            let pair = |i: usize| -> (P24Digest, P24Digest) {
+                (core::array::from_fn(|d| elem(i, d)), core::array::from_fn(|d| elem(i + 1000, d)))
+            };
+            let got = compress_packed(n, pair);
+            for i in 0..n {
+                let (a, b) = pair(i);
+                assert_eq!(got[i], t.hash_pair(&a, &b), "node {i}");
             }
         }
     }
