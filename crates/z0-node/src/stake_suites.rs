@@ -99,6 +99,12 @@ impl NodeStakeSuite {
     }
 }
 
+/// `check`, with a panic inside it taken as a failed check.
+#[cfg(any(feature = "stake-air", feature = "pqzk"))]
+fn guarded(check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or_else(|_| Err("proof check failed".into()))
+}
+
 /// The stake-air verifier: pinned keys per program, a rebuild of every public value from the
 /// statement and the ledger's context; the upstream build (`sa2-v1`) or the zero-knowledge build
 /// (`sa2-pqzk`).
@@ -109,13 +115,13 @@ macro_rules! stake_air_suite {
 
         impl StakeProofVerifier for $name {
             fn verify_bond_create(&self, statement: &[u8], proof: &[u8], context: &z0_stake::TransportBondCreateContext) -> Result<(), String> {
-                self.0.verify_bond_create(statement, proof, context)
+                guarded(|| self.0.verify_bond_create(statement, proof, context))
             }
             fn verify_bond_exit(&self, statement: &[u8], proof: &[u8], context: &z0_stake::TransportBondExitContext) -> Result<(), String> {
-                self.0.verify_bond_exit(statement, proof, context)
+                guarded(|| self.0.verify_bond_exit(statement, proof, context))
             }
             fn verify_attestation(&self, statement: &[u8], proof: &[u8], context: &z0_stake::TransportAttestationContext) -> Result<(), String> {
-                self.0.verify_attestation(statement, proof, context)
+                guarded(|| self.0.verify_attestation(statement, proof, context))
             }
             fn verify_session_registration(
                 &self,
@@ -124,10 +130,10 @@ macro_rules! stake_air_suite {
                 context: &z0_stake::TransportAttestationContext,
                 duty: &[u8; 32],
             ) -> Result<(), String> {
-                self.0.verify_attestation_for_duty(statement, proof, context, duty)
+                guarded(|| self.0.verify_attestation_for_duty(statement, proof, context, duty))
             }
             fn verify_unbond(&self, statement: &[u8], proof: &[u8], context: &z0_stake::TransportUnbondContext) -> Result<(), String> {
-                self.0.verify_unbond(statement, proof, context)
+                guarded(|| self.0.verify_unbond(statement, proof, context))
             }
             /// The manifest's `params` line (main: 2880 / 20,160), or the dev values.
             fn relation_params(&self) -> z0_stake::StakeParams {

@@ -378,6 +378,8 @@ impl SuiteVerifier {
         let st = PaymentStatement::from_bytes(statement).map_err(|e| format!("statement: {e:?}"))?;
         let shape = Shape::new(st.input_nullifiers.len(), st.outputs.len()).ok_or("unsupported shape")?;
         let v = self.shape(shape)?;
-        v.verify_bytes(proof, statement, ctx).map_err(|e| format!("{e:?}"))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.verify_bytes(proof, statement, ctx)))
+            .map_err(|_| "proof check failed".to_string())?
+            .map_err(|e| format!("{e:?}"))
     }
 }
