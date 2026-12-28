@@ -944,8 +944,6 @@ dependencies = [
 [[package]]
 name = "p3-field"
 version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4819a3e4c1882431a63d4847ffa10d110017aee4cb9cf4319ca6dca191930969"
 dependencies = [
  "itertools",
  "num-bigint",

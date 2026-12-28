@@ -164,6 +164,8 @@ serde = { version = "1.0.201", default-features = false, features = ["derive"] }
 # z0 fork, ZK milestone 2: vendored p3-monty-31 / p3-baby-bear 0.4.3 adding the BabyBear^6 and
 # BabyBear^10 binomial extensions behind their feature `z0-pq-ext` (enabled only by `pq128`).
 # Without that feature the vendored sources compile to exactly upstream 0.4.3.
+# p3-field 0.4.3 has a faster product for extension degrees without a formula of their own.
 [patch.crates-io]
 p3-monty-31 = { path = "vendor/p3-monty-31" }
+p3-field = { path = "vendor/p3-field" }
 p3-baby-bear = { path = "vendor/p3-baby-bear" }
