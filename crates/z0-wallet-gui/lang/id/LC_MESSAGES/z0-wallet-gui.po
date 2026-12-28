@@ -2755,3 +2755,20 @@ msgstr "Dompet lain dengan frasa pemulihan ini mengambil bond #{} saat dompet in
 #, c-format
 msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
 msgstr "Bond {} dibuat dua kali dari frasa pemulihan ini. Keduanya berbagi satu suara, dan hanya satu yang dapat ditarik."
+
+#: src/model.rs
+#, c-format
+msgid "Checking payments, {} blocks left"
+msgstr "Memeriksa pembayaran, {} blok tersisa"
+
+#: src/worker.rs
+msgid "Still checking earlier payments. Try again when the sync is done"
+msgstr "Pembayaran sebelumnya masih diperiksa. Coba lagi setelah sinkronisasi selesai"
+
+#: src/worker.rs
+msgid "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again"
+msgstr "pa2-prover tidak ada di folder dompet. Pulihkan dari karantina antivirus atau ekstrak dompet lagi"
+
+#: src/worker.rs
+msgid "the wallet stopped on an internal error. Close and open it again"
+msgstr "dompet berhenti karena kesalahan internal. Tutup dan buka lagi"

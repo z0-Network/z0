@@ -2755,3 +2755,20 @@ msgstr "Một ví khác dùng cụm khôi phục này đã lấy bond #{} trong 
 #, c-format
 msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
 msgstr "Bond {} đã được tạo hai lần từ cụm khôi phục này. Cả hai dùng chung một phiếu và chỉ rút được một trong hai."
+
+#: src/model.rs
+#, c-format
+msgid "Checking payments, {} blocks left"
+msgstr "Đang kiểm tra thanh toán, còn {} khối"
+
+#: src/worker.rs
+msgid "Still checking earlier payments. Try again when the sync is done"
+msgstr "Vẫn đang kiểm tra các thanh toán trước đó. Hãy thử lại khi đồng bộ xong"
+
+#: src/worker.rs
+msgid "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again"
+msgstr "thư mục ví thiếu pa2-prover. Hãy khôi phục tệp từ vùng cách ly của phần mềm diệt virus hoặc giải nén ví lại"
+
+#: src/worker.rs
+msgid "the wallet stopped on an internal error. Close and open it again"
+msgstr "ví đã dừng do lỗi nội bộ. Hãy đóng và mở lại"

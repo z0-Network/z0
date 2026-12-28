@@ -346,9 +346,7 @@ pub fn owner_binding(exe: &Path, kind: &str, public_key: &[u8]) -> Result<[u8; 6
     if !is_pa2_kind(kind) {
         return Err(WalletError::Format(format!("bad payment-air suite kind {kind}")));
     }
-    let out = command(exe)
-        .args(["binding", "--kind", kind, "--public-key", &hex::encode(public_key)])
-        .output()
+    let out = output_within(command(exe).args(["binding", "--kind", kind, "--public-key", &hex::encode(public_key)]), SHORT_CALL)
         .map_err(|e| WalletError::Format(format!("{}: {e}", exe.display())))?;
     if !out.status.success() {
         return Err(WalletError::Format(format!("{} binding: {}", exe.display(), String::from_utf8_lossy(&out.stderr).trim())));
@@ -569,9 +567,60 @@ pub struct Pa2Info {
     pub params_id: String,
 }
 
+/// Longest a prover may take over a question that needs no proof (`info`, `binding`).
+const SHORT_CALL: Duration = Duration::from_secs(60);
+/// How long a prover that did not answer `info` is not asked again.
+const SILENT_RETRY: Duration = Duration::from_secs(600);
+
+/// [`Command::output`] with a time limit: a program still running after `limit` is stopped.
+fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let read = |from: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut f) = from {
+                let _ = f.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let end = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer within {} s", limit.as_secs())));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rest = Duration::from_secs(2);
+    Ok(std::process::Output { status, stdout: stdout.recv_timeout(rest).unwrap_or_default(), stderr: stderr.recv_timeout(rest).unwrap_or_default() })
+}
+
+/// Lock `m`, giving up when `cancel` is set: another thread may hold it for minutes (making
+/// proving keys).
+fn lock_unless<'a, T>(m: &'a std::sync::Mutex<T>, cancel: &AtomicBool) -> Result<std::sync::MutexGuard<'a, T>, WalletError> {
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if cancel.load(Ordering::Relaxed) => return Err(WalletError::Format("cancelled".into())),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 /// The answers of `pa2-prover info` seen in this process, by executable, size and change time.
 type InfoKey = (PathBuf, u64, Option<std::time::SystemTime>);
 static INFO: std::sync::Mutex<Vec<(InfoKey, Pa2Info)>> = std::sync::Mutex::new(Vec::new());
+static SILENT: std::sync::Mutex<Vec<(InfoKey, Instant)>> = std::sync::Mutex::new(Vec::new());
 
 /// Run `pa2-prover info` and check the build is safe to hand witness data to: a CUDA build must
 /// zero freed device memory (`zeroize_on_free`; the CUDA prover reports it only if
@@ -587,7 +636,19 @@ fn exe_info(exe: &Path) -> Result<Pa2Info, WalletError> {
     if let Some((_, info)) = key.as_ref().and_then(|k| seen.iter().find(|(s, _)| s == k)) {
         return Ok(info.clone());
     }
-    let info = run_info(exe)?;
+    let mut silent = SILENT.lock().unwrap_or_else(|e| e.into_inner());
+    silent.retain(|(_, t)| t.elapsed() < SILENT_RETRY);
+    if key.as_ref().is_some_and(|k| silent.iter().any(|(s, _)| s == k)) {
+        return Err(WalletError::Format("pa2-prover does not answer".into()));
+    }
+    let asked = Instant::now();
+    let info = match run_info(exe) {
+        Ok(info) => info,
+        Err(e) => {
+            silent.extend(key.filter(|_| asked.elapsed() >= SHORT_CALL).map(|k| (k, Instant::now())));
+            return Err(e);
+        }
+    };
     if let Some(k) = key {
         seen.retain(|(s, _)| s.0 != k.0);
         seen.push((k, info.clone()));
@@ -596,10 +657,7 @@ fn exe_info(exe: &Path) -> Result<Pa2Info, WalletError> {
 }
 
 fn run_info(exe: &Path) -> Result<Pa2Info, WalletError> {
-    let out = command(exe)
-        .arg("info")
-        .stdin(Stdio::null())
-        .output()
+    let out = output_within(command(exe).arg("info"), SHORT_CALL)
         .map_err(|e| WalletError::Format(format!("cannot start pa2-prover {}: {e}", exe.display())))?;
     let line = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = line
@@ -1094,7 +1152,7 @@ fn prove_pa2(cfg: &ProverConfig, p: &Pa2Config, input: &[u8], progress: &mut dyn
     cfg.check()?;
     let dev_net = transport_bytes(input)?;
     let started = Instant::now();
-    let mut guard = PA2_SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_unless(&PA2_SERVER, cancel)?;
     let proof = prove_local(&mut guard, cfg, p, dev_net, progress, cancel, started)?;
     Ok(ProofOutput { proof, elapsed: started.elapsed(), proof_suite: p.suite })
 }
@@ -1145,7 +1203,7 @@ impl Pa2Seat {
         let started = Instant::now();
         let done = |proof| ProofOutput { proof, elapsed: started.elapsed(), proof_suite: p.suite };
         let Some(address) = &self.remote else {
-            let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+            let mut own = lock_unless(&self.own, cancel)?;
             return prove_local(&mut own, &self.cfg, p, transport_bytes(input)?, progress, cancel, started).map(done);
         };
         match self.prove_remote(p, address, input, progress, cancel, started) {
@@ -1154,7 +1212,7 @@ impl Pa2Seat {
             Err(e) => eprintln!("z0-wallet: {e}; proving on this machine"),
         }
         let _slot = self.slot.acquire(&mut || {})?;
-        let mut local = self.fallback.lock().unwrap_or_else(|e| e.into_inner());
+        let mut local = lock_unless(&self.fallback, cancel)?;
         prove_local(&mut local, &self.cfg, p, transport_bytes(input)?, progress, cancel, started).map(done)
     }
 
@@ -1343,6 +1401,33 @@ pub fn prove(cfg: &ProverConfig, input: &[u8], progress: &mut dyn FnMut(&ProvePr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_never_answers_is_stopped() {
+        let t = Instant::now();
+        let e = output_within(Command::new("sleep").arg("30"), Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let out = output_within(Command::new("echo").arg("ok"), Duration::from_secs(10)).unwrap();
+        assert_eq!(out.stdout, b"ok\n");
+    }
+
+    #[test]
+    fn a_cancelled_proof_does_not_wait_for_the_prover() {
+        let m = std::sync::Mutex::new(());
+        let cancel = AtomicBool::new(false);
+        let held = m.lock().unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| lock_unless(&m, &cancel).is_err());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waits.is_finished());
+            cancel.store(true, Ordering::Relaxed);
+            assert!(waits.join().unwrap());
+        });
+        drop(held);
+        assert!(lock_unless(&m, &cancel).is_ok());
+    }
 
     #[test]
     fn the_memory_limit_picks_the_largest_shape_that_fits() {

@@ -24,11 +24,12 @@
 //! the published commitment, and learns no nullifiers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use z0_relation::{NoteOpening, NullifierSecret, PaymentStatement, WalletKeys};
 
 use crate::node::{get_blocks, node_info, NodeRpc, BATCH};
-use crate::scan::{hex64, Note, NoteRole, ScanBlock};
+use crate::scan::{hex64, Note, NoteRole, ScanBlock, SpendSearch};
 use crate::send::{rebuild_opening_for, spent_or_pending};
 use crate::subaddress::ViewSet;
 use crate::{Wallet, WalletError};
@@ -45,6 +46,8 @@ pub struct ReceiveReport {
     pub nullifiers_learned: usize,
     /// Notes the node reports spent that the scan had not seen spent.
     pub spent_found: usize,
+    /// Blocks still to check when the time limit of [`receive_until`] stopped it (0: done).
+    pub left: u64,
 }
 
 /// The amount of a recipient-v2 note opening (`NoteOpening::private_opening_bytes` framing:
@@ -66,19 +69,26 @@ pub fn opening_amount(bytes: &[u8]) -> Option<u64> {
 /// Trial-decrypt the outputs of every marked block, learn missing nullifiers and check unspent
 /// notes with the node. The caller saves the wallet.
 pub fn receive(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc) -> Result<ReceiveReport, WalletError> {
+    receive_until(wallet, keys, rpc, None)
+}
+
+/// [`receive`], stopping once `until` has passed with blocks left to check
+/// ([`ReceiveReport::left`]). What was checked is kept in the scan state: save the wallet and
+/// call again to go on from there.
+pub fn receive_until(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, until: Option<Instant>) -> Result<ReceiveReport, WalletError> {
     let view = ViewSet::for_wallet(wallet, keys)?;
-    receive_with(wallet, &view, Some(keys), rpc)
+    receive_with(wallet, &view, Some(keys), rpc, until)
 }
 
 /// [`receive`] for a watch-only wallet, from its view key.
 pub fn receive_watch(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<ReceiveReport, WalletError> {
     let view = crate::viewkey::view_set(wallet)?;
-    receive_with(wallet, &view, None, rpc)
+    receive_with(wallet, &view, None, rpc, None)
 }
 
 /// `spend_keys`: the unsealed spending keys when available (staking claim notes are owned by
 /// keys derived from them; a view key cannot learn their nullifiers).
-fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletKeys>, rpc: &mut dyn NodeRpc) -> Result<ReceiveReport, WalletError> {
+fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletKeys>, rpc: &mut dyn NodeRpc, until: Option<Instant>) -> Result<ReceiveReport, WalletError> {
     let chain = wallet.chain_id();
     let info = node_info(rpc)?;
     if info.chain_id != chain || info.protocol_version != wallet.protocol_version() {
@@ -87,9 +97,11 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
     let mut report = ReceiveReport::default();
     let known_addresses = wallet.addresses().len();
     let heights: BTreeSet<u64> = wallet.scan().undecrypted.iter().copied().collect();
-    let mut done = Vec::new();
+    let late = || until.is_some_and(|t| Instant::now() >= t);
     let mut fetched = Vec::new();
-    for (from, to) in fetch_windows(&heights) {
+    let mut windows = fetch_windows(&heights).into_iter().peekable();
+    while let Some((from, to)) = windows.next() {
+        let mut done = Vec::new();
         fetched.clear();
         let mut at = from;
         while at <= to {
@@ -161,8 +173,13 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             }
             done.push(h);
         }
+        wallet.scan_mut().undecrypted.retain(|h| !done.contains(h));
+        // Blocks the node could not serve stay marked and do not end the step.
+        if windows.peek().is_some() && !done.is_empty() && late() {
+            report.left = wallet.scan().undecrypted.len() as u64;
+            break;
+        }
     }
-    wallet.scan_mut().undecrypted.retain(|h| !done.contains(h));
     // (Not in a note version 3 wallet: its rewards pay the one capability the sync knows.)
     if wallet.addresses().len() != known_addresses && !wallet.is_tagged() {
         // New subaddresses were found in the lookahead window (a restore from the phrase). The
@@ -172,17 +189,26 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         // second pass finds only the rest: they count once, here.
         wallet.scan_mut().reset();
         crate::node::sync(wallet, rpc)?;
-        let mut second = receive_with(wallet, view, spend_keys, rpc)?;
+        let mut second = receive_with(wallet, view, spend_keys, rpc, until)?;
         second.new_notes += report.new_notes;
         second.received = second.received.saturating_add(report.received);
         return Ok(second);
     }
+    if report.left > 0 {
+        return Ok(report);
+    }
 
     // Nullifiers of notes that have none yet: (commitment, nullifier, note height, unspent).
     let mut learned: Vec<(String, String, u64, bool)> = Vec::new();
+    // A note whose keys cannot be derived (no prover for a claim's binding) does not hold the
+    // others back; the error is returned once they are done.
+    let mut failed = None;
     let missing: Vec<Note> = wallet.scan().notes.iter().filter(|n| !wallet.scan().nullifiers.contains_key(&n.commitment)).cloned().collect();
     for n in &missing {
-        let Some(opening_nf) = (|| -> Result<Option<(NoteOpening, NullifierSecret)>, WalletError> {
+        if n.key.is_some() && failed.is_some() {
+            continue;
+        }
+        let owned = (|| -> Result<Option<(NoteOpening, NullifierSecret)>, WalletError> {
             // Staking claims are owned by their own derived keys (`crate::stake`): only with the
             // spending keys (not from a view key).
             if n.key.is_some() {
@@ -196,11 +222,15 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             let Some(secret) = &ident.nullifier else { return Ok(None) };
             let secret = NullifierSecret::from_backup(secret.export_backup());
             Ok(Some((rebuild_opening_for(wallet.chain_id(), wallet.protocol_version(), &ident.capability, &secret, n)?, secret)))
-        })()?
-        else {
-            continue;
+        })();
+        let (opening, secret) = match owned {
+            Ok(Some(o)) => o,
+            Ok(None) => continue,
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
         };
-        let (opening, secret) = opening_nf;
         let nf = opening.nullifier(&secret).map_err(|e| WalletError::Keys(format!("nullifier: {e:?}")))?;
         learned.push((n.commitment.clone(), hex::encode(nf), n.height, n.spent_height.is_none()));
     }
@@ -209,10 +239,16 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         // A public node must not see our nullifiers: look for the newly learned ones in the
         // blocks scanned since their notes, here. Notes whose nullifier was already known were
         // checked by every block scanned since.
-        let Some(spends) = find_spends(wallet, rpc, &learned)? else {
+        let spends = match find_spends(wallet, rpc, &learned, until)? {
+            Search::Done(found) => found,
+            Search::Partial(left) => {
+                report.left = left;
+                return Ok(report);
+            }
             // The node's chain changed under us: learn these next time, after the sync rewinds.
-            return Ok(report);
+            Search::Moved => return Ok(report),
         };
+        wallet.scan_mut().spend_search = None;
         for (commitment, nf, _, _) in learned {
             if let Some(h) = spends.get(&nf) {
                 if let Some(n) = wallet.scan_mut().notes.iter_mut().find(|n| n.commitment == commitment && n.spent_height.is_none()) {
@@ -223,8 +259,9 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             wallet.scan_mut().nullifiers.insert(commitment, nf);
             report.nullifiers_learned += 1;
         }
-        return Ok(report);
+        return failed.map_or(Ok(report), Err);
     }
+    wallet.scan_mut().spend_search = None;
     for (commitment, nf, _, _) in learned {
         wallet.scan_mut().nullifiers.insert(commitment, nf);
         report.nullifiers_learned += 1;
@@ -251,7 +288,7 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             }
         }
     }
-    Ok(report)
+    failed.map_or(Ok(report), Err)
 }
 
 /// Most blocks of one window of [`fetch_windows`].
@@ -273,35 +310,54 @@ fn fetch_windows(heights: &BTreeSet<u64>) -> Vec<(u64, u64)> {
     out
 }
 
+/// Where [`find_spends`] ended.
+enum Search {
+    /// Nullifier (hex) to the height that spends it.
+    Done(BTreeMap<String, u64>),
+    /// Stopped at the time limit with this many blocks left.
+    Partial(u64),
+    /// A block differs from the scanned chain (a reorg the next sync rewinds).
+    Moved,
+}
+
 /// Heights at which the scanned blocks after the unspent `learned` notes spend their nullifiers
-/// (hex), found by downloading those blocks (all blocks look alike to the node). `None` when a
-/// block differs from the scanned chain (a reorg the next sync rewinds).
-fn find_spends(wallet: &Wallet, rpc: &mut dyn NodeRpc, learned: &[(String, String, u64, bool)]) -> Result<Option<BTreeMap<String, u64>>, WalletError> {
-    let mut found = BTreeMap::new();
+/// (hex), found by downloading those blocks (all blocks look alike to the node). How far it got
+/// is kept in [`ScanState::spend_search`](crate::ScanState::spend_search).
+fn find_spends(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, learned: &[(String, String, u64, bool)], until: Option<Instant>) -> Result<Search, WalletError> {
     let wanted: BTreeSet<&str> = learned.iter().filter(|l| l.3).map(|l| l.1.as_str()).collect();
-    let (Some(from), Some(tip)) = (learned.iter().filter(|l| l.3).map(|l| l.2 + 1).min(), wallet.scan().cursor().map(|c| c.height)) else {
-        return Ok(Some(found));
+    let (Some(first), Some(tip)) = (learned.iter().filter(|l| l.3).map(|l| l.2 + 1).min(), wallet.scan().cursor().map(|c| c.height)) else {
+        return Ok(Search::Done(BTreeMap::new()));
     };
-    let mut h = from;
-    while h <= tip {
-        let (_, blocks) = get_blocks(rpc, h, BATCH.min(tip - h + 1))?;
+    let mut s = wallet.scan().spend_search.clone().unwrap_or(SpendSearch { next: first, ..SpendSearch::default() });
+    for (commitment, _, height, _) in learned.iter().filter(|l| l.3) {
+        if !s.notes.contains(commitment) {
+            s.next = s.next.min(height + 1);
+            s.notes.push(commitment.clone());
+        }
+    }
+    while s.next <= tip {
+        let (_, blocks) = get_blocks(rpc, s.next, BATCH.min(tip - s.next + 1))?;
         if blocks.is_empty() {
-            return Ok(None);
+            return Ok(Search::Moved);
         }
         for b in &blocks {
             if wallet.scan().id_at(b.height).is_some_and(|id| id != hex::encode(b.id)) {
-                return Ok(None);
+                return Ok(Search::Moved);
             }
             for nf in spent_nullifiers(b) {
                 let nf = hex::encode(nf);
                 if wanted.contains(nf.as_str()) {
-                    found.entry(nf).or_insert(b.height);
+                    s.found.entry(nf).or_insert(b.height);
                 }
             }
         }
-        h += blocks.len() as u64;
+        s.next += blocks.len() as u64;
+        wallet.scan_mut().spend_search = Some(s.clone());
+        if s.next <= tip && until.is_some_and(|t| Instant::now() >= t) {
+            return Ok(Search::Partial(tip - s.next + 1));
+        }
     }
-    Ok(Some(found))
+    Ok(Search::Done(s.found))
 }
 
 /// Note nullifiers a block publishes: payment inputs and bond creation inputs.
@@ -419,6 +475,62 @@ mod tests {
         assert_eq!(fetch_windows(&set(&[5, 6, 9, 13, 30, 31])), [(5, 13), (30, 31)]);
         let run: Vec<u64> = (100..300).collect();
         assert_eq!(fetch_windows(&set(&run)), [(100, 163), (164, 227), (228, 291), (292, 299)]);
+    }
+
+    #[test]
+    fn a_search_in_steps_finds_what_one_run_finds() {
+        let pass = b"passphrase!";
+        let mut w = crate::Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
+        let keys = w.unlock(pass).unwrap();
+        let other = WalletKeys::generate().unwrap();
+        let chain_id = w.chain_id();
+        let them = other.recipient_capability(chain_id).unwrap();
+        let (me, them_b) = (w.capability().to_vec(), them.to_bytes());
+        let mut chain = Vec::new();
+        push_block(&mut chain, chain_id, &them_b, &them_b, vec![]);
+        push_block(&mut chain, chain_id, &me, &them_b, vec![]);
+        let mut node = FakeNode { chain_id, blocks: chain, third: false, log: vec![] };
+        crate::node::sync(&mut w, &mut node).unwrap();
+        receive(&mut w, &keys, &mut node).unwrap();
+        let note = w.scan().notes.iter().find(|n| n.height == 1).unwrap().commitment.clone();
+        let nf: [u8; 64] = hex::decode(&w.scan().nullifiers[&note]).unwrap().try_into().unwrap();
+        // Payments all along the chain; our note is spent in the last block.
+        for h in 2..700u64 {
+            let pay = if h % 5 == 0 { vec![spend(chain_id, [h as u8; 64], &them)] } else { vec![] };
+            push_block(&mut node.blocks, chain_id, &them_b, &them_b, pay);
+        }
+        push_block(&mut node.blocks, chain_id, &them_b, &them_b, vec![spend(chain_id, nf, &them)]);
+        let mut fresh = w.clone();
+        fresh.scan_mut().reset();
+        fresh.scan_mut().nullifiers.clear();
+        let mut public = FakeNode { chain_id, blocks: node.blocks, third: true, log: vec![] };
+        crate::node::sync(&mut fresh, &mut public).unwrap();
+        let mut whole = fresh.clone();
+        let once = receive(&mut whole, &keys, &mut public).unwrap();
+        assert_eq!((once.left, once.spent_found), (0, 1));
+
+        let (mut lefts, mut searching, mut found) = (vec![], 0, 0);
+        loop {
+            public.log.clear();
+            let r = receive_until(&mut fresh, &keys, &mut public, Some(Instant::now())).unwrap();
+            // Each step is short, and what it did is in the state the caller saves.
+            assert!(public.log.iter().filter(|l| l.starts_with("getblocks")).count() <= 2, "{:?}", public.log);
+            fresh = {
+                let scan = serde_json::from_str(&serde_json::to_string(fresh.scan()).unwrap()).unwrap();
+                *fresh.scan_mut() = scan;
+                fresh
+            };
+            searching += usize::from(fresh.scan().spend_search.is_some());
+            found += r.spent_found;
+            if r.left == 0 {
+                break;
+            }
+            lefts.push(r.left);
+            assert!(lefts.len() < 100, "{lefts:?}");
+        }
+        assert!(lefts.len() > 5 && searching > 0, "{lefts:?} {searching}");
+        assert_eq!(found, 1);
+        assert_eq!(fresh.scan(), whole.scan());
     }
 
     #[test]

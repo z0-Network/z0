@@ -454,7 +454,7 @@ fn apply(ui: &AppWindow, ev: Event) {
         Event::Sync(st) => {
             s.set_sync_state(match st {
                 SyncStatus::Idle => SyncState::Idle,
-                SyncStatus::Syncing => SyncState::Syncing,
+                SyncStatus::Syncing | SyncStatus::Checking { .. } => SyncState::Syncing,
                 SyncStatus::Synced { .. } | SyncStatus::Unchecked { .. } => SyncState::Synced,
                 SyncStatus::Failed(_) | SyncStatus::ReceiveFailed { .. } => SyncState::Failed,
             });
@@ -633,6 +633,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let settings_path = platform::settings_path();
     z0_wallet_gui::log::open(settings_path.with_file_name("wallet.log"));
+    z0_wallet_gui::log::log_panics();
     z0_wallet_gui::log::line(&format!("wallet {} started", env!("CARGO_PKG_VERSION")));
     let (settings, settings_warning) = Settings::load(&settings_path);
     let bundle = Bundle::find();

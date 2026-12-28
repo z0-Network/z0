@@ -2757,3 +2757,20 @@ msgstr "Un autre portefeuille avec cette phrase de récupération a pris le bond
 #, c-format
 msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
 msgstr "Le bond {} a été créé deux fois depuis cette phrase de récupération. Les deux partagent un vote, et un seul peut être retiré."
+
+#: src/model.rs
+#, c-format
+msgid "Checking payments, {} blocks left"
+msgstr "Vérification des paiements, {} blocs restants"
+
+#: src/worker.rs
+msgid "Still checking earlier payments. Try again when the sync is done"
+msgstr "Vérification des paiements antérieurs en cours. Réessayez une fois la synchronisation terminée"
+
+#: src/worker.rs
+msgid "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again"
+msgstr "pa2-prover est absent du dossier du portefeuille. Restaurez-le depuis la quarantaine de l'antivirus ou décompressez à nouveau le portefeuille"
+
+#: src/worker.rs
+msgid "the wallet stopped on an internal error. Close and open it again"
+msgstr "le portefeuille s'est arrêté sur une erreur interne. Fermez-le et rouvrez-le"

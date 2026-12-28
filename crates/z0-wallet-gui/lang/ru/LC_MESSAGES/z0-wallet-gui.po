@@ -2759,3 +2759,20 @@ msgstr "Другой кошелёк с этой фразой восстанов�
 #, c-format
 msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
 msgstr "Бонд {} создан дважды с этой фразой восстановления. Оба делят один голос, и вывести можно только один из них."
+
+#: src/model.rs
+#, c-format
+msgid "Checking payments, {} blocks left"
+msgstr "Проверка платежей, осталось блоков: {}"
+
+#: src/worker.rs
+msgid "Still checking earlier payments. Try again when the sync is done"
+msgstr "Ещё проверяются прежние платежи. Повторите, когда синхронизация закончится"
+
+#: src/worker.rs
+msgid "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again"
+msgstr "в папке кошелька нет pa2-prover. Восстановите его из карантина антивируса или распакуйте кошелёк заново"
+
+#: src/worker.rs
+msgid "the wallet stopped on an internal error. Close and open it again"
+msgstr "кошелёк остановился из-за внутренней ошибки. Закройте его и откройте снова"

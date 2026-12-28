@@ -61,7 +61,7 @@ use z0_wallet::voter::{pairing_path, Pairing, PairingCode, PairingFile, VoterSet
 use z0_wallet::consolidate::{consolidate_for_payment_with, merge_request, plan_for_payment, several_notes_blocked};
 use z0_wallet::prover_slot::{ProverSlot, SlotGuard};
 use z0_wallet::{
-    check_suite, node::node_info, parse_amount, payproof, prove, receive, sync, sync_until, AddressBook,
+    check_suite, node::node_info, parse_amount, payproof, prove, receive, receive_until, sync, sync_until, AddressBook,
     BackupFile, KdfParams, PreparedSend, ProveProgress, ProverConfig, SendRequest, Wallet, WalletError,
 };
 use zeroize::Zeroizing;
@@ -77,6 +77,8 @@ use crate::settings::{NodeConfig, NodeMode, Settings, ThemeMode};
 
 /// Longest stretch of one automatic sync; a longer catch-up goes on in the next.
 const SYNC_STEP: Duration = Duration::from_secs(20);
+/// A payment asked for while the wallet still has blocks to catch up with.
+const STILL_CHECKING: &str = "Still checking earlier payments. Try again when the sync is done";
 /// How often the built-in node is checked while it is used.
 const LOCAL_POLL: Duration = Duration::from_secs(5);
 
@@ -273,7 +275,7 @@ fn unlock_with(held: Option<&Held>, wallet: &Wallet, pass: &[u8]) -> Result<Arc<
 /// the keys, the blocks whose payments wait for a sign-in.
 fn sync_status(rep: &z0_wallet::SyncReport, received: &Result<(), WalletError>, signed_in: bool, undecrypted: usize) -> SyncStatus {
     match received {
-        Err(e) => SyncStatus::ReceiveFailed { tip: rep.tip_height, error: e.to_string() },
+        Err(e) => SyncStatus::ReceiveFailed { tip: rep.tip_height, error: receive_error(e) },
         Ok(()) if !signed_in && undecrypted > 0 => SyncStatus::Unchecked { tip: rep.tip_height, blocks: undecrypted },
         Ok(()) => SyncStatus::Synced { tip: rep.tip_height, new_notes: rep.new_notes, rewound: rep.rewound_blocks },
     }
@@ -281,6 +283,16 @@ fn sync_status(rep: &z0_wallet::SyncReport, received: &Result<(), WalletError>, 
 
 /// Queued payments confirmed longer ago than this before a sign-in need the passphrase again.
 pub const QUEUE_RECONFIRM_SECS: u64 = 48 * 3600;
+
+/// What the user reads about a failed payment search.
+fn receive_error(e: &WalletError) -> String {
+    match e {
+        WalletError::Format(m) if m.contains(stake::NO_BINDER) => {
+            "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again".into()
+        }
+        e => e.to_string(),
+    }
+}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -434,6 +446,10 @@ pub struct Core {
     local_due: Instant,
     /// The last sync stopped short of the tip; the next one follows at once.
     catching_up: bool,
+    /// The last sync stopped in the middle of its search for payments.
+    checking: bool,
+    /// [`SYNC_STEP`]; shorter in tests.
+    sync_step: Duration,
     /// The short address last seen final in the registry: it stays so while the node is away.
     reg_ready: Option<String>,
     /// The free registration running on another thread, and the short address it was started
@@ -652,6 +668,8 @@ impl Core {
             local: LocalNode::default(),
             local_due: Instant::now(),
             catching_up: false,
+            checking: false,
+            sync_step: SYNC_STEP,
             reg_ready: None,
             free_reg: None,
             free_reg_tried: None,
@@ -1497,13 +1515,20 @@ impl Core {
         let mut rpc = self.provider.connect(&self.settings.node)?;
         let wallet = &mut o.wallet;
         bind_owner(wallet, rpc.as_mut(), self.settings.prover.pa2.as_ref().map(|c| c.exe.as_path()));
+        let end = Some(Instant::now() + self.sync_step);
+        let mut behind = false;
         let prepared = (|| {
-            sync(wallet, rpc.as_mut())?;
-            receive(wallet, &keys, rpc.as_mut())?;
+            behind = sync_until(wallet, rpc.as_mut(), end)?.partial || receive_until(wallet, &keys, rpc.as_mut(), end)?.left > 0;
+            if behind {
+                return Err(WalletError::Format(STILL_CHECKING.into()));
+            }
             prepare_send_with(wallet, &keys, rpc.as_mut(), req, max_inputs.max(MAX_INPUTS), opts)
         })();
         // Saved after a failed attempt too: the set asked of a public node is kept.
         let _ = o.wallet.save(&o.path);
+        if behind {
+            self.sched.request_now(Instant::now());
+        }
         let prepared = prepared?;
         out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
         self.start_prove(prepared, out)
@@ -2652,8 +2677,10 @@ impl Core {
                 // One try with the sign-in keys, like the sign-in itself did before.
                 let keys = o.keys.take();
                 let mut conn = self.provider.connect(&self.settings.node);
+                let step_end = Some(Instant::now() + self.sync_step);
+                self.checking = false;
                 let r = match conn.as_mut() {
-                    Ok(rpc) => sync_until(&mut o.wallet, rpc.as_mut(), Some(Instant::now() + SYNC_STEP)),
+                    Ok(rpc) => sync_until(&mut o.wallet, rpc.as_mut(), step_end),
                     Err(e) => Err(std::mem::replace(e, WalletError::Format(String::new()))),
                 };
                 match r {
@@ -2672,21 +2699,43 @@ impl Core {
                         new_chain = rep.new_chain;
                         let mut changed = rep.scanned_blocks > 0 || rep.rewound_blocks > 0 || rep.new_chain;
                         let mut received = Ok(());
+                        // Search for payments first, a step at a time: a wallet away for long, or
+                        // a restored one, has thousands of blocks to download for it.
+                        if let (Some(k), Ok(rpc)) = (keys.as_ref().or(held.as_ref()), conn.as_mut()) {
+                            bind_owner(&mut o.wallet, rpc.as_mut(), pa2.as_deref());
+                            match receive_until(&mut o.wallet, k, rpc.as_mut(), step_end) {
+                                Ok(r) if r.left > 0 => {
+                                    o.keys = keys;
+                                    let status = match o.wallet.save(&o.path) {
+                                        Ok(()) => SyncStatus::Checking { blocks: r.left },
+                                        Err(e) => SyncStatus::Failed(format!("could not save the wallet file: {e}")),
+                                    };
+                                    out.push(Event::Node(NodeStatus::Online { network: o.wallet.network().into(), height: rep.tip_height }));
+                                    out.push(Event::Wallet(Some(WalletView::new(&o.wallet, &o.path))));
+                                    out.push(Event::Sync(status));
+                                    self.checking = true;
+                                    self.sched.finished(Instant::now().max(now), true);
+                                    self.sched.request_now(Instant::now());
+                                    if new_chain {
+                                        self.drop_chain_files();
+                                    }
+                                    return out;
+                                }
+                                Ok(r) => changed |= r.new_notes > 0 || r.spent_found > 0 || r.nullifiers_learned > 0,
+                                // What was found before the error counts.
+                                Err(e) => {
+                                    changed = true;
+                                    received = Err(e);
+                                }
+                            }
+                        }
                         if let (Some(keys), Ok(rpc)) = (&keys, conn.as_mut()) {
                             let (w, path, rpc) = (&mut o.wallet, &o.path, rpc.as_mut());
-                            bind_owner(w, rpc, pa2.as_deref());
-                            received = receive(w, keys, rpc).map(|_| ());
                             top_up_claims(w, rpc, |w, e| stake::top_up_open_bonds(w, keys, path, e));
                             if let Some(prover) = &register {
                                 registration = registration_with_funds(w, keys, rpc, prover.as_ref(), &fork);
                             }
                             changed = true;
-                        } else if let (Some(keys), Ok(rpc)) = (&held, conn.as_mut()) {
-                            // Signed in: payments and change show up at each sync.
-                            match receive(&mut o.wallet, keys, rpc.as_mut()) {
-                                Ok(r) => changed |= r.new_notes > 0 || r.spent_found > 0 || r.nullifiers_learned > 0,
-                                Err(e) => received = Err(e),
-                            }
                         }
                         let signed_in = keys.is_some() || held.is_some();
                         let status = sync_status(&rep, &received, signed_in, o.wallet.scan().undecrypted.len());
@@ -2738,11 +2787,7 @@ impl Core {
             }
         };
         if new_chain {
-            // The staking journals belong to the earlier chain too.
-            self.stop_daemon();
-            if let Some(o) = &self.open {
-                let _ = stake::set_aside_chain_files(&o.path);
-            }
+            self.drop_chain_files();
         }
         if ok && registration.is_none() {
             self.tick_free_registration();
@@ -2772,6 +2817,20 @@ impl Core {
             }
         }
         out
+    }
+
+    /// The staking journals belong to the earlier chain too.
+    fn drop_chain_files(&mut self) {
+        self.stop_daemon();
+        if let Some(o) = &self.open {
+            let _ = stake::set_aside_chain_files(&o.path);
+        }
+    }
+
+    /// Whether the next [`tick`](Self::tick) syncs the open wallet, which can take a while: to
+    /// be shown before it runs. Steps of a payment search keep their own status.
+    fn sync_begins(&self, now: Instant) -> bool {
+        self.open.is_some() && !self.checking && self.sched.is_due(now)
     }
 
     /// How long the worker thread may wait for a command before calling [`tick`](Self::tick).
@@ -2817,6 +2876,30 @@ impl Worker {
     }
 }
 
+fn work(core: &mut Core, rx: &mpsc::Receiver<Command>, emit: &mut impl FnMut(Event)) {
+    core.start(Instant::now()).into_iter().for_each(&mut *emit);
+    loop {
+        let mut next = match rx.recv_timeout(core.wait(Instant::now())) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+        };
+        // Everything the user asked for meanwhile comes before the next step of a long sync.
+        while let Some(cmd) = next {
+            if matches!(cmd, Command::Shutdown) {
+                core.shutdown();
+                return;
+            }
+            core.handle(cmd, Instant::now()).into_iter().for_each(&mut *emit);
+            next = rx.try_recv().ok();
+        }
+        if core.sync_begins(Instant::now()) {
+            emit(Event::Sync(SyncStatus::Syncing));
+        }
+        core.tick(Instant::now()).into_iter().for_each(&mut *emit);
+    }
+}
+
 /// Start the worker thread. `emit` receives each event on the worker thread (the GUI forwards
 /// them to the UI thread).
 pub fn spawn(mut core: Core, mut emit: impl FnMut(Event) + Send + 'static) -> Worker {
@@ -2824,25 +2907,9 @@ pub fn spawn(mut core: Core, mut emit: impl FnMut(Event) + Send + 'static) -> Wo
     let thread = std::thread::Builder::new()
         .name("z0-wallet-worker".into())
         .spawn(move || {
-            for e in core.start(Instant::now()) {
-                emit(e);
-            }
-            loop {
-                match rx.recv_timeout(core.wait(Instant::now())) {
-                    Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                        core.shutdown();
-                        break;
-                    }
-                    Ok(cmd) => {
-                        for e in core.handle(cmd, Instant::now()) {
-                            emit(e);
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-                for e in core.tick(Instant::now()) {
-                    emit(e);
-                }
+            let run = std::panic::AssertUnwindSafe(|| work(&mut core, &rx, &mut emit));
+            if std::panic::catch_unwind(run).is_err() {
+                emit(Event::Sync(SyncStatus::Failed("the wallet stopped on an internal error. Close and open it again".into())));
             }
         })
         .expect("spawn worker thread");
@@ -3491,6 +3558,87 @@ mod tests {
         assert!(ev.contains(&Event::Sync(SyncStatus::Synced { tip: 0, new_notes: 0, rewound: 0 })), "{ev:?}");
         assert!(c.open.as_ref().unwrap().wallet.scan().undecrypted.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A node with a long chain of payments, slow to serve blocks.
+    struct Slow(Duration);
+    struct SlowRpc(Duration);
+    const SLOW_TIP: u64 = 1_200;
+    impl NodeRpc for SlowRpc {
+        fn call(&mut self, method: &str, p: Value) -> Result<Value, WalletError> {
+            let id = |h: u64| format!("{:0128x}", h + 1);
+            match method {
+                "getinfo" => GenesisRpc.call(method, p).map(|mut v| {
+                    v["height"] = SLOW_TIP.into();
+                    v
+                }),
+                "getblocks" => {
+                    std::thread::sleep(self.0);
+                    let from = p["from"].as_u64().unwrap();
+                    let to = (from + p["count"].as_u64().unwrap()).min(SLOW_TIP + 1);
+                    let blocks: Vec<Value> = (from..to)
+                        .map(|h| {
+                            let parent = if h == 0 { "00".repeat(64) } else { id(h - 1) };
+                            serde_json::json!({"height": h, "id": id(h), "parent": parent, "family": null, "time": 0,
+                                "reward_outputs": [], "reward_openings": [], "payments": [], "payment_statements": ["00"]})
+                        })
+                        .collect();
+                    Ok(serde_json::json!({"tip_height": SLOW_TIP, "tip": id(SLOW_TIP), "blocks": blocks}))
+                }
+                _ => Err(WalletError::Node("unknown method".into())),
+            }
+        }
+    }
+    impl NodeProvider for Slow {
+        fn ensure_running(&mut self, _: &NodeConfig) -> Result<(), WalletError> {
+            Ok(())
+        }
+        fn connect(&mut self, _: &NodeConfig) -> Result<Box<dyn NodeRpc>, WalletError> {
+            Ok(Box::new(SlowRpc(self.0)))
+        }
+        fn describe(&self) -> &'static str {
+            "slow"
+        }
+    }
+
+    #[test]
+    fn a_long_payment_search_is_saved_and_lets_commands_through() {
+        let d = dir("long-search");
+        let t0 = Instant::now();
+        let mut c = core(Box::new(Slow(Duration::from_millis(30))));
+        c.sync_step = Duration::from_millis(100);
+        let wp = d.join("w.json");
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new("a good passphrase"), backup: None }, t0);
+        let (mut left, mut longest) = (Vec::new(), Duration::ZERO);
+        for _ in 0..200 {
+            let t = Instant::now();
+            let ev = c.tick(t);
+            longest = longest.max(t.elapsed());
+            match ev.iter().rev().find_map(|e| if let Event::Sync(s) = e { Some(s.clone()) } else { None }) {
+                Some(SyncStatus::Checking { blocks }) => {
+                    left.push(blocks);
+                    let saved = Wallet::open(&wp, b"a good passphrase").unwrap();
+                    assert_eq!(saved.scan().undecrypted.len() as u64, blocks, "each step is in the file");
+                }
+                Some(SyncStatus::Synced { tip, .. }) => {
+                    assert_eq!(tip, SLOW_TIP);
+                    break;
+                }
+                s => assert!(matches!(s, Some(SyncStatus::Syncing)), "{s:?}"),
+            }
+        }
+        assert!(left.len() > 2 && left.windows(2).all(|w| w[1] < w[0]), "{left:?}");
+        assert!(longest < Duration::from_secs(2), "{longest:?}");
+        assert!(Wallet::open(&wp, b"a good passphrase").unwrap().scan().undecrypted.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_prover_is_named() {
+        let e = WalletError::Format(stake::NO_BINDER.into());
+        assert!(receive_error(&e).starts_with("pa2-prover is missing from the wallet's folder"));
+        let e = WalletError::Node("busy".into());
+        assert_eq!(receive_error(&e), e.to_string());
     }
 
     #[test]

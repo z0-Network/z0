@@ -2757,3 +2757,20 @@ msgstr "Eine andere Wallet mit dieser Wiederherstellungsphrase hat Bond #{} bele
 #, c-format
 msgid "Bond {} was made twice from this recovery phrase. Both share one vote, and only one of them can be withdrawn."
 msgstr "Bond {} wurde aus dieser Wiederherstellungsphrase zweimal erstellt. Beide teilen sich eine Stimme, und nur einer davon kann abgehoben werden."
+
+#: src/model.rs
+#, c-format
+msgid "Checking payments, {} blocks left"
+msgstr "Zahlungen werden geprüft, noch {} Blöcke"
+
+#: src/worker.rs
+msgid "Still checking earlier payments. Try again when the sync is done"
+msgstr "Frühere Zahlungen werden noch geprüft. Versuche es nach der Synchronisierung erneut"
+
+#: src/worker.rs
+msgid "pa2-prover is missing from the wallet's folder. Restore it from your antivirus's quarantine or unpack the wallet again"
+msgstr "pa2-prover fehlt im Ordner der Wallet. Stelle die Datei aus der Quarantäne deines Virenscanners wieder her oder entpacke die Wallet erneut"
+
+#: src/worker.rs
+msgid "the wallet stopped on an internal error. Close and open it again"
+msgstr "die Wallet wurde durch einen internen Fehler angehalten. Schließe und öffne sie erneut"
