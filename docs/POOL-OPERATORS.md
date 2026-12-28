@@ -561,7 +561,7 @@ What pools change:
 ### 7.5 Parent split (from height `H_split`)
 
 From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is the
-block 89,280, the 12 January 2027 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share opens at 5% for
+block 72,000, the 6 January 2027 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share opens at 5% for
 two months of z0 blocks, then steps up every 262,800 blocks (a quarter), counted from `H_split`;
 the 90% step runs a month longer, so 100% lands exactly three years in:
 

@@ -169,6 +169,6 @@ Yes. The genesis block issues 1,890,000 Z0 to one output that the code names the
 The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 7,437,855 Z0, 11.81% of the cap. `issuance.md` has the schedule by height.
 
 **How does the block reward change over time?**
-It started at 13.38 Z0 per block and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. At block 89,280 (12 January 2027) the community vote resets it to 8.92 Z0, and from there it falls by 1/75 per interval: 7.80 Z0 after one year and 4.09 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 24.2 years after launch.
+It started at 13.38 Z0 per block and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. At block 72,000 (6 January 2027) the community vote resets it to 8.92 Z0, and from there it falls by 1/75 per interval: 7.70 Z0 after one year and 4.04 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 25.5 years after launch.
 
 ![z0 block reward and total supply over 30 years](img/emission.svg)

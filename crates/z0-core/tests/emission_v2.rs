@@ -11,7 +11,7 @@ const V2: &str = include_str!("../../../research/emission/golden_vectors_v2.csv"
 const DEV_GOLDEN: &str = include_str!("../../../research/emission/golden_vectors.csv");
 const DEV_SCHEDULE: &str = include_str!("../../../research/emission/schedule.csv");
 
-const END: u64 = 25_421_572;
+const END: u64 = 26_787_033;
 
 fn atoms(value: u64) -> Amount {
     Amount::from_atomic(value)
@@ -159,8 +159,8 @@ fn v2_reaches_the_cap_exactly_and_stops() {
         assert_eq!(main.scheduled_issuance_through(h).total(), ISSUANCE_CAP);
     }
     // Every full period issues exactly M * s_k until the budget is reached: the launch
-    // series up to the reset, the reset series after it (its last pre-reset period is one
-    // block short, so only period 0 of the launch series is checked whole).
+    // series up to the reset, the reset series after it. The reset comes inside period 0 of
+    // the launch series, so every block before it pays the initial subsidy.
     let BaseSchedule::Geometric {
         initial_atoms,
         interval_blocks: m,
@@ -170,9 +170,10 @@ fn v2_reaches_the_cap_exactly_and_stops() {
         panic!()
     };
     let reset = main.base_reset.unwrap();
-    assert_eq!(main.base_issued_through(m).atomic(), m * initial_atoms);
+    assert!(reset.height <= m);
+    assert_eq!(main.base_issued_through(reset.height - 1).atomic(), (reset.height - 1) * initial_atoms);
     assert_eq!(main.base_subsidy(1), atoms(initial_atoms));
-    assert_eq!(main.base_subsidy(reset.height - 1), atoms(initial_atoms * 49 / 50));
+    assert_eq!(main.base_subsidy(reset.height - 1), atoms(initial_atoms));
     assert_eq!(main.base_subsidy(reset.height), atoms(reset.initial_atoms));
     let mut s = reset.initial_atoms;
     for k in 0..((END - reset.height) / m) {

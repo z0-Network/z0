@@ -51,9 +51,9 @@ pub enum RecipientSlot {
     Capability(&'static [u8]),
 }
 
-/// Height of the emission reset and the parent reward split: 12 January 2027 00:00 UTC on the
+/// Height of the emission reset and the parent reward split: 6 January 2027 00:00 UTC on the
 /// 30 s schedule.
-pub const UPGRADE_HEIGHT: u64 = 89_280;
+pub const UPGRADE_HEIGHT: u64 = 72_000;
 
 /// Height of the other rules of the 2027 upgrade: 2 January 2027 00:00 UTC, the start of epoch
 /// 21 and of the first week with weekly keys. The long claim window, votes counted towards

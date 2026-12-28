@@ -36,8 +36,8 @@ are listed with the height or genesis at which they take effect.
   opened once a week collects every day's reward.
 - Finality: a weekly key registered during its own week votes from the next epoch.
 - Fork choice: from block 60,480 an equal score between two QPoW tips goes to the one on the
-  newer Quantus parent (`TIE_RANK_HEIGHT`); the emission reset and the parent split stay at
-  block 89,280.
+  newer Quantus parent (`TIE_RANK_HEIGHT`); the emission reset and the parent split come at
+  block 72,000 (6 January 2027).
 
 ### Fixed
 
