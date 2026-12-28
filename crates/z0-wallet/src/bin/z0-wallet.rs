@@ -541,6 +541,16 @@ enum Command {
         #[command(flatten)]
         node: NodeOpts,
     },
+    /// Write the checked header states that ship with a wallet release (`headers.start`) from
+    /// this wallet, synced in light mode with the network's rules. They end 900 blocks below the
+    /// tip.
+    HeaderStart {
+        /// `genesis.json` directory of the network.
+        #[arg(long)]
+        network_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Sync, then trial-decrypt payment outputs to find payments to this wallet and its change
     /// (unseals the spending keys).
     Receive {
@@ -1282,6 +1292,16 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             if !w.scan().undecrypted.is_empty() {
                 println!("{} block(s) with payments not checked for incoming payments yet: run `z0-wallet receive`", w.scan().undecrypted.len());
             }
+        }
+        Command::HeaderStart { network_dir, out } => {
+            let w = open(cli)?;
+            let rules = z0_wallet::headers::LightRules::load(network_dir)?;
+            let chain = z0_wallet::headers::HeaderChain::restore(rules, &w.scan().headers)
+                .ok_or_else(|| WalletError::Refused("this wallet has not checked the header chain: sync it with public nodes and the network directory first".into()))?;
+            let height = chain.tip().height.saturating_sub(z0_wallet::headers::START_DEPTH);
+            let text = chain.start_text(height).ok_or_else(|| WalletError::Refused("too few checked headers are kept".into()))?;
+            std::fs::write(out, text)?;
+            println!("header states up to height {height} written to {}", out.display());
         }
         Command::Receive { node, prover, auto_register } => {
             let pass = passphrase(cli)?;

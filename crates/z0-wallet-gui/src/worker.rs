@@ -2544,7 +2544,8 @@ impl Core {
         let kdf = self.kdf;
         let form = self.new_wallet_form()?;
         let (wallet, held, backup_result, phrase) = self.lock.run(pass, |p| {
-            let (w, phrase) = with_form(&form, |f| Wallet::create_with_phrase_as(&network, p, kdf, f))?;
+            let (mut w, phrase) = with_form(&form, |f| Wallet::create_with_phrase_as(&network, p, kdf, f))?;
+            w.scan_mut().created_unix = z0_wallet::node::now_unix();
             w.save_new(&path)?;
             let b = backup.as_ref().map(|(b, k)| write_backup_files(&w, p, b, k).map(|()| (b.clone(), k.clone())));
             let held = Held::new(&w, w.unlock(p)?, p);

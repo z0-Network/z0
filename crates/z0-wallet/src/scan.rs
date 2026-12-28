@@ -188,6 +188,10 @@ pub struct ScanState {
     /// First height to scan (a restore's `--birthday`; 0 scans from genesis).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub birthday: u64,
+    /// When this wallet's keys were made here (Unix seconds; 0: unknown, or restored). Light
+    /// mode does not scan the blocks before it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_unix: u64,
     /// Genesis time of the chain this state was scanned on (0: not yet known).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub genesis_time: u64,

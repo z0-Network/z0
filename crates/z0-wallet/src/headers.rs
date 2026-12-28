@@ -45,7 +45,7 @@ use z0_mining::headers::{beats, check_header, check_seal, HeaderState};
 use z0_mining::work::{WorkParams, MEDIAN_WINDOW};
 
 use crate::node::{get_blocks, node_info, NodeRpc, SyncReport};
-use crate::scan::{Apply, ScanBlock};
+use crate::scan::{Apply, ScanBlock, ScanState};
 use crate::{Wallet, WalletError};
 
 /// Checked headers kept for reorganizations (and saved in the wallet file).
@@ -59,6 +59,18 @@ pub const LAG_BLOCKS: u64 = 4;
 /// The chain state is read from the header this many blocks below the tip, so one invalid
 /// block mined at the tip cannot move the anchor and final heights.
 pub const STATE_CONFIRMATIONS: u64 = 3;
+/// Header states that ship with a wallet, in the network's directory: one hex state a line,
+/// oldest first.
+pub const START_FILE: &str = "headers.start";
+/// States written to a [`START_FILE`].
+pub const START_STATES: usize = 64;
+/// How far below the tip a [`START_FILE`] ends, so that no reorganization reaches it. With
+/// [`START_STATES`] it stays within [`RETAINED_HEADERS`].
+pub const START_DEPTH: u64 = 900;
+/// A new wallet scans from this long before it was made, for clocks that disagree.
+const NEW_WALLET_MARGIN_SECS: u64 = 2 * 3600;
+/// And always this many blocks below the tip, whatever its clock says.
+const NEW_WALLET_MARGIN_BLOCKS: u64 = 240;
 
 /// What the wallet holds every header to: the network's work rules and its genesis block.
 /// From the network's `genesis.json` (or a dev `network.json`), never from a node.
@@ -74,6 +86,9 @@ pub struct LightRules {
     pub genesis_time: u64,
     /// First height whose header commits to the chain state after its parent; 0: none.
     pub state_commit_height: u64,
+    /// Checked states that ship with the wallet ([`START_FILE`]), oldest first. A wallet with
+    /// nothing to find below them follows the headers from there instead of the genesis.
+    pub start: Vec<HeaderState>,
 }
 
 impl LightRules {
@@ -89,6 +104,7 @@ impl LightRules {
             reward_maturity: params.emission().reward_maturity_blocks,
             genesis_time: params.genesis_time,
             state_commit_height: chain.ledger().state_commitments_from().unwrap_or(0),
+            start: Vec::new(),
         })
     }
 
@@ -96,10 +112,27 @@ impl LightRules {
         self.state_commit_height > 0 && height >= self.state_commit_height
     }
 
-    /// The rules of the network whose `genesis.json` or `network.json` is in `dir`.
+    /// The rules of the network whose `genesis.json` or `network.json` is in `dir`, with the
+    /// header start next to it if there is one.
     pub fn load(dir: &std::path::Path) -> Result<Self, WalletError> {
         let params = z0_node::NetworkParams::load(dir)?.ok_or_else(|| WalletError::Format(format!("{}: no genesis.json or network.json", dir.display())))?;
-        Self::from_params(&params)
+        let rules = Self::from_params(&params)?;
+        Ok(match std::fs::read_to_string(dir.join(START_FILE)) {
+            Ok(text) => rules.with_start(&text),
+            Err(_) => rules,
+        })
+    }
+
+    /// With the states of a [`START_FILE`]. A text that is not a chain under these rules is
+    /// ignored: the wallet then starts at the genesis.
+    pub fn with_start(mut self, text: &str) -> Self {
+        let lines: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        if lines.len() >= MEDIAN_WINDOW {
+            if let Some(chain) = HeaderChain::restore(self.clone(), &lines) {
+                self.start = chain.states;
+            }
+        }
+        self
     }
 }
 
@@ -255,6 +288,22 @@ impl HeaderChain {
     pub fn new(rules: LightRules) -> Self {
         let genesis = HeaderState::genesis(&rules.work, rules.genesis);
         Self { rules, states: vec![genesis] }
+    }
+
+    /// Where a wallet that scans from `birthday` begins: at the shipped states when they all
+    /// lie below it, otherwise at the genesis block.
+    pub fn begin(rules: LightRules, birthday: u64) -> Self {
+        match rules.start.last() {
+            Some(s) if s.height < birthday => Self { states: rules.start.clone(), rules },
+            _ => Self::new(rules),
+        }
+    }
+
+    /// The text of a [`START_FILE`] ending at `height`; `None` when too few states are kept.
+    pub fn start_text(&self, height: u64) -> Option<String> {
+        let kept: Vec<&HeaderState> = self.states.iter().filter(|s| s.height > 0 && s.height <= height).collect();
+        let last = &kept[kept.len().saturating_sub(START_STATES)..];
+        (last.len() >= MEDIAN_WINDOW).then(|| last.iter().map(|s| hex::encode(s.to_bytes()) + "\n").collect())
     }
 
     /// From the states a wallet file holds ([`Self::saved`]); `None` when they are not a
@@ -468,15 +517,26 @@ fn owned_capabilities(wallet: &Wallet) -> Vec<(u32, Vec<u8>)> {
     crate::node::owned_capabilities(wallet)
 }
 
+/// Whether a new wallet can pass over this block: made well before the wallet, and not among
+/// the newest ones below `tip`.
+fn before_wallet(scan: &ScanState, block: &HeaderState, tip: u64) -> bool {
+    scan.cursor().is_none() && block.time.saturating_add(NEW_WALLET_MARGIN_SECS) < scan.created_unix && block.height.saturating_add(NEW_WALLET_MARGIN_BLOCKS) <= tip
+}
+
 /// Scan `blocks` (checked, consecutive, on the header tip) and move the header chain with
-/// them. Blocks below the wallet's birthday only move the header chain.
-fn apply_checked(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, blocks: &[Checked], report: &mut SyncReport) -> Result<(), WalletError> {
+/// them. Blocks below the wallet's birthday only move the header chain, and the birthday of a
+/// new wallet moves up to when it was made. `tip`: the node's height.
+fn apply_checked(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, blocks: &[Checked], tip: u64, report: &mut SyncReport) -> Result<(), WalletError> {
     let (chain_id, pv) = (wallet.chain_id(), wallet.protocol_version());
     let owned = owned_capabilities(wallet);
     let addresses: Vec<(u32, &[u8])> = owned.iter().map(|(i, c)| (*i, c.as_slice())).collect();
     let mut at = 0;
     while at < blocks.len() {
         let height = blocks[at].state.height;
+        if before_wallet(wallet.scan(), &blocks[at].state, tip) {
+            let scan = wallet.scan_mut();
+            scan.birthday = scan.birthday.max(height + 1);
+        }
         if height < wallet.scan().birthday {
             chain.push(blocks[at].state.clone());
             at += 1;
@@ -586,7 +646,7 @@ fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, n
             return follow_fork(wallet, rpc, chain, now, report, view, chain.tip().height.min(tip));
         }
         let branch = chain.check_branch(&items, now)?;
-        apply_checked(wallet, rpc, chain, &branch.blocks, report)?;
+        apply_checked(wallet, rpc, chain, &branch.blocks, tip, report)?;
         if until.is_some_and(|t| std::time::Instant::now() >= t) && chain.tip().height < tip {
             report.partial = true;
             view.seen = Some((chain.tip().height, chain.tip().id));
@@ -635,12 +695,12 @@ fn follow_fork(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderCha
             scan.reset();
         } else {
             scan.reset();
-            *chain = HeaderChain::new(chain.rules().clone());
+            *chain = HeaderChain::begin(chain.rules().clone(), scan.birthday);
             return Err(node_err("the chain changed below the scanned blocks this wallet keeps; sync again to rescan"));
         }
     }
     chain.rewind_to(fork);
-    apply_checked(wallet, rpc, chain, &branch.blocks, report)?;
+    apply_checked(wallet, rpc, chain, &branch.blocks, tip, report)?;
     view.moved_from = Some(fork + 1);
     view.seen = Some((chain.tip().height, chain.tip().id));
     Ok(view)
@@ -667,9 +727,15 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
         report.new_chain = true;
     }
     report.new_chain |= wallet.scan_mut().drop_before_genesis(rules.genesis_time) > 0;
+    let scan = wallet.scan_mut();
+    if scan.cursor().is_none() && scan.birthday == 0 && scan.created_unix > 0 {
+        // A new wallet: nothing of its own is in the genesis block or below the shipped states.
+        let older = rules.start.last().filter(|s| s.time.saturating_add(NEW_WALLET_MARGIN_SECS) < scan.created_unix);
+        scan.birthday = older.map_or(1, |s| s.height + 1);
+    }
     let mut chain = match HeaderChain::restore(rules.clone(), &wallet.scan().headers) {
         Some(c) => c,
-        None => HeaderChain::new(rules.clone()),
+        None => HeaderChain::begin(rules.clone(), wallet.scan().birthday),
     };
     // The scan and the header chain move together. A wallet that was synced without header
     // checks starts again: nothing it holds was checked.
@@ -684,7 +750,7 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     } else if !in_step {
         report.rewound_blocks += wallet.scan().next_height().saturating_sub(wallet.scan().birthday);
         wallet.scan_mut().reset();
-        chain = HeaderChain::new(rules.clone());
+        chain = HeaderChain::begin(rules.clone(), wallet.scan().birthday);
     }
     let mut views: Vec<(String, View)> = Vec::new();
     let mut failures: Vec<(String, WalletError)> = Vec::new();

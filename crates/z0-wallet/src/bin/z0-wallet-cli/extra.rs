@@ -121,6 +121,7 @@ fn key_err(e: WalletError) -> WalletError {
 pub fn create_with_phrase(cli: &Cli, network: &str, birthday: u64, form: &FormOpts, node: &NodeOpts) -> Result<Wallet, WalletError> {
     let pass = passphrase(cli)?;
     let (mut w, phrase) = form.with(network, node, |f| Wallet::create_with_phrase_as(network, pass.as_bytes(), KdfParams::default(), f))?;
+    w.scan_mut().created_unix = z0_wallet::node::now_unix();
     w.scan_mut().birthday = birthday;
     w.save_new(&cli.wallet)?;
     println!("created {} on {}", cli.wallet.display(), w.network());

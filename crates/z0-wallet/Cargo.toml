@@ -40,7 +40,7 @@ hex = "=0.4.3"
 # `tls`: https to public nodes (light mode) with rustls (pure Rust, ring crypto) and the
 # webpki-roots CA set built in (no OpenSSL, no OS certificate store; same on Linux and
 # Windows gnu).
-ureq = { version = "=2.12.1", default-features = false, features = ["json", "tls"] }
+ureq = { version = "=2.12.1", default-features = false, features = ["json", "tls", "gzip"] }
 clap = { version = "=4.6.1", features = ["derive", "env"] }
 # z0-wallet-rpc HTTP server (the same server crate as z0d).
 tiny_http = "=0.12.0"
