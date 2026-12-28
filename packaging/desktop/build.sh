@@ -25,6 +25,7 @@
 #   network/payment-suites/pa2-main-d2w/ the key package of the 2027 upgrade's suite (with --pa2-rows-keys)
 #   network/payment-suites/pa2-test-d2w/ the same for the test network (with --pa2-rows-test-keys)
 #   network/genesis.json               once the chain is launched
+#   network/headers.start              checked header states to start from (z0-wallet header-start)
 #   network/test/genesis.json          the test network's
 #
 # Windows keeps everything beside "z0 Wallet.exe"; Linux has bin/ and share/z0-wallet/network/;
@@ -357,6 +358,7 @@ stage_network() {
     if [ -n "$network" ]; then
         [ -s "$network/genesis.json" ] || { echo "build.sh: $network has no genesis.json" >&2; exit 2; }
         cp "$network/genesis.json" "$1/"
+        if [ -f "$network/headers.start" ]; then cp "$network/headers.start" "$1/"; fi
     fi
     if [ -n "$test_network" ]; then
         [ -s "$test_network/genesis.json" ] || { echo "build.sh: $test_network has no genesis.json" >&2; exit 2; }
