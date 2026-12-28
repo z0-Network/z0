@@ -707,20 +707,29 @@ fn now_unix() -> u64 {
 }
 
 /// `(anchor_height, context, leaf_index, siblings, origin json)` for one commitment.
-fn spend_witness(rpc: &mut dyn NodeRpc, commitment: &[u8; 64]) -> Result<(u64, TransportContext, MerklePath, Value), WalletError> {
-    let w = rpc.call("getspendwitness", json!({"commitments": [hex::encode(commitment)]}))?;
-    let context = parse_context(rfield(&w, "context")?)?;
-    let reference = u(&w, "reference_height")?;
+fn bond_witness(rpc: &mut dyn NodeRpc, commitment: &[u8; 64]) -> Result<(u64, TransportContext, MerklePath, Value), WalletError> {
+    let own = hex::encode(commitment);
+    let request = if rpc.third_party() {
+        let top = crate::light::anchor_height(rpc)?;
+        json!({"commitments": bond_group(rpc, &own, top)?, "anchor_height": top})
+    } else {
+        json!({"commitments": [own]})
+    };
+    let w = rpc.call("getspendwitness", request)?;
+    read_witness(&w, commitment)
+}
+
+fn read_witness(w: &Value, commitment: &[u8; 64]) -> Result<(u64, TransportContext, MerklePath, Value), WalletError> {
+    let context = parse_context(rfield(w, "context")?)?;
+    let reference = u(w, "reference_height")?;
     if context.parent_height != reference {
         return Err(err("node witness: context does not match the reference height"));
     }
-    let item = rfield(&w, "inputs")?.as_array().and_then(|a| a.first()).ok_or_else(|| err("node witness: inputs"))?;
-    if h64(item, "commitment")? != *commitment {
-        return Err(err("node witness: answered a different commitment"));
-    }
+    let items = rfield(w, "inputs")?.as_array().ok_or_else(|| err("node witness: inputs"))?;
+    let item = items.iter().find(|i| h64(i, "commitment").is_ok_and(|c| c == *commitment)).ok_or_else(|| err("node witness: the note is missing"))?;
     let np = rfield(item, "note_path")?;
     let path = MerklePath::new(u(np, "leaf_index")?, rsiblings(np)?).map_err(|e| err(format!("note path: {e:?}")))?;
-    Ok((u(&w, "anchor_height")?, context, path, rfield(item, "origin")?.clone()))
+    Ok((u(w, "anchor_height")?, context, path, rfield(item, "origin")?.clone()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1033,7 +1042,9 @@ pub fn create_bond_timed(
             continue;
         }
         // 3. The witness at the tip, the transport, the proof (slot held).
-        let (_, context, membership, og) = spend_witness(rpc, &commitment)?;
+        let input = crate::light::RealInput { commitment, height: note.height, reward: note.is_reward() };
+        let w = crate::light::spend_witness_kept(rpc, &[input], &wallet.scan().witness_sets)?;
+        let (_, context, membership, og) = read_witness(&w, &commitment)?;
         let reward = match og.get("kind").and_then(Value::as_str) {
             Some("reward") => true,
             Some("ordinary") => false,
@@ -1313,7 +1324,7 @@ pub fn exit_bond_timed(
     let mut attempt = 0u32;
     let (statement, proof, suite, reference, output_note, output_commitment, amount) = loop {
         let guard = slot.acquire(&mut || notice("another proof holds the prover slot: waiting for it before building the exit witness"))?;
-        let (_, context, membership, _) = spend_witness(rpc, &commitment)?;
+        let (_, context, membership, _) = bond_witness(rpc, &commitment)?;
         let owner_pk = keys.authorization_key().public_key();
         let bond = secrets.note(chain, context.protocol_version, &owner_pk, b.denomination, b.activation_epoch, b.note_unlock_epoch())?;
         if bond.commitment() != commitment {
@@ -1536,7 +1547,7 @@ pub fn request_unstake(
                 wait_for_height(rpc, tip_height, timing)?;
                 continue;
             }
-            let (_, context, membership, _) = spend_witness(rpc, &commitment)?;
+            let (_, context, membership, _) = bond_witness(rpc, &commitment)?;
             let bond = secrets.note(chain, context.protocol_version, &owner.public_key(), b.denomination, b.activation_epoch, OPEN_UNLOCK_EPOCH)?;
             if bond.commitment() != commitment {
                 return Err(err("derived bond does not match its recorded commitment"));
@@ -1935,10 +1946,17 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
     let tip = wallet.scan().cursor().map_or(0, |c| c.height);
     // Open-ended bonds: the node's record of each live bond's unbond request (by its end tag).
     let mut requests: BTreeMap<u32, Option<(u64, u64)>> = BTreeMap::new();
-    for b in wallet.staking().bonds.iter().filter(|b| b.is_open() && b.registered_height.is_some() && b.exited_height.is_none() && !b.slashed) {
-        let v = rpc.call("getunbond", json!({"end_tag": b.exit_tag}))?;
-        let rec = if v.get("requested").and_then(Value::as_bool) == Some(true) { Some((u(&v, "request_epoch")?, u(&v, "height")?)) } else { None };
-        requests.insert(b.index, rec);
+    let live: Vec<&BondEntry> = wallet.staking().bonds.iter().filter(|b| b.is_open() && b.registered_height.is_some() && b.exited_height.is_none() && !b.slashed).collect();
+    if rpc.third_party() && !live.is_empty() {
+        // The whole list: asking for one end tag would name the bond before it leaves.
+        let all = unbond_requests(rpc)?;
+        requests.extend(live.iter().map(|b| (b.index, all.get(&b.exit_tag).copied())));
+    } else {
+        for b in live {
+            let v = rpc.call("getunbond", json!({"end_tag": b.exit_tag}))?;
+            let rec = if v.get("requested").and_then(Value::as_bool) == Some(true) { Some((u(&v, "request_epoch")?, u(&v, "height")?)) } else { None };
+            requests.insert(b.index, rec);
+        }
     }
     let mut unbonds = std::mem::take(&mut wallet.staking_mut().unbonds);
     let mut changed = 0;
@@ -2062,6 +2080,47 @@ fn drop_other_chain(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<(usize
     st.genesis_time = genesis;
     let n = before - (st.bonds.len() + st.stake_queue.len() + st.unbonds.len());
     Ok((n, gone.into_iter().map(|b| (b.index, b.commitment)).collect()))
+}
+
+/// Every unbond request on the best chain: end tag -> (request epoch, height).
+fn unbond_requests(rpc: &mut dyn NodeRpc) -> Result<BTreeMap<String, (u64, u64)>, WalletError> {
+    let mut all = BTreeMap::new();
+    let mut from = 0u64;
+    loop {
+        let v = rpc.call("getunbonds", json!({"from": from, "count": 1000}))?;
+        let list = rfield(&v, "unbonds")?.as_array().ok_or_else(|| err("unbonds"))?;
+        for r in list {
+            let tag = r.get("end_tag").and_then(Value::as_str).ok_or_else(|| err("unbond end tag"))?;
+            all.insert(tag.to_string(), (u(r, "request_epoch")?, u(r, "height")?));
+        }
+        from += list.len() as u64;
+        if list.is_empty() || from >= u(&v, "total")? {
+            return Ok(all);
+        }
+    }
+}
+
+/// Bonds asked for together on a third-party node.
+const BOND_GROUP: usize = 8;
+
+/// The commitments to ask a third-party node for when the wallet needs the path of its bond
+/// `commitment` (hex) under the anchor at `height`: the bond's group, the registry's bonds of
+/// one denomination taken eight at a time in creation order. Every owner in a group asks for
+/// the same set, now and later, so the set names none of them.
+pub(crate) fn bond_group(rpc: &mut dyn NodeRpc, commitment: &str, height: u64) -> Result<Vec<String>, WalletError> {
+    group_of(&get_registry(rpc)?.list, commitment, height).ok_or_else(|| WalletError::Node("the bond is not under a final anchor yet; try again in a few blocks".into()))
+}
+
+fn group_of(list: &[(String, u64, u64, u64, u64, u64, u64)], commitment: &str, height: u64) -> Option<Vec<String>> {
+    let denomination = list.iter().find(|b| b.0 == commitment)?.1;
+    let same: Vec<_> = list.iter().filter(|b| b.1 == denomination).collect();
+    let group = same.chunks(BOND_GROUP).find(|g| g.iter().any(|b| b.0 == commitment && b.6 <= height))?;
+    Some(group.iter().filter(|b| b.6 <= height).map(|b| b.0.clone()).collect())
+}
+
+/// Whether the node's registry holds the bond `commitment` (hex), without naming it.
+pub(crate) fn in_registry(rpc: &mut dyn NodeRpc, commitment: &str) -> Result<bool, WalletError> {
+    Ok(get_registry(rpc)?.bonds.contains_key(commitment))
 }
 
 fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
@@ -2566,6 +2625,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
     use super::*;
+
+    #[test]
+    fn owners_in_a_group_ask_for_the_same_bonds() {
+        let bond = |i: usize| (format!("c{i}"), if i % 3 == 0 { 100 } else { 1000 }, 0, 0, 0, 0, i as u64);
+        let mut list: Vec<_> = (0..40).map(bond).collect();
+        let group = group_of(&list, "c0", 40).unwrap();
+        assert_eq!(group, ["c0", "c3", "c6", "c9", "c12", "c15", "c18", "c21"]);
+        for c in &group {
+            assert_eq!(group_of(&list, c, 40).unwrap(), group);
+        }
+        assert_eq!(group_of(&list, "c1", 40).unwrap().len(), BOND_GROUP);
+        // Later bonds never change a full group.
+        list.extend((40..90).map(bond));
+        assert_eq!(group_of(&list, "c0", 90).unwrap(), group);
+        // Bonds above the anchor have no path under it.
+        assert_eq!(group_of(&list, "c0", 7).unwrap(), ["c0", "c3", "c6"]);
+        assert!(group_of(&list, "c9", 7).is_none() && group_of(&list, "other", 90).is_none());
+    }
 
     #[test]
     fn a_mined_preparation_does_not_wait_for_finality() {

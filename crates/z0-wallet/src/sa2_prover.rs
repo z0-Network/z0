@@ -84,6 +84,8 @@ pub struct Sa2Info {
     pub backend: String,
     pub params_id: String,
     pub kind: String,
+    /// The build reads its input from stdin (`--input -`).
+    pub stdin: bool,
 }
 
 /// Run `sa2-prover info`; only a CPU build is accepted (a GPU build would have to zero freed
@@ -104,7 +106,7 @@ pub fn prover_info(c: &Sa2Config) -> Result<Sa2Info, WalletError> {
         return Err(WalletError::Format(format!("sa2-prover info: {e}")));
     }
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let info = Sa2Info { backend: s("backend"), params_id: s("params_id"), kind: s("kind") };
+    let info = Sa2Info { backend: s("backend"), params_id: s("params_id"), kind: s("kind"), stdin: v.get("stdin").and_then(Value::as_bool) == Some(true) };
     if info.backend != "cpu" {
         return Err(WalletError::Format(format!("sa2-prover reports backend `{}`; only the CPU build is supported", info.backend)));
     }
@@ -150,11 +152,11 @@ pub fn check_stake_suite(c: &Sa2Config, rpc: &mut dyn crate::NodeRpc) -> Result<
 }
 
 /// The fastest build beside the configured prover ([`crate::prover::fast_twins`]) that proves
-/// the same kind and parameters, else the configured one.
+/// the same kind and parameters and takes its input the same way, else the configured one.
 fn fast_exe(c: &Sa2Config, base: &Sa2Info) -> PathBuf {
     crate::prover::fast_twins(&c.exe)
         .into_iter()
-        .find(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i.params_id == base.params_id && i.kind == base.kind))
+        .find(|t| prover_info(&Sa2Config { exe: t.clone(), ..c.clone() }).is_ok_and(|i| i == *base))
         .unwrap_or_else(|| c.exe.clone())
 }
 
@@ -175,7 +177,9 @@ pub fn prove_sa2(
     let work = WorkDir::create(&base)?;
     let input_path = work.0.join("input.bin");
     let out_path = work.0.join("proof.bin");
-    write_private_file(&input_path, transport)?;
+    if !info.stdin {
+        write_private_file(&input_path, transport)?;
+    }
     let mut args: Vec<std::ffi::OsString> = vec![
         "prove".into(),
         "--keys".into(),
@@ -185,7 +189,7 @@ pub fn prove_sa2(
         "--cache".into(),
         c.cache.clone().into(),
         "--input".into(),
-        input_path.clone().into(),
+        if info.stdin { "-".into() } else { input_path.into() },
         "--out".into(),
         out_path.clone().into(),
     ];
@@ -201,9 +205,13 @@ pub fn prove_sa2(
         }
         _ => crate::prover::command(&exe),
     };
-    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&args).stdin(if info.stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start sa2-prover {}: {e}", exe.display())))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A prover that stopped early says why on its output.
+        let _ = stdin.write_all(transport);
+    }
     let (tx, rx) = mpsc::channel::<String>();
     for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)]
         .into_iter()
@@ -350,6 +358,10 @@ mod tests {
         assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"none:T");
         let duty = [0x11u8; 32];
         assert_eq!(prove_sa2(&c, b"R", Some(&duty), &mut |_| {}, &no).unwrap(), format!("{}:R", hex::encode(duty)).into_bytes());
+        // a build that takes stdin gets no input file
+        let script = std::fs::read_to_string(&c.exe).unwrap().replace("\"kind\":\"sa2-v1\"", "\"kind\":\"sa2-v1\",\"stdin\":true");
+        std::fs::write(&c.exe, script.replace("cat \"$in\"", "printf '%s' \"$in\"; cat")).unwrap();
+        assert_eq!(prove_sa2(&c, b"T", None, &mut |_| {}, &no).unwrap(), b"none:-T");
         // the private work directories are gone
         assert_eq!(std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("z0-wallet-sa2-")).count(), 0);
         let node = |kind: &str, digest: &str, active: bool| {

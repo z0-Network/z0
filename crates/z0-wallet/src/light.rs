@@ -503,7 +503,7 @@ fn pick_decoys(rpc: &mut dyn NodeRpc, real: &[RealInput], top: u64, need: usize)
     Ok(picked)
 }
 
-fn anchor_height(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
+pub(crate) fn anchor_height(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
     let a = rpc.call("getanchors", json!({"count": 1}))?;
     a.get("anchors").and_then(Value::as_array).and_then(|l| l.first()).and_then(|x| x.get("height")).and_then(Value::as_u64).ok_or_else(|| WalletError::Node("the node has no eligible anchor yet".into()))
 }

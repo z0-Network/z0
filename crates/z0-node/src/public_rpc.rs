@@ -3,9 +3,10 @@
 //! A second listener, beside the token-authenticated local RPC ([`crate::rpc`]), for light
 //! wallets that have no node of their own. It needs no token and serves only what such a wallet
 //! needs ([`PUBLIC_METHODS`]): chain info, blocks for local scanning, the witness paths of a
-//! spend, address resolution, the public bond registry, and payment submission. Everything else
-//! (mining, block and header submission, peers, mempool listing, staking duties, votes,
-//! governance and anchoring) answers `{"error": "method not available on the public RPC"}`.
+//! spend, address resolution, the bond registry and voting keys, and the submission of payments,
+//! stake transactions and free registrations. Everything else (mining, block and header
+//! submission, peers, mempool listing, evidence, governance and anchoring) answers
+//! `{"error": "method not available on the public RPC"}`.
 //!
 //! Same request shape as the local RPC (`POST`, `{"method": ..., "params": {...}}`, answer
 //! `{"result": ...}` or `{"error": ...}`), with these protections so one client cannot hurt the
@@ -19,12 +20,12 @@
 //! * rate: a token bucket per client and one for the whole listener;
 //!   every method has a cost ([`method_cost`]), witness lookups and submissions cost more;
 //!   `429` with `Retry-After` when empty. A token is taken before the body is read (the cost of
-//!   a `submitpayment` for a large body), the rest after it; answers also cost by size (one
+//!   a submission for a large body), the rest after it; answers also cost by size (one
 //!   token per [`ANSWER_BYTES_PER_TOKEN`] answered and per [`STORED_BYTES_PER_TOKEN`] of
 //!   blocks read), charged afterwards as debt;
 //! * size: headers at most 16 KiB; a body at most [`PublicRpcConfig::max_request`] (sized for
 //!   one payment of the chain's largest payment proof); a body above
-//!   [`PublicRpcConfig::max_small_request`] must be a `submitpayment` and takes one of
+//!   [`PublicRpcConfig::max_small_request`] must carry a proof ([`carries_proof`]) and takes one of
 //!   [`PublicRpcConfig::large_slots`], at most one per client (`503` when all are busy, `429`
 //!   when the client holds one); `getblocks` answers at most [`PUBLIC_GETBLOCKS`] (fewer blocks
 //!   and `more: true` beyond, the blocks decoded without the node lock), and any answer above
@@ -83,8 +84,23 @@ pub const PUBLIC_METHODS: &[&str] = &[
     "gettxstatus",
     "getbond",
     "getbonds",
+    // What a staking wallet reads: its unstake requests, claims and voting keys.
+    "getunbonds",
+    "getendedset",
+    "getvote",
+    "getfinality",
+    "getvotekeys",
+    "getvotetarget",
+    "getparticipation",
+    "getfreeregistration",
     // Submission.
     "submitpayment",
+    "submitbond",
+    "submitunbond",
+    "submitexit",
+    "submitattestation",
+    "submitvote",
+    "submitfreeregistration",
 ];
 
 /// Most statement bytes of one `getstatements` answer on the public listener.
@@ -106,22 +122,32 @@ pub fn is_public(method: &str) -> bool {
     PUBLIC_METHODS.contains(&method)
 }
 
+/// Submissions with a zero-knowledge proof: only they may send a large body.
+pub fn carries_proof(method: &str) -> bool {
+    matches!(method, "submitpayment" | "submitbond" | "submitunbond" | "submitexit" | "submitattestation")
+}
+
+/// Tokens of a submission the node verifies a proof or a memory-hard hash for.
+const PROOF_COST: f64 = 30.0;
+
 /// Rate-limit tokens a request of `method` takes.
 pub fn method_cost(method: &str, params: &Value) -> f64 {
     match method {
-        "submitpayment" => 30.0,
+        m if carries_proof(m) => PROOF_COST,
+        "submitfreeregistration" => PROOF_COST,
+        "submitvote" | "getvotekeys" => 5.0,
         // One note-tree and one origin-tree path per commitment.
         "getspendwitness" => 4.0 + 4.0 * params.get("commitments").and_then(Value::as_array).map_or(1, Vec::len).min(64) as f64,
         "getnotepath" | "getoriginpath" => 4.0,
         "getblocks" if params.get("statements").and_then(Value::as_bool) == Some(true) => 3.0,
-        "getblocks" | "getstatements" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" => 2.0,
+        "getblocks" | "getstatements" | "getheaders" | "getanchors" | "getpaymentcontext" | "isspent" | "getbonds" | "getfinality" | "getendedset" => 2.0,
         _ => 1.0,
     }
 }
 
 /// Handle one request on the public listener: refuse anything outside [`PUBLIC_METHODS`],
-/// otherwise answer exactly as the local RPC does. Only `submitpayment` sees the P2P network
-/// (to relay the payment); `getinfo` reports no peers.
+/// otherwise answer exactly as the local RPC does. Only submissions see the P2P network
+/// (to relay what they carry); `getinfo` reports no peers.
 pub fn handle_public(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -> Value {
     handle_public_bounded(node, request, net, PUBLIC_GETBLOCKS.max_answer_bytes).0
 }
@@ -149,7 +175,7 @@ pub fn handle_public_bounded(node: &Mutex<Node>, request: &Value, net: Option<&N
             Err(e) => (json!({ "error": e }), 0),
         };
     }
-    let relay = if method == "submitpayment" { net } else { None };
+    let relay = if method.starts_with("submit") { net } else { None };
     (rpc::handle_with(node, request, relay), 0)
 }
 
@@ -765,15 +791,15 @@ fn serve_one(shared: &Shared, stream: &mut TcpStream, counted: bool) {
         }
     }
     let _leave = Leave(&shared.limiter, key);
-    // Rate before the body is read: a large body can only be a payment and pays
-    // for one now; any other request pays one token now and the rest of its cost later.
+    // Rate before the body is read: a large body can only carry a proof and pays
+    // for it now; any other request pays one token now and the rest of its cost later.
     let large = length > cfg.max_small_request;
-    let prepaid = if large { method_cost("submitpayment", &Value::Null) } else { 1.0 };
+    let prepaid = if large { PROOF_COST } else { 1.0 };
     if let Err(Refusal::RateLimited(secs)) = shared.limiter.charge(key, prepaid) {
         let _ = respond(&stream, 429, &json!({"error": "rate limited"}), &[("Retry-After", secs.to_string())]);
         return;
     }
-    // A large body can only be a payment: hold one of the few large slots while it is read
+    // A large body can only carry a proof: hold one of the few large slots while it is read
     // and handled, so memory stays bounded; one per client, so one client cannot hold them all.
     let _slot = if large {
         if !shared.limiter.take_large(key) {
@@ -816,7 +842,7 @@ fn serve_one(shared: &Shared, stream: &mut TcpStream, counted: bool) {
     };
     drop(body);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-    if length > cfg.max_small_request && method != "submitpayment" {
+    if length > cfg.max_small_request && !carries_proof(method) {
         let _ = respond(&stream, 413, &json!({"error": "request too large"}), &[]);
         return;
     }

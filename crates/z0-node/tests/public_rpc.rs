@@ -192,6 +192,30 @@ fn limits_refuse_floods_and_oversized_requests() {
     }
 }
 
+#[test]
+fn staking_submissions_pay_like_payments() {
+    for m in ["submitpayment", "submitbond", "submitunbond", "submitexit", "submitattestation"] {
+        assert!(public_rpc::carries_proof(m) && public_rpc::is_public(m), "{m}");
+        assert_eq!(public_rpc::method_cost(m, &Value::Null), 30.0, "{m}");
+    }
+    assert_eq!(public_rpc::method_cost("submitfreeregistration", &Value::Null), 30.0);
+    for m in ["submitevidence", "submitvoteevidence", "submitregistryupdate", "submitblock"] {
+        assert!(!public_rpc::is_public(m), "{m}");
+    }
+
+    let node = node_with_blocks("stake", 2);
+    let cfg = PublicRpcConfig { rate_per_sec: 0.01, burst: 65.0, max_request: 8192, max_small_request: 1024, ..PublicRpcConfig::default() };
+    let p = public_rpc::spawn(node, "127.0.0.1:0", cfg, None).unwrap();
+    let bond = json!({"statement_hex": "00".repeat(1000), "proof_hex": "00", "reference_height": 1});
+    // A large bond reaches the node, which refuses it; two of them empty the bucket.
+    for _ in 0..2 {
+        let (code, answer) = post(p.addr, "submitbond", bond.clone());
+        assert_eq!(code, 200);
+        assert!(answer["error"].as_str().unwrap().starts_with("refused"), "{answer}");
+    }
+    assert_eq!(post(p.addr, "submitbond", bond).0, 429);
+}
+
 /// A payment (test-double proof) spending a fake nullifier, proven at reference 10 under the
 /// anchor at height 7.
 fn payment(node: &Mutex<Node>) -> (Vec<u8>, Vec<u8>) {

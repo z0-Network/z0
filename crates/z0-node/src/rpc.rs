@@ -227,9 +227,10 @@
 //! (with `peers` null), `getblockcount`, `getpaymentsuites`, `getstakesuites`,
 //! `getstakinginfo`, `getblocks`, the wallet witness methods (`getanchors`, `getnotepath`,
 //! `getoriginpath`, `getpaymentcontext`, `getspendwitness`, `isspent`), `resolveaddress`,
-//! `getregistrybucket`, `gettxstatus`, `getbond`, `getbonds` and `submitpayment` (relayed on
-//! the Dandelion stem as from this RPC). Every other method (templates, block and header
-//! submission, peers, mempool listing, stake and vote submission, finality, anchoring) answers
+//! `getregistrybucket`, `gettxstatus`, `getbond`, `getbonds`, the reads and submissions of a
+//! staking wallet, free registration and `submitpayment` (relayed on the Dandelion stem as from
+//! this RPC). Every other method (templates, block and header submission, peers, mempool
+//! listing, evidence, anchoring) answers
 //! `{"error": "method not available on the public RPC"}`. Limits per client (IPv4 address or
 //! IPv6 /64): requests in flight, a token bucket with per-method costs, plus a global bucket,
 //! bounded headers, bodies, answers and read/write times; `429`/`503` with `Retry-After` when

@@ -381,7 +381,8 @@ A light wallet has no node of its own: it talks to public nodes (`z0d --public-r
 * **Failover.** The URLs are tried in order. A node that cannot be reached, times out, is busy or rate-limits (`429`/`502`/`503`/`504`), or does not answer like z0d, is skipped and the next one stays current. A node's own refusal (a payment refused, a method not public) is returned as is. Every node after the first answer must serve the same chain id (or the wallet's, when given).
 * **Local.** Keys, view keys and scanning (trial decryption of every block's outputs) stay on the device. Proving is local.
 * **Spend witnesses with decoys.** A payment needs the witness paths of its input notes; asking names them. Against a public node the wallet asks one `getspendwitness` of 8 commitments: its inputs and decoys, shuffled, under the newest final anchor. Decoys are real notes of the chain, of the kind of the inputs (reward or payment output) when the chain has them, half drawn uniformly over the final chain and half from the last 5,760 blocks. To find them the wallet downloads 8-block windows at random, and the window around each real input the same way, in random order. A retry (the tip moved) sends the same set. An input that is not under a final anchor yet is never named: the wallet asks the user to wait.
-* **What the node still learns.** That one note of the set of 8 is about to be spent (2 of 8 for two inputs; up to 8 inputs leave no decoys), with the candidates' ages to weigh; the payment itself and the client's IP address at `submitpayment` (and the nullifiers checked with `isspent` just before, which the payment publishes anyway); what `resolveaddress` and `gettxstatus` look up; when the wallet syncs, and from which height (a restore hints at the wallet's birthday). Use Tor or a VPN to hide the address. Staking (bond creation, claims, votes) still names its notes and is not offered on public nodes.
+* **What the node still learns.** That one note of the set of 8 is about to be spent (2 of 8 for two inputs; up to 8 inputs leave no decoys), with the candidates' ages to weigh; the payment itself and the client's IP address at `submitpayment` (and the nullifiers checked with `isspent` just before, which the payment publishes anyway); what `resolveaddress` and `gettxstatus` look up; when the wallet syncs, and from which height (a restore hints at the wallet's birthday). Use Tor or a VPN to hide the address. Staking is covered by the next point.
+* **Staking.** The note a bond is made from is asked for among decoys, like the input of a payment. For the path of one of its bonds the wallet asks for the bond's whole group: the registry's bonds of the same denomination, eight at a time in creation order. Every owner in the group asks for the same set each time. Unstake requests and registrations are looked up in the full public lists. The node still sees which IP address submits a stake transaction or a vote, and a group that is not full yet has fewer than eight bonds.
 * **Trust.** With the network's rules file the wallet checks the chain itself (next section). Without it a public node is trusted for the chain it serves: a lying node can hide incoming payments or show notes the real chain does not have (a spend of one is refused by honest nodes), and every sync says so in a warning. In both cases a node cannot spend and never sees a key.
 
 ### Light mode: what the wallet checks itself
@@ -581,8 +582,9 @@ z0-wallet recover-bonds                    # after a restore
   remove the bond from staking; its coins come back through a normal exit. Two conflicting
   checkpoint votes of one session key remove that key from voting for the rest of its key
   period; the bond is not forfeited. The journal below prevents both for an honest wallet.
-* **Keep the node running.** Attesting and voting need the wallet's own node; public nodes
-  (light mode) do not stake.
+* **Without an own node.** A wallet on public nodes stakes, collects and unstakes like any
+  other. A voter that is online (`z0-voter`, or a wallet left open) casts the finality votes the
+  full reward asks for.
 
 ### Fixed-term bonds (note version 2 dev networks)
 

@@ -2,7 +2,7 @@
 //! counterpart of payment-air's `pa2-prover`.
 //!
 //! ```text
-//! sa2-prover prove --keys <dir> --manifest <sha3-512 hex> --cache <dir> --input <file> --out <file>
+//! sa2-prover prove --keys <dir> --manifest <sha3-512 hex> --cache <dir> --input <file|-> --out <file>
 //!                  [--duty <64 hex>]
 //! sa2-prover info
 //! sa2-prover binding --public-key <hex ML-DSA-87 public key>
@@ -14,16 +14,17 @@
 //! `--duty` is the attestation duty the ledger expects (a finality session-key registration:
 //! `session_key_duty_id(q)`); absent, the checkpoint duty. Progress goes to stdout as one JSON
 //! object per line (`{"phase": .., "elapsed_s": ..}`, no secrets); the last line is
-//! `{"phase":"done", ...}` or `{"error": ..}` (exit status 1). The input file belongs to the
-//! caller, which zeroes and removes it.
+//! `{"phase":"done", ...}` or `{"error": ..}` (exit status 1). `--input -` reads the
+//! input from stdin; an input file belongs to the caller, which zeroes and removes it.
 //!
-//! `info` prints the build (`backend`, `zeroize_on_free`, `params_id`) as one JSON line.
+//! `info` prints the build (`backend`, `zeroize_on_free`, `params_id`, `stdin`) as one JSON line.
 //!
 //! `binding` prints `{"binding":"<128 hex>"}`, the d2 owner key binding of a public key (as
 //! payment-air's `pa2-prover binding --kind pa2-d2...`): a wallet whose capability carries the d2
 //! binding derives its staking claim capabilities with it. The key is public; nothing secret is
 //! passed.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 #[cfg(all(target_os = "linux", feature = "jemalloc"))]
@@ -62,6 +63,22 @@ impl Drop for Zeroed {
     }
 }
 
+/// Largest input read from stdin.
+const MAX_INPUT: usize = 4 << 20;
+
+fn read_input(from: &str) -> Result<Zeroed, String> {
+    if from != "-" {
+        return Ok(Zeroed(std::fs::read(from).map_err(|e| format!("{from}: {e}"))?));
+    }
+    // One allocation: growing the buffer would leave copies of the input behind.
+    let mut input = Zeroed(Vec::with_capacity(MAX_INPUT + 1));
+    std::io::stdin().lock().take(MAX_INPUT as u64 + 1).read_to_end(&mut input.0).map_err(|e| format!("stdin: {e}"))?;
+    if input.0.len() > MAX_INPUT {
+        return Err("the input on stdin is too long".into());
+    }
+    Ok(input)
+}
+
 fn duty(args: &[String]) -> Result<Option<[u8; 32]>, String> {
     let Some(h) = arg(args, "--duty") else { return Ok(None) };
     let h = h.trim();
@@ -84,9 +101,8 @@ fn prove(args: &[String]) -> Result<(), String> {
     };
     let duty = duty(args)?;
     p.check_pin()?;
-    let input_path = PathBuf::from(need(args, "--input")?);
     let out = PathBuf::from(need(args, "--out")?);
-    let input = Zeroed(std::fs::read(&input_path).map_err(|e| format!("{}: {e}", input_path.display()))?);
+    let input = read_input(&need(args, "--input")?)?;
     let program = stake_air::suite::StakeProgram::of_input(&input.0).ok_or("the input is not a supported stake input")?;
     println!("{{\"phase\":\"start\",\"elapsed_s\":0,\"program\":{}}}", json_str(&program.name()));
     let proof = p.prove(&input.0, duty, &mut |e| println!("{{\"phase\":{},\"elapsed_s\":{:.3}}}", json_str(e.phase), e.elapsed_s))?;
@@ -121,14 +137,14 @@ fn main() {
         Some("binding") => binding(&args),
         Some("info") => {
             println!(
-                "{{\"name\":\"sa2-prover\",\"version\":{},\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":{},\"kind\":{}}}",
+                "{{\"name\":\"sa2-prover\",\"version\":{},\"backend\":\"cpu\",\"zeroize_on_free\":false,\"params_id\":{},\"kind\":{},\"stdin\":true}}",
                 json_str(env!("CARGO_PKG_VERSION")),
                 json_str(PARAMS_ID),
                 json_str(stake_air::suite::KIND)
             );
             Ok(())
         }
-        _ => Err("usage: sa2-prover prove --keys <dir> --manifest <hex> --cache <dir> --input <file> --out <file> [--duty <hex>] | sa2-prover info | sa2-prover binding --public-key <hex>".into()),
+        _ => Err("usage: sa2-prover prove --keys <dir> --manifest <hex> --cache <dir> --input <file|-> --out <file> [--duty <hex>] | sa2-prover info | sa2-prover binding --public-key <hex>".into()),
     };
     if let Err(e) = r {
         println!("{{\"error\":{}}}", json_str(&e));

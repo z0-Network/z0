@@ -36,7 +36,7 @@ This page states what a z0 payment hides, what is public and why, what each laye
 | Reference and anchor heights | statement | The reference height (about when the payment was built) and the anchor are public. |
 | Timing and size | network | Message sizes and timing are visible to anyone who sees the wire. Records are encrypted and not padded. A message of several MB is recognisable as a payment. |
 | IP address of a node | network | Peers see each other's IP. Dandelion++ makes it harder to tie a payment to the node that sent it first. Tor (`--proxy`) hides the node's IP from its outbound peers. |
-| Which notes a wallet spends | node RPC | `getspendwitness` and `isspent` tell the wallet's own node which note is spent. A public node in light mode sees each input among decoys in a set of 8. |
+| Which notes a wallet spends | node RPC | `getspendwitness` and `isspent` tell the wallet's own node which note is spent. A public node in light mode sees each input among decoys in a set of 8, and a bond only as one of its group of up to 8. |
 | When a wallet syncs | node RPC | Wallets fetch whole blocks and decrypt locally, so the node does not learn which outputs are received. A remote node sees when and from which address a wallet syncs. |
 | Wallet file metadata | wallet | Network name and KDF parameters are plaintext in the file header (`wallet.md`). |
 

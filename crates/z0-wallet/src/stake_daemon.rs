@@ -461,6 +461,13 @@ impl StakingDaemon {
         if self.registered.1.contains(&hb.commitment) {
             return Ok(true);
         }
+        if rpc.third_party() {
+            let known = crate::stake::in_registry(rpc, &hb.commitment)?;
+            if known {
+                self.registered.1.insert(hb.commitment.clone());
+            }
+            return Ok(known);
+        }
         match rpc.request("getbond", json!({"commitment": hb.commitment})) {
             Ok(_) => {
                 self.registered.1.insert(hb.commitment.clone());
@@ -469,6 +476,20 @@ impl StakingDaemon {
             Err(CallFailure::Answer(_)) => Ok(false),
             Err(e) => Err(e.into_error()),
         }
+    }
+
+    /// The path of `hb` under the anchor at `height`. A third-party node is asked for the paths of
+    /// the bond's whole group ([`crate::stake::bond_group`]).
+    fn bond_path(&self, rpc: &mut dyn NodeRpc, hb: &HotBond, height: u64) -> Result<Value, WalletError> {
+        let group = if rpc.third_party() { crate::stake::bond_group(rpc, &hb.commitment, height)? } else { vec![hb.commitment.clone()] };
+        let mut own = Value::Null;
+        for c in group {
+            let path = rpc.call("getnotepath", json!({"commitment": c, "anchor_height": height}))?;
+            if c == hb.commitment {
+                own = path;
+            }
+        }
+        Ok(own)
     }
 
     /// Whether `hb` was unstaked (its end tag is in the ended set of `epoch`): it attests no more.
@@ -1262,7 +1283,7 @@ impl StakingDaemon {
         }
 
         // Membership under the epoch's snapshot anchor (the note root after block E*L).
-        let np = rpc.call("getnotepath", json!({"commitment": hb.commitment, "anchor_height": snapshot_height(epoch, self.epoch_blocks)}))?;
+        let np = self.bond_path(rpc, hb, snapshot_height(epoch, self.epoch_blocks))?;
         let leaf = np.get("leaf_index").and_then(Value::as_u64).ok_or_else(|| bad("note path"))?;
         let siblings = rsiblings(&np)?;
         let _ = rfield(&np, "siblings")?;

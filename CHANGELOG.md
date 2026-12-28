@@ -7,6 +7,9 @@ are listed with the height or genesis at which they take effect.
 
 ### Changed
 
+- Node: the public light-wallet RPC takes stake transactions, votes and free registrations and
+  answers the reads a staking wallet needs, so a wallet without a node of its own can stake. A
+  submission with a proof costs a client the same 30 tokens as a payment.
 - Node: z0d keeps the proofs of the last day (2,880 blocks) by default and drops older ones;
   `--prune-depth N` keeps more (20160 for seven days), `--archive` keeps every block whole. A
   node follows a reorganization only as deep as the proofs it keeps. Disk space is given back on Windows and macOS too. The desktop
