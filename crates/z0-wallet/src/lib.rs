@@ -73,7 +73,7 @@ pub use light::{connect, NodeChoice, NodeClient, PublicNodes};
 pub use node::{sync, sync_until, HttpNode, NodeInfo, NodeRpc, SyncReport};
 pub use free_register::{free_register, free_registration_info, FreeRegInfo};
 pub use prover::{check_suite, follow_node, follow_node_among, key_manifest_digest, prove, Pa2Config, Pa2Options, ProveProgress, ProverConfig};
-pub use receive::{receive, ReceiveReport};
+pub use receive::{receive, receive_until, ReceiveReport};
 pub use scan::{Balance, BlockRef, Note, NoteRole, PendingSpend, ScanBlock, ScanState, TransferRequest};
 pub use send::{
     auto_register, auto_register_when_funded, fee_floor, is_registered, is_standard_fee, parse_amount, parse_fee, prepare_send, prepare_send_inputs, prepare_send_with, record_pending, registry_burn, resolve_address, select_inputs, standard_fee, submit,

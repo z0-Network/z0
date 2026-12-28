@@ -227,6 +227,20 @@ pub struct ScanState {
     /// each once one does. Kept across rescans.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_sends: Vec<QueuedSend>,
+    /// The search of the blocks a public node serves for spends of newly learned notes, while
+    /// it is not finished ([`crate::receive`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_search: Option<SpendSearch>,
+}
+
+/// How far a search for spends got: blocks below `next` were searched for the notes `notes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendSearch {
+    pub next: u64,
+    /// Note commitments (hex).
+    pub notes: Vec<String>,
+    /// Nullifier (hex) to the height that spends it.
+    pub found: BTreeMap<String, u64>,
 }
 
 /// A payment the user confirmed that waits for a spendable note. The recipient is kept as it
@@ -671,6 +685,10 @@ impl ScanState {
                     }
                 }
                 self.undecrypted.retain(|h| *h <= height);
+                if let Some(s) = &mut self.spend_search {
+                    s.next = s.next.min(height + 1);
+                    s.found.retain(|_, h| *h <= height);
+                }
             }
             _ => self.reset(),
         }
@@ -707,6 +725,7 @@ impl ScanState {
         self.recent.clear();
         self.set_aside(|_| true);
         self.undecrypted.clear();
+        self.spend_search = None;
         for p in &mut self.pending {
             p.mined_height = None;
         }

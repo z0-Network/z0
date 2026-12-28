@@ -72,6 +72,9 @@ fn public_client(urls: &[String]) -> Box<dyn NodeRpc> {
     }
 }
 
+/// Longest a call to the user's own node may take, submissions apart: the worker waits for it.
+const OWN_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// An HTTP client for `cfg`; the token is read from the token file each time. In public mode
 /// (and for the built-in node until it has synced), the public nodes with failover.
 fn http_client(cfg: &NodeConfig) -> Box<dyn NodeRpc> {
@@ -81,7 +84,7 @@ fn http_client(cfg: &NodeConfig) -> Box<dyn NodeRpc> {
     match std::fs::read_to_string(&cfg.token_file) {
         Ok(token) => {
             let token = zeroize::Zeroizing::new(token);
-            Box::new(HttpNode::new(&cfg.url, &token))
+            Box::new(HttpNode::new(&cfg.url, &token).with_call_timeout(OWN_CALL_TIMEOUT))
         }
         // Still contact the node without a token, so an absent node reads as "offline"
         // and a running one as "token missing".

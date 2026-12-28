@@ -215,6 +215,9 @@ impl PartialEq for ClaimForm {
     }
 }
 
+/// The error of a claim key that needs the payment prover where none was found.
+pub const NO_BINDER: &str = "this wallet's address has the d2 owner binding, which the payment prover computes: give --pa2-prover, set Z0_PA2_PROVER or put pa2-prover beside z0-wallet";
+
 impl ClaimForm {
     /// The form of the wallet whose own capability is `own` and whose owner key is `keys`'.
     /// A capability with the d2 binding needs `binder` (the chain's payment suite), which must
@@ -229,7 +232,7 @@ impl ClaimForm {
             return Ok(Self::V3);
         }
         let Some(binder) = binder else {
-            return Err(err("this wallet's address has the d2 owner binding, which the payment prover computes: give --pa2-prover, set Z0_PA2_PROVER or put pa2-prover beside z0-wallet"));
+            return Err(err(NO_BINDER));
         };
         if binder.binding(&pk)? != cap.owner_key_binding() {
             return Err(err("this wallet's capability has an owner binding that is neither SHA3-512 of its key nor the d2 binding of the chain's payment suite"));

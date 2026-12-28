@@ -1179,6 +1179,8 @@ pub enum SyncStatus {
     Idle,
     Syncing,
     Synced { tip: u64, new_notes: usize, rewound: u64 },
+    /// At the tip, with `blocks` blocks still to search for this wallet's payments.
+    Checking { blocks: u64 },
     /// Synced without the keys: `blocks` blocks with payments wait for a sign-in.
     Unchecked { tip: u64, blocks: usize },
     /// Synced, but the search for incoming payments failed.
@@ -1202,6 +1204,7 @@ impl SyncStatus {
                 }
                 s
             }
+            Self::Checking { blocks } => format!("Checking payments, {} blocks left", format::count(*blocks)),
             Self::Unchecked { blocks, .. } => format!("{} blocks with payments not checked yet: sign in to see incoming payments", format::count(*blocks as u64)),
             Self::ReceiveFailed { tip, error } => format!("Up to date at height {}, incoming payments not checked: {error}", format::count(*tip)),
             Self::Failed(m) => format!("Sync failed: {m}"),
@@ -1631,6 +1634,7 @@ mod tests {
     fn sync_labels() {
         assert_eq!(SyncStatus::Synced { tip: 1000, new_notes: 0, rewound: 0 }.label(), "Up to date at height 1,000");
         assert_eq!(SyncStatus::Synced { tip: 7, new_notes: 1, rewound: 2 }.label(), "Synced to height 7, 1 new note, 2 blocks rewound (reorg)");
+        assert_eq!(SyncStatus::Checking { blocks: 5_120 }.label(), "Checking payments, 5,120 blocks left");
         assert!(SyncStatus::Failed("x".into()).label().starts_with("Sync failed"));
         assert_eq!(
             SyncStatus::Unchecked { tip: 7, blocks: 1_204 }.label(),
