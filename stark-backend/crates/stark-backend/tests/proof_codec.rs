@@ -374,7 +374,7 @@ fn test_vk_metadata_and_air_indexing() {
         let mut data = data.clone();
         data.cached_commitments
             .resize(i, data.cached_commitments[0]);
-        data.log_height = u32::MAX as usize;
+        data.log_height = vk.params.l_skip + vk.params.n_stack;
         vk.per_air.push(air);
         proof.trace_vdata.push((i % 2 == 0).then_some(data));
         proof.public_values.push(vec![F::default(); i]);
@@ -557,4 +557,23 @@ fn test_whir_arithmetic_edges() {
     let err = WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 1], 0)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert!(err.to_string().contains("depth underflow"));
+}
+
+#[test]
+fn trace_heights_above_the_key_bound_are_refused_at_decode() {
+    let (vk, proof) = fixture();
+    let bound = vk.params.l_skip + vk.params.n_stack;
+    for log_height in [bound + 1, 40, 41, 64, 200] {
+        let mut bad = proof.clone();
+        let v = bad.trace_vdata.iter_mut().flatten().next().unwrap();
+        v.log_height = log_height;
+        let bytes = bad.encode_to_vec().unwrap();
+        let err = Proof::<ConcreteSC>::decode_from_bytes_using_vk(&vk, &bytes).unwrap_err();
+        assert!(err.to_string().contains("log_height"), "{log_height}: {err}");
+        assert!(Proof::<ConcreteSC>::decode_with_links(&mut &bytes[..], Some(&vk)).is_err(), "{log_height}");
+        if log_height > 40 {
+            assert!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).is_err(), "{log_height}");
+        }
+    }
+    assert_eq!(decode(&vk, &proof), proof);
 }

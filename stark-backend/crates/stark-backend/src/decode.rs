@@ -132,11 +132,30 @@ pub(crate) struct ProofPreamble<SC: StarkProtocolConfig> {
     pub public_values: Vec<Vec<SC::F>>,
 }
 
+/// The largest trace height a proof may name when no key gives the bound.
+pub(crate) const MAX_LOG_HEIGHT: usize = 40;
+
+/// The largest trace height a proof under `mvk` may name (as `verify_proof_shape` checks).
+pub(crate) fn max_log_height<SC: StarkProtocolConfig>(mvk: Option<&MultiStarkVerifyingKey0<SC>>) -> usize {
+    mvk.map_or(MAX_LOG_HEIGHT, |vk| (vk.params.l_skip + vk.params.n_stack).min(MAX_LOG_HEIGHT))
+}
+
+/// Refuses trace heights above `max`: later layout code shifts by them.
+pub(crate) fn check_log_heights<SC: StarkProtocolConfig>(trace_vdata: &[Option<TraceVData<SC>>], max: usize) -> Result<()> {
+    match trace_vdata.iter().flatten().find(|v| v.log_height > max) {
+        Some(v) => Err(Error::other(format!("trace log_height {} above {max}", v.log_height))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn decode_trace_vdata<SC: DecodableConfig, R: Read>(
     reader: &mut R,
     cached_len: Option<usize>,
 ) -> Result<TraceVData<SC>> {
     let log_height = usize::decode(reader)?;
+    if log_height > MAX_LOG_HEIGHT {
+        return Err(Error::other(format!("trace log_height {log_height} above {MAX_LOG_HEIGHT}")));
+    }
     let len = decode_len(reader, cached_len, "cached_commitments length")?;
     Ok(TraceVData {
         log_height,
@@ -176,6 +195,7 @@ pub(crate) fn decode_preamble<SC: DecodableConfig, R: Read>(
                 .transpose()?,
         );
     }
+    check_log_heights(&trace_vdata, max_log_height(mvk))?;
 
     let num_pvs = decode_len(reader, expected_num_airs, "public_values length")?;
     let mut public_values = vec_with_capped_capacity(num_pvs);

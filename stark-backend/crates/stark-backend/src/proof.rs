@@ -590,6 +590,9 @@ impl<SC: DecodableConfig> Proof<SC> {
         #[allow(unused_variables)] mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
     ) -> Result<Self> {
         let preamble = decode::decode_preamble(reader, None)?;
+        if let Some(vk) = mvk {
+            decode::check_log_heights(&preamble.trace_vdata, decode::max_log_height(Some(vk)))?;
+        }
         #[cfg(feature = "keccak-gkr")]
         let keccak = match mvk {
             Some(vk) if !vk.keccak.is_empty() && vk.per_air.len() == preamble.trace_vdata.len() => {
