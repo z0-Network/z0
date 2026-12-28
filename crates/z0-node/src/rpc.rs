@@ -554,8 +554,8 @@ pub fn get_statements_limited(node: &Mutex<Node>, params: &Value, max_bytes: usi
 /// state commitment height `state` is the commitment the body root binds. The client
 /// recomputes the body root and the block id from these and checks the seal.
 ///
-/// Locking and budgets as `get_blocks_limited`: every block is read from the store and its
-/// proofs are hashed, so the answer stops at the stored-byte budget (`more: true`).
+/// Locking and budgets as `get_blocks_limited`. The header and the digests come from the
+/// statements index and only the seal from the block store, so no proof is read.
 pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocksLimits) -> Result<(Value, usize), String> {
     let from = match params.get("from") {
         None => 1,
@@ -567,32 +567,34 @@ pub fn get_headers_limited(node: &Mutex<Node>, params: &Value, limits: GetBlocks
     };
     let clipped = count > limits.max_count;
     let count = count.min(limits.max_count.max(1));
-    let (tip_height, tip, entries, cut, reader) = {
+    let (tip_height, tip, entries, cut, reader, index) = {
         let n = lock_node(&node);
+        let index = n.statements_index();
         let tip_height = n.height();
         let end = from.saturating_add(count - 1).min(tip_height);
         let mut entries: Vec<(u64, z0_ledger::BlockId, BlockRef, Option<[u8; 64]>)> = Vec::new();
         let (mut stored, mut cut) = (0usize, false);
         for h in from..=end {
             let Some((id, r)) = n.best_ref_at(h) else { break };
-            if !entries.is_empty() && stored + r.len as usize > limits.max_stored_bytes {
+            let size = index.len_of(r.offset).unwrap_or(r.len as usize);
+            if !entries.is_empty() && stored + size > limits.max_stored_bytes {
                 cut = true;
                 break;
             }
-            stored += r.len as usize;
+            stored += size;
             entries.push((h, id, r, n.chain().ledger().commit_at(h)));
         }
-        (tip_height, n.chain().ledger().tip_id(), entries, cut, n.block_reader())
+        (tip_height, n.chain().ledger().tip_id(), entries, cut, n.block_reader(), index)
     };
     let mut more = cut || (clipped && from.saturating_add(count) <= tip_height);
     let (mut answer_bytes, mut stored_read) = (0usize, 0usize);
     let mut headers: Vec<Value> = Vec::new();
     let tx = |t: &z0_ledger::TxDigest| json!({"kind": t.kind, "statement": hex::encode(t.statement), "proof": hex::encode(t.proof), "reference_height": t.reference_height, "suite": t.suite});
     for (height, id, r, state) in entries {
-        let Ok(stored) = reader.read_opened(r) else { break };
-        stored_read += r.len as usize;
-        let Some(seal) = z0_mining::BlockSeal::from_bytes(&stored.seal) else { break };
-        let (digest, header) = (stored.digest, stored.header.to_bytes());
+        let Some((header, body)) = digest_form_of(&index, &reader, &id, r) else { break };
+        let Ok((_, seal, _)) = reader.read_head(r) else { break };
+        stored_read += header.len() + body.len() + seal.len();
+        let (Some((_, _, digest)), Some(seal)) = (crate::stripped::decode(&body), z0_mining::BlockSeal::from_bytes(&seal)) else { break };
         let plain = seal.seal.to_bytes();
         let size = 1024 + 2 * (header.len() + plain.len()) + 132 * (digest.reward_outputs.len() + digest.reward_openings.len()) + 340 * (digest.payments.len() + digest.stake.len());
         if !headers.is_empty() && answer_bytes + size > limits.max_answer_bytes {
