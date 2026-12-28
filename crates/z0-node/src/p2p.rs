@@ -2961,7 +2961,7 @@ impl Network {
                 }
                 PeerKind::Inbound => {}
             }
-            eprintln!("z0d: peer {t} is full; trying the peers it named");
+            eprintln!("z0d: peer {t} has no free slot; trying the community nodes it passed on");
         }
         "peer full".into()
     }
