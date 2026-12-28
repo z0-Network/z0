@@ -44,7 +44,7 @@ pub fn is_address_text(text: &str) -> bool {
     z0_address::KNOWN_HRPS.iter().any(|hrp| t.starts_with(&format!("{hrp}1")))
 }
 
-use crate::votes::{apply_finality, prune_reorg_data, VotePool};
+use crate::votes::{apply_finality, prune_reorg_data, VotePool, REORG_HORIZON};
 
 thread_local! {
     static REPLAYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -917,6 +917,9 @@ pub struct OpenReport {
     pub checkpoint: Option<u64>,
 }
 
+/// What z0d prints while it replays its block store, followed by the share done ("37%").
+pub const LOADING_LINE: &str = "z0d: loading blocks ";
+
 impl Node {
     /// Open the node in `dir` (creating a dev `network.json` and `blocks.z0` on first start;
     /// an existing `genesis.json` or `network.json` wins) and
@@ -1183,9 +1186,16 @@ impl Node {
         let mut refused: Option<(u64, u64, BlockId, ChainError)> = None;
         // Streamed: one stored block in memory at a time.
         REPLAYING.with(|r| r.set(true));
+        let total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0).saturating_sub(from);
+        let mut shown = 0u64;
         let opened = BlockStore::open_from(&path, from, |r, b| {
             let index = replayed;
             replayed += 1;
+            let pct = r.offset.saturating_sub(from).saturating_mul(100) / total.max(1);
+            if pct > shown && pct < 100 {
+                shown = pct;
+                eprintln!("{LOADING_LINE}{pct}%");
+            }
             let Opened { header, seal, body, stake, digest, .. } = b;
             let statements = (strip_proofs(&body), stake.iter().map(|t| StakeTx { proof: vec![], ..t.clone() }).collect::<Vec<_>>());
             let seal = BlockSeal::from_bytes(&seal).ok_or(NodeError::BadEncoding("stored seal"))?;
@@ -1201,7 +1211,7 @@ impl Node {
             // Same finality rule as when the block was first accepted. Side bodies stay until
             // the end: every stored block had its parent's body when it was accepted.
             apply_finality(&mut chain);
-            prune_reorg_data(&mut chain, None);
+            prune_reorg_data(&mut chain, REORG_HORIZON, None);
             last_time = last_time.max(header.time);
             by_id.insert(id, header.height, r);
             recent_headers.insert(header.commitment());
@@ -1237,7 +1247,7 @@ impl Node {
             return Err(NodeError::Checkpoint(format!("witness index after it: {}", leaves_error.unwrap_or_default())));
         }
         chain.set_side_depth(params.finality_depth);
-        prune_reorg_data(&mut chain, params.finality_depth);
+        prune_reorg_data(&mut chain, REORG_HORIZON, params.finality_depth);
         let mut mempool_limits = MempoolLimits::for_block_limits(chain.ledger().block_limits());
         let mut stake_limits = StakePoolLimits::for_block_limits(chain.ledger().block_limits());
         if let Some((payment, stake)) = crate::profile::relay_proof_limits(&params) {
@@ -1988,7 +1998,8 @@ impl Node {
         }
         // While a heavier branch is being fetched its bodies are deep side blocks: keep them.
         let side_depth = if self.following.is_some() { None } else { self.params.finality_depth };
-        prune_reorg_data(&mut self.chain, side_depth);
+        let horizon = self.reorg_horizon();
+        prune_reorg_data(&mut self.chain, horizon, side_depth);
         // Drop mined, expired and re-organized-away payments.
         self.mempool.prune(self.chain.ledger());
         self.stake_pool.prune(self.chain.ledger());
@@ -2023,6 +2034,15 @@ impl Node {
             && h.parent != ledger.tip_id()
             && !assumed_valid(h.height, id)
             && ledger.block_at(1).is_some_and(|first| assumed_valid(1, &first))
+    }
+
+    /// Write a checkpoint at stop when blocks came in since the last one, so the next start
+    /// replays nothing.
+    pub fn checkpoint_at_stop(&mut self) -> Result<bool, String> {
+        if self.poisoned || self.height() <= self.checkpointed {
+            return Ok(false);
+        }
+        self.checkpoint().map(|_| true)
     }
 
     /// Write the checkpoint of the current state (see `checkpoint`): the block store, the
@@ -2560,6 +2580,15 @@ impl Node {
     /// Blocks below the tip before their proofs may be dropped; `None` on an archive node.
     pub fn prune_depth(&self) -> Option<u64> {
         self.prune_depth
+    }
+
+    /// How deep a reorganization this node can still make: the reorg horizon, or less on a
+    /// node that keeps fewer blocks of proofs (`prune::limits` prunes only below it).
+    pub fn reorg_horizon(&self) -> u64 {
+        match self.prune_depth {
+            Some(d) if self.prune_past_checkpoint => d.min(REORG_HORIZON),
+            _ => REORG_HORIZON,
+        }
     }
 
     pub fn set_prune_depth(&mut self, depth: Option<u64>) {

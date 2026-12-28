@@ -37,12 +37,11 @@
 //! it answers only requests signed with a pairing secret. It stops with z0d. `--voter-setup` first takes a
 //! voter key the wallet made; once taken, the option is ignored on later starts.
 //!
-//! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks two weeks below the tip
-//! that are under the compiled checkpoint; ids, statements and rewards stay, and every block a
-//! new node needs whole is still served. `--archive` (z0d.json `archive`) keeps every block
-//! whole, as seeds do. `--prune-depth N` also drops the proofs of blocks N blocks deep under
-//! the finalized height (N at least the reorg horizon): such a node no longer serves those
-//! blocks to nodes that sync.
+//! Proofs (`z0_node::prune`): z0d drops the proofs of stored blocks one day (2,880 blocks)
+//! below the tip; ids, statements and rewards stay. `--prune-depth N` (z0d.json `prune_depth`,
+//! N at least 2,880) keeps N blocks of proofs instead, 20160 for seven days. A node follows a
+//! reorganization only as deep as the proofs it keeps. `--archive` (z0d.json `archive`) keeps every block
+//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole.
 //!
 //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
 //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
@@ -516,19 +515,13 @@ fn main() {
         node.set_prune_depth(None);
         eprintln!("z0d: archive node: every block is kept with its proofs");
     } else {
-        if let Some(depth) = net_args.prune_depth.or(config.prune_depth) {
-            if depth < z0_node::votes::REORG_HORIZON {
-                fail(format!("--prune-depth must be at least {} blocks (the reorg horizon)", z0_node::votes::REORG_HORIZON));
-            }
-            node.set_prune_depth(Some(depth));
-            node.set_prune_past_checkpoint(true);
-            eprintln!("z0d: proofs of blocks {depth} below the tip and under the checkpoint or the finalized height are dropped (--archive keeps them)");
-        } else {
-            eprintln!(
-                "z0d: proofs of blocks {} below the tip and under the checkpoint are dropped (--archive keeps them)",
-                node.prune_depth().unwrap_or_default()
-            );
+        let depth = net_args.prune_depth.or(config.prune_depth).unwrap_or(z0_node::prune::MIN_DEPTH);
+        if depth < z0_node::prune::MIN_DEPTH {
+            fail(format!("--prune-depth must be at least {} blocks", z0_node::prune::MIN_DEPTH));
         }
+        node.set_prune_depth(Some(depth));
+        node.set_prune_past_checkpoint(true);
+        eprintln!("z0d: proofs of blocks {depth} below the tip are dropped (--archive keeps them)");
     }
     let epoch_prover = net_args.epoch_roots.then(|| epoch_prover(&node, &dir, net_args.epoch_threads.unwrap_or(2), net_args.epoch_force)).flatten();
     if epoch_prover.is_some() {
@@ -733,7 +726,12 @@ fn main() {
         let (node, net) = (node.clone(), net.clone());
         z0_node::signals::on_stop(move || {
             net.shutdown();
-            let _held = node.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = node.lock().unwrap_or_else(|e| e.into_inner());
+            match held.checkpoint_at_stop() {
+                Ok(true) => eprintln!("z0d: checkpoint written at height {}", held.height()),
+                Ok(false) => {}
+                Err(e) => eprintln!("z0d: checkpoint not written: {e}"),
+            }
             eprintln!("z0d: stopped");
             std::process::exit(0);
         });

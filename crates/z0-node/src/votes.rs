@@ -50,11 +50,11 @@ pub fn apply_finality(chain: &mut Chain) {
     }
 }
 
-/// Drop undo data older than the horizon and, with `side_depth`, side-branch bodies more
-/// than that many blocks below the tip.
-pub fn prune_reorg_data(chain: &mut Chain, side_depth: Option<u64>) {
+/// Drop undo data more than `horizon` blocks below the tip and, with `side_depth`, side-branch
+/// bodies more than that many blocks below it.
+pub fn prune_reorg_data(chain: &mut Chain, horizon: u64, side_depth: Option<u64>) {
     let tip = chain.ledger().tip_height();
-    chain.prune(tip.saturating_sub(REORG_HORIZON), side_depth.map_or(0, |d| tip.saturating_sub(d)));
+    chain.prune(tip.saturating_sub(horizon), side_depth.map_or(0, |d| tip.saturating_sub(d)));
 }
 
 struct Entry {

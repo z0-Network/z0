@@ -298,3 +298,21 @@ fn a_refused_block_after_a_checkpoint_falls_back_to_a_full_replay() {
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
+
+/// A stop writes a checkpoint when blocks came in since the last one, so the next start
+/// replays nothing.
+#[test]
+fn a_stop_checkpoint_lets_the_next_start_replay_nothing() {
+    let d = dir("stop-checkpoint");
+    {
+        let (mut node, _) = Node::open_with(&d, test_params(T0)).unwrap();
+        for i in 1..=3 {
+            assert_eq!(mine(&mut node, ProofFamily::Sha256dAuxPow, T0 + 60 * i), Submitted::Extended);
+        }
+        assert_eq!(node.checkpoint_at_stop(), Ok(true));
+        assert_eq!(node.checkpoint_at_stop(), Ok(false), "nothing new since");
+    }
+    let (node, report) = Node::open_with(&d, test_params(T0)).unwrap();
+    assert_eq!((node.height(), report.checkpoint, report.replayed), (3, Some(3), 0));
+    let _ = std::fs::remove_dir_all(&d);
+}
