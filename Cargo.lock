@@ -7787,6 +7787,7 @@ dependencies = [
  "stake-air",
  "stake-air-zk",
  "tiny_http",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "z0-address",
  "z0-core",
