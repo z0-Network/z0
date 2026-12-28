@@ -82,6 +82,10 @@ dev-stake-native = ["z0-ledger/dev-stake-native"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Dropped proofs are given back to NTFS as sparse ranges (src/store.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 z0-core = { path = "../z0-core" }
 # Wallet send flow tests (tests/wallet_send.rs, tests/wallet_send_pa2.rs). A dev-only cycle with

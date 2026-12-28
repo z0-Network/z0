@@ -239,17 +239,78 @@ fn punch_hole(file: &File, offset: u64, len: u64) {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+/// APFS frees whole file system blocks only: the range is shrunk to them.
+#[cfg(target_os = "macos")]
+fn punch_hole(file: &File, offset: u64, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    const BLOCK: u64 = 4096;
+    let start = offset.div_ceil(BLOCK) * BLOCK;
+    let end = (offset + len) / BLOCK * BLOCK;
+    if end <= start {
+        return;
+    }
+    let (Ok(start), Ok(len)) = (libc::off_t::try_from(start), libc::off_t::try_from(end - start)) else { return };
+    let arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: start, fp_length: len };
+    // SAFETY: fcntl reads `arg`, which lives for the call, on a descriptor `file` keeps open.
+    unsafe {
+        libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &arg);
+    }
+}
+
+/// NTFS: the file is made sparse once, then the range is zeroed, which frees its clusters.
+#[cfg(windows)]
+fn punch_hole(file: &File, offset: u64, len: u64) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let (Ok(start), Ok(end)) = (i64::try_from(offset), i64::try_from(offset.saturating_add(len))) else { return };
+    if len == 0 {
+        return;
+    }
+    let handle = file.as_raw_handle();
+    let zero = FILE_ZERO_DATA_INFORMATION { FileOffset: start, BeyondFinalZero: end };
+    let mut out = 0u32;
+    // SAFETY: both calls take a handle `file` keeps open, read only the buffers given with
+    // their sizes and write only `out`; no overlapped I/O.
+    unsafe {
+        DeviceIoControl(handle, FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut out, std::ptr::null_mut());
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&zero as *const FILE_ZERO_DATA_INFORMATION).cast(),
+            std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut out,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos", windows)))]
 fn punch_hole(_: &File, _: u64, _: u64) {}
 
-/// Bytes the file system holds for `file`, where it tells (Unix); its length elsewhere.
+/// Bytes the file system holds for `file`: its allocated blocks on Unix, its size on disk
+/// on Windows (sparse ranges not counted).
 pub(crate) fn allocated(file: &File) -> io::Result<u64> {
     let m = file.metadata()?;
     #[cfg(unix)]
     {
         Ok(std::os::unix::fs::MetadataExt::blocks(&m) * 512)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO};
+        // SAFETY: the call writes at most size_of::<FILE_STANDARD_INFO>() bytes into `info`,
+        // on a handle `file` keeps open.
+        let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), FileStandardInfo, (&mut info as *mut FILE_STANDARD_INFO).cast(), std::mem::size_of::<FILE_STANDARD_INFO>() as u32)
+        };
+        Ok(if ok != 0 { u64::try_from(info.AllocationSize).unwrap_or(m.len()) } else { m.len() })
+    }
+    #[cfg(not(any(unix, windows)))]
     Ok(m.len())
 }
 

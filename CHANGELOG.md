@@ -7,6 +7,12 @@ are listed with the height or genesis at which they take effect.
 
 ### Changed
 
+- Node: z0d keeps the proofs of the last day (2,880 blocks) by default and drops older ones;
+  `--prune-depth N` keeps more (20160 for seven days), `--archive` keeps every block whole. A
+  node follows a reorganization only as deep as the proofs it keeps. Disk space is given back on Windows and macOS too. The desktop
+  wallet's built-in node prunes the same way.
+- Node: z0d writes a checkpoint when it stops, so the next start replays nothing, and prints
+  its progress while it loads the block store; the wallet shows it as "Loading chain N%".
 - Payments: suite 5 (package `PA2-MAIN-D2W`, kind `pa2-d2w-pqzk`) from block 60,480 (the 2 January 2027 network upgrade) with the
   shapes of suite 4 and smaller proofs: 987 KB instead of 1,373 KB for a payment to one
   recipient with change, 1,072 KB instead of 1,431 KB for two inputs, 1,433 KB instead of
@@ -103,7 +109,7 @@ bound to the release) and rebuilds the statements index.
   beside the node. Pairing from the desktop wallet Stake page or `z0-wallet voter-pair`.
   Requests are authenticated with the pairing secret. A voter at a public address answers on
   every interface, a local one on 127.0.0.1; `--voter-listen` picks another address.
-- Node: the ids of main chain blocks 1 to 28,700 ship as checkpoints.
+- Node: the ids of main chain blocks 1 to 46,500 ship as checkpoints.
 - Node: old proofs are dropped from the block store below the compiled checkpoint by default;
   `--prune-depth` prunes deeper, `--archive` keeps everything. Seeds run `--archive`.
   `z0d snapshot export --digest-form` writes the checkpointed chain without its proofs.

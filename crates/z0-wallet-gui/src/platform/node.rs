@@ -19,7 +19,7 @@ pub type Connector = Arc<dyn Fn() -> Result<Box<dyn NodeRpc>, WalletError> + Sen
 /// The built-in node as the status line shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalNode {
-    /// `Node starting`, `Node syncing 42%`, or empty.
+    /// `Node starting`, `Loading chain 37%`, `Node syncing 42%`, or empty.
     pub text: String,
     /// It has caught up and the wallet uses it.
     pub ready: bool,
@@ -166,6 +166,19 @@ fn seeds(default: &[String]) -> Vec<String> {
 /// Inbound peers the built-in node accepts when incoming peers are on.
 pub const WALLET_INBOUND: u16 = 16;
 
+/// Blocks whose proofs the built-in node keeps: one day, the least z0d allows. Older blocks keep
+/// their ids, statements and rewards only, so the data directory stops growing with the chain's
+/// proofs.
+pub const WALLET_PRUNE_DEPTH: u64 = 2_880;
+
+/// The status text before z0d answers: the share of its blocks it has loaded once it says.
+pub fn starting(loaded: Option<u64>) -> String {
+    match loaded {
+        Some(p) => format!("Loading chain {p}%"),
+        None => "Node starting".into(),
+    }
+}
+
 /// The status text while a node has no peers yet.
 pub fn connecting(peers: u64) -> String {
     format!("Connecting to peers ({peers})")
@@ -176,7 +189,7 @@ pub fn connecting(peers: u64) -> String {
 /// peer reached it; without, loopback only and nothing advertised.
 fn node_args(s: &BuiltinSetup, accept: bool) -> Vec<String> {
     let host = if accept { "0.0.0.0" } else { "127.0.0.1" };
-    let mut a = vec![format!("{host}:{}", s.p2p_port)];
+    let mut a = vec![format!("{host}:{}", s.p2p_port), "--prune-depth".into(), WALLET_PRUNE_DEPTH.to_string()];
     for p in seeds(&s.peers) {
         a.extend(["--seed".to_string(), p]);
     }
@@ -196,6 +209,8 @@ const BEHIND_ESTIMATE: u64 = 240;
 /// z0d writes this to its log right before it binds the RPC port, and exits at once when the
 /// bind fails.
 const RPC_LINE: &str = "z0d: RPC on http://";
+/// z0d writes this, with the share done ("37%"), while it loads its block store at start.
+const LOADING_LINE: &str = "z0d: loading blocks ";
 /// How long z0d must outlive that line before the port counts as its own.
 const BIND_GRACE: Duration = Duration::from_secs(2);
 
@@ -425,6 +440,12 @@ impl BuiltinNode {
     }
 
     /// Whether the node log shows z0d announcing this wallet's RPC port.
+    /// The share of its block store z0d has loaded, from the last loading line of its log.
+    fn loading(&self) -> Option<u64> {
+        let log = std::fs::read(self.setup.data.join("z0d.log")).ok()?;
+        String::from_utf8_lossy(&log).lines().rev().find_map(|l| l.strip_prefix(LOADING_LINE)?.strip_suffix('%')?.parse().ok())
+    }
+
     fn log_announces(&self) -> bool {
         let line = format!("{RPC_LINE}127.0.0.1:{} ", self.setup.rpc_port);
         std::fs::read(self.setup.data.join("z0d.log")).is_ok_and(|log| String::from_utf8_lossy(&log).contains(&line))
@@ -570,7 +591,8 @@ impl BuiltinNode {
         self.adopted = None;
         self.announced = None;
         if let Some(mut c) = self.child.take() {
-            let deadline = Instant::now() + if asked { Duration::from_secs(15) } else { Duration::ZERO };
+            // z0d writes a checkpoint before it exits, so the next start goes on from here.
+            let deadline = Instant::now() + if asked { Duration::from_secs(60) } else { Duration::ZERO };
             let mut exited = false;
             while !exited && Instant::now() < deadline {
                 exited = matches!(c.try_wait(), Ok(Some(_)));
@@ -679,7 +701,7 @@ impl NodeProvider for BuiltinNode {
                     self.waiting = why;
                 }
                 self.ready.store(false, Ordering::Relaxed);
-                return LocalNode { text: "Node starting".into(), ready: false };
+                return LocalNode { text: starting(self.loading()), ready: false };
             }
         };
         if self.is_ready() {
@@ -738,6 +760,8 @@ mod tests {
         let off = node_args(&s, false);
         assert_eq!(off[0], "127.0.0.1:9931");
         assert!(off.windows(2).any(|w| w == ["--advertise", "off"]) && !off.contains(&"--upnp".to_string()));
+        assert!([&on, &off].iter().all(|a| a.windows(2).any(|w| w == ["--prune-depth", "2880"])));
+        assert_eq!((starting(None).as_str(), starting(Some(37)).as_str()), ("Node starting", "Loading chain 37%"));
         assert_eq!(connecting(0), "Connecting to peers (0)");
     }
 

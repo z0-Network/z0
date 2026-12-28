@@ -2,13 +2,14 @@
 //! (`crate::stripped`), which keeps their ids, body roots and statements and drops their
 //! payment and stake proofs.
 //!
-//! By default a block is pruned once it is at or below the assume-valid checkpoint, the height
-//! up to which a new node takes blocks in digest form, so every node can still serve each block
-//! a syncing peer needs whole. With [`Node::prunes_past_checkpoint`] (`--prune-depth`) a
-//! best-chain block also goes once it is at or below the finalized height, and a side-branch
-//! block once it is deep enough. Either way it is [`Node::prune_depth`] blocks below the tip
-//! and at or below the ledger's reorg base, so no reorganization this node can still make needs
-//! it whole. A node started with `--archive` prunes nothing.
+//! A block is pruned once it is [`Node::prune_depth`] blocks below the tip and at or below the
+//! ledger's reorg base, so no reorganization this node can still make needs it whole. Without
+//! [`Node::prunes_past_checkpoint`] it must also be at or below the assume-valid checkpoint, the
+//! height up to which a new node takes blocks in digest form. With it (z0d's default) the node
+//! keeps undo data for only `prune_depth` blocks when that is less than the reorg horizon
+//! ([`Node::reorg_horizon`]): it cannot follow a deeper reorganization, which it counts as
+//! beyond its horizon, and takes the chain again from peers once restarted from a snapshot.
+//! A node started with `--archive` prunes nothing.
 //!
 //! The store is walked in file order from a cursor. Each batch of rewrites is first written to
 //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
@@ -49,6 +50,9 @@ pub struct Pruned {
     pub freed: u64,
 }
 
+/// The least depth z0d takes, and its default: one day of 30 s blocks.
+pub const MIN_DEPTH: u64 = 2_880;
+
 /// The default depth: two weeks of blocks at `block_seconds`, never less than the reorg horizon.
 pub fn default_depth(block_seconds: u64) -> u64 {
     (14 * 86_400 / block_seconds.max(1)).max(crate::votes::REORG_HORIZON)
@@ -64,7 +68,7 @@ thread_local! {
 }
 
 /// TEST HOOK (feature `test-hooks`, never in z0d): run `f` on this thread as if the reorg
-/// base, the finalized height and the checkpoint were all `floor`.
+/// base and the checkpoint were both `floor`.
 #[cfg(feature = "test-hooks")]
 pub fn with_floor<T>(floor: u64, f: impl FnOnce() -> T) -> T {
     FLOOR.with(|c| c.set(Some(floor)));
@@ -84,18 +88,18 @@ pub fn limits(node: &Node) -> Option<(u64, u64)> {
         Some(id) if checkpoint > 0 && assumed_valid(checkpoint, &id) => checkpoint,
         _ => 0,
     };
-    let (base, finalized) = (ledger.reorg_base(), ledger.finalized_height());
+    let base = ledger.reorg_base();
     #[cfg(feature = "test-hooks")]
-    let (base, finalized, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, finalized, assumed), |f| (f, f, f));
-    Some(bounds(tip, depth, base, finalized, assumed, node.prunes_past_checkpoint()))
+    let (base, assumed) = FLOOR.with(std::cell::Cell::get).map_or((base, assumed), |f| (f, f));
+    Some(bounds(tip, depth, base, assumed, node.prunes_past_checkpoint()))
 }
 
-/// [`limits`] from the heights: the tip, the depth, the reorg base, the finalized height and
-/// the assume-valid checkpoint (0 if the chain does not hold it).
-fn bounds(tip: u64, depth: u64, base: u64, finalized: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
+/// [`limits`] from the heights: the tip, the depth, the reorg base and the assume-valid
+/// checkpoint (0 if the chain does not hold it).
+fn bounds(tip: u64, depth: u64, base: u64, assumed: u64, past_checkpoint: bool) -> (u64, u64) {
     let deep = tip.saturating_sub(depth).min(base);
     if past_checkpoint {
-        (deep.min(finalized.max(assumed)), deep)
+        (deep, deep)
     } else {
         (deep.min(assumed), deep.min(assumed))
     }
@@ -370,14 +374,16 @@ mod tests {
     }
 
     #[test]
-    fn by_default_only_blocks_under_the_checkpoint_lose_their_proofs() {
-        // Tip 100 000, depth 1 000, reorg base 99 000, finalized 98 000, checkpoint 50 000.
-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, false), (50_000, 50_000));
-        assert_eq!(bounds(100_000, 1_000, 99_000, 98_000, 50_000, true), (98_000, 99_000));
+    fn limits_without_and_with_pruning_past_the_checkpoint() {
+        // Tip 100 000, depth 1 000, reorg base 99 000, checkpoint 50 000.
+        assert_eq!(bounds(100_000, 1_000, 99_000, 50_000, false), (50_000, 50_000));
+        assert_eq!(bounds(100_000, 1_000, 99_000, 50_000, true), (99_000, 99_000));
+        // One day deep: the node keeps one day of undo data, so the reorg base is there too.
+        assert_eq!(bounds(100_000, 2_880, 97_120, 50_000, true), (97_120, 97_120));
         // A chain still below its checkpoint, or one without it.
-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 0, false), (0, 0));
-        assert_eq!(bounds(30_000, 1_000, 29_500, 0, 25_000, false), (25_000, 25_000));
-        assert_eq!(bounds(30_000, 1_000, 28_000, 29_000, 25_000, true), (28_000, 28_000));
+        assert_eq!(bounds(30_000, 1_000, 29_500, 0, false), (0, 0));
+        assert_eq!(bounds(30_000, 1_000, 29_500, 25_000, false), (25_000, 25_000));
+        assert_eq!(bounds(30_000, 1_000, 28_000, 25_000, true), (28_000, 28_000));
     }
 
     #[test]

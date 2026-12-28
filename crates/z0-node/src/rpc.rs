@@ -1671,7 +1671,12 @@ fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str
                 net.shutdown();
             }
             // Every block write happens under this lock and is synced, so nothing is half written.
-            let _held = node.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = node.lock().unwrap_or_else(|e| e.into_inner());
+            match held.checkpoint_at_stop() {
+                Ok(true) => eprintln!("z0d: checkpoint written at height {}", held.height()),
+                Ok(false) => {}
+                Err(e) => eprintln!("z0d: checkpoint not written: {e}"),
+            }
             eprintln!("z0d: stopped by RPC");
             std::process::exit(0);
         }

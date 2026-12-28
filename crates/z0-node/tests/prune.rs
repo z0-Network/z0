@@ -171,3 +171,60 @@ fn old_blocks_lose_their_proofs_and_keep_everything_else() {
     assert_eq!(mine(&node, &template(&node, "miner", T0 + 60 * 40), T0 + 60 * 40), Submitted::Extended);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A node that keeps two blocks of proofs keeps two blocks of undo data: it follows a
+/// reorganization that deep and refuses a deeper one, and prunes everything below.
+#[test]
+fn a_shallow_node_reorganizes_only_as_deep_as_it_keeps_proofs() {
+    let (da, db, dc) = (dir("shallow-a"), dir("shallow-b"), dir("shallow-c"));
+    let open = |d: &PathBuf| Mutex::new(Node::open_with_verifier(d, params(), Arc::new(Padded)).unwrap().0);
+    let a = open(&da);
+    {
+        let mut n = a.lock().unwrap();
+        n.set_prune_depth(Some(2));
+        n.set_prune_past_checkpoint(true);
+        assert_eq!(n.reorg_horizon(), 2);
+    }
+    for h in 1..=6u64 {
+        pay(&a, h as u8);
+        assert_eq!(mine(&a, &template(&a, "x", T0 + 60 * h), T0 + 60 * h), Submitted::Extended);
+    }
+    let whole = |node: &Mutex<Node>| node.lock().unwrap().blocks_after_bounded(&[], 100, usize::MAX).0;
+    let x = whole(&a);
+    assert_eq!(x.len(), 6);
+    assert_eq!(prune::run(&a).unwrap().records, 4, "blocks 1 to 4, two below the tip");
+    let submit = |node: &Mutex<Node>, s: &z0_node::store::StoredBlock, time: u64| node.lock().unwrap().submit(&s.header, &s.seal, &s.body, time).unwrap();
+
+    // A heavier branch from the genesis is beyond the horizon: refused, the tip stays.
+    let b = open(&db);
+    for h in 1..=7u64 {
+        assert_eq!(mine(&b, &template(&b, "y", T0 + 61 * h), T0 + 61 * h), Submitted::Extended);
+    }
+    let x_tip = a.lock().unwrap().chain().ledger().tip_id();
+    let last = whole(&b).iter().enumerate().map(|(i, s)| submit(&a, s, T0 + 61 * (i as u64 + 1))).last();
+    assert_eq!(last, Some(Submitted::ReorgRejected(z0_ledger::LedgerError::BelowReorgHorizon)));
+    let (tip, stats) = {
+        let n = a.lock().unwrap();
+        (n.chain().ledger().tip_id(), n.reorg_stats())
+    };
+    assert_eq!(tip, x_tip);
+    assert!(stats.beyond_horizon >= 1, "{stats:?}");
+
+    // A heavier branch from block 5 is within it: followed.
+    let c = open(&dc);
+    for (i, s) in x.iter().enumerate().take(5) {
+        assert_eq!(submit(&c, s, T0 + 60 * (i as u64 + 1)), Submitted::Extended);
+    }
+    for h in 6..=7u64 {
+        assert_eq!(mine(&c, &template(&c, "z", T0 + 62 * h), T0 + 62 * h), Submitted::Extended);
+    }
+    for (i, s) in whole(&c).iter().enumerate().skip(5) {
+        submit(&a, s, T0 + 62 * (i as u64 + 1));
+    }
+    let c_tip = c.lock().unwrap().chain().ledger().tip_id();
+    assert_eq!(a.lock().unwrap().chain().ledger().tip_id(), c_tip);
+    drop((a, b, c));
+    for d in [da, db, dc] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
