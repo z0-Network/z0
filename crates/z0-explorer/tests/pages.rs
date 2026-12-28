@@ -172,17 +172,17 @@ fn mainnet_rules_profile_pages() {
     // Three families at 90 s each: 960 blocks a day each.
     let algos = m["algorithms"].as_array().unwrap();
     assert_eq!(algos.iter().map(|a| (a["family"].as_str().unwrap(), a["blocks_24h"].as_u64().unwrap(), a["target_spacing_seconds"].as_u64().unwrap(), a["average_spacing_seconds"].as_f64().unwrap())).collect::<Vec<_>>(), [("sha256d", 960, 90, 90.0), ("scrypt", 960, 90, 90.0), ("qpow", 960, 90, 90.0)]);
-    // Emission v2: -2% every 87,600 blocks.
+    // Emission v2: the next change is the reset at 72,000.
     let r = &m["reduction"];
-    assert_eq!((r["interval_blocks"].as_u64(), r["next_height"].as_u64(), r["blocks_left"].as_u64(), r["seconds_left"].as_u64()), (Some(87_600), Some(87_601), Some(78_601), Some(78_601 * 30)));
-    assert_eq!((r["current_subsidy"].as_u64(), r["next_subsidy"].as_u64()), (Some(1_337_671_661), Some(1_310_918_227)));
+    assert_eq!((r["interval_blocks"].as_u64(), r["next_height"].as_u64(), r["blocks_left"].as_u64(), r["seconds_left"].as_u64()), (Some(87_600), Some(72_000), Some(63_000), Some(63_000 * 30)));
+    assert_eq!((r["current_subsidy"].as_u64(), r["next_subsidy"].as_u64()), (Some(1_337_671_661), Some(892_000_000)));
     // APR: 4.01301498 Z0 per block * 1,051,200 blocks a year over 113,000 Z0 eligible.
     let apr = m["staking"]["apr"]["percent"].as_f64().unwrap();
     assert!((apr - 401_301_498.0 * 1_051_200.0 / (113_000.0 * Z0 as f64) * 100.0).abs() < 1e-9, "{apr}");
     assert_eq!((m["finality"]["mode"].as_str(), m["finality"]["finalized_height"].as_u64(), m["finality"]["blocks_behind_tip"].as_u64(), m["finality"]["justified_height"].as_u64()), (Some("checkpoint"), Some(8930), Some(70), Some(8940)));
     let home = html(&ex, "/", "");
     assert!(!home.contains("70 blocks behind the tip") && !home.contains("target 30 s"));
-    for text in ["78,601 blocks"] {
+    for text in ["63,000 blocks"] {
         assert!(home.contains(text), "home: {text}");
     }
 
@@ -223,11 +223,11 @@ fn mainnet_rules_profile_pages() {
     assert_eq!(sup["roles"].as_array().unwrap().iter().map(|r| r["role"].as_str().unwrap()).collect::<Vec<_>>(), ["miners", "stakers", "development", "premine"]);
     assert_eq!((sup["roles"][3]["amount"].as_u64(), sup["cap"].as_u64()), (Some(1_890_000 * Z0), Some(63_000_000 * Z0)));
     assert_eq!(sup["roles"].as_array().unwrap().iter().map(|r| r["amount"].as_u64().unwrap()).sum::<u64>() + 2 * 9000 * 39_954_338, sup["issued"].as_u64().unwrap());
-    // docs/issuance.md: 11,955,327.29664777 Z0 scheduled after one year (the fourth quarter-year point).
-    assert_eq!(sup["schedule"]["points"][4]["total"].as_u64(), Some(1_195_532_729_664_777));
-    assert_eq!(sup["schedule"]["emission_end_height"].as_u64(), Some(25_421_572));
+    // docs/issuance.md: 11,857,780.59707706 Z0 scheduled after one year (the fourth quarter-year point).
+    assert_eq!(sup["schedule"]["points"][4]["total"].as_u64(), Some(1_185_778_059_707_706));
+    assert_eq!(sup["schedule"]["emission_end_height"].as_u64(), Some(26_787_033));
     let page = html(&ex, "/supply", "");
-    for text in ["1,890,000.00", "63,000,000.00", "Premine (launch reserve)", "Emission schedule", "13.10918227"] {
+    for text in ["1,890,000.00", "63,000,000.00", "Premine (launch reserve)", "Emission schedule", "8.80106666", "159,600"] {
         assert!(page.contains(text), "supply: {text}");
     }
     assert!(!page.contains(">Founders<") && !page.contains("Share of issued") && !page.contains("issued minus burned"));

@@ -84,11 +84,36 @@ pub fn split(em: &EmissionParams, height: u64, subsidy: u64) -> (u64, u64, u64) 
     (a.miner().atomic(), a.staking_budget().atomic(), a.development_maintenance().atomic())
 }
 
-/// The next base-subsidy reduction after the tip.
+/// The base periods from the one holding `height`, `count` of them: (period, first height).
+/// A reset starts a period of its own and the periods after it count from the reset height.
+pub fn period_starts(em: &EmissionParams, height: u64, count: usize) -> Vec<(u64, u64)> {
+    let period = base_period(em);
+    let reset = em.base_reset.map(|r| r.height);
+    let at = |first: u64| match reset {
+        Some(r) if first >= r => ((first - r) / period, first),
+        _ => ((first - 1) / period, first),
+    };
+    let mut first = match reset {
+        Some(r) if height >= r => r + (height - r) / period * period,
+        _ => height.saturating_sub(1) / period * period + 1,
+    };
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(at(first));
+        first = match reset {
+            Some(r) if first < r && first + period > r => r,
+            _ => first + period,
+        };
+    }
+    out
+}
+
+/// The next base-subsidy change after the tip: the next interval step, or the reset when it
+/// comes first. After a reset the steps count from the reset height.
 pub fn reduction(em: &EmissionParams, height: u64) -> Value {
     let period = base_period(em);
-    let k = height.saturating_sub(1) / period;
-    let next_height = (k + 1) * period + 1;
+    let starts = period_starts(em, height, 2);
+    let (k, next_height) = (starts[0].0, starts[1].1);
     let current = em.base_subsidy(height.max(1)).atomic();
     let next = em.base_subsidy(next_height).atomic();
     let blocks_left = next_height - height;
@@ -743,15 +768,15 @@ impl Explorer {
                 })
                 .collect();
             let period = base_period(e);
-            let k = height.saturating_sub(1) / period;
             let through_tip = e.scheduled_issuance_through(height);
             let scheduled_through_tip = through_tip.base.atomic() + through_tip.founders[0].atomic() + through_tip.founders[1].atomic() + through_tip.premine.atomic();
-            let steps: Vec<Value> = (k..k + 12)
-                .map(|j| {
-                    let first = j * period + 1;
+            let steps: Vec<Value> = period_starts(e, height, 12)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (j, first))| {
                     let s = e.base_subsidy(first).atomic();
                     let (m, st, d) = split(e, first, s);
-                    json!({"period": j, "first_height": first, "base_subsidy": s, "miner": m, "staking_budget": st, "development": d, "founder_each": e.founder_reward(first).atomic(), "current": j == k, "seconds_until": first.saturating_sub(height) * e.block_target_seconds})
+                    json!({"period": j, "first_height": first, "base_subsidy": s, "miner": m, "staking_budget": st, "development": d, "founder_each": e.founder_reward(first).atomic(), "current": i == 0, "seconds_until": first.saturating_sub(height) * e.block_target_seconds})
                 })
                 .collect();
             json!({
@@ -1038,13 +1063,17 @@ mod tests {
     #[test]
     fn schedule_figures() {
         let main = EmissionParams::main();
-        // docs/issuance.md: the first reduction is at height 87,601, by 2%.
+        // docs/issuance.md: the reset at 72,000 comes first, then steps of 87,600 from it.
         let r = reduction(main, 1000);
-        assert_eq!((u(&r["next_height"]), u(&r["blocks_left"]), u(&r["current_subsidy"]), u(&r["next_subsidy"])), (87_601, 86_601, 1_337_671_661, 1_310_918_227));
-        assert!((r["percent"].as_f64().unwrap() - 2.0).abs() < 0.001);
-        assert_eq!(u(&reduction(main, 87_600)["blocks_left"]), 1);
-        assert_eq!(u(&reduction(main, 87_601)["next_height"]), 175_201);
-        assert_eq!(u(&reduction(main, 0)["next_height"]), 87_601);
+        assert_eq!((u(&r["next_height"]), u(&r["blocks_left"]), u(&r["current_subsidy"]), u(&r["next_subsidy"])), (72_000, 71_000, 1_337_671_661, 892_000_000));
+        assert!((r["percent"].as_f64().unwrap() - 33.317).abs() < 0.001);
+        assert_eq!(u(&reduction(main, 71_999)["blocks_left"]), 1);
+        assert_eq!(u(&reduction(main, 72_000)["next_height"]), 159_600);
+        assert_eq!(u(&reduction(main, 159_600)["next_height"]), 247_200);
+        assert_eq!(u(&reduction(main, 0)["next_height"]), 72_000);
+        assert_eq!(period_starts(main, 1000, 3), [(0, 1), (0, 72_000), (1, 159_600)]);
+        assert_eq!(period_starts(main, 72_000, 2), [(0, 72_000), (1, 159_600)]);
+        assert_eq!(period_starts(main, 200_000, 1), [(1, 159_600)]);
         // Height 1 split.
         assert_eq!(split(main, 1, 1_337_671_661), (802_602_997, 401_301_498, 133_767_166));
         assert_eq!(split(main, 3_153_601, 1_000), (600, 400, 0));
