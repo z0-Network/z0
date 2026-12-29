@@ -631,7 +631,9 @@ Claim keys of an open bond are derived 400 epochs ahead and extended by `stake` 
   every epoch of the term. With it one can attest (and, dev-native, deanonymize the bond); one
   cannot spend anything (no owner key, no nullifier secrets, no claim keys).
 * **Auto-lock.** The GUI wipes the data key after the idle time, but staking must go
-  on. Turning auto-attest on is an explicit opt-in with the passphrase (once per session); the
+  on. Auto-attest turns itself on for a wallet with a stake, with a note on the Stake page, unless
+  the user turned it off or the chain shows a vote or voting key of another installation for one
+  of its bonds; turning it on by hand asks for the passphrase (once per session). The
   worker then keeps only `K_s` in memory and runs the daemon in its own tick. The idle auto-lock
   signs the wallet out and **keeps the daemon running**; signing out by hand, switching
   auto-attest off or quitting stops it. The choice is remembered, so the next sign-in (which has
@@ -717,7 +719,8 @@ a different checkpoint (or message) for a recorded bond and epoch.
   available to integrations that can keep a second, independently trusted copy of the tip.
 * **NOT covered:** the same staking keys auto-attesting on two machines at once. Each has its
   own journal; if their nodes see different checkpoints for one epoch, both sign and the bond is
-  removed from staking. The GUI and CLI warn about this.
+  removed from staking. The GUI and CLI warn about this, and the GUI does not start by itself
+  where the chain shows the other one; a machine that has not signed yet cannot be seen.
 
 ### What a restore needs
 

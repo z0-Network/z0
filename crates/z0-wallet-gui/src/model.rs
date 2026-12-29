@@ -343,6 +343,9 @@ impl DaemonStatus {
                         issues.push(m.replacen(" vote: ", " did not vote: ", 1));
                     }
                 }
+                if s.messages.iter().any(|m| m == z0_wallet::stake_daemon::AHEAD_OF_WALLET) {
+                    return Self { running: true, text: "Auto attest goes on when the wallet has synced.".into(), problem: false };
+                }
                 let mut parts = vec!["Auto attest on.".to_string()];
                 if !s.submitted.is_empty() {
                     parts.push(format!("Attested {} in epoch {}.", if s.submitted.len() == 1 { "1 bond".to_string() } else { format!("{} bonds", s.submitted.len()) }, s.epoch));
@@ -451,6 +454,8 @@ pub struct StakeView {
     pub queued: usize,
     pub auto_attest: bool,
     pub daemon: DaemonStatus,
+    /// Auto attest turned itself on and the user has not closed the note yet.
+    pub notice: bool,
     /// The paired voter's address (empty: none).
     pub voter: String,
     /// Bond numbers this phrase used twice ([`reused_warning`]; empty: none).
@@ -592,6 +597,7 @@ impl StakeView {
             queued: wallet.staking().stake_queue.len(),
             auto_attest: wallet.staking().auto_attest && daemon.running,
             daemon: daemon.clone(),
+            notice: false,
             voter: String::new(),
             reused: String::new(),
         }

@@ -2833,3 +2833,11 @@ msgstr "无法打开区块浏览器。"
 #: src/worker.rs
 msgid "The explorer address must start with https:// or http://"
 msgstr "区块浏览器地址必须以 https:// 或 http:// 开头"
+
+#: src/worker.rs
+msgid "Another computer attests for this wallet. Turn auto attest on here only if it is off there."
+msgstr "另一台计算机正在为此钱包见证。仅当那里已关闭时，才在这里开启自动见证。"
+
+#: src/model.rs
+msgid "Auto attest goes on when the wallet has synced."
+msgstr "钱包同步完成后，自动见证会继续。"

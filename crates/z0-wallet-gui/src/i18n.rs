@@ -420,6 +420,8 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "Bond #0".into(),
             "Another computer also attests bond #0, #2. Keep auto attest on one computer only.".into(),
             crate::worker::ATTEST_NOTICE.into(),
+            crate::worker::ATTEST_ELSEWHERE.into(),
+            "Auto attest goes on when the wallet has synced.".into(),
             crate::model::reused_warning(&[0, 2]),
             "Another wallet with this recovery phrase took bond #3 while this one was proving; sync and stake again".into(),
             "8 claims, 179.57352016 Z0".into(),

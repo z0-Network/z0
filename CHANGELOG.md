@@ -123,6 +123,8 @@ are bound to the release.
   block already kept in digest form. A block store copied with `cp` or restored from a backup
   holds those bytes again until then. `getblockinfo` reports the stored size of such a block
   and `proofs_dropped`.
+- Staking wallet: through a public node the wallet votes and signs only up to the chain it has
+  checked itself, which needs the network's rules (`--network-dir` on the command line).
 - RPC: `getblockinfo` gives the right payment ids for a block kept in digest form; the id
   binds the proof, which it took from the record instead of the stored digests.
 - Staking wallet: a claim that is built again, after a restart or a resubmission, is the same
@@ -151,7 +153,9 @@ are bound to the release.
 - Wallet: auto attest turns itself on for a wallet with an active stake, at sign-in and after
   a stake, with a notice shown once: "Auto attest is on. Don't run this wallet on two computers
   at the same time." Turned off in the wallet, it stays off. The skipped epoch after a restore
-  or a move to another folder stays.
+  or a move to another folder stays. With the built-in node it starts once the node
+  has synced. It does not start by itself where the chain shows another computer attesting
+  for the wallet; the Stake page says so.
 - Wallet: the built-in node ends with the wallet, however the wallet ends.
 
 ## [2.1.0] - 2026-12-25

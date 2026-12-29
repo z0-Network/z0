@@ -144,6 +144,7 @@ fn show_stake(s: &WalletState, v: &StakeView) {
     s.set_auto_attest(v.auto_attest);
     s.set_daemon_text(i18n::t(v.daemon.text.as_str()).into());
     s.set_daemon_problem(v.daemon.problem);
+    s.set_attest_notice(v.notice);
     s.set_voter_address(v.voter.as_str().into());
     s.set_stake_reused(i18n::t(v.reused.as_str()).into());
 }
@@ -1116,7 +1117,27 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let w = worker.clone();
-        s.on_set_auto_attest(move |on, pass| w.send(Command::SetAutoAttest { on, pass: (on && !pass.is_empty()).then(|| Secret::new(&pass)) }));
+        let weak = ui.as_weak();
+        s.on_set_auto_attest(move |on, pass| {
+            // Shown at once: during a stake there is no new Stake view until the wallet is back.
+            if let Some(ui) = weak.upgrade().filter(|_| !on) {
+                let s = ui.global::<WalletState>();
+                s.set_auto_attest(false);
+                s.set_attest_notice(false);
+                s.set_daemon_text(SharedString::new());
+            }
+            w.send(Command::SetAutoAttest { on, pass: (on && !pass.is_empty()).then(|| Secret::new(&pass)) });
+        });
+    }
+    {
+        let w = worker.clone();
+        let weak = ui.as_weak();
+        s.on_dismiss_attest_notice(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<WalletState>().set_attest_notice(false);
+            }
+            w.send(Command::DismissAttestNotice);
+        });
     }
     {
         let w = worker.clone();

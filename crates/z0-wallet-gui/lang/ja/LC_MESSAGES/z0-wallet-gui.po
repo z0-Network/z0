@@ -2833,3 +2833,11 @@ msgstr "エクスプローラーを開けませんでした。"
 #: src/worker.rs
 msgid "The explorer address must start with https:// or http://"
 msgstr "エクスプローラーのアドレスは https:// または http:// で始める必要があります"
+
+#: src/worker.rs
+msgid "Another computer attests for this wallet. Turn auto attest on here only if it is off there."
+msgstr "別のコンピューターがこのウォレットの証明を行っています。そちらでオフになっている場合にのみ、ここで自動証明をオンにしてください。"
+
+#: src/model.rs
+msgid "Auto attest goes on when the wallet has synced."
+msgstr "ウォレットの同期が終わると自動証明を続けます。"
