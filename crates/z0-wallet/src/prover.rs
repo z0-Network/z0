@@ -1558,7 +1558,7 @@ mod tests {
             p
         };
         // $3 = input.json, $6 = out dir.
-        let ok = script("ok.sh", "test \"$(stat -c %a \"$3\")\" = 600 || exit 3\necho segment 1 >&2\nmkdir -p \"$6\" && cp \"$3\" \"$6/app.proof\"");
+        let ok = script("ok.sh", "test \"$(ls -l \"$3\" | cut -c1-10)\" = -rw------- || exit 3\necho segment 1 >&2\nmkdir -p \"$6\" && cp \"$3\" \"$6/app.proof\"");
         let fail = script("fail.sh", "echo boom >&2; exit 2");
         let slow = script("slow.sh", "sleep 30");
         let (toml, vmexe) = (script("t", ""), script("v", ""));
