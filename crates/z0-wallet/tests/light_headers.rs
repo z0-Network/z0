@@ -697,6 +697,54 @@ fn a_new_wallet_with_a_wrong_clock_reads_every_block() {
     assert_eq!(sync_new(now, now, &mut boast), (TIP, TIP - 239, 2));
 }
 
+/// A light node that offers free registration bound to `anchor`.
+struct Registrar<'a> {
+    rules: &'a LightRules,
+    anchor: (u64, String),
+    submitted: usize,
+}
+
+impl NodeRpc for Registrar<'_> {
+    fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
+        Ok(match method {
+            "resolveaddress" => json!({"found": false}),
+            "getfreeregistration" => json!({
+                "active_next": true, "activation_height": 1, "memory_kib": 8, "target": (u64::MAX / 4).to_string(),
+                "anchor_height": self.anchor.0, "anchor_id": self.anchor.1,
+            }),
+            "submitfreeregistration" => {
+                self.submitted += 1;
+                json!({"id": "ab"})
+            }
+            m => return Err(WalletError::Node(m.into())),
+        })
+    }
+
+    fn third_party(&self) -> bool {
+        true
+    }
+
+    fn verified(&mut self) -> Option<z0_wallet::headers::Verified<'_>> {
+        Some(z0_wallet::headers::Verified { rules: self.rules, servers: vec![] })
+    }
+}
+
+/// The work of a free registration is bound to a block this wallet checked, where it holds one
+/// at that height.
+#[test]
+fn free_registration_work_is_bound_to_a_checked_block() {
+    let mut w = wallet();
+    let node = chain("anchored-work", &w, 6, &[]);
+    let rules = rules_of(&node);
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    let id = hex::encode(node.lock().unwrap().best_block_id_at(4).unwrap());
+    for (anchor, ok) in [((4, id.clone()), true), ((5, id), false), ((90, "77".repeat(64)), true)] {
+        let mut r = Registrar { rules: &rules, anchor: anchor.clone(), submitted: 0 };
+        let out = z0_wallet::free_register_checked(&w.chain_id(), w.capability(), &w.scan().headers, &mut r, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| {});
+        assert_eq!((out.is_ok(), r.submitted), (ok, usize::from(ok)), "{anchor:?}: {out:?}");
+    }
+}
+
 /// The search for a new wallet's first block goes on where a time limit stopped it.
 #[test]
 fn a_new_wallet_finds_its_start_in_steps() {

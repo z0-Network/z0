@@ -1443,11 +1443,11 @@ impl Core {
             return;
         }
         let Ok(connector) = self.provider.connector(&self.settings.node) else { return };
-        let (chain, capability) = (o.wallet.chain_id(), o.wallet.capability().to_vec());
+        let (chain, capability, headers) = (o.wallet.chain_id(), o.wallet.capability().to_vec(), scan.headers.clone());
         let run = FreeRegRun { cancel: Arc::new(AtomicBool::new(false)), result: Arc::new(Mutex::new(None)) };
         let (cancel, result) = (run.cancel.clone(), run.result.clone());
         std::thread::spawn(move || {
-            let r = connector().and_then(|mut rpc| z0_wallet::free_register(&chain, &capability, rpc.as_mut(), &cancel, &mut |_, _| {}));
+            let r = connector().and_then(|mut rpc| z0_wallet::free_register_checked(&chain, &capability, &headers, rpc.as_mut(), &cancel, &mut |_, _| {}));
             *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.map_err(|e| e.to_string()));
         });
         self.free_reg = Some(run);
