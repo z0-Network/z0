@@ -624,6 +624,10 @@ pub fn sync_until(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, until: Option<std:
     if rpc.third_party() {
         report.warnings.push(UNVERIFIED_NODE.to_string());
     }
+    if wallet.scan().cursor().is_none() && wallet.scan().created_unix > 0 {
+        // A light sync was still looking for this wallet's first block.
+        wallet.scan_mut().passed = 0;
+    }
     let (chain_id, pv) = (wallet.chain_id(), wallet.protocol_version());
     // Rewards may pay the primary address or any subaddress (coinbase openings are public).
     let owned = owned_capabilities(wallet);

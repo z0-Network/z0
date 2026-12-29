@@ -1706,7 +1706,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             let added = stake::recover_bonds(&mut w, &keys, &mut rpc, &cli.wallet)?;
             stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
-            w.scan_mut().reset();
+            w.scan_mut().rescan();
             print_sync(&sync(&mut w, &mut rpc)?);
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;
