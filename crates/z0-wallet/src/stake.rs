@@ -2163,16 +2163,18 @@ const BOND_GROUP: usize = 8;
 /// The commitments to ask a third-party node for when the wallet needs the path of its bond
 /// `commitment` (hex) under the anchor at `height`: the bond's group, the registry's bonds of
 /// one denomination taken eight at a time in creation order. Every owner in a group asks for
-/// the same set, now and later, so the set names none of them.
+/// the same set, now and later, so the set names none of them. A last group still short of
+/// eight is filled with the bonds before it.
 pub(crate) fn bond_group(rpc: &mut dyn NodeRpc, commitment: &str, height: u64) -> Result<Vec<String>, WalletError> {
     group_of(&get_registry(rpc)?.list, commitment, height).ok_or_else(|| WalletError::Node("the bond is not under a final anchor yet; try again in a few blocks".into()))
 }
 
 fn group_of(list: &[(String, u64, u64, u64, u64, u64, u64)], commitment: &str, height: u64) -> Option<Vec<String>> {
     let denomination = list.iter().find(|b| b.0 == commitment)?.1;
-    let same: Vec<_> = list.iter().filter(|b| b.1 == denomination).collect();
-    let group = same.chunks(BOND_GROUP).find(|g| g.iter().any(|b| b.0 == commitment && b.6 <= height))?;
-    Some(group.iter().filter(|b| b.6 <= height).map(|b| b.0.clone()).collect())
+    let same: Vec<_> = list.iter().filter(|b| b.1 == denomination && b.6 <= height).collect();
+    let start = same.iter().position(|b| b.0 == commitment)? / BOND_GROUP * BOND_GROUP;
+    let start = start.min(same.len().saturating_sub(BOND_GROUP));
+    Some(same[start..].iter().take(BOND_GROUP).map(|b| b.0.clone()).collect())
 }
 
 /// Whether the node's registry holds the bond `commitment` (hex), without naming it.
@@ -2699,6 +2701,11 @@ mod tests {
         // Bonds above the anchor have no path under it.
         assert_eq!(group_of(&list, "c0", 7).unwrap(), ["c0", "c3", "c6"]);
         assert!(group_of(&list, "c9", 7).is_none() && group_of(&list, "other", 90).is_none());
+        // A short last group takes the bonds before it; the full group they are from stays.
+        assert_eq!(group_of(&list, "c24", 30).unwrap(), ["c9", "c12", "c15", "c18", "c21", "c24", "c27", "c30"]);
+        assert_eq!(group_of(&list, "c30", 30), group_of(&list, "c24", 30));
+        assert_eq!(group_of(&list, "c21", 30).unwrap(), group);
+        assert_eq!(group_of(&list, "c24", 45).unwrap(), ["c24", "c27", "c30", "c33", "c36", "c39", "c42", "c45"]);
     }
 
     /// Answers every call with the same value.
