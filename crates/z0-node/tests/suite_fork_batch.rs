@@ -187,7 +187,7 @@ fn the_release_table_adds_suite_4_at_the_weekly_keys_height() {
     assert_eq!(rules::PAYMENT_FORKS, expected.as_slice());
     assert_eq!((rows.suite, rows.kind, rows.retires), (5, "pa2-d2w-pqzk", 4));
     assert_eq!(rows.activation_height, z0_ledger::z0_core::RULES_HEIGHT);
-    assert_eq!(rows.retirement_height, Some(z0_ledger::z0_core::RULES_HEIGHT + 10_080));
+    assert_eq!(rows.retirement_height, Some(z0_ledger::z0_core::RULES_HEIGHT + 20_160));
     // The table of a release that sets the height passes the startup checks.
     let h = 4 * 20_160;
     let batch = rules::PaymentForkRule::batch(h, Some(h + rules::PAYMENT_WINDOW));

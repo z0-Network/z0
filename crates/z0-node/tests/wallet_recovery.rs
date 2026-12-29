@@ -293,7 +293,8 @@ fn phrase_subaddresses_proofs_watch_only_rpc_and_supply() {
     let vp = ok("verify_payment", json!({"proof": sp, "address": a.address()}));
     assert_eq!((vp["valid"].clone(), vp["amount"].clone(), vp["creator"].clone()), (json!(true), json!(100_000), json!("sender")));
     // The input was bob's 300000 note (smallest that covers it): the subaddress spend worked.
-    let e_now = Wallet::open(&e_path, PASS).unwrap();
+    let mut e_now = Wallet::open(&e_path, PASS).unwrap();
+    sync(&mut e_now, &mut rpc).unwrap();
     let spent: Vec<_> = e_now.scan().notes.iter().filter(|n| n.spent_height.is_some()).collect();
     assert_eq!(spent.len(), 1);
     assert_eq!((spent[0].amount, e_now.scan().address_index(&spent[0].commitment)), (300_000, 2));
