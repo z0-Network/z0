@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::prover::ProveProgress;
 use crate::WalletError;
@@ -208,10 +209,6 @@ pub fn prove_sa2(
     cmd.args(&args).stdin(if info.stdin { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|e| WalletError::Format(format!("cannot start sa2-prover {}: {e}", exe.display())))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A prover that stopped early says why on its output.
-        let _ = stdin.write_all(transport);
-    }
     let (tx, rx) = mpsc::channel::<String>();
     for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)]
         .into_iter()
@@ -227,6 +224,14 @@ pub fn prove_sa2(
         });
     }
     drop(tx);
+    if let Some(mut stdin) = child.stdin.take() {
+        // On its own thread: a prover may print before it reads. One that stopped early says why
+        // on its output.
+        let input = Zeroizing::new(transport.to_vec());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let (mut last_line, mut error) = (String::new(), None::<String>);
     let take = |line: String, last_line: &mut String, error: &mut Option<String>| {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -373,6 +378,43 @@ mod tests {
         assert!(check_stake_suite(&c, &mut node("other", &pin, true)).unwrap_err().to_string().contains("kind"));
         // an upstream prover against a zero-knowledge suite: refused on the kind
         assert!(check_stake_suite(&c, &mut node("sa2-pqzk", &pin, true)).unwrap_err().to_string().contains("sa2-pqzk"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// More output than a pipe holds before the input is read, and an input larger than a pipe
+    /// that is never read: neither blocks the wallet.
+    #[cfg(unix)]
+    #[test]
+    fn a_prover_that_prints_before_it_reads_does_not_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("z0-wallet-sa2-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("keys")).unwrap();
+        std::fs::write(d.join("keys/manifest.txt"), "attest x vk\n").unwrap();
+        let exe = d.join("sa2-prover");
+        let script = |body: &str| {
+            let text = format!(
+                "#!/bin/sh\nif [ \"$1\" = info ]; then echo '{{\"backend\":\"cpu\",\"params_id\":\"p\",\"kind\":\"sa2-v1\",\"stdin\":true}}'; exit 0; fi\n\
+                 out=\"\"; while [ $# -gt 0 ]; do case \"$1\" in --out) out=\"$2\";; esac; shift; done\n{body}\n"
+            );
+            std::fs::write(&exe, text).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let c = Sa2Config { exe: exe.clone(), suite: 2, keys: d.join("keys"), manifest_sha3_512: "ab".repeat(64), cache: d.join("cache"), nice: None, work_dir: Some(d.clone()) };
+        let input: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        script("i=0; while [ $i -lt 4000 ]; do echo '{\"phase\":\"prove\",\"elapsed_s\":0,\"pad\":\"0123456789012345678901234567890123456789\"}'; i=$((i+1)); done; cat > \"$out\"");
+        assert!(prove_sa2(&c, &input, None, &mut |_| {}, &AtomicBool::new(false)).unwrap() == input);
+        script("exec sleep 60");
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert!(prove_sa2(&c, &input, None, &mut |_| {}, &cancel).unwrap_err().to_string().contains("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        t.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
