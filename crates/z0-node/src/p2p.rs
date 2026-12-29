@@ -1655,10 +1655,17 @@ struct TxRequests {
 
 struct TxRequest {
     kind: u8,
+    /// The peer that announced it first.
+    first: PeerId,
     announcers: Vec<PeerId>,
     asked: Option<(PeerId, Instant)>,
+    /// Requests sent so far.
+    asks: u8,
     since: Instant,
 }
+
+/// Requests for one announced transaction: a slow answer is not asked for over and over.
+const MAX_TX_ASKS: u8 = 3;
 
 impl TxRequests {
     /// Transactions `peer` was asked for and has not sent yet.
@@ -1671,7 +1678,7 @@ impl TxRequests {
     /// announcement or for `peer` to send something.
     fn announced(&mut self, kind: u8, id: Digest64, peer: PeerId, now: Instant) -> bool {
         if !self.wanted.contains_key(&id) {
-            if self.wanted.values().filter(|r| r.announcers == [peer]).count() >= MAX_TX_ANNOUNCED_PER_PEER {
+            if self.wanted.values().filter(|r| r.first == peer).count() >= MAX_TX_ANNOUNCED_PER_PEER {
                 return false;
             }
             if self.wanted.len() >= MAX_TX_REQUESTS {
@@ -1688,15 +1695,16 @@ impl TxRequests {
             }
         }
         let open = self.in_flight(peer, now);
-        let r = self.wanted.entry(id).or_insert_with(|| TxRequest { kind, announcers: vec![], asked: None, since: now });
+        let r = self.wanted.entry(id).or_insert_with(|| TxRequest { kind, first: peer, announcers: vec![], asked: None, asks: 0, since: now });
         if !r.announcers.contains(&peer) {
             r.announcers.push(peer);
         }
         match r.asked {
             Some((_, at)) if now.duration_since(at) < TX_REQUEST_WAIT => false,
-            _ if open >= MAX_TX_REQUESTS_PER_PEER => false,
+            _ if open >= MAX_TX_REQUESTS_PER_PEER || r.asks >= MAX_TX_ASKS => false,
             _ => {
                 r.asked = Some((peer, now));
+                r.asks += 1;
                 true
             }
         }
@@ -1713,12 +1721,13 @@ impl TxRequests {
             *open.entry(peer).or_default() += 1;
         }
         let mut again = vec![];
-        for (id, r) in self.wanted.iter_mut().filter(|(_, r)| waiting(r)) {
+        for (id, r) in self.wanted.iter_mut().filter(|(_, r)| waiting(r) && r.asks < MAX_TX_ASKS) {
             let n = r.announcers.len();
             let from = r.asked.and_then(|(p, _)| r.announcers.iter().position(|a| *a == p)).map_or(0, |i| i + 1);
             let next = (0..n).map(|k| r.announcers[(from + k) % n]).find(|p| open.get(p).copied().unwrap_or(0) < MAX_TX_REQUESTS_PER_PEER);
             if let Some(next) = next {
                 r.asked = Some((next, now));
+                r.asks += 1;
                 *open.entry(next).or_default() += 1;
                 again.push((next, r.kind, *id));
             }
@@ -1737,8 +1746,9 @@ impl TxRequests {
         if self.in_flight(peer, now) >= MAX_TX_REQUESTS_PER_PEER {
             return None;
         }
-        let (id, r) = self.wanted.iter_mut().find(|(_, r)| r.announcers.contains(&peer) && !r.asked.is_some_and(|(_, at)| now.duration_since(at) < TX_REQUEST_WAIT))?;
+        let (id, r) = self.wanted.iter_mut().find(|(_, r)| r.asks < MAX_TX_ASKS && r.announcers.contains(&peer) && !r.asked.is_some_and(|(_, at)| now.duration_since(at) < TX_REQUEST_WAIT))?;
         r.asked = Some((peer, now));
+        r.asks += 1;
         Some((r.kind, *id))
     }
 
@@ -1750,12 +1760,14 @@ impl TxRequests {
             r.announcers.retain(|p| *p != peer);
             if r.asked.is_some_and(|(p, _)| p == peer) {
                 r.asked = None;
-                if let Some(next) = r.announcers.first().copied() {
+                if let Some(next) = r.announcers.first().copied().filter(|_| r.asks < MAX_TX_ASKS) {
                     r.asked = Some((next, now));
+                    r.asks += 1;
                     again.push((next, r.kind, *id));
                 }
             }
         }
+        self.wanted.retain(|_, r| !r.announcers.is_empty());
         again
     }
 }
@@ -3375,7 +3387,15 @@ impl Network {
         }
     }
 
-    fn ask_again(&self, again: Vec<(PeerId, u8, Digest64)>) {
+    fn ask_again(&self, mut again: Vec<(PeerId, u8, Digest64)>) {
+        // one that came another way meanwhile is not asked for
+        again.retain(|(_, kind, id)| {
+            let held = self.has_tx(*kind, id);
+            if held {
+                self.tx_requests.lock().unwrap_or_else(|e| e.into_inner()).received(id);
+            }
+            !held
+        });
         if again.is_empty() {
             return;
         }
@@ -4900,6 +4920,8 @@ mod tests {
         assert!(r.due(now + Duration::from_secs(1)).is_empty(), "the first request is still open");
         assert_eq!(r.due(now + TX_REQUEST_WAIT), vec![(2, TX_PAYMENT, id)]);
         assert_eq!(r.due(now + 2 * TX_REQUEST_WAIT), vec![(1, TX_PAYMENT, id)]);
+        assert!(r.due(now + 3 * TX_REQUEST_WAIT).is_empty(), "three requests in all");
+        assert!(!r.announced(TX_PAYMENT, id, 3, now + 3 * TX_REQUEST_WAIT));
         assert!(r.due(now + TX_REQUEST_TTL).is_empty());
         assert!(r.wanted.is_empty(), "dropped once nobody sent it in time");
     }
@@ -4919,10 +4941,10 @@ mod tests {
             r.announced(TX_PAYMENT, id(1, i), 1, now);
         }
         assert_eq!(r.wanted.len(), MAX_TX_ANNOUNCED_PER_PEER);
-        // A transaction a second peer announces too is no longer the first peer's alone.
+        // A transaction a second peer announces too still counts for the peer that was first.
         assert!(!r.announced(TX_PAYMENT, id(1, 0), 2, now));
         assert!(!r.announced(TX_PAYMENT, id(1, 10_000), 1, now));
-        assert_eq!(r.wanted.len(), MAX_TX_ANNOUNCED_PER_PEER + 1);
+        assert_eq!(r.wanted.len(), MAX_TX_ANNOUNCED_PER_PEER);
         // Many such peers fill the table; a transaction announced then is still asked for.
         for peer in 2..2 + (MAX_TX_REQUESTS / MAX_TX_ANNOUNCED_PER_PEER) as u64 {
             for i in 0..MAX_TX_ANNOUNCED_PER_PEER as u64 {
