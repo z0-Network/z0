@@ -1583,7 +1583,7 @@ impl crate::Ledger {
         let mut new_links: Vec<((u64, u32), (u64, u64))> = vec![];
         let counting = self.counts_votes(height);
         let mut new_voted: Vec<(u64, Digest64)> = vec![];
-        let mut new_keys: Vec<(Digest64, Vec<u8>)> = vec![];
+        let mut new_keys: Vec<(Digest64, VoterKey)> = vec![];
         for (index, signature) in &batch.entries {
             let (r, weekly) = *voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
             if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) {
