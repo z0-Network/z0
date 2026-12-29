@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    codec::{vec_with_capped_capacity, DecodableConfig, Decode, EncodableConfig, Encode},
+    codec::{DecodableConfig, Decode, EncodableConfig, Encode},
     proof::MerkleProof,
 };
 
@@ -84,9 +84,8 @@ pub fn decode_paths<SC: DecodableConfig, R: Read>(
         return Err(invalid("too many Merkle paths for the compact encoding"));
     }
     crate::codec::count_vecs(num_paths)?;
-    let mut paths: Vec<MerkleProof<SC::Digest>> = (0..num_paths)
-        .map(|_| vec_with_capped_capacity(depth))
-        .collect();
+    // grown level by level: `depth` is only claimed until its levels are read
+    let mut paths: Vec<MerkleProof<SC::Digest>> = vec![Vec::new(); num_paths];
     if num_paths == 0 {
         return Ok(paths);
     }

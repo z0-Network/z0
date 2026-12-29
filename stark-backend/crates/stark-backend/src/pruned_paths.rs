@@ -855,6 +855,15 @@ where
         return Err(invalid("pruned paths: paths in the proof body or bad opened groups"));
     }
     let queries = w.initial_round_opened_rows.first().map_or(0, Vec::len);
+    if let Some(prep) = prep {
+        // the rows filled in below: their number is the key's, or counted when there is no key
+        if w.initial_round_opened_rows.get(PREP_COMMIT).is_some_and(|c| c.iter().any(|q| q.len() != prep.rows_per_query)) {
+            return Err(invalid("pruned paths: rows per query of the preprocessed commitment"));
+        }
+        if mvk.is_none() {
+            crate::codec::count_vecs(queries.saturating_mul(prep.rows_per_query).saturating_mul(prep.width.div_ceil(8)))?;
+        }
+    }
     if w.initial_round_opened_rows.iter().any(|c| c.len() != queries) {
         return Err(invalid("pruned paths: query count differs between commitments"));
     }

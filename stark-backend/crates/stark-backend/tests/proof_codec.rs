@@ -581,6 +581,30 @@ fn trace_heights_above_the_key_bound_are_refused_at_decode() {
 }
 
 #[test]
+fn the_air_count_is_the_one_of_the_key() {
+    let (vk, proof) = fixture();
+    let bytes = proof.encode_to_vec().unwrap();
+    // version word and commitment, then the count and its bitmap
+    let at = 4 + 32;
+    let with_airs = |n: usize| {
+        let mut b = bytes[..at].to_vec();
+        n.encode(&mut b).unwrap();
+        b.resize(b.len() + n.div_ceil(8), 0);
+        b
+    };
+    for n in [0, vk.per_air.len() + 1, 1 << 21] {
+        let b = with_airs(n);
+        for r in [Proof::<ConcreteSC>::decode_using_vk(&vk, &mut &b[..]), Proof::<ConcreteSC>::decode_with_links(&mut &b[..], Some(&vk))] {
+            let err = r.unwrap_err();
+            assert!(err.to_string().contains("trace_vdata length"), "{n}: {err}");
+        }
+    }
+    let err = Proof::<ConcreteSC>::decode(&mut &with_airs(1 << 21)[..]).unwrap_err();
+    assert!(err.to_string().contains("too many vectors"), "{err}");
+    assert_eq!(Proof::<ConcreteSC>::decode_with_links(&mut &bytes[..], Some(&vk)).unwrap(), proof);
+}
+
+#[test]
 fn a_count_of_empty_vectors_is_bounded_at_decode() {
     let (vk, proof) = fixture();
     let whir = &proof.whir_proof;
@@ -602,7 +626,7 @@ fn a_count_of_empty_vectors_is_bounded_at_decode() {
     let err = Proof::<ConcreteSC>::decode(&mut &bad[..]).unwrap_err();
     assert!(err.to_string().contains("too many vectors"), "{err}");
     let err = Proof::<ConcreteSC>::decode_with_links(&mut &bad[..], Some(&vk)).unwrap_err();
-    assert!(err.to_string().contains("too many vectors"), "{err}");
+    assert!(err.to_string().contains("WHIR num_commits"), "{err}");
     assert_eq!(decode(&vk, &proof), proof);
     assert_eq!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).unwrap(), proof);
 }

@@ -583,27 +583,17 @@ impl<SC: DecodableConfig> Decode for Proof<SC> {
 }
 
 impl<SC: DecodableConfig> Proof<SC> {
-    /// [`Decode::decode`], with the key body when its Keccak links (feature `keccak-gkr`) give
-    /// the shape of a Keccak GKR section; nothing else is taken from the key.
+    /// [`Decode::decode`], or with a key [`Proof::decode_using_vk`]: within the sizes the key
+    /// allows, and with the shape of a Keccak GKR section its links give (feature `keccak-gkr`).
     pub fn decode_with_links<R: Read>(
         reader: &mut R,
-        #[allow(unused_variables)] mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
+        mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
     ) -> Result<Self> {
+        if let Some(vk) = mvk {
+            return Self::decode_using_vk(vk, reader);
+        }
         let _count = crate::codec::VecCount::start();
         let preamble = decode::decode_preamble(reader, None)?;
-        if let Some(vk) = mvk {
-            decode::check_log_heights(&preamble.trace_vdata, decode::max_log_height(Some(vk)))?;
-        }
-        #[cfg(feature = "keccak-gkr")]
-        let keccak = match mvk {
-            Some(vk) if !vk.keccak.is_empty() && vk.per_air.len() == preamble.trace_vdata.len() => {
-                decode::zk_layout_from_preamble(vk, &preamble.trace_vdata).keccak
-            }
-            _ => None,
-        };
-        #[cfg(all(feature = "zk", not(feature = "keccak-gkr")))]
-        let keccak: Option<crate::zk::keccak_link::KeccakLayout> = None;
-
         Ok(Self {
             common_main_commit: preamble.common_main_commit,
             trace_vdata: preamble.trace_vdata,
@@ -613,7 +603,7 @@ impl<SC: DecodableConfig> Proof<SC> {
             stacking_proof: StackingProof::decode(reader)?,
             whir_proof: WhirProof::decode(reader)?,
             #[cfg(feature = "zk")]
-            zk: decode::decode_zk_section(reader, None, keccak.as_ref())?,
+            zk: decode::decode_zk_section(reader, None, None)?,
         })
     }
 }

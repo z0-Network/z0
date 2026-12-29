@@ -178,7 +178,7 @@ mod imp {
 #[cfg(not(feature = "pqzk"))]
 mod imp {
     use openvm_stark_backend::{
-        codec::{Decode, Encode},
+        codec::Encode,
         keygen::types::MultiStarkVerifyingKey,
         proof::Proof,
         AirRef, StarkEngine,
@@ -217,13 +217,13 @@ mod imp {
 
     pub fn decode(
         _engine: &Engine,
-        _vk: &MultiStarkVerifyingKey<SC>,
+        vk: &MultiStarkVerifyingKey<SC>,
         bytes: &[u8],
         _public_values: Vec<Vec<F>>,
         _prep: Option<&Prep>,
         _enc: Encoding,
     ) -> Result<WireProof, String> {
-        Ok(WireProof { proof: Proof::<SC>::decode_from_bytes(bytes).map_err(|e| e.to_string())? })
+        Ok(WireProof { proof: Proof::<SC>::decode_from_bytes_using_vk(&vk.inner, bytes).map_err(|e| e.to_string())? })
     }
 
     pub fn verify(

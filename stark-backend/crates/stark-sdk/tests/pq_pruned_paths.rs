@@ -7,7 +7,7 @@ use openvm_stark_backend::{
     keygen::types::MultiStarkVerifyingKey,
     p3_field::PrimeCharacteristicRing,
     proof::Proof,
-    pruned_paths::{decode, encode, PrepTree, WIRE_FLAG_PRUNED_PATHS},
+    pruned_paths::{decode, decode_with_links, encode, PrepTree, WIRE_FLAG_PRUNED_PATHS},
     test_utils::{FibFixture, InteractionsFixture11, TestFixture},
     verifier::{batch_constraints::PrepFill, verify_filled, verify_filled_prep, verify_queries},
     MerkleLeaf, StarkEngine, StarkProtocolConfig,
@@ -29,7 +29,8 @@ fn accept(
 ) -> Result<Proof<SC>, String> {
     let hasher = engine.config().hasher();
     let leaf = engine.config().params().whir.leaf;
-    let (mut proof, openings) = decode::<SC>(bytes, pvs.to_vec(), leaf, prep).map_err(|e| format!("decode: {e}"))?;
+    let (mut proof, openings) = decode_with_links::<SC>(bytes, pvs.to_vec(), leaf, prep, Some(&vk.inner)).map_err(|e| format!("decode: {e}"))?;
+    assert_eq!(decode::<SC>(bytes, pvs.to_vec(), leaf, prep).expect("decodes without the key").0, proof);
     let last = engine.config().params().whir.rounds.len() - 1;
     let mut seen = None;
     let mut fill = |round: usize, indices: &[u64], w: &mut _| {

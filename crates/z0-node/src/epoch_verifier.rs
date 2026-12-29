@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use openvm_stark_backend::codec::{Decode, Encode};
+use openvm_stark_backend::codec::Encode;
 use openvm_stark_backend::keygen::types::MultiStarkVerifyingKey;
 use openvm_stark_backend::p3_field::{PrimeCharacteristicRing, PrimeField32};
 use openvm_stark_backend::p3_matrix::{dense::RowMajorMatrix, Matrix};
@@ -307,7 +307,7 @@ pub fn write_package(dir: &Path, package: &Package) -> Result<String, String> {
 /// Verifies `proof` bytes under the root key `vk`; the proof's public values on success.
 pub fn verify_bytes(vk: &Vk, proof: &[u8]) -> Result<Vec<F>, String> {
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let proof = Proof::<SC>::decode_from_bytes(proof).map_err(|e| format!("root proof decode: {e}"))?;
+        let proof = Proof::<SC>::decode_from_bytes_using_vk(&vk.inner, proof).map_err(|e| format!("root proof decode: {e}"))?;
         PqRefEngine::<SC>::new(vk.inner.params.clone()).verify(vk, &proof).map_err(|e| format!("root proof refused: {e:?}"))?;
         Ok(proof.public_values.concat())
     }));

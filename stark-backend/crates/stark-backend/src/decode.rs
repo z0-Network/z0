@@ -179,6 +179,12 @@ pub(crate) fn decode_preamble<SC: DecodableConfig, R: Read>(
 
     let expected_num_airs = mvk.map(|vk| vk.per_air.len());
     let num_airs = decode_len(reader, expected_num_airs, "trace_vdata length")?;
+    match expected_num_airs {
+        Some(n) if n != num_airs => return Err(invalid(format!("trace_vdata length: {num_airs}, the key has {n}"))),
+        Some(_) => {}
+        // an absent AIR takes one bit on the wire and a whole entry here
+        None => count_vecs(num_airs)?,
+    }
     let bitmap = decode_into_vec::<u8, _>(reader, num_airs.div_ceil(8))?;
     if !num_airs.is_multiple_of(8) && bitmap.last().unwrap() >> (num_airs % 8) != 0 {
         return Err(Error::other("trace_vdata bitmap padding bits set"));
@@ -425,6 +431,10 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
     for _ in 0..num_commits {
         count_vecs(1)?;
         #[cfg(feature = "compact-proof")]
+        if limit.is_none() {
+            count_vecs(initial_queries.saturating_mul(initial_depth))?;
+        }
+        #[cfg(feature = "compact-proof")]
         let queries =
             crate::compact_paths::decode_paths::<SC, _>(reader, initial_queries, initial_depth)?;
         #[cfg(not(feature = "compact-proof"))]
@@ -472,6 +482,9 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
             check_len(depth, limit_depth, "WHIR non-initial Merkle depth")?;
             #[cfg(feature = "compact-proof")]
             {
+                if limit.is_none() {
+                    count_vecs(opened.len().saturating_mul(depth))?;
+                }
                 queries = crate::compact_paths::decode_paths::<SC, _>(reader, opened.len(), depth)?;
             }
             #[cfg(not(feature = "compact-proof"))]
