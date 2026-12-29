@@ -64,6 +64,11 @@ msgstr "không có bond hoạt động trong epoch này"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "rào khôi phục: bỏ qua epoch {}"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Rào khôi phục: bỏ qua epoch {}."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Thợ đào"

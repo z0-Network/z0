@@ -64,6 +64,11 @@ msgstr "ningún bono activo en esta época"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "barrera de restauración: se omite la época {}"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Barrera de restauración: se omite la época {}."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Minero"

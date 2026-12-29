@@ -63,6 +63,11 @@ msgstr ""
 msgid "restore barrier: epoch {} is skipped"
 msgstr ""
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr ""
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr ""

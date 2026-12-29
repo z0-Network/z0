@@ -41,12 +41,14 @@
 //!   (the epoch of the node's next block, plus one when the node's tip block is old; never the
 //!   wall clock since genesis). A journal that cannot be read at all (a file error, not damage)
 //!   is left in place and the start fails; the next start tries again. An epoch at or below the
-//!   barrier is handled by the restore check: on a chain whose registrations name their bond
-//!   (`bond_forfeit`) it is never signed from this journal; elsewhere the bond's vote for it is
-//!   looked up on chain, a vote means an earlier copy of the keys did it and it is left alone,
-//!   and with no vote it is signed late in its window, after any vote of another copy has had
-//!   time to land, with one more look at the chain right before signing. An attestation for a
-//!   past epoch names a settled checkpoint, so two copies of the keys build the same statement.
+//!   barrier is never signed from this journal on a chain whose registrations name their bond
+//!   (`bond_forfeit`), nor with a third-party node, whose word on the vote and the checkpoint is
+//!   not enough. With the wallet's own node it is handled by the restore check: the bond's vote
+//!   for it is looked up on chain, a vote means an earlier copy of the keys did it and it is
+//!   left alone, and with no vote it is signed late in its window, after any vote of another
+//!   copy has had time to land, with one more look at the chain right before signing. An
+//!   attestation for a past epoch names a settled checkpoint, so two copies of the keys build
+//!   the same statement.
 //! * **On-chain check:** before signing, the bond's vote nullifier for E is looked up; a vote on
 //!   the best chain means E is done.
 //! * **Not covered:** the same staking keys running on TWO machines at once. Each has its own
@@ -242,6 +244,8 @@ pub struct StepReport {
     /// Bonds whose vote another installation of these keys put on chain in this or the last
     /// [`ELSEWHERE_EPOCHS`] epochs.
     pub elsewhere: Vec<u32>,
+    /// `(bond, epoch)` left alone because of the restore barrier.
+    pub skipped: Vec<(u32, u64)>,
 }
 
 /// After a vote of another installation, a bond attests only in the part of the window after
@@ -1117,11 +1121,13 @@ impl StakingDaemon {
                 return Ok(false);
             }
         }
-        // At or below the restore barrier with no vote on chain: where registrations name
-        // their bond a double vote forfeits it, so the epoch is left alone; elsewhere it is
-        // signed in the last quarter of the window, after another copy's vote would have landed.
+        // At or below the restore barrier with no vote on chain: the epoch is left alone where
+        // a double vote forfeits the bond, and with a third-party node, which could hide the
+        // vote; else it is signed in the last quarter of the window, after another copy's vote
+        // would have landed.
         let restore_check = self.barrier().is_some_and(|b| epoch <= b) && self.signer.history().reservation(&key).is_none();
-        if restore_check && self.bond_forfeit {
+        if restore_check && (self.bond_forfeit || rpc.third_party()) {
+            rep.skipped.push((hb.index, epoch));
             if self.log.last(hb.index, epoch).is_none_or(|e| e.status != "barrier") {
                 self.event(hb, epoch, "barrier", &ctx.checkpoint_id, info.height, "epoch at or below the restore barrier: skipped (these keys may have signed it elsewhere)");
                 return Ok(true);
@@ -1607,5 +1613,101 @@ fn signing_err(e: SigningError) -> WalletError {
         }
         SigningError::History(HistoryError::BelowBarrier) => WalletError::Format("refused: epoch at or below the restore barrier".into()),
         other => WalletError::Format(format!("signing: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAIN: ChainId = [0x42; 32];
+    const L: u64 = 1440;
+
+    /// A node in epoch 20 without any vote on chain.
+    struct Fake {
+        third_party: bool,
+        height: u64,
+    }
+
+    impl NodeRpc for Fake {
+        fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
+            let epoch = (self.height + 1) / L;
+            let context = |e: u64| {
+                json!({
+                    "chain_id": hex::encode(CHAIN), "protocol_version": 1, "validation_tag": "22".repeat(32), "snapshot_anchor": "33".repeat(64),
+                    "epoch": e, "checkpoint_id": hex::encode([e as u8; 64]), "reward_budget": 1_000_000, "eligible_weight": 1_000_000,
+                })
+            };
+            Ok(match method {
+                "getstakinginfo" => json!({
+                    "enabled": true, "height": self.height, "attestation_context": context(epoch),
+                    "attestation_window": {"epoch": epoch, "first_height": epoch * L + 60, "last_height": epoch * L + L - 1},
+                    "late_attestations": [{"epoch": epoch - 1, "context": context(epoch - 1)}],
+                }),
+                "getfinality" => json!({"enabled": false, "params": {"bond_forfeit": false}}),
+                "getvote" => Value::Null,
+                m => return Err(WalletError::Node(format!("fake node: {m}"))),
+            })
+        }
+
+        fn third_party(&self) -> bool {
+            self.third_party
+        }
+    }
+
+    fn wallet_path(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("z0-stake-daemon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("wallet.json")
+    }
+
+    fn bond() -> HotBond {
+        HotBond {
+            index: 3,
+            commitment: "11".repeat(64),
+            denomination: 1000,
+            activation_epoch: 9,
+            unlock_epoch: u64::MAX,
+            opening: String::new(),
+            stake_secret: "07".repeat(32),
+            voting_seed: "08".repeat(32),
+            claim_capabilities: vec![],
+            created_here: false,
+        }
+    }
+
+    fn daemon(path: &Path, node: &mut Fake) -> StakingDaemon {
+        StakingDaemon::start_with_rng(path, Zeroizing::new([9; 32]), CHAIN, node, DaemonConfig::default(), || 0.0).unwrap().0
+    }
+
+    /// A new journal never signs at or below its barrier on the word of a third-party node; with
+    /// the wallet's own node the restore check waits for the end of the window.
+    #[test]
+    fn a_new_journal_skips_its_barrier_epochs_with_a_third_party_node() {
+        for third_party in [true, false] {
+            let path = wallet_path(if third_party { "barrier-public" } else { "barrier-own" });
+            let mut node = Fake { third_party, height: 20 * L + 70 };
+            let mut d = daemon(&path, &mut node);
+            assert_eq!(d.barrier(), Some(20));
+            let info = staking_info(&mut node).unwrap();
+            let (hb, duty, no) = (bond(), checkpoint_duty_id(), AtomicBool::new(false));
+            let mut rep = StepReport::default();
+            if !third_party {
+                assert!(!d.attest_bond(&mut node, &info, &hb, &duty, &mut rep, &no).unwrap());
+                assert_eq!(rep.waiting, [(3, info.window_last - (L - 61) / 4)]);
+                assert!(rep.skipped.is_empty());
+                continue;
+            }
+            let late = StakingInfo { epoch: 19, context: Some(info.late[0].1.clone()), window_first: info.height + 1, window_last: info.height + 1, ..info.clone() };
+            for (i, epoch) in [(&late, 19), (&info, 20)] {
+                assert!(d.attest_bond(&mut node, i, &hb, &duty, &mut rep, &no).unwrap());
+                assert!(!d.attest_bond(&mut node, i, &hb, &duty, &mut rep, &no).unwrap());
+                assert_eq!(d.log().events.iter().map(|e| (e.epoch, e.status.as_str())).filter(|e| e.0 == epoch).collect::<Vec<_>>(), [(epoch, "barrier")], "logged once");
+            }
+            assert!(rep.waiting.is_empty() && rep.submitted.is_empty());
+            assert_eq!(rep.skipped, [(3, 19), (3, 19), (3, 20), (3, 20)]);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 }

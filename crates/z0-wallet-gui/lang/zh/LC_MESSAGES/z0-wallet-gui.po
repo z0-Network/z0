@@ -64,6 +64,11 @@ msgstr "本周期无有效质押"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "恢复屏障：跳过周期 {}"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "恢复屏障：跳过周期 {}。"
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "矿工"

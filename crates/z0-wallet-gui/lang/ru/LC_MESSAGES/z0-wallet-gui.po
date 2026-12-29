@@ -64,6 +64,11 @@ msgstr "нет активного бонда в этой эпохе"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "барьер восстановления: эпоха {} пропускается"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Барьер восстановления: эпоха {} пропускается."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Майнер"

@@ -64,6 +64,11 @@ msgstr "kein aktiver Bond in dieser Epoche"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "Wiederherstellungsgrenze: Epoche {} wird übersprungen"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Wiederherstellungsgrenze: Epoche {} wird übersprungen."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Miner"

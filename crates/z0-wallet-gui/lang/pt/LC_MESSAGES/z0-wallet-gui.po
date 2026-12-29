@@ -64,6 +64,11 @@ msgstr "nenhum bond ativo nesta época"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "barreira de restauração: a época {} é ignorada"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Barreira de restauração: a época {} é ignorada."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Mineiro"

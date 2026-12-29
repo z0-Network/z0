@@ -354,7 +354,9 @@ impl DaemonStatus {
                 if short_keys {
                     parts.push("Voting with 3-hour keys until next week's key.".into());
                 }
-                if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
+                if s.skipped.iter().any(|(_, e)| *e == s.epoch) {
+                    parts.push(format!("Restore barrier: epoch {} is skipped.", s.epoch));
+                } else if let Some(b) = barrier.filter(|b| *b >= s.epoch) {
                     parts.push(format!("Restore check on epoch {b}: attested late in its window unless it is already on chain."));
                 }
                 if !s.elsewhere.is_empty() {
@@ -1643,6 +1645,8 @@ mod tests {
         let d = DaemonStatus::from_step(&r, Some(9));
         assert_eq!(d.text, "Auto attest on. Attested 1 bond in epoch 9. Restore check on epoch 9: attested late in its window unless it is already on chain.");
         assert!(!d.problem);
+        let skipped = DaemonStatus::from_step(&Ok(StepReport { epoch: 9, active_bonds: 1, skipped: vec![(0, 9)], ..Default::default() }), Some(9));
+        assert_eq!(skipped.text, "Auto attest on. Restore barrier: epoch 9 is skipped.");
         let votes = |msgs: &[&str]| StepReport {
             height: 11_846,
             epoch: 9,

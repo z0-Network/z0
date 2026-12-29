@@ -64,6 +64,11 @@ msgstr "このエポックに有効なボンドなし"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "復元バリア：エポック {} はスキップ"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "復元バリア：エポック {} はスキップされます。"
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "マイナー"

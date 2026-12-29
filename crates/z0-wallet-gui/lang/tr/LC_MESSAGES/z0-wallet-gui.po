@@ -64,6 +64,11 @@ msgstr "bu dönemde etkin bond yok"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "geri yükleme sınırı: {} dönemi atlanır"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Geri yükleme sınırı: {} dönemi atlanır."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Madenci"

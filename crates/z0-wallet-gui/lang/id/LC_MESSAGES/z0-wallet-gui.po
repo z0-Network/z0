@@ -64,6 +64,11 @@ msgstr "tidak ada bond aktif di epoch ini"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "batas pemulihan: epoch {} dilewati"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Batas pemulihan: epoch {} dilewati."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Penambang"
