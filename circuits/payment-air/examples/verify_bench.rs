@@ -1,6 +1,6 @@
 //! Standalone node-side verification time of a payment proof (what every node pays per payment):
 //!
-//!   verify_bench <v1|d2|d2n> <keys dir> <manifest sha3-512> <input> <proof file> [repeats]
+//!   verify_bench <v1|d2|d2n|d2g|d2w> <keys dir> <manifest sha3-512> <input> <proof file> [repeats]
 //!
 //! Loads the pinned suite keys (`SuiteVerifier`, as the node), then times `verify` (decode +
 //! statement binding + STARK verification) `repeats` times and prints one JSON line. The first
@@ -20,7 +20,7 @@ use payment_air::{
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 6 {
-        eprintln!("usage: verify_bench <v1|d2|d2n> <keys dir> <manifest> <input> <proof> [repeats]");
+        eprintln!("usage: verify_bench <v1|d2|d2n|d2g|d2w> <keys dir> <manifest> <input> <proof> [repeats]");
         std::process::exit(2);
     }
     if std::env::var("VERIFY_TRACE").as_deref() == Ok("1") {
@@ -38,7 +38,7 @@ fn main() {
         "d2g" => KeyMode::D2G,
         "d2w" => KeyMode::D2W,
         m => {
-            eprintln!("unknown key mode {m} (v1, d2 or d2n)");
+            eprintln!("unknown key mode {m} (v1, d2, d2n, d2g or d2w)");
             std::process::exit(2);
         }
     };
