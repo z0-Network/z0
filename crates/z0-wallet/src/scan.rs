@@ -16,7 +16,7 @@
 //! wallet). It tracks the ids of the last [`RETAINED_BLOCK_IDS`] blocks so a reorg reported by
 //! the node rewinds notes above the fork point; a reorg deeper than that rescans from genesis.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use z0_ledger::issuance::{RewardOpening, RewardRole};
@@ -578,8 +578,11 @@ impl ScanState {
         }
         if !self.rewound.is_empty() {
             // Found again another way (a bond exit, trial decryption).
-            let notes = &self.notes;
-            self.rewound.retain(|r| !notes.iter().any(|n| n.commitment == r.commitment));
+            let gone: HashSet<&str> = self.rewound.iter().map(|r| r.commitment.as_str()).collect();
+            let back: HashSet<&str> = self.notes.iter().map(|n| n.commitment.as_str()).filter(|c| gone.contains(c)).collect();
+            if !back.is_empty() {
+                self.rewound.retain(|r| !back.contains(r.commitment.as_str()));
+            }
         }
         self.recent.push(BlockRef { height: b.height, id: block_id });
         if self.recent.len() > RETAINED_BLOCK_IDS {
