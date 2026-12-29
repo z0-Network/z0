@@ -14,7 +14,7 @@ Status: z0 mainnet has been live since 12 December 2026, 00:00 UTC. Payment proo
 | Coinbase maturity | 20,160 blocks (7 days) |
 | Address prefix | `z01` |
 | Ports | RPC 9930, P2P 9931 |
-| Payment proofs | suite 3, about 1.4 MB and 12-13 s on 8 threads for a withdrawal |
+| Payment proofs | suite 4, about 1.4 MB and 12-13 s on 8 threads for a withdrawal; suite 5 from block 60,480, about 1 MB |
 | Docker | https://github.com/z0-Network/z0-Docker |
 
 This guide covers deposits, withdrawals, confirmations, proofs and supply checks for an exchange, a payment processor or a pool. Everything runs on your own machines: a z0 node and a wallet server.
@@ -36,7 +36,8 @@ The short version:
 z0d data/ 127.0.0.1:9930
 z0-wallet-rpc --wallet hot.json --passphrase-file hot.pass \
   --node http://127.0.0.1:9930 --node-token-file data/rpc-token \
-  --prover-kind pa2 --pa2-prover /opt/z0/pa2-prover --pa2-keys /opt/z0/payment-suites/pa2-main-d2g \
+  --prover-kind pa2 --pa2-prover /opt/z0/pa2-prover --pa2-keys /opt/z0/payment-suites/pa2-main-d2g8 \
+  --pa2-next-keys /opt/z0/payment-suites/pa2-main-d2w \
   --keep-notes 40 --credit-depth 40
 ```
 
@@ -44,7 +45,7 @@ Use your own node. A wallet server on public nodes takes their word for the chai
 
 Keep both RPC ports on localhost. The wallet server prints a warning when told to listen elsewhere.
 
-z0d keeps every block whole above the checkpoint compiled into its release and drops older proofs. That is enough for the wallet server. Run it with `--archive` if it also serves other nodes as a seed or feeds an explorer (docs/deployment.md, section 2).
+z0d keeps the proofs of the last day (2,880 blocks) and drops older ones; ids, statements and rewards stay. That is enough for the wallet server. A node follows a reorganization only as deep as the proofs it keeps: one day by default. `--prune-depth 20160` keeps seven days, `--archive` every block. Run `--archive` if the node also serves others as a seed or feeds an explorer (docs/deployment.md, section 2).
 
 The wallet server syncs with z0d in the background, every `--sync-every` seconds (default 10) and at once on `refresh`. Reads (`get_balance`, `get_transfers`, `get_height`, `list_jobs`) answer from memory without waiting for the node, so poll as often as you like. `get_height.synced_unix` is the last sync that succeeded and `sync_error` says why the last one failed. The wallet file is written only when something in it changed. `--sync-every 0` syncs before every read instead.
 
@@ -86,7 +87,7 @@ The sender is private. Neither your wallet nor your node learns who paid or from
 
    `status` keeps its older, finer names (`preparing`, `consolidating`, `proving`, `submitted`, `unconfirmed`, `failed`) for existing integrations.
 4. The journal survives crashes. Every job is a record in the wallet file, and a payment is written there under its payment id before it goes to the node. A restarted server lifts the locks of proofs that did not finish, runs again the jobs that had sent nothing (when their record changed less than `--resume-jobs-within` seconds ago, default 7200; older ones fail with `no payment was sent`), and marks a job that stopped while handing its payment to the node `unknown`. An `unknown` job is never sent again: the server asks your node (`gettxstatus`), and the chain decides it, `sent` once the node has the payment, `failed` once its window has passed with its inputs unspent. A `sent` payment that leaves its window unmined also becomes `failed`.
-5. Fees: use a standard tier (`0`, `1000`, `10000`, `100000` atoms); a non-standard fee fingerprints the sender. The wallet adds the network's fee floor on top (0.004 Z0 for a one-input withdrawal, burned). Blocks are ordered by fee per byte and a withdrawal is about 1.4 MB, so use `10000` or more for withdrawals that should not wait when blocks are full.
+5. Fees: use a standard tier (`0`, `1000`, `10000`, `100000` atoms); a non-standard fee fingerprints the sender. The wallet adds the network's fee floor on top (0.004 Z0 for a one-input withdrawal, burned). Blocks are ordered by fee per byte and a withdrawal is 1 to 1.4 MB, so use `10000` or more for withdrawals that should not wait when blocks are full.
 6. From the 2.0.0 fork (payment suite 4) one payment can pay up to 7 withdrawals: `transfer_many {destinations: [{address, amount}, ...], fee, idempotency_key}`. It is one job, one proof and one fee floor for all of them, and the key covers the whole list in its order. The proof is one of 1 or 2 inputs and 4 or 8 outputs (the payments, your change and zero-value notes to yourself), so a batch of 7 takes less prover time than two single withdrawals and about the block space of one. `get_transfers` lists one outgoing transfer per destination, all with the same payment `id`. Before the fork, or with a prover whose keys have no such shape, a list of more than one destination is refused.
 7. After mining, `get_transfers {in: false}` lists the withdrawal with its payment `id`, height, confirmations, `final` and `safe`, and z0d `gettxstatus {id: payment_id}` answers `in_mempool`, then `found` with `height` and `confirmations`.
 
@@ -106,6 +107,8 @@ The release prover with the keys of suite 3 (`pa2-d2g-pqzk`, live since block 18
 |---|---|---|---|
 | 1 input, 2 outputs (a withdrawal) | 1.37-1.45 MB | 12.5 s | 0.8 GB |
 | 8 inputs, 2 outputs (a merge) | 1.68 MB | about 40 s | 2.4 GB |
+
+Suite 4 has the same circuit and the same times. Suite 5 takes no longer; its proofs are 987 KB for a withdrawal and 1,433 KB for a merge of eight.
 
 Verification takes about 0.5 s. One prover makes one proof at a time, so an 8-core machine does about 4 withdrawals a minute when the wallet has the notes for them. `--provers N` runs N provers side by side (N times the memory, sharing the cores), and `--prover-remote host:port`, given once per remote prover, uses a `pa2-prover serve` on another machine over plain TCP: use loopback, a private link or an SSH tunnel, never an open port, because the connection carries the payment witness. A remote prover that fails or takes longer than `--prover-remote-timeout` seconds (default 1800) is replaced by the local one for that proof. `--prover-slot` makes several servers on one machine take turns.
 
@@ -232,24 +235,22 @@ Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover` 
 
 Addresses, subaddresses, the API and confirmations stay the same.
 
-## 13. Upgrading to the January 2027 release
+## 13. Upgrading to 3.0.0
 
-The upgrade at block 60,480 adds payment suite 5 (smaller proofs, same shapes). The node accepts
-suite 4 payments until block 70,560, seven days later. One step, any time before block 60,480:
+3.0.0 is a network upgrade at blocks 60,480 (2 January 2027), 63,360 (3 January) and 72,000 (6 January). A node older than 3.0.0 stops following the chain at block 60,480. Any time before that block:
 
-Replace the binaries, copy the suite directories as above and start the wallet server with
-`--pa2-next-keys <payment-suites>/pa2-main-d2w` next to the current
-`--pa2-keys <payment-suites>/pa2-main-d2g8`, without `--pa2-suite`. Its start-up line names
-both suites. It proves with suite 4 until block 60,480 and with suite 5 from there, with no
-restart. The proving keys of suite 5 go to `pa2-cache-pa2-main-d2w`, next to `--pa2-cache` when it is
-given, else next to the key directory.
-Remote provers (`--prover-remote`) prove suite 4 only; suite 5 proofs are made on this machine.
+1. Stop the wallet server and z0d, replace `z0d`, `z0-wallet-rpc` and `pa2-prover`, and copy the suite directories as in section 12. The first start of z0d replays its stored blocks once.
+2. Start the wallet server with `--pa2-next-keys <payment-suites>/pa2-main-d2w` next to the current `--pa2-keys <payment-suites>/pa2-main-d2g8`, without `--pa2-suite`. Its start-up line names both suites. It proves with suite 4 until block 60,480 and with suite 5 from there, with no restart.
 
-## 14. Upgrading to 1.2.0
+Suite 5 has the shapes of suite 4 and smaller proofs. The node accepts suite 4 payments until block 80,640 (9 January 2027), seven days after suite 5 starts. A wallet server without the suite 5 keys can withdraw until then and not after.
 
-Replace `z0d` with the 1.2.0 binary before block 60,000 and restart it. Nothing else changes for
-exchanges: addresses, subaddresses, the wallet server, its API and confirmations stay the same.
-A node still on 1.1 stops following the chain at 60,000.
+The proving keys of suite 5 go to `pa2-cache-pa2-main-d2w`, next to `--pa2-cache` when it is given, else next to the key directory. Remote provers (`--prover-remote`) prove suite 4 only; suite 5 proofs are made on this machine.
+
+z0d now keeps one day of proofs by default, on every node, and follows a reorganization no deeper than that. Give it `--prune-depth 20160` to keep seven days or `--archive` to keep every block.
+
+A pool also needs pool software that knows the parent reward split of block 72,000 (`POOL-OPERATORS.md` 7.5). The block reward changes at the same height (`issuance.md`).
+
+Addresses, subaddresses, the API and confirmations stay the same.
 
 ## Short deposit addresses
 

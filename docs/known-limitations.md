@@ -1,11 +1,12 @@
 # Known limitations
 
-What z0 2.0.0 does not do yet, and what works this way by design. Trust assumptions are in
+What z0 3.0.0 does not do yet, and what works this way by design. Trust assumptions are in
 `threat-model.md` and `trust.md`.
 
 ## Proofs
 
-- Payment proofs are 1.4 to 1.6 MB. Further proof compression is planned in later phases.
+- Payment proofs are 1.4 to 1.6 MB, and 1.0 to 1.4 MB with suite 5 from block 60,480. Further
+  proof compression is planned in later phases.
 - The proofs target 128-bit post-quantum security under the list-decoding bound of BCHKS25. Under
   the bounds most widely used today the figure is about 117 bits.
 - Hashes, transcripts and the owner binding use Poseidon2 over BabyBear.
@@ -15,14 +16,18 @@ What z0 2.0.0 does not do yet, and what works this way by design. Trust assumpti
 
 ## Consensus and mining
 
-- 1.1.0 is a network upgrade at block 18,750. Older nodes stop following the chain at that height.
-  Payments of the previous format are refused from block 19,230.
-- Parent-chain coinbases pay the parent treasury in full, and from block 18,750 so does Dogecoin
-  merge-mined next to z0.
+- 3.0.0 is a network upgrade at blocks 60,480, 63,360 and 72,000. Older nodes stop following the
+  chain at block 60,480. Suite 4 payments are refused from block 80,640.
+- Parent-chain coinbases, Dogecoin merge-mined next to z0 included, pay the parent treasury in
+  full until block 72,000. From there the miners keep a share that starts at 5% and reaches 100% at
+  block 3,153,601.
 - Stake finality starts once a tenth of the supply is bonded in at least 16 bonds.
 - A new node validates every block from genesis. Main chain blocks up to the checkpoint at
-  28,700 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
+  46,500 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
   checked against the same checkpoints; z0d has no snapshot sync over the network.
+- A node follows a reorganization only as deep as the proofs it keeps: one day (2,880 blocks) by
+  default, seven days with `--prune-depth 20160`, any depth down to the final height with
+  `--archive`.
 
 ## Privacy
 

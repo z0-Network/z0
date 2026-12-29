@@ -17,7 +17,7 @@ Rules that hold for main and test (`z0_node::profile`):
 3. z0d checks the file against the profile at every start. It refuses any other value for: the network name, emission v2, 30 s blocks (90 s per family, three families), the merged-mining id, the windows (`anchor_window` 1440, `payment_window` 480, `finality_depth` 20), checkpoint finality (K = 360, N = 5, 2/3, stake floor 1/10 of the supply and 16 bonds, rules on from height 2,880), anchoring from genesis with the approved chains and the treasury scripts of `crates/z0-node/src/anchoring.rs`, and the proof suites (payment suite `pa2-d2-pqzk` with the PA2-MAIN package, stake suite `sa2-pqzk` with the SA2-MAIN package).
 4. Nothing a dev network may do is accepted: no dev option, no deterministic dev capability, no payout names, no native staking, no OpenVM verifier, no unset anchor checkpoint.
 
-z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowledge with the `fork-pq128-zk-m5pre-k2-list4` parameter set (128 bits under the list-decoding bound of BCHKS25, not yet refereed; about 117 bits under refereed bounds), 1.4 to 1.6 MB each under suite 3, one proof per transaction.
+z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowledge with the `fork-pq128-zk-m5pre-k2-list4` parameter set (128 bits under the list-decoding bound of BCHKS25, not yet refereed; about 117 bits under refereed bounds), 1.4 to 1.6 MB each under suite 4 and 1.0 to 1.4 MB under suite 5 (from block 60,480), one proof per transaction.
 
 ### 1.1 Main profile parameters
 
@@ -30,7 +30,7 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
 | Supply cap | 63,000,000 Z0 | `issuance.md` |
 | Genesis premine | 1,890,000 Z0, unlocked | `genesis_premine_atoms` |
 | Founders' reward | 2 x 1,260,000 Z0 over heights 1 to 3,153,600 | `founder_reward_atoms`, `founder_reward_blocks` |
-| Base subsidy | 13.37671661 Z0 at height 1, minus 2% every 87,600 blocks; restarts at 8.92 Z0 at block 72,000 (the 6 January 2027 upgrade), minus 1/75 per interval; 58,590,000 Z0 in total, split 60/30/10 | `BaseSchedule::Geometric`, `BaseReset` |
+| Base subsidy | 13.37671661 Z0 until block 72,000 (the 6 January 2027 upgrade), then 8.92 Z0, minus 1/75 every 87,600 blocks; 58,590,000 Z0 in total, split 60/30/10 | `BaseSchedule::Geometric`, `BaseReset` |
 | Reward maturity | 20,160 blocks (7 days) | `reward_maturity_blocks` |
 | Staking epoch | 2,880 blocks | `staking_epoch_blocks` |
 | Bond denominations | 100, 1,000, 10,000, 100,000 Z0, no term | `z0-stake/src/params.rs` `DENOMINATION_COINS_V3` |
@@ -45,11 +45,11 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
 | Anchor depth | 20 blocks: the anchor rule and the reorganization alarm, not finality | `finality_depth` |
 | Block byte limit | 32 MiB of encoded block body | `MAX_BLOCK_BYTES` |
 | Proof byte limit | 28 MiB per payment proof and per stake proof | `PAYMENT_PROOF_BYTES`, `STAKE_PROOF_BYTES` |
-| Per-block counts | 256 payments, 128 attestations, 32 bond transactions, 1 MiB of votes, 32 address registrations, 4 registry updates | `z0-ledger` `MAX_BLOCK_*` |
+| Per-block counts | 256 payments, 128 attestations, 32 bond transactions, 1 MiB of votes, 32 paid and 8 free address registrations, 4 registry updates | `z0-ledger` `MAX_BLOCK_*` |
 | Address registration burn | 0.01 Z0 | `REGISTRY_BURN` |
 | Governance delay | 20,160 blocks | `z0-ledger/src/governance.rs` `MAINNET_DELAY` |
 | Proof parameter set | `fork-pq128-zk-m5pre-k2-list4` (list decoding, m = 4, rate 1/4) | `PQZK_PARAMS_ID` |
-| Payment shapes (inputs x outputs) | 1x1, 1x2, 2x1, 2x2, 3x2, 4x2, 6x2, 8x2 | `PA2_MAIN` |
+| Payment shapes (inputs x outputs) | 1x1, 1x2, 2x1, 2x2, 3x2, 4x2, 6x2, 8x2; suites 4 and 5 also 1x4, 1x8, 2x8 | `PA2_MAIN`, `PA2_MAIN_D2G8`, `PA2_MAIN_D2W` |
 | Stake programs | attest, exit, create1, create2, unbond | `SA2_MAIN`, `z0-node/src/stake_suites.rs` |
 
 ## 2. Running a node
@@ -69,7 +69,7 @@ z0d states the proof parameters at start (`PROOF_NOTICE`): proofs are zero-knowl
 5. Keep the host on NTP. A header time may run at most 5 minutes ahead of a node's clock, and a node whose clock is behind defers new blocks until it catches up.
 6. A public node listens on a public address (`0.0.0.0:9931`) and advertises it once a peer has dialed it back (`--advertise auto`, the default for a public listen address; `--advertise host:port` names the address). Seeds are given as `--seed`; the node leaves them once it has other peers.
 7. Restarting z0d is safe at any time: it replays its stored blocks.
-8. Disk: by default z0d keeps the proofs of the last day (2,880 blocks) and drops older ones. Ids, statements and rewards stay. `--prune-depth N` keeps N blocks of proofs, `--prune-depth 20160` seven days. A node follows a reorganization only as deep as the proofs it keeps, so exchanges that want the full seven-day margin run `--prune-depth 20160`. Seeds, snapshot hosts and explorers run with `--archive`, which keeps every block whole; only archive nodes, and pruning nodes for their recent blocks, serve the blocks a syncing node needs whole, so a network needs a few archive nodes.
+8. Disk: by default z0d keeps the proofs of the last day (2,880 blocks) and drops older ones. Ids, statements and rewards stay. `--prune-depth N` keeps N blocks of proofs, `--prune-depth 20160` seven days. A node follows a reorganization only as deep as the proofs it keeps: one day by default, for exchanges and pools too. Seeds, snapshot hosts and explorers run with `--archive`, which keeps every block whole; only archive nodes, and pruning nodes for their recent blocks, serve the blocks a syncing node needs whole, so a network needs a few archive nodes.
 
 Release archives, the systemd unit and the Windows notes are in `packaging/release/QUICKSTART.md`.
 
@@ -82,7 +82,7 @@ z0d --public-rpc 127.0.0.1:9940 --public-rpc-trust-proxy <data_dir> ...
 ```
 
 1. It needs no token and answers only the light-wallet methods: `getinfo` (without peers), `getblockcount`, `getpaymentsuites`, `getstakesuites`, `getstakinginfo`, `getblocks`, `getstatements`, `getheaders`, `getstateproof`, `gethistoryproof`, `getanchors`, `getnotepath`, `getoriginpath`, `getpaymentcontext`, `getspendwitness`, `isspent`, `resolveaddress`, `getregistrybucket`, `gettxstatus`, `getbond`, `getbonds`, `getunbonds`, `getendedset`, `getvote`, `getfinality`, `getvotekeys`, `getvotetarget`, `getparticipation`, `getfreeregistration`, `submitpayment`, `submitbond`, `submitunbond`, `submitexit`, `submitattestation`, `submitvote`, `submitfreeregistration`. Everything else (mining, block and header submission, peers, mempool listing, evidence, anchoring) answers `method not available on the public RPC`. The token RPC is unchanged and stays on loopback.
-2. Limits per client (IPv4 address, IPv6 /64): 8 requests in flight and a token bucket of 20 per second (burst 80). `getblocks` with statements costs 3, a witness path 4, `getspendwitness` 4 plus 4 per commitment, `getvotekeys` and `submitvote` 5, every other submission 30. The whole listener has a bucket of 1000 per second and at most 256 connections. Headers must arrive within 10 s and 16 KiB, bodies at 64 KiB/s at least. Only payments and stake transactions may send a body above 1 MiB, two at a time, up to one payment of the chain's largest payment proof (main and test: 28 MiB of proof, about 57 MiB of hex). Answers are at most 24 MiB. Refusals: `429` (rate, in flight) or `503` (busy) with `Retry-After`, `413` (too large), `411`, `405`, `400`.
+2. Limits per client (IPv4 address, IPv6 /64): 8 requests in flight and a token bucket of 20 per second (burst 80). `getblocks` with statements costs 3, a witness path 4, `getspendwitness` 4 plus 4 per commitment, `getvotekeys` 5, `submitvote` 5 per vote (at most 8 votes a call), every other submission 30. The whole listener has a bucket of 1000 per second and at most 256 connections. Headers must arrive within 10 s and 16 KiB, bodies at 64 KiB/s at least. Only payments and stake transactions may send a body above 1 MiB, eight at a time, one per client and one per IPv6 /48, up to one payment of the chain's largest payment proof (main and test: 28 MiB of proof, about 57 MiB of hex). Answers are at most 24 MiB and must be read within 30 s plus 1 s per 32 KiB. Refusals: `429` (rate, in flight) or `503` (busy) with `Retry-After`, `413` (too large), `411`, `405`, `400`.
 3. Flags: `--public-rpc addr:port`; `--public-rpc-trust-proxy` (the client address comes from `X-Forwarded-For` / `X-Real-IP`, only on loopback connections); `--public-rpc-max-request-mib N`; `--public-rpc-rate R` (tokens per second per client; burst 4 R, at least 40).
 4. The listener speaks plain HTTP. For public use, bind it to loopback and put a TLS proxy in front. Add `--public-rpc-trust-proxy` with the proxy: without it, every client shares the proxy's address and its limits. The proxy headers are believed only on connections from loopback, so a remote client cannot pick its own address, and the last `X-Forwarded-For` entry is used (the one the proxy adds; whatever the client sent comes before it).
 

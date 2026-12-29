@@ -5,7 +5,7 @@ An overview for users and exchanges. Every number on this page is the value of t
 ## Status
 
 1. The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC.
-2. Payment proofs are zero-knowledge proofs of 1.9 MB (one input, two outputs) to 2.8 MB (eight inputs) each.
+2. Payment proofs are zero-knowledge proofs of 1.4 MB (one input, two outputs) to 1.6 MB (eight inputs) each, and 1.0 to 1.4 MB from block 60,480.
 3. Releases carry SHA-256 checksum files. Signed releases and builds reproduced by a second builder do not exist yet.
 
 ## The pitch
@@ -80,7 +80,7 @@ The zero-knowledge property of the proofs rests on a masking construction that i
 
 ### 6. Proof size, proving time and memory
 
-Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, main keys `pa2-main` and `sa2-main`. Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
+Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, main keys `pa2-main` and `sa2-main`. The payment rows are the launch suite; suite 4 proves the same shapes in 1.4 to 1.6 MB and suite 5, from block 60,480, in 1.0 to 1.4 MB, with less time and memory (`exchanges.md`, "Proving"). Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
 
 | Proof | Proof bytes | CPU | NVIDIA GPU | Peak RAM | Verify (s) |
 |---|---:|---:|---:|---:|---:|

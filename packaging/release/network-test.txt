@@ -4,7 +4,7 @@ Profile: test. Address prefix z0t1. Chain id: the name z0-test, zero padded to 3
 The main network's rules, except that mining rewards mature after 2,880 blocks (a day) and
 staking activates and unbonds after one epoch. Coins on the test network have no value.
 Ports: node RPC 19930 (localhost only), P2P 19931, wallet RPC 19940, explorer 19950.
-Seed nodes: seed1.z0.network:9931 and seed2.z0.network:9931.
+Seed nodes: seed1.z0.network:19931 and seed2.z0.network:19931.
 
 A test node starts from its own bundle:
 

@@ -24,7 +24,7 @@ of the proof system are listed in `docs/privacy.md`, known limitations in
 | Block time | 30 s, three proof-of-work families |
 | Supply | 63,000,000 Z0 cap. The block reward is 13.38 Z0 until block 72,000 (6 January 2027), then 8.92 Z0, falling by 1/75 every month |
 | Finality | 6 to 10 blocks, about 4 minutes, once 10% of the issued supply is staked in at least 16 bonds |
-| Payment proof | 1.9 MB. 4 to 5 s on an NVIDIA GPU, 25 to 42 s on a CPU, 1.5 to 1.7 GB of RAM |
+| Payment proof | 1.4 MB, 1.0 MB from block 60,480. About 13 s on 8 CPU threads, 0.8 GB of RAM |
 
 ![z0 block reward and total supply over 30 years](docs/img/emission.svg)
 
