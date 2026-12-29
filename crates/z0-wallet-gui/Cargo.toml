@@ -75,7 +75,7 @@ i-slint-common = { version = "=1.18.1", features = ["fontconfig-dlopen"] }
 
 [dev-dependencies]
 # Reads the Receive page's QR code back in tests (no image crate).
-rqrr = { version = "=0.10.1", default-features = false }
+rqrr = { version = "=0.11.0", default-features = false }
 # tests/exact_note.rs, stake_prep.rs: an embedded z0d with the test-double payment verifier (z0-node's
 # tests/wallet_flow helpers).
 z0-node = { path = "../z0-node", features = ["dev-stake-native"] }
