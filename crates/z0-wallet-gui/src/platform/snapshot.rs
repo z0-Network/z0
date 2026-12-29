@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const URLS: &[&str] = &["https://github.com/z0-Network/z0-Wallet/releases/download/v2.0.0/z0-main-blocks-28700.z0"];
+const URLS: &[&str] = &[
+    "https://github.com/z0-Network/z0-Wallet/releases/download/v3.0.0/z0-main-blocks-46500.z0",
+    "https://github.com/z0-Network/z0-Wallet/releases/download/v2.0.0/z0-main-blocks-28700.z0",
+];
 /// Override for the download addresses (comma separated): `Z0_SNAPSHOT_URL`.
 const URL_ENV: &str = "Z0_SNAPSHOT_URL";
 const PART: &str = "blocks.z0.download";
