@@ -16,7 +16,7 @@
 //! wallet). It tracks the ids of the last [`RETAINED_BLOCK_IDS`] blocks so a reorg reported by
 //! the node rewinds notes above the fork point; a reorg deeper than that rescans from genesis.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use z0_ledger::issuance::{RewardOpening, RewardRole};
@@ -778,11 +778,25 @@ impl ScanState {
     /// below the anchor height (so an eligible anchor contains it) and, for rewards, mature at
     /// the scanned tip.
     pub fn is_spendable(&self, n: &Note) -> bool {
+        self.is_ripe(n) && !self.is_pending(n)
+    }
+
+    /// [`Self::is_spendable`] whether or not a pending send locks `n`.
+    fn is_ripe(&self, n: &Note) -> bool {
         let tip = self.cursor().map_or(0, |c| c.height);
-        n.spent_height.is_none()
-            && !self.is_pending(n)
-            && n.height <= self.spendable_height()
-            && (!n.is_reward() || is_mature_after(n.height, tip, self.maturity()))
+        n.spent_height.is_none() && n.height <= self.spendable_height() && (!n.is_reward() || is_mature_after(n.height, tip, self.maturity()))
+    }
+
+    /// The commitments pending sends lock, for [`Self::is_pending`] of many notes: a wallet
+    /// keeps its mined sends as pending until they are final, which can be all of them.
+    pub fn locked(&self) -> HashSet<&str> {
+        self.pending.iter().filter(|p| p.mined_height.is_none()).flat_map(|p| p.inputs.iter().map(String::as_str)).collect()
+    }
+
+    /// Every note that can be spent now ([`Self::is_spendable`]).
+    pub fn spendable_notes(&self) -> impl Iterator<Item = &Note> {
+        let locked = self.locked();
+        self.notes.iter().filter(move |n| self.is_ripe(n) && !locked.contains(n.commitment.as_str()))
     }
 
     /// Drop pending sends that can no longer be mined (`tip >= valid_until_height` and not
@@ -818,11 +832,16 @@ impl ScanState {
         let tip = self.cursor().map_or(0, |c| c.height);
         let lag = tip.saturating_sub(self.spendable_height());
         let mut out = Vec::new();
+        let mut payments: HashMap<&str, Vec<&SentPayment>> = HashMap::new();
+        for s in &self.sent {
+            payments.entry(&s.id).or_default().push(s);
+        }
+        let known: HashSet<&str> = self.notes.iter().map(|n| n.commitment.as_str()).collect();
         for p in &self.pending {
             // A payment to several recipients has one entry per recipient; the change is the
             // first of its other outputs.
-            let mut sent = self.sent.iter().filter(|s| s.id == p.id).peekable();
-            let Some(first) = sent.peek() else { continue };
+            let Some(sent) = payments.get(p.id.as_str()) else { continue };
+            let first = sent[0];
             let mut own_outputs = Vec::new();
             if p.change > 0 && !first.change_outputs.is_empty() {
                 own_outputs.push((first.change_outputs[0].as_str(), p.change));
@@ -834,7 +853,7 @@ impl ScanState {
             }
             let at = p.mined_height.unwrap_or(tip + 1) + lag;
             for (c, amount) in own_outputs {
-                if !self.notes.iter().any(|n| n.commitment == c) {
+                if !known.contains(c) {
                     out.push((amount, at));
                 }
             }
@@ -855,8 +874,10 @@ impl ScanState {
             b.total = b.total.saturating_add(amount);
             confirm(&mut b, amount, at);
         }
+        let locked = self.locked();
         for n in self.notes.iter().filter(|n| n.spent_height.is_none()) {
-            if self.is_pending(n) {
+            let pending = locked.contains(n.commitment.as_str());
+            if pending {
                 b.pending_out = b.pending_out.saturating_add(n.amount);
             } else {
                 b.total = b.total.saturating_add(n.amount);
@@ -866,10 +887,10 @@ impl ScanState {
                 b.mature = b.mature.saturating_add(n.amount);
             } else if n.is_reward() {
                 b.immature = b.immature.saturating_add(n.amount);
-            } else if !self.is_pending(n) {
+            } else if !pending {
                 confirm(&mut b, n.amount, n.height + lag);
             }
-            if self.is_spendable(n) {
+            if !pending && self.is_ripe(n) {
                 b.spendable = b.spendable.saturating_add(n.amount);
             }
             let role = match n.role {

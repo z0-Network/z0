@@ -565,7 +565,7 @@ pub fn auto_register_when_funded(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Resu
         return Ok(None);
     }
     let need = fee_floor(wallet, &info, 1)?.checked_add(burn).ok_or_else(|| WalletError::Format("registration cost overflows".into()))?;
-    if !scan.notes.iter().any(|n| scan.is_spendable(n) && n.amount >= need) {
+    if !scan.spendable_notes().any(|n| n.amount >= need) {
         return Ok(None);
     }
     if is_registered(wallet, rpc)? {
@@ -577,7 +577,7 @@ pub fn auto_register_when_funded(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Resu
 
 /// The smallest spendable note that covers `need` atoms (one input per payment in this version).
 pub fn select_input(scan: &ScanState, need: u64) -> Result<Note, WalletError> {
-    let spendable: Vec<&Note> = scan.notes.iter().filter(|n| scan.is_spendable(n)).collect();
+    let spendable: Vec<&Note> = scan.spendable_notes().collect();
     if let Some(n) = spendable.iter().filter(|n| n.amount >= need).min_by_key(|n| n.amount) {
         return Ok((*n).clone());
     }
@@ -605,7 +605,7 @@ pub fn select_inputs(scan: &ScanState, need: u64, max_inputs: usize) -> Result<V
     if let Ok(n) = select_input(scan, need) {
         return Ok(vec![n]);
     }
-    let mut spendable: Vec<&Note> = scan.notes.iter().filter(|n| scan.is_spendable(n) && n.amount > 0).collect();
+    let mut spendable: Vec<&Note> = scan.spendable_notes().filter(|n| n.amount > 0).collect();
     spendable.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.commitment.cmp(&b.commitment)));
     let mut sum = 0u64;
     let mut picked = Vec::new();

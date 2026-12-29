@@ -63,7 +63,7 @@ pub struct MergePlan {
 }
 
 fn spendable_desc(scan: &ScanState) -> Vec<Note> {
-    let mut v: Vec<Note> = scan.notes.iter().filter(|n| scan.is_spendable(n) && n.amount > 0).cloned().collect();
+    let mut v: Vec<Note> = scan.spendable_notes().filter(|n| n.amount > 0).cloned().collect();
     v.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.commitment.cmp(&b.commitment)));
     v
 }

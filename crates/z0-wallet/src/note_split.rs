@@ -27,7 +27,7 @@ pub fn plan_splits(scan: &ScanState, keep: usize, min_note: u64, floor: u64, mos
     }
     let min_note = min_note.max(1);
     let Some(least) = min_note.checked_mul(2).and_then(|m| m.checked_add(floor)) else { return vec![] };
-    let mut big: Vec<&Note> = scan.notes.iter().filter(|n| scan.is_spendable(n) && n.amount >= least).collect();
+    let mut big: Vec<&Note> = scan.spendable_notes().filter(|n| n.amount >= least).collect();
     big.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.commitment.cmp(&b.commitment)));
     big.into_iter().take((keep - have).min(most)).map(|n| (n.clone(), (n.amount - floor) / 2)).collect()
 }
@@ -36,7 +36,8 @@ pub fn plan_splits(scan: &ScanState, keep: usize, min_note: u64, floor: u64, mos
 /// on their way are spendable: payment notes and change below the spend depth, and the change
 /// of the wallet's payments not mined yet. Notes a payment or a job holds do not count.
 pub fn payable_soon(scan: &ScanState, need: u64, max_inputs: usize) -> bool {
-    let mut amounts: Vec<u64> = scan.notes.iter().filter(|n| n.spent_height.is_none() && !scan.is_pending(n) && (scan.is_spendable(n) || !n.is_reward())).map(|n| n.amount).collect();
+    let locked = scan.locked();
+    let mut amounts: Vec<u64> = scan.notes.iter().filter(|n| n.spent_height.is_none() && !locked.contains(n.commitment.as_str()) && (!n.is_reward() || scan.is_spendable(n))).map(|n| n.amount).collect();
     amounts.extend(scan.pending.iter().filter(|p| p.mined_height.is_none() && p.change > 0).map(|p| p.change));
     amounts.sort_unstable_by(|a, b| b.cmp(a));
     amounts.iter().take(max_inputs).fold(0u64, |s, a| s.saturating_add(*a)) >= need

@@ -1496,11 +1496,10 @@ impl WalletService {
             per.insert(a.index, (0, 0));
         }
         for n in s.notes.iter().filter(|n| n.spent_height.is_none()) {
-            let e = per.entry(s.address_index(&n.commitment)).or_default();
-            e.0 += n.amount;
-            if s.is_spendable(n) {
-                e.1 += n.amount;
-            }
+            per.entry(s.address_index(&n.commitment)).or_default().0 += n.amount;
+        }
+        for n in s.spendable_notes() {
+            per.entry(s.address_index(&n.commitment)).or_default().1 += n.amount;
         }
         json!({
             "balance": b.total,
@@ -2941,5 +2940,32 @@ mod tests {
             assert_eq!(wallet.scan().transfer_requests.len(), 1);
         }
         assert_eq!(s.state.lock().unwrap().wallet.scan().next_height(), 6);
+    }
+
+    /// The one-pass lookups give what asking note by note gives, and the outputs of payments
+    /// on their way count once, whether or not the payment is mined.
+    #[test]
+    fn a_wallet_full_of_pending_payments_counts_its_notes_right() {
+        let mut scan = ScanState { recent: vec![crate::scan::BlockRef { height: 2000, id: String::new() }], anchor: 1990, ..ScanState::default() };
+        scan.notes = (0..12).map(|k| Note { amount: 10 + k, ..note(&format!("n{k}"), (k % 4 == 3).then_some(9)) }).collect();
+        scan.notes[4].height = 1995;
+        scan.notes[5].role = crate::scan::NoteRole::Miner;
+        scan.notes[6].role = crate::scan::NoteRole::Miner;
+        scan.notes[6].height = 1980;
+        let send = |id: &str, input: &str, change: &str| (crate::scan::PendingSpend { change: 3, ..pending(id, &[input]) }, SentPayment { change_outputs: vec![change.into()], ..sent(id) });
+        for (id, input, change, at) in [("a", "n0", "c0", None), ("b", "n3", "c1", Some(1996)), ("c", "n7", "n8", Some(50)), ("d", "n9", "c3", None)] {
+            let (p, s) = send(id, input, change);
+            scan.pending.push(crate::scan::PendingSpend { mined_height: at, ..p });
+            scan.sent.push(s);
+        }
+        let one_by_one: Vec<&str> = scan.notes.iter().filter(|n| scan.is_spendable(n)).map(|n| n.commitment.as_str()).collect();
+        assert_eq!(scan.spendable_notes().map(|n| n.commitment.as_str()).collect::<Vec<_>>(), one_by_one);
+        assert!(one_by_one.contains(&"n1") && !one_by_one.iter().any(|c| ["n0", "n3", "n4", "n9"].contains(c)), "{one_by_one:?}");
+        assert!(scan.notes.iter().all(|n| scan.locked().contains(n.commitment.as_str()) == scan.is_pending(n)));
+        let b = scan.balance();
+        assert_eq!(b.spendable, scan.notes.iter().filter(|n| scan.is_spendable(n)).map(|n| n.amount).sum::<u64>());
+        assert_eq!(b.pending_out, 10 + 19);
+        // The change of a, b and d is on its way; that of c is a note already.
+        assert_eq!(scan.unfound_outputs(""), [(3, 2011), (3, 2006), (3, 2011)]);
     }
 }
