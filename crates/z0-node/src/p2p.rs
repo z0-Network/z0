@@ -154,7 +154,8 @@
 //! With the signal each node also sends `Rules`, the consensus changes it schedules
 //! ([`crate::rules`]); a peer without the signal has the genesis rules. Once the chain reaches
 //! the first height where a peer's rules differ (a node not upgraded for a fork), the peer
-//! is dropped and its address kept out for a day, not scored as misbehaving.
+//! is dropped, not scored as misbehaving: its address stays out of the address book for a day
+//! and inbound connections from it are refused for half an hour.
 //!
 //! Open (stated plainly): no header-first sync, and message sizes and timing are visible to a
 //! network observer.
@@ -359,7 +360,6 @@ pub const EPOCH_SIGNAL: BlockKey = {
     k
 };
 
-/// [`DIGEST_SIGNAL`] carrying `full_from`.
 /// The block id a node asks for right after its `Hello` to say it takes transaction
 /// announcements (`HaveTx`) and answers `GetTx`.
 pub const TX_SIGNAL: BlockKey = {
@@ -373,6 +373,7 @@ pub const TX_SIGNAL: BlockKey = {
     k
 };
 
+/// [`DIGEST_SIGNAL`] carrying `full_from`.
 pub fn digest_signal(full_from: u64) -> BlockKey {
     let mut k = DIGEST_SIGNAL;
     k[56..].copy_from_slice(&full_from.to_be_bytes());
@@ -3083,7 +3084,7 @@ impl Network {
                 }
                 PeerKind::Inbound => {}
             }
-            eprintln!("z0d: peer {t} has no free slot; trying the community nodes it passed on");
+            eprintln!("z0d: peer {t} has no free slot; trying the peers it passed on");
         }
         "peer full".into()
     }
