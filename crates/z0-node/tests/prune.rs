@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Proof pruning on a node: old blocks rewritten in digest form keep their ids, statements and
 //! replay, and the space of their proofs is given back. The proof test double accepts a proof
 //! that starts with SHA3-512(statement || context) and runs on to a realistic size.
