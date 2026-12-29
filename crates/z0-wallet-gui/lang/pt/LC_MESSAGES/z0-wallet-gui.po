@@ -833,6 +833,10 @@ msgstr "Atestação automática ativa. {}."
 msgid "Auto attest is on. {}."
 msgstr "A atestação automática está ativa. {}."
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "A atestação automática está ativa. Não use esta carteira em dois computadores ao mesmo tempo."
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "A preparar a sua nota"

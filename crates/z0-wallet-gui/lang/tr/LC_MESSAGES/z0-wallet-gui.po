@@ -833,6 +833,10 @@ msgstr "Otomatik tasdik açıldı. {}."
 msgid "Auto attest is on. {}."
 msgstr "Otomatik tasdik açık. {}."
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "Otomatik tasdik açık. Bu cüzdanı aynı anda iki bilgisayarda çalıştırmayın."
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "Notu hazırlanıyor"

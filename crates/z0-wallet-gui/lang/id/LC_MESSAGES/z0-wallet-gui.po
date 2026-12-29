@@ -833,6 +833,10 @@ msgstr "Atestasi otomatis aktif. {}."
 msgid "Auto attest is on. {}."
 msgstr "Atestasi otomatis aktif. {}."
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "Atestasi otomatis aktif. Jangan jalankan dompet ini di dua komputer sekaligus."
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "Menyiapkan catatannya"

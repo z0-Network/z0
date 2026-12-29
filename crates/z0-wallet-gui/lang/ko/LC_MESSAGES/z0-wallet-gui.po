@@ -833,6 +833,10 @@ msgstr "자동 증명을 켰습니다. {}."
 msgid "Auto attest is on. {}."
 msgstr "자동 증명이 켜져 있습니다. {}."
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "자동 증명이 켜져 있습니다. 이 지갑을 두 대의 컴퓨터에서 동시에 실행하지 마세요."
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "노트 준비 중"

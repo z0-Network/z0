@@ -318,6 +318,10 @@ pub fn keys_for_note(keys: &WalletKeys, chain: &ChainId, note: &Note) -> Result<
 // ---------------------------------------------------------------------------------------------
 // Wallet state (encrypted payload)
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Staking part of the wallet payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -330,9 +334,13 @@ pub struct StakingState {
     /// Hex keystore key `K_s` (see the module docs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keystore_key: Option<String>,
-    /// The user opted in to automatic attestation (the GUI restarts the daemon on unlock).
+    /// Automatic attestation is on (the GUI restarts the daemon on unlock).
     #[serde(default)]
     pub auto_attest: bool,
+    /// The user turned automatic attestation off: a wallet with a stake does not turn it on
+    /// by itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_attest_off: bool,
     /// Open-ended bonds (stake statement v3): the unbond requests this wallet submitted, by bond
     /// index, until the bond exits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -833,6 +833,10 @@ msgstr "自动见证已开启。{}。"
 msgid "Auto attest is on. {}."
 msgstr "自动见证已开启。{}。"
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "自动见证已开启。请勿在两台电脑上同时运行此钱包。"
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "正在准备票据"

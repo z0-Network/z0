@@ -833,6 +833,10 @@ msgstr "Автоатестація ввімкнена. {}."
 msgid "Auto attest is on. {}."
 msgstr "Автоатестація ввімкнена. {}."
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr "Автоатестація ввімкнена. Не запускайте цей гаманець на двох комп'ютерах одночасно."
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr "Підготовка його ноти"

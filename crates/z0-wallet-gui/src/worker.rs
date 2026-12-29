@@ -238,6 +238,9 @@ struct Open {
 /// background merges, which pay this wallet alone; every action the user starts still needs
 /// the passphrase.
 #[derive(Clone)]
+/// Shown once, when auto attest turns itself on for a wallet with a stake.
+pub const ATTEST_NOTICE: &str = "Auto attest is on. Don't run this wallet on two computers at the same time.";
+
 struct Held {
     keys: Arc<z0_wallet::WalletKeys>,
     check: [u8; 32],
@@ -431,6 +434,8 @@ pub struct Core {
     /// The staking daemon (auto-attest), independent of the open wallet.
     daemon: Option<StakingDaemon>,
     daemon_status: DaemonStatus,
+    /// Auto attest turned itself on: the notice goes out with the next tick.
+    attest_notice: bool,
     daemon_due: Option<Instant>,
     daemon_poll: Duration,
     /// Whether the daemon runs, for the UI thread (Quit warns then).
@@ -658,6 +663,7 @@ impl Core {
             last_activity: None,
             daemon: None,
             daemon_status: DaemonStatus::default(),
+            attest_notice: false,
             daemon_due: None,
             daemon_poll: Duration::from_secs(10),
             attesting: Arc::new(AtomicBool::new(false)),
@@ -765,6 +771,7 @@ impl Core {
         let o = self.open.as_mut().ok_or_else(|| WalletError::Format("no wallet is open".into()))?;
         let key = stake::keystore_key(&mut o.wallet)?;
         o.wallet.staking_mut().auto_attest = true;
+        o.wallet.staking_mut().auto_attest_off = false;
         o.wallet.save(&o.path)?;
         let chain = o.wallet.chain_id();
         let mut rpc = self.provider.connect(&self.settings.node)?;
@@ -775,6 +782,24 @@ impl Core {
         self.daemon_due = Some(now);
         self.attesting.store(true, Ordering::Relaxed);
         Ok(format!("Auto attest is on. {}.", start.note))
+    }
+
+    /// Turn auto attest on for a wallet with a stake whose user never turned it off. `None`
+    /// when that is not the case, or with a node that staking does not use.
+    fn default_attest(&mut self, now: Instant) -> Option<Result<(), WalletError>> {
+        let o = self.open.as_ref()?;
+        let st = o.wallet.staking();
+        if self.daemon.is_some() || st.auto_attest || st.auto_attest_off || stake::staked(&o.wallet) == 0 || self.refuse_public_staking().is_err() {
+            return None;
+        }
+        let keys = self.held.as_ref()?.keys.clone();
+        let o = self.open.as_mut()?;
+        if !stake::keystore_path(&o.path).exists() {
+            if let Err(e) = stake::rebuild_keystore(&mut o.wallet, &keys, &o.path) {
+                return Some(Err(e));
+            }
+        }
+        Some(self.start_daemon(now).map(|_| self.attest_notice = true))
     }
 
     fn stop_daemon(&mut self) {
@@ -1033,6 +1058,10 @@ impl Core {
             self.prep = None;
             out.push(Event::StakePrep(String::new()));
         }
+        if r.is_ok() {
+            let _ = self.default_attest(Instant::now());
+            out.extend(self.stake_event());
+        }
         let result = match r {
             Ok(made) => Ok(match (made.len(), self.daemon.is_some()) {
                 (1, true) => "1 bond submitted.".to_string(),
@@ -1184,7 +1213,10 @@ impl Core {
             out.push(Event::QueueHeld(true));
         }
         if !auto || self.daemon.is_some() {
-            return String::new();
+            return match self.default_attest(now) {
+                Some(Err(e)) => format!(" Auto attest could not start: {e}."),
+                _ => String::new(),
+            };
         }
         match self.start_daemon(now) {
             Ok(_) => " Auto attest resumed.".into(),
@@ -2445,6 +2477,7 @@ impl Core {
                 self.stop_daemon();
                 if let Some(o) = self.open.as_mut() {
                     o.wallet.staking_mut().auto_attest = false;
+                    o.wallet.staking_mut().auto_attest_off = true;
                     let _ = o.wallet.save(&o.path);
                 }
                 out.extend(self.stake_event());
@@ -2657,6 +2690,9 @@ impl Core {
         self.poll_tidy(now, &mut out);
         self.poll_merges(&mut out);
         self.poll_stake(&mut out);
+        if std::mem::take(&mut self.attest_notice) {
+            out.push(Event::Done { op: Op::Stake, result: Ok(ATTEST_NOTICE.into()) });
+        }
         self.auto_lock(now, &mut out);
         self.step_daemon(now, &mut out);
         self.check_local(now, &mut out);

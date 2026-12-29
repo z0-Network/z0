@@ -832,6 +832,10 @@ msgstr ""
 msgid "Auto attest is on. {}."
 msgstr ""
 
+#: src/worker.rs
+msgid "Auto attest is on. Don't run this wallet on two computers at the same time."
+msgstr ""
+
 #: src/worker.rs:669
 msgid "Preparing its note"
 msgstr ""
