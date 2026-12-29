@@ -13,23 +13,24 @@
 #   z0-<version>-x86_64-windows-gnu.zip      z0d z0-wallet z0-wallet-rpc z0-voter z0-explorer pa2-prover
 #                                            sa2-prover z0-miner z0-stratum-cpu (.exe)
 #
-# Both also get z0-verify-release when release-tools sits next to project. pa2-prover and
-# sa2-prover come with -avx2 and -avx512 builds beside them.
+# The pool and miner binaries are included when the pool source sits next to this repository, and
+# z0-verify-release when release-tools does. pa2-prover and sa2-prover come with -avx2 and
+# -avx512 builds beside them.
 #
 # Inside each archive: bin/, README.md (quickstart: node, exchange wallet RPC, mining),
 # network/README.txt (the main profile: ports, the genesis bundle every node needs), examples/,
 # systemd/ (Linux), LICENSE, THIRD_PARTY_NOTICES.md, BUILDINFO and SHA256SUMS over every file.
 #
-# Layout expected (docs/deployment.md 3.0): <root>/project (this tree, best a `git archive`
-# export so uncommitted work never ships), and next to it the sibling sources named by path
-# dependencies: pool, payment-air, stake-air, zk-backend-m5, openvm, vendor/quantus-chain and
-# vendor/quantus-miner.
+# Everything but the pool builds from this repository (crates/, circuits/, stark-backend/), best
+# from a `git archive` export so uncommitted work never ships. The pool is a repository of its
+# own: <root>/pool, which reads this one as <root>/project and needs <root>/vendor/quantus-miner.
 #
 # Options:
 #   --targets "<list>"   linux, windows (default: both)
 #   --out <dir>          output directory (default <root>/release-out)
-#   --root <dir>         directory holding project and its siblings (default: parent of project)
-#   --target-dir <dir>   cargo target directory shared by the three workspaces
+#   --root <dir>         directory holding pool/ and release-tools/ (default: parent of this
+#                        repository)
+#   --target-dir <dir>   cargo target directory shared by the workspaces
 #                        (default <root>/target-release)
 #   --network <dir>      a network bundle to ship in network/: genesis.json, payment-suites/,
 #                        stake-suites/ (from the genesis ceremony). Before the ceremony the
@@ -57,7 +58,7 @@
 #                        BUILDINFO. When project is a git checkout its HEAD is used as well.
 #
 # Features: z0d is built with pqzk alone (the verifiers main requires). Never dev-stake-native
-# or test-hooks (docs/deployment.md 3.0). The built z0d is asked
+# or test-hooks. The built z0d is asked
 # (`z0d capabilities`) and a build without proof checking is not packaged.
 # The Windows build is a cross build with mingw-w64 (x86_64-w64-mingw32-gcc and the
 # x86_64-pc-windows-gnu rustup target).
@@ -86,7 +87,7 @@ while [ $# -gt 0 ]; do
         --no-build) BUILD=0; shift ;;
         --fetch) FETCH=1; shift ;;
         --one-day) ONE_DAY=1; shift ;;
-        -h|--help) sed -n '2,59p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,64p' "$0"; exit 0 ;;
         *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -114,14 +115,19 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 export SOURCE_DATE_EPOCH
 
-need() { [ -e "$ROOT/$1" ] || { echo "build.sh: missing $ROOT/$1 (see the layout in the header)" >&2; exit 2; }; }
-need project/crates/z0-node
-need payment-air/Cargo.toml
-need stake-air/Cargo.toml
-need zk-backend-m5/Cargo.toml
-need openvm
-need vendor/quantus-chain/qpow-math
-[ "$POOL" = 0 ] || { need pool/Cargo.toml; need vendor/quantus-miner; }
+need() { [ -e "$1" ] || { echo "build.sh: missing $1 (see the layout in the header)" >&2; exit 2; }; }
+need "$PROJECT/crates/z0-node"
+need "$PROJECT/circuits/payment-air/pqzk/Cargo.toml"
+need "$PROJECT/circuits/stake-air/pqzk/Cargo.toml"
+need "$PROJECT/stark-backend/Cargo.toml"
+if [ "$POOL" = 1 ] && [ ! -f "$ROOT/pool/Cargo.toml" ]; then
+    echo "build.sh: no $ROOT/pool, packaging without the pool and miner binaries" >&2
+    POOL=0
+fi
+if [ "$POOL" = 1 ]; then
+    need "$ROOT/vendor/quantus-miner"
+    [ "$ROOT/project" -ef "$PROJECT" ] || { echo "build.sh: the pool builds against $ROOT/project, which is not $PROJECT" >&2; exit 2; }
+fi
 if [ -n "$NETWORK" ]; then
     [ -s "$NETWORK/genesis.json" ] || [ -d "$NETWORK/payment-suites" ] || [ -d "$NETWORK/stake-suites" ] ||
         { echo "build.sh: $NETWORK has no genesis.json and no suite keys" >&2; exit 2; }
@@ -184,16 +190,16 @@ for s in "$ROOT"/* "$ROOT"/vendor/*; do
     real="$(realpath "$s")"
     [ "$real" = "$s" ] || RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$real=/z0/${s#$ROOT/}"
 done
-export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$ROOT=/z0"
+export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$ROOT=/z0 --remap-path-prefix=$PROJECT=/z0/project"
 
 cargo_build() { # <manifest dir> <triple> <cargo args...>
     local dir="$1" triple="$2"; shift 2
     echo "== $(date -u +%FT%TZ) cargo build ($dir, $triple): $*" | tee -a "$LOG"
     local rc=0 mark
     mark="$(wc -l < "$LOG")"
-    if [ "$FETCH" = 1 ]; then (cd "$ROOT/$dir" && cargo fetch --locked --target "$triple") >> "$LOG" 2>&1 || rc=$?; fi
+    if [ "$FETCH" = 1 ]; then (cd "$dir" && cargo fetch --locked --target "$triple") >> "$LOG" 2>&1 || rc=$?; fi
     [ "$rc" != 0 ] ||
-        (cd "$ROOT/$dir" && cargo build --release --locked --offline --target "$triple" --target-dir "$TARGET_DIR" "$@") >> "$LOG" 2>&1 || rc=$?
+        (cd "$dir" && cargo build --release --locked --offline --target "$triple" --target-dir "$TARGET_DIR" "$@") >> "$LOG" 2>&1 || rc=$?
     tail -n +"$((mark + 1))" "$LOG" | grep -E "^error|Finished" | head -20 || true
     if [ "$rc" != 0 ]; then
         echo "build.sh: cargo build failed in $dir for $triple (exit $rc, see $LOG)" >&2
@@ -205,26 +211,26 @@ if [ "$BUILD" = 1 ]; then
     for t in $TARGETS; do
         triple="$(triple_of "$t")"
         # z0d on its own: built together with the other packages it loses the pqzk feature.
-        cargo_build project "$triple" -p z0-node --features "$ZFEAT" --bin z0d
+        cargo_build "$PROJECT" "$triple" -p z0-node --features "$ZFEAT" --bin z0d
         bargs=(); for b in $(project_bins); do [ "$b" = z0d ] || bargs+=(--bin "$b"); done
-        cargo_build project "$triple" -p z0-wallet -p z0-explorer "${WFEAT[@]}" "${bargs[@]}"
+        cargo_build "$PROJECT" "$triple" -p z0-wallet -p z0-explorer "${WFEAT[@]}" "${bargs[@]}"
         if [ "$POOL" = 1 ]; then
             bargs=(); for b in $(pool_bins "$t"); do bargs+=(--bin "$b"); done
-            cargo_build pool "$triple" "${PFEAT[@]}" "${bargs[@]}"
+            cargo_build "$ROOT/pool" "$triple" "${PFEAT[@]}" "${bargs[@]}"
         fi
         if [ "$PROVER" = 1 ]; then
-            cargo_build payment-air/pqzk "$triple" -p payment-air --bin pa2-prover
-            cargo_build stake-air/pqzk "$triple" --bin sa2-prover
+            cargo_build "$PROJECT/circuits/payment-air/pqzk" "$triple" -p payment-air --bin pa2-prover
+            cargo_build "$PROJECT/circuits/stake-air/pqzk" "$triple" --bin sa2-prover
             # The same provers with AVX2, and for x86-64-v4 (AVX-512); the fastest the CPU has proves.
             for v in "avx2:-C target-feature=+avx2" "avx512:-C target-cpu=x86-64-v4"; do
                 TARGET_DIR="$TARGET_DIR/${v%%:*}" RUSTFLAGS="$RUSTFLAGS ${v#*:}" \
-                    cargo_build payment-air/pqzk "$triple" -p payment-air --bin pa2-prover
+                    cargo_build "$PROJECT/circuits/payment-air/pqzk" "$triple" -p payment-air --bin pa2-prover
                 TARGET_DIR="$TARGET_DIR/${v%%:*}" RUSTFLAGS="$RUSTFLAGS ${v#*:}" \
-                    cargo_build stake-air/pqzk "$triple" --bin sa2-prover
+                    cargo_build "$PROJECT/circuits/stake-air/pqzk" "$triple" --bin sa2-prover
             done
         fi
         if [ "$VERIFY" = 1 ]; then
-            cargo_build release-tools/z0-verify-release "$triple" --bin z0-verify-release
+            cargo_build "$ROOT/release-tools/z0-verify-release" "$triple" --bin z0-verify-release
         fi
     done
 fi
@@ -237,7 +243,7 @@ if [ "$BUILD" = 1 ] && [ -n "$NETWORK" ]; then
     done
     if [ "${#pkgs[@]}" -gt 0 ]; then
         host="$(triple_of linux)"
-        cargo_build project/packaging/tools/suite-params "$host" --bin suite-params
+        cargo_build "$PROJECT/packaging/tools/suite-params" "$host" --bin suite-params
         echo "== suite-params: ${#pkgs[@]} key packages" | tee -a "$LOG"
         "$TARGET_DIR/$host/release/suite-params" "${pkgs[@]}" >> "$LOG" 2>&1 ||
             { echo "build.sh: a shipped key misses the security target or its manifest (see $LOG)" >&2; exit 1; }

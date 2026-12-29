@@ -35,7 +35,7 @@
 # On a CPU with AVX2, pa2-prover (either build) hands its proofs to pa2-prover-cuda when that
 # build finds a usable NVIDIA GPU, and proves on the CPU otherwise (no card, no driver,
 # --device cpu). The Linux CUDA build is made here when nvcc is on PATH; the Windows one needs
-# MSVC, so it is built on Windows with payment-air/gpu/pqzk/build-windows.cmd and given with
+# MSVC, so it is built on Windows with circuits/payment-air/gpu/pqzk/build-windows.cmd and given with
 # --pa2-cuda. CUDA_ARCH lists the GPU generations it runs on (default 75,86,89,120: RTX 20, 30,
 # 40 and 50 series).
 #
@@ -65,7 +65,7 @@
 #   --target-dir <dir>      cargo target directory for all three workspaces [CARGO_TARGET_DIR]
 #   --pa2-cuda <file>       a prebuilt pa2-prover-cuda for the target [Z0_PA2_CUDA]
 #   --no-gpu                ship without pa2-prover-cuda [Z0_NO_GPU=1]
-# The sibling sources payment-air, stake-air and zk-backend-m5 sit next to project.
+# The circuits build from circuits/ and the proof engine from stark-backend/.
 #
 # Release gate: before building, cargo must resolve z0d with pqzk and the Keccak GKR suite and
 # pa2-prover with keccak-gkr, and neither them nor the GUI with one-day, test-hooks or the
@@ -74,8 +74,7 @@
 # and on Linux `z0d capabilities` must name the pqzk build. Any mismatch stops the build.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../.." && pwd)
-sib=$(cd "$root/.." && pwd)
+root=$(cd "$here/../.." && pwd -P)
 cd "$root"
 
 os="${1:-}"
@@ -133,12 +132,7 @@ SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct 2>/
 export SOURCE_DATE_EPOCH
 
 # Build-host paths stay out of the binaries. The last matching prefix wins, widest first.
-remap="$HOME=/build ${RUSTUP_HOME:-$HOME/.rustup}=/rustup ${CARGO_HOME:-$HOME/.cargo}=/cargo $sib=/z0"
-for s in "$sib"/*; do
-    real="$(realpath "$s")"
-    [ "$real" = "$s" ] || remap="$remap $real=/z0/${s#$sib/}"
-done
-remap="$remap $tdir=/target"
+remap="$HOME=/build ${RUSTUP_HOME:-$HOME/.rustup}=/rustup ${CARGO_HOME:-$HOME/.cargo}=/cargo $root=/z0/project $tdir=/target"
 rf= cf=
 for m in $remap; do rf="$rf --remap-path-prefix=$m" cf="$cf -ffile-prefix-map=$m"; done
 export RUSTFLAGS="${RUSTFLAGS:-}$rf" CFLAGS="${CFLAGS:-}$cf" CXXFLAGS="${CXXFLAGS:-}$cf"
@@ -189,10 +183,10 @@ check_features() {
     refuse_features "$tree" z0d
     tree=$(cargo tree --locked -e no-dev --target "$1" -p z0-wallet-gui --prefix none -f '{p}|{f}')
     refuse_features "$tree" z0-wallet-gui
-    tree=$(cd "$sib/payment-air/pqzk" && cargo tree --locked -e no-dev --target "$1" -p payment-air --prefix none -f '{p}|{f}')
+    tree=$(cd "$root/circuits/payment-air/pqzk" && cargo tree --locked -e no-dev --target "$1" -p payment-air --prefix none -f '{p}|{f}')
     want_feature "$tree" payment-air keccak-gkr pa2-prover
     refuse_features "$tree" pa2-prover
-    tree=$(cd "$sib/stake-air/pqzk" && cargo tree --locked -e no-dev --target "$1" -p stake-air --prefix none -f '{p}|{f}')
+    tree=$(cd "$root/circuits/stake-air/pqzk" && cargo tree --locked -e no-dev --target "$1" -p stake-air --prefix none -f '{p}|{f}')
     refuse_features "$tree" sa2-prover
 }
 want_feature() {
@@ -261,19 +255,19 @@ archive_sums() {
 # z0d and the two provers for target $1.
 build_tools() {
     cargo build --release --locked -p z0-node --features "$zfeat" --bin z0d --target "$1"
-    (cd "$sib/payment-air/pqzk" && cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
-    (cd "$sib/stake-air/pqzk" && cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
+    (cd "$root/circuits/payment-air/pqzk" && cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
+    (cd "$root/circuits/stake-air/pqzk" && cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
     case "$1" in x86_64-*) ;; *) return ;; esac
     # Same source with AVX2 field arithmetic, in its own target directory: about twice as fast.
-    (cd "$sib/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
-    (cd "$sib/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
+    (cd "$root/circuits/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
+    (cd "$root/circuits/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
     # And for x86-64-v4 (AVX-512) on the CPUs that have it, not on Intel Macs.
     if [ "$os" != macos ]; then
-        (cd "$sib/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
-        (cd "$sib/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
+        (cd "$root/circuits/payment-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p payment-air --bin pa2-prover --target "$1")
+        (cd "$root/circuits/stake-air/pqzk" && RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v4" CARGO_TARGET_DIR="$tdir/avx512" cargo build --release --locked -p stake-air --bin sa2-prover --target "$1")
     fi
     if [ "$no_gpu" = 1 ] || [ -n "$pa2_cuda" ] || [ "$os" = macos ]; then return; fi
-    (cd "$sib/payment-air/gpu/pqzk" && CUDA_ARCH="${CUDA_ARCH:-75,86,89,120}" RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked --bin pa2-prover-cuda --target "$1")
+    (cd "$root/circuits/payment-air/gpu/pqzk" && CUDA_ARCH="${CUDA_ARCH:-75,86,89,120}" RUSTFLAGS="$RUSTFLAGS -C target-feature=+avx2" CARGO_TARGET_DIR="$tdir/avx2" cargo build --release --locked --bin pa2-prover-cuda --target "$1")
     pa2_cuda="$tdir/avx2/$1/release/pa2-prover-cuda"
 }
 

@@ -12,7 +12,7 @@
 #
 # Options:
 #   --bins "<list>"  binaries to build (z0d, z0-wallet, z0-wallet-rpc, z0-explorer)
-#   --rev <rev>      git revision of `project` to build (default HEAD)
+#   --rev <rev>      git revision of this repository to build (default HEAD)
 #   --work <dir>     scratch directory (default: $TMPDIR or /tmp, z0-repro.<pid>); must not exist
 #   --keep           keep the scratch directory (source trees and binaries; targets are always
 #                    removed after their binaries are copied out, to bound disk use)
@@ -20,12 +20,6 @@
 # Environment:
 #   Z0_TOOLCHAIN       rustup toolchain to use when the project has no rust-toolchain file
 #   SOURCE_DATE_EPOCH  defaults to the commit time of --rev
-#
-# Layout expected (as on the build hosts): <root>/project (this repository), and next to it the
-# siblings named by path dependencies: vendor/quantus-chain (compiled: qpow-math), and
-# payment-air, stake-air, zk-backend-m5, openvm (manifests only: they back optional features
-# that the default CPU binaries do not enable). quantus-chain is exported from its own git HEAD; the manifest-only
-# siblings are symlinked read-only.
 #
 # Reproducibility measures: --locked --offline (the committed Cargo.lock, no network), a fixed
 # toolchain, SOURCE_DATE_EPOCH, TZ=UTC, LC_ALL=C, umask 022, CARGO_INCREMENTAL=0, no rustc
@@ -45,7 +39,7 @@ while [ $# -gt 0 ]; do
         --rev) REV="$2"; shift 2 ;;
         --work) WORK="$2"; shift 2 ;;
         --keep) KEEP=1; shift ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -105,13 +99,8 @@ trap cleanup EXIT
 
 prepare_tree() {
     local dir="$1"
-    mkdir -p "$dir/project" "$dir/vendor/quantus-chain"
+    mkdir -p "$dir/project"
     git -C "$PROJECT" archive "$COMMIT" | tar -x -C "$dir/project"
-    git -C "$ROOT/vendor/quantus-chain" archive HEAD | tar -x -C "$dir/vendor/quantus-chain"
-    local s
-    for s in payment-air stake-air zk-backend-m5 openvm; do
-        if [ -e "$ROOT/$s" ]; then ln -s "$ROOT/$s" "$dir/$s"; fi
-    done
 }
 
 build_tree() {
