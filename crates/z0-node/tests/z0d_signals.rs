@@ -79,3 +79,41 @@ fn z0d_stops_cleanly_on_a_signal_and_when_its_parent_is_gone() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A program that ran z0d on pipes and died closes its standard input and stderr together.
+#[test]
+fn z0d_stops_when_its_parent_and_its_stderr_are_gone() {
+    let dir = std::env::temp_dir().join(format!("z0d-parent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for signal in [None, Some(libc::SIGTERM)] {
+        let (rpc, p2p) = (format!("127.0.0.1:{}", free_port()), format!("127.0.0.1:{}", free_port()));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_z0d"));
+        cmd.args(["--network", "dev", "--no-discovery", "--parent-stdin"]).arg(&dir).args([&rpc, &p2p]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut err = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("RPC on") {
+            line.clear();
+            assert!(err.read_line(&mut line).unwrap() > 0, "z0d did not start");
+        }
+        drop(err);
+        match signal {
+            // SAFETY: sends a signal to the child started above.
+            Some(s) => assert_eq!(unsafe { libc::kill(child.id() as i32, s) }, 0),
+            None => drop(child.stdin.take()),
+        }
+        let sent = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if sent.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("z0d still running 20 s after {signal:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status:?} after {signal:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

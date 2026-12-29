@@ -745,18 +745,19 @@ fn main() {
     }
     {
         let (node, net) = (node.clone(), net.clone());
+        use z0_node::signals::say;
         z0_node::signals::on_stop(move || {
             net.shutdown();
             // After a panic under the lock the state may be half updated: no checkpoint of it.
             let sound = !node.is_poisoned();
             let mut held = node.lock().unwrap_or_else(|e| e.into_inner());
             match sound.then(|| held.checkpoint_at_stop()) {
-                Some(Ok(true)) => eprintln!("z0d: checkpoint written at height {}", held.height()),
+                Some(Ok(true)) => say(format_args!("checkpoint written at height {}", held.height())),
                 Some(Ok(false)) => {}
-                Some(Err(e)) => eprintln!("z0d: checkpoint not written: {e}"),
-                None => eprintln!("z0d: checkpoint not written: the node stopped on an error"),
+                Some(Err(e)) => say(format_args!("checkpoint not written: {e}")),
+                None => say(format_args!("checkpoint not written: the node stopped on an error")),
             }
-            eprintln!("z0d: stopped");
+            say(format_args!("stopped"));
             std::process::exit(0);
         });
     }
