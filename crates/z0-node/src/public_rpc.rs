@@ -31,8 +31,9 @@
 //!   and `more: true` beyond, the blocks decoded without the node lock), and any answer above
 //!   [`PublicRpcConfig::max_response`] is refused;
 //! * time: headers within [`PublicRpcConfig::header_timeout`], the body at a rate of at least
-//!   [`PublicRpcConfig::min_body_rate`], every read and write stall at most
-//!   [`PublicRpcConfig::io_timeout`]; one request per connection (`Connection: close`).
+//!   [`PublicRpcConfig::min_body_rate`], the answer read as steadily ([`MIN_ANSWER_RATE`]), every
+//!   read and write stall at most [`PublicRpcConfig::io_timeout`]; one request per connection
+//!   (`Connection: close`).
 //!
 //! Plain HTTP only: for public use put it behind a TLS reverse proxy (nginx, caddy) and pass
 //! `--public-rpc-trust-proxy`, so the client address is taken from `X-Forwarded-For` /
@@ -606,19 +607,23 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             let _ = respond(&stream, 429, &json!({"error": "too many connections from this address"}), &[("Retry-After", "1".into())]);
             continue;
         }
-        let s = shared.clone();
-        let spawned = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(CONNECTION_STACK).spawn(move || {
-            connection(&s, stream, client.is_some());
-            s.connections.fetch_sub(1, Ordering::SeqCst);
-            if let Some(key) = client {
-                s.limiter.disconnect(key);
-            }
-        });
-        if spawned.is_err() {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
-            if let Some(key) = client {
-                shared.limiter.disconnect(key);
-            }
+        // Dropped with the closure when the thread does not start.
+        let place = Place { shared: shared.clone(), client };
+        let _ = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(CONNECTION_STACK).spawn(move || connection(&place.shared, stream, place.client.is_some()));
+    }
+}
+
+/// A connection's place in the listener's and its client's count, given back when dropped.
+struct Place {
+    shared: Arc<Shared>,
+    client: Option<ClientKey>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.shared.connections.fetch_sub(1, Ordering::SeqCst);
+        if let Some(key) = self.client {
+            self.shared.limiter.disconnect(key);
         }
     }
 }
@@ -627,8 +632,10 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 /// on it.
 const CONNECTION_STACK: usize = 2 * 1024 * 1024;
 
-/// The slowest an answer may be read, in bytes a second, once [`ANSWER_GRACE`] is over.
+/// The slowest an answer may be read, in bytes a second: over every [`ANSWER_WINDOW`], and over
+/// the whole answer once [`ANSWER_GRACE`] is over.
 const MIN_ANSWER_RATE: u64 = 32 * 1024;
+const ANSWER_WINDOW: Duration = Duration::from_secs(30);
 const ANSWER_GRACE: Duration = Duration::from_secs(30);
 
 static ACCEPT_FAILED: crate::fds::Every = crate::fds::Every::new(Duration::from_secs(60));
@@ -669,22 +676,38 @@ fn respond_text(mut stream: &TcpStream, code: u16, body: &str, extra: &[(&str, S
     stream.flush()
 }
 
-/// `write_all` with one deadline for all of `bytes`: a client that reads a little now and
-/// then does not hold an answer and its thread for as long as it likes.
-fn write_until(mut stream: &TcpStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+/// `write_all` with one deadline for all of `bytes`, at [`MIN_ANSWER_RATE`] or faster: a client
+/// that reads a little now and then does not hold an answer and its thread until the deadline.
+fn write_until(stream: &TcpStream, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    write_paced(stream, bytes, deadline, ANSWER_WINDOW, MIN_ANSWER_RATE * ANSWER_WINDOW.as_secs())
+}
+
+/// [`write_until`] where every `window` has to carry `least` bytes.
+fn write_paced(mut stream: &TcpStream, mut bytes: &[u8], deadline: Instant, window: Duration, least: u64) -> std::io::Result<()> {
     let late = || std::io::Error::new(std::io::ErrorKind::TimedOut, "answer not read in time");
     let usual = stream.write_timeout()?;
+    let (mut from, mut sent) = (Instant::now(), 0u64);
     let mut write = || -> std::io::Result<()> {
         while !bytes.is_empty() {
+            let now = Instant::now();
+            if now.duration_since(from) >= window {
+                if sent < least {
+                    return Err(late());
+                }
+                (from, sent) = (now, 0);
+            }
             // One write waits no longer than what is left of the deadline.
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 return Err(late());
             }
             stream.set_write_timeout(Some(usual.map_or(left, |u| u.min(left))))?;
             match stream.write(&bytes[..bytes.len().min(WRITE_CHUNK)]) {
                 Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                Ok(n) => bytes = &bytes[n..],
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    sent += n as u64;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && Instant::now() >= deadline => return Err(late()),
                 Err(e) => return Err(e),
@@ -1025,6 +1048,54 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         drop(server);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_read_too_slowly_ends_long_before_its_deadline() {
+        let run = |pause: Duration| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            server.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                while client.read(&mut buf).is_ok_and(|n| n > 0) {
+                    std::thread::sleep(pause);
+                }
+            });
+            let started = Instant::now();
+            let done = write_paced(&server, &vec![b'x'; 64 << 20], started + Duration::from_secs(60), Duration::from_millis(500), 8 << 20);
+            let took = started.elapsed();
+            assert_eq!(server.write_timeout().unwrap(), Some(Duration::from_secs(5)));
+            drop(server);
+            reader.join().unwrap();
+            (done, took)
+        };
+        // Never idle for long, but far below the rate.
+        let (done, took) = run(Duration::from_millis(50));
+        assert!(done.unwrap_err().to_string().contains("not read in time"));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        run(Duration::ZERO).0.unwrap();
+    }
+
+    #[test]
+    fn a_connection_gives_its_place_back_when_its_thread_panics() {
+        let dir = std::env::temp_dir().join(format!("z0public-unit-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = Arc::new(Mutex::new(Node::open_with(&dir, crate::NetworkParams::dev(1_700_000_000)).unwrap().0));
+        let cfg = PublicRpcConfig { max_connections_per_ip: 1, ..PublicRpcConfig::default() };
+        let shared = Arc::new(Shared { node, net: None, limiter: Limiter::new(cfg.clone()), cfg, connections: AtomicUsize::new(1), large: AtomicUsize::new(0) });
+        let key = ClientKey::of("192.0.2.1".parse().unwrap());
+        assert!(shared.limiter.connect(key) && !shared.limiter.connect(key));
+        let place = Place { shared: shared.clone(), client: Some(key) };
+        let ended = std::thread::spawn(move || {
+            let _place = place;
+            panic!("a request handler failed");
+        });
+        assert!(ended.join().is_err());
+        assert_eq!(shared.connections.load(Ordering::SeqCst), 0);
+        assert!(shared.limiter.connect(key));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
