@@ -51,6 +51,7 @@ Staking is less private than payments. A bond's owner and the notes that funded 
 5. A staker with an unusual set of denominations can be recognised across key periods by that set.
 6. The eligible weight, the registered weight and the participation per checkpoint are public totals.
 7. Session-key registrations stay unlinkable. Bond forfeiture for double and surround votes (`bond_forfeit`) is off; turned on, it would make one bond's registrations, its unbond request and its exit linkable.
+8. A wallet that stakes through a public node shows that node more than the chain does. Before it submits anything it asks for the vote nullifiers of all its bonds and for its weekly registration nullifiers, and it names its voting key ids when it reads its participation. The node's operator can therefore tie one client address to the wallet's bonds, weekly keys and claims, epoch after epoch. None of this is on chain. A wallet with its own node, or one that reaches the public node through Tor, does not have this exposure.
 
 ## Public by design: supply, rewards, development share, staking totals
 

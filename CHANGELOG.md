@@ -44,8 +44,9 @@ are bound to the release.
 - Staking: claims for an epoch stay open for seven epochs from block 60,480, so a wallet
   opened once a week can still claim every day of it.
 - Staking: from block 63,360 (epoch 22) a claim is paid for the finality votes behind it,
-  counted from block 60,480. The attestation names one voting key, registered for a bond of the
-  same denomination as the claiming one; a key of another denomination does not back the claim.
+  counted from block 60,480. The attestation names one voting key, and the
+  votes that key cast for a bond of the claiming bond's denomination are the ones counted; a vote
+  for a bond of another denomination does not back the claim.
   The reward is at most the full share times the fraction of the epoch's key periods in which
   that key voted: all of them for the whole reward, none for nothing. A bond whose keys cast no
   vote in an epoch has nothing to claim for it. Stakers that stay online, by wallet or voter,
@@ -85,7 +86,7 @@ are bound to the release.
 - Node: a finality vote for the last possible slot is refused like any other invalid vote.
 - Node: a proof that names more empty vectors than a proof can hold, or trace heights above the
   bound of its key, is refused when it is decoded. A proof check that panics counts as failed.
-- Node: `getparticipation` answers for any epoch number.
+- Node: `getparticipation` refuses an epoch number out of range instead of failing.
 - Node: a restart after block 60,480 starts from the checkpoint again; the checkpoint keeps the
   staking budgets of the seven open epochs.
 - Node: announced transactions that nobody sends no longer fill the request table. One peer
@@ -147,6 +148,11 @@ are bound to the release.
 - RPC: `getstakepool` lists the pooled stake transactions with kind, size and stem state, and
   the number of pooled votes.
 - Wallet: `z0-wallet header-start` writes the checked header state a new wallet starts from.
+- Wallet: auto attest turns itself on for a wallet with an active stake, at sign-in and after
+  a stake, with a notice shown once: "Auto attest is on. Don't run this wallet on two computers
+  at the same time." Turned off in the wallet, it stays off. The skipped epoch after a restore
+  or a move to another folder stays.
+- Wallet: the built-in node ends with the wallet, however the wallet ends.
 
 ## [2.1.0] - 2026-12-25
 
