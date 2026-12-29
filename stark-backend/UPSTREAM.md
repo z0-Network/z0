@@ -28,6 +28,7 @@ default, so a build without them behaves like the base.
 | `crates/cuda-backend` | GPU prover for the PQ and zero-knowledge configurations |
 | `crates/z0-recursion` | AIRs for verifying a proof inside a proof: the epoch root circuits, their trees and the epoch key package (z0d verifies roots under the pinned main package) |
 | `vendor/p3-baby-bear`, `vendor/p3-monty-31` | Plonky3 0.4.3 with the BabyBear^6 and BabyBear^10 extensions behind the feature `z0-pq-ext` (MIT or Apache-2.0, as upstream) |
+| `vendor/p3-field` | Plonky3 0.4.3 with packed BabyBear^10 products in `src/extension/binomial_extension.rs`, without its tests (MIT or Apache-2.0, as upstream) |
 | `bench/` | benchmark harnesses and recorded results |
 
 The parameters and their security estimate are described in the z0 repository
