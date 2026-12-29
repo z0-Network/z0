@@ -290,6 +290,8 @@ fn gkr_suite_verifies_each_shape_with_its_circuit() {
     for (_, a, proofs) in &cases {
         let e = w.verify(&a.fields.statement, &proofs[1].0, &a.fields.context).unwrap_err();
         assert!(e.contains("circuit of this shape"), "{e}");
+        // the key is still there for another try
+        assert_eq!(w.verify(&a.fields.statement, &proofs[1].0, &a.fields.context).unwrap_err(), e);
     }
 
     // a key of the circuit whose Keccak links are not its sponges
