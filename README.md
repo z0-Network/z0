@@ -10,7 +10,7 @@ checkpoints that make blocks final.
 
 This repository holds the node `z0d`, the consensus and ledger crates, the wallet core with its
 command line, RPC server and desktop GUI, and the block explorer. The payment and stake circuits
-(`payment-air`, `stake-air`) and the proof engine fork (`zk-backend-m5`, a fork of
+(`payment-air`, `stake-air`) and the proof engine (a fork of
 openvm-stark-backend) are in `circuits/` and `stark-backend/`.
 
 The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC. The open questions

@@ -113,7 +113,7 @@ For each party: what the code lets it do, and what it cannot do.
 
 1. Users run binaries built by the project. Releases carry SHA-256 checksum files served from the same place as the binaries. There are no signatures and no second builder.
 2. A compromised build host or dependency can ship arbitrary code to every user who installs that release.
-3. Building from source needs the sibling circuit repositories and the `pqzk` feature. A z0d built without it refuses to start on main.
+3. Building z0d for main or test from source needs the `pqzk` feature. A z0d built without it refuses to start on main.
 
 ## 5. Out of scope
 

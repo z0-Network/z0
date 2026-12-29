@@ -18,7 +18,7 @@ Hashing is SHA3 and SHAKE. The differential tests against the native checker are
 |---|---|
 | `src/` | the AIRs, the payment program per shape, the prover, the suite verifier |
 | `src/bin/pa2-prover.rs` | the wallet prover (one-shot and `serve` mode) |
-| `zk/`, `pqzk/` | the same circuits in the zero-knowledge PQ128 configuration of the `zk-backend-m5` fork |
+| `zk/`, `pqzk/` | the same circuits in the zero-knowledge PQ128 configuration of the fork in `stark-backend/` |
 | `range/` | the range checker and bitwise lookup used by the AIRs |
 | `gpu/` | CUDA builds of the prover and benchmarks |
 | `tests/` | differential tests against the native relation, mutation tests of the verifier path |
@@ -26,7 +26,7 @@ Hashing is SHA3 and SHAKE. The differential tests against the native checker are
 
 ## Build
 
-The crate expects the z0 repository and the `zk-backend-m5` fork as siblings of this checkout.
+The crate builds inside the z0 repository, against `crates/` and `stark-backend/`.
 
 ```
 cargo build --release --locked --bin pa2-prover

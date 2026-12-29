@@ -1,7 +1,7 @@
 # GPU bench (Windows, local only)
 
-Built on Windows from a copy of the sibling checkouts (nvcc cannot build from a UNC path; the
-crate depends on this repo by relative path). Same setup as payment-air `gpu/README.md`: CUDA
+Built on Windows from a copy of the z0 repository on a Windows drive (nvcc cannot build from a
+UNC path). Same setup as payment-air `gpu/README.md`: CUDA
 13.2 + MSVC on Windows, the MSVC compat shim of `%USERPROFILE%\z0-gpu-bench\compat`, and the bench shares
 `%USERPROFILE%\z0-gpu-bench\target` (the CUDA kernels of openvm-cuda-backend v2.1.0 are reused,
 only stake-air and this crate compile: about 2 minutes, no extra GB on C:).

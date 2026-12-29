@@ -1,6 +1,6 @@
 # stake-air-zk: stake-air's sources (../src) in the zero-knowledge configuration (stake suite
 # SA2-PQZK), built on payment-air-zk and the z0 fork's stark-backend (snapshot
-# ../../zk-backend-m5) rather than by patching the upstream git source, so z0d can link stake-air
+# ../../../stark-backend) rather than by patching the upstream git source, so z0d can link stake-air
 # for both backends. Tests, examples and sa2-prover stay in pqzk/.
 [package]
 name = "stake-air-zk"

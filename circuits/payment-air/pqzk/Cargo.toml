@@ -1,5 +1,5 @@
 # Build workspace of suite PA2-D2-PQZK: payment-air with feature `pqzk`, the stark-backend git
-# source patched to the z0 fork (snapshot of 5b28f50 in ../../zk-backend-m5; mainnet engine format
+# source patched to the z0 fork (snapshot of 5b28f50 in ../../../stark-backend; mainnet engine format
 # zk = pq128 + hiding-merkle + masking, plus shared-preprocessed and compact-proof),
 # BabyBear^10 from the fork-vendored Plonky3 crates. The default payment-air build (upstream
 # v2.1.0, suites PA2-D2 / PA2-V1) is unaffected.

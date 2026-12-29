@@ -1,6 +1,6 @@
 # Build workspace of stake suite SA2-PQZK: stake-air with feature `pqzk` (which selects
 # payment-air's `pqzk` configuration), the stark-backend git source patched to the z0 fork
-# (snapshot of 5b28f50 in ../../zk-backend-m5; mainnet engine format zk = pq128 + hiding-merkle +
+# (snapshot of 5b28f50 in ../../../stark-backend; mainnet engine format zk = pq128 + hiding-merkle +
 # masking, plus shared-preprocessed and compact-proof), BabyBear^10 from the fork-vendored Plonky3
 # crates. The default stake-air build (upstream v2.1.0, suite SA2-V1 / SA2-MAIN) is unaffected.
 #

@@ -59,7 +59,7 @@ Suggested reading order for a first review: `why-z0.md`, `privacy.md`, `threat-m
 |---|---|
 | [../README.md](../README.md) | requirements, build and test commands |
 | [../packaging/README.md](../packaging/README.md) | systemd units, archives, reproducible build, desktop packages |
-| [../packaging/windows/README.md](../packaging/windows/README.md) | Windows service notes |
+| [../packaging/windows/README.md](../packaging/windows/README.md) | data directory, stopping and firewall on Windows |
 | [../rust-toolchain.toml](../rust-toolchain.toml) | the pinned toolchain |
 
 ## Release
