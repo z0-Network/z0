@@ -222,6 +222,9 @@ offence's period and is relayed at once.
   period, its weight stays in the denominator, and it is listed in `getfinality.offences`.
 - Registration equivocation reveals the bond's stake secret. The bond leaves staking: its session
   keys are ejected, it attests and registers no more, and its coins return through a normal exit.
+  From block 60,480 its own voting places stop counting instead, for weekly keys as well, and
+  the keys are not ejected: a key that another bond registered too keeps voting for that bond.
+  From the same block a key has one place in a list for each bond size that registered it.
 - No coins are taken. Loss of the whole bond is implemented behind `bond_forfeit`, which is off.
   With it on, a registration names its bond through the bond's exit tag, evidence forfeits the
   bond, and kind 6 evidence may carry two registrations to prove a surround across key periods.

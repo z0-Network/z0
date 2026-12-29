@@ -62,6 +62,10 @@
 //!   request an unbond or exit, it joins the ended set from the next epoch (no more attestations
 //!   or registrations) and its weight leaves `W_elig`; every key it registered for the offence's
 //!   period or later is ejected. Nothing else is ever punished.
+//! * Places, from the first week with weekly keys ([`FinalityParams::places_at`]): a key
+//!   has one place in a list for each bond size that registered it, and a bond removed from
+//!   staking for a double attestation loses its own places while its keys stay. A key that
+//!   several bonds registered is not stopped by what one of them does.
 //! * A surround across key periods (the outer link of a later period, `s1 < s2 < t2 < t1`) is
 //!   signed by two session keys. Evidence for it carries both registrations and is accepted only
 //!   when both name the same bond (`bond_forfeit`). Unnamed registrations cannot be tied to one
@@ -379,6 +383,12 @@ impl FinalityParams {
     /// is; one registered in its own week votes from the next epoch.
     pub fn weekly_active_below(&self, q: u64, epoch_blocks: u64) -> u64 {
         q.saturating_mul(self.key_period_blocks) / epoch_blocks * epoch_blocks
+    }
+
+    /// Whether a block at `height` counts voting places by bond: a key once for each bond size
+    /// in a list, and a removed bond's places instead of its keys.
+    pub fn places_at(&self, height: u64) -> bool {
+        self.weekly_from.is_some_and(|w| height >= w)
     }
 
     /// First height whose blocks may hold weekly data: the start of the week before the first
@@ -883,17 +893,18 @@ pub(crate) struct FinalityStage {
     pub(crate) claimed: Vec<(u64, Digest64)>,
 }
 
-fn distinct<'a>(list: impl Iterator<Item = &'a Registration>) -> impl Iterator<Item = &'a Registration> {
+/// `list` with each key once, or with `by_size` once for each bond size that registered it.
+fn distinct<'a>(list: impl Iterator<Item = &'a Registration>, by_size: bool) -> impl Iterator<Item = &'a Registration> {
     let mut seen = HashSet::new();
-    list.filter(move |r| seen.insert(r.key_id))
+    list.filter(move |r| seen.insert((r.key_id, if by_size { r.denomination } else { 0 })))
 }
 
 impl FinalityState {
     /// The voters of period `period`: its own keys, then the keys of `week` registered below
-    /// the given height (each list without repeated keys), flagged weekly.
-    fn voters(&self, period: u64, week: Option<(u64, u64)>) -> Vec<(&Registration, bool)> {
-        let own = distinct(self.registrations.get(&period).into_iter().flatten()).map(|r| (r, false));
-        let weekly = week.into_iter().flat_map(|(w, below)| distinct(self.weekly.get(&w).into_iter().flatten().filter(move |r| r.height < below))).map(|r| (r, true));
+    /// the given height (each list without repeats, see [`distinct`]), flagged weekly.
+    fn voters(&self, period: u64, week: Option<(u64, u64)>, by_size: bool) -> Vec<(&Registration, bool)> {
+        let own = distinct(self.registrations.get(&period).into_iter().flatten(), by_size).map(|r| (r, false));
+        let weekly = week.into_iter().flat_map(|(w, below)| distinct(self.weekly.get(&w).into_iter().flatten().filter(move |r| r.height < below), true)).map(|r| (r, true));
         own.chain(weekly).collect()
     }
 
@@ -1132,9 +1143,13 @@ impl crate::Ledger {
     }
 
     /// Eject the session keys the bond of `secret` registered for the key period of `height`
-    /// or a later one: a bond removed from staking stops voting at once.
+    /// or a later one: a bond removed from staking stops voting at once. From the first week
+    /// with weekly keys the bond's places stop voting instead ([`Self::removed_places`]).
     pub(crate) fn stage_eject_bond_keys(&self, height: u64, secret: &z0_stake::StakeSecret, stage: &mut StakeStage) {
         let Some(p) = self.finality_params() else { return };
+        if p.places_at(height) {
+            return;
+        }
         let chain = self.params.chain_id;
         let current = p.period_of(height);
         let ours = |q: u64, r: &Registration| secret.vote_nullifier(&chain, r.epoch, &session_key_duty_id(q)) == r.vote_nullifier;
@@ -1211,13 +1226,41 @@ impl crate::Ledger {
     fn period_voters(&self, period: u64) -> Vec<(&Registration, bool)> {
         let l = self.stake_epoch_blocks();
         let week = self.voting_week(period).and_then(|w| Some((w, self.finality_params.as_ref()?.weekly_active_below(period, l))));
-        self.fin.voters(period, week)
+        let by_size = self.finality_params.as_ref().is_some_and(|p| p.places_at(period.saturating_mul(p.key_period_blocks)));
+        self.fin.voters(period, week, by_size)
+    }
+
+    /// Vote nullifiers of the places of `period` whose bond was removed from staking, in a
+    /// block at `height` from the first week with weekly keys on. Such a place votes no more; the key
+    /// registered there keeps every other place it has.
+    fn removed_places(&self, height: u64, period: u64, voters: &[(&Registration, bool)], staged: &[crate::stake::SlashRecord]) -> HashSet<Digest64> {
+        let mut out = HashSet::new();
+        let Some(p) = self.finality_params() else { return out };
+        if !p.places_at(height) || (self.stake.slashes.is_empty() && staged.is_empty()) {
+            return out;
+        }
+        let chain = self.params.chain_id;
+        let week = self.voting_week(period);
+        let duties: BTreeSet<(u64, bool)> = voters.iter().map(|(r, weekly)| (r.epoch, *weekly)).collect();
+        for s in self.stake.slashes.iter().chain(staged) {
+            for (epoch, weekly) in &duties {
+                let duty = match (weekly, week) {
+                    (false, _) => session_key_duty_id(period),
+                    (true, Some(w)) => z0_stake::week_key_duty_id(w),
+                    (true, None) => continue,
+                };
+                out.extend(s.vote_nullifier(&chain, *epoch, &duty));
+            }
+        }
+        out
     }
 
     /// The voters of key period `period` on the active branch, with their indices: the period's
     /// own keys, then the weekly keys of its week.
     pub fn vote_keys(&self, period: u64) -> Vec<VoteKey> {
-        self.period_voters(period)
+        let voters = self.period_voters(period);
+        let removed = self.removed_places(self.tip_height(), period, &voters, &[]);
+        voters
             .into_iter()
             .enumerate()
             .map(|(i, (r, weekly))| VoteKey {
@@ -1226,7 +1269,7 @@ impl crate::Ledger {
                 public_key: r.public_key.clone(),
                 denomination: r.denomination,
                 height: r.height,
-                ejected: self.fin.ejected.contains_key(&r.key_id),
+                ejected: self.fin.ejected.contains_key(&r.key_id) || removed.contains(&r.vote_nullifier),
                 weekly,
             })
             .collect()
@@ -1234,7 +1277,7 @@ impl crate::Ledger {
 
     /// Weekly keys registered for week `week` on the active branch (repeated keys once).
     pub fn weekly_key_count(&self, week: u64) -> usize {
-        distinct(self.fin.weekly.get(&week).into_iter().flatten()).count()
+        distinct(self.fin.weekly.get(&week).into_iter().flatten(), true).count()
     }
 
     /// The weekly registration with vote nullifier `n` on the active branch, with its week.
@@ -1594,6 +1637,7 @@ impl crate::Ledger {
         let link = batch.link;
         self.check_link(height, &link, &stage.finality).map_err(reject)?;
         let voters = self.period_voters(link.period);
+        let removed = self.removed_places(height, link.period, &voters, &stage.slashes);
         let (total, weekly_total) = (self.vote_denominator(link.period), self.weekly_denominator(link.period));
         let key = (link.source_slot, link.target_slot);
         let mut added = LinkTally::default();
@@ -1603,7 +1647,7 @@ impl crate::Ledger {
         let mut new_keys: Vec<(Digest64, Vec<u8>)> = vec![];
         for (index, signature) in &batch.entries {
             let (r, weekly) = *voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
-            if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) {
+            if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) || removed.contains(&r.vote_nullifier) {
                 if strict {
                     return Err(reject(VoteReject::KeyEjected));
                 }
@@ -1842,3 +1886,22 @@ crate::snap_struct!(FinalityUndo { registrations, weekly, justified, final_slot,
 crate::snap_struct!(Registration { key_id, public_key, denomination, height, epoch, vote_nullifier, bond });
 crate::snap_struct!(LinkTally { weight, count, weekly_weight, weekly_count });
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registration(key: u8, denomination: u64, bond: u8) -> Registration {
+        Registration { key_id: [key; 64], public_key: vec![key], denomination, height: 1, epoch: 1, vote_nullifier: [bond; 64], bond: None }
+    }
+
+    #[test]
+    fn a_key_has_a_place_for_each_bond_size() {
+        let mut state = FinalityState::default();
+        state.registrations.insert(9, vec![registration(1, 100, 1), registration(1, 100, 2), registration(1, 1_000, 3), registration(2, 100, 4)]);
+        state.weekly.insert(4, vec![registration(1, 1_000, 5), registration(1, 100, 6), registration(1, 100, 7)]);
+        let places = |by_size| state.voters(9, Some((4, 2)), by_size).into_iter().map(|(r, weekly)| (r.vote_nullifier[0], weekly)).collect::<Vec<_>>();
+        assert_eq!(places(false), [(1, false), (4, false), (5, true), (6, true)]);
+        assert_eq!(places(true), [(1, false), (3, false), (4, false), (5, true), (6, true)]);
+    }
+}

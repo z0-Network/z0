@@ -414,3 +414,41 @@ fn a_weekly_key_that_votes_two_checkpoints_of_one_slot_is_ejected() {
     h.block(&[], vec![ev.to_tx(vec![])]).unwrap();
     assert!(h.l.is_ejected(&key_id(&k.public_key())));
 }
+
+/// A bond removed from staking loses its own places, the weekly one as well. A key it
+/// registered that another bond holds too keeps that bond's place.
+#[test]
+fn a_removed_bond_loses_its_places_and_no_key() {
+    let mut h = H::new(finality());
+    let txs = (0..4).map(|i| h.weekly(i, weekly_seed(i)).0).collect();
+    h.block(&[], txs).unwrap();
+    h.mine_to(28_860 - 1);
+    // Bond 3 names bond 0's weekly key as its own key for period P.
+    h.block(&[], vec![h.per_period(3, weekly_seed(0)).0]).unwrap();
+    h.mine_to(WEEKLY + 60);
+    let ids: Vec<Digest64> = h.l.vote_keys(P).iter().map(|k| k.key_id).collect();
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids[0], ids[1], "bond 3's own key is bond 0's weekly key");
+
+    let ctx = h.l.attestation_context().unwrap();
+    let (leaf, siblings) = h.note_path(&h.bonds[3].commitment(&NET), ctx.epoch * L);
+    let att = attest(&NET, &h.bonds[3], leaf, siblings.clone(), &ctx, 0x31).0;
+    h.block(&[], vec![att.clone()]).unwrap();
+    let fork = TransportAttestationContext { checkpoint_id: [0xEE; 64], ..ctx };
+    let att_fork = attest(&NET, &h.bonds[3], leaf, siblings, &fork, 0x32).0;
+    h.block(&[], vec![evidence(&att, &att_fork)]).unwrap();
+    assert!(h.l.is_slashed(&h.bonds[3].exit_tag(&NET)));
+    assert!(h.l.ejected_keys().is_empty(), "no key is ejected for a removed bond");
+    let gone: Vec<bool> = h.l.vote_keys(P).iter().map(|k| k.ejected).collect();
+    assert_eq!(gone, [true, false, false, false, true], "bond 3's places, per-period and weekly");
+
+    let link = h.link(ROOT, S0 + 1);
+    assert_eq!(link.period, P);
+    let sign = |i: usize| key(weekly_seed(i)).sign(&NET.chain, &link).unwrap();
+    assert_eq!(h.l.check_vote(&VoteBatch::single(link, 0, sign(0))), Err(VoteReject::KeyEjected));
+    assert_eq!(h.l.check_vote(&VoteBatch::single(link, 4, sign(3))), Err(VoteReject::KeyEjected));
+    let batch = VoteBatch { link, entries: vec![(0, sign(0)), (1, sign(0)), (2, sign(1)), (4, sign(3))] };
+    h.block(&[], vec![batch.to_tx()]).unwrap();
+    let tally = h.l.link_tally(ROOT, S0 + 1);
+    assert_eq!((tally.count, tally.weekly_count, tally.weekly_weight), (0, 2, 2 * D1000), "bond 0's key still votes for bond 0");
+}

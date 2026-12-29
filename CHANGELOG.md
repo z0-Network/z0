@@ -183,6 +183,9 @@ bound to the release) and rebuilds the statements index.
 - Finality: weekly session keys. Registrations open at block 40,320 and weekly keys vote from
   block 60,480. A bond registers one voting key a week instead of one every 3 hours;
   per-period keys stay valid and take over for the rest of a week whose weekly key was ejected.
+- Finality: from block 60,480 a bond removed from staking loses its own voting places, weekly
+  ones included, and no key is ejected for it; a key that bonds of two sizes registered votes
+  for both.
 - Ledger: from block 40,320 every header commits to the chain state and block history.
   `getstateproof` returns the state after a recent block, `gethistoryproof` the path of any
   block to a later history root. A light wallet takes anchor and final heights from its nodes

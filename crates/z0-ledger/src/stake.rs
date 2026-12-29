@@ -693,7 +693,7 @@ pub struct SlashRecord {
 }
 
 impl SlashRecord {
-    fn vote_nullifier(&self, chain: &ChainId, epoch: u64, duty: &[u8; 32]) -> Option<Digest64> {
+    pub(crate) fn vote_nullifier(&self, chain: &ChainId, epoch: u64, duty: &[u8; 32]) -> Option<Digest64> {
         let secret = StakeSecret::from_backup(Zeroizing::new(self.stake_secret?)).ok()?;
         Some(secret.vote_nullifier(chain, epoch, duty))
     }
