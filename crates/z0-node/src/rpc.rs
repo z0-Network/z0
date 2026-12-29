@@ -1725,7 +1725,7 @@ fn reorg_json(n: &Node) -> Value {
         "deepest": r.deepest,
         "last": r.last.map(|l| json!({"fork_height": l.fork_height, "depth": l.depth})),
         "beyond_horizon": r.beyond_horizon,
-        "horizon_blocks": crate::votes::REORG_HORIZON,
+        "horizon_blocks": n.reorg_horizon(),
         "detached_headers": n.chain().detached_len(),
     })
 }
