@@ -46,6 +46,7 @@ pub mod epoch_verifier;
 pub mod epochs;
 pub mod explorer;
 pub mod fds;
+pub mod logfile;
 pub mod mempool;
 pub mod node;
 pub mod p2p;

@@ -77,7 +77,8 @@
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
 //! `--parent-stdin` ends z0d when its standard input closes: a program that starts z0d holds
-//! the other end, so the node never outlives it.
+//! the other end, so the node never outlives it. If its standard error is a file, z0d then
+//! keeps that file below 16 MiB (`z0_node::logfile`).
 //! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way),
 //! and so do SIGINT and SIGTERM (`z0_node::signals`).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
@@ -748,7 +749,11 @@ fn main() {
         });
     }
     start_voter(&dir, &rpc_addr, &token_path, voter);
-    eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    let ready = format!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    eprintln!("{ready}");
+    if parent_stdin {
+        z0_node::logfile::keep_small(ready);
+    }
     if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
         fail(format!("RPC server failed: {e}"));
     }
