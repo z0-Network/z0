@@ -2774,3 +2774,8 @@ msgstr "falta pa2-prover en la carpeta del monedero. Restáuralo de la cuarenten
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "el monedero se detuvo por un error interno. Ciérralo y ábrelo de nuevo"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Otro programa usa el puerto {}"

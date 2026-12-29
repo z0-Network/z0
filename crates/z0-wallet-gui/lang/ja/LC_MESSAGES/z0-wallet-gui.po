@@ -2772,3 +2772,8 @@ msgstr "ウォレットのフォルダーに pa2-prover がありません。ウ
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "内部エラーでウォレットが停止しました。閉じてから開き直してください"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "ポート {} は別のプログラムが使用中です"

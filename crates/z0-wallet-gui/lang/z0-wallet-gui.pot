@@ -2773,3 +2773,8 @@ msgstr ""
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr ""
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr ""

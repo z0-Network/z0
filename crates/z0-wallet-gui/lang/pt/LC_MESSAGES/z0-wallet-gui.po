@@ -2774,3 +2774,8 @@ msgstr "pa2-prover não está na pasta da carteira. Restaure-o da quarentena do 
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "a carteira parou por um erro interno. Feche-a e abra-a novamente"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "A porta {} está sendo usada por outro programa"

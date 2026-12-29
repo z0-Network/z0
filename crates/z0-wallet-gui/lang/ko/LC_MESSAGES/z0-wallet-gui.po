@@ -2772,3 +2772,8 @@ msgstr "지갑 폴더에 pa2-prover가 없습니다. 백신 격리 보관소에�
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "내부 오류로 지갑이 멈췄습니다. 닫고 다시 여세요"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "다른 프로그램이 포트 {}을(를) 사용 중입니다"

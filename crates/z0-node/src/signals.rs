@@ -28,6 +28,20 @@ fn stop(name: &str) {
     });
 }
 
+/// How long a stop asked for by [`stop_with_stdin`] may take.
+const STDIN_STOP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Stop as on a signal once standard input closes. Call it after [`catch`].
+pub fn stop_with_stdin() -> std::io::Result<()> {
+    std::thread::Builder::new().name("parent".into()).spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        stop("standard input closed");
+        std::thread::sleep(STDIN_STOP);
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
 /// Catch SIGINT and SIGTERM. Call it before any other thread starts: threads inherit the
 /// blocked signals from the one that starts them.
 #[cfg(unix)]

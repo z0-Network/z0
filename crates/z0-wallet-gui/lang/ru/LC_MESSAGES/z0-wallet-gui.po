@@ -2776,3 +2776,8 @@ msgstr "в папке кошелька нет pa2-prover. Восстановит
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "кошелёк остановился из-за внутренней ошибки. Закройте его и откройте снова"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Порт {} занят другой программой"

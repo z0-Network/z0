@@ -2776,3 +2776,8 @@ msgstr "у папці гаманця немає pa2-prover. Відновіть �
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "гаманець зупинився через внутрішню помилку. Закрийте його й відкрийте знову"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Порт {} зайнятий іншою програмою"
