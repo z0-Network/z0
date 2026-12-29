@@ -150,6 +150,11 @@ impl VotePool {
         Some(VoteBatch::single(*link, index, e.signature.clone()).to_tx())
     }
 
+    /// As [`Self::get`], without a vote still on the stem.
+    pub fn get_fluffed(&self, id: &Digest64) -> Option<StakeTx> {
+        self.entry(id).filter(|(_, _, e)| !e.embargoed).and_then(|_| self.get(id))
+    }
+
     pub fn set_embargoed(&mut self, id: &Digest64, on: bool) -> bool {
         let Some((key, index)) = self.ids.get(id).cloned() else { return false };
         match self.links.get_mut(&key).and_then(|(_, e)| e.get_mut(&index)) {

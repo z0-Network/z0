@@ -339,7 +339,8 @@ impl Snap for OriginFrontier {
     }
 }
 
-/// Under the dev emission profile: the ledger puts back its own (`Ledger::restore`).
+/// Under the profile with the widest claim window: the ledger puts back its own, which
+/// checks each epoch against its own window (`Ledger::restore`).
 impl Snap for EpochSupplyState {
     fn put(&self, out: &mut Vec<u8>) {
         self.cumulative_issued().atomic().put(out);
@@ -352,7 +353,7 @@ impl Snap for EpochSupplyState {
         let (issued, burned, epoch) = (u64::take(r)?, u64::take(r)?, u64::take(r)?);
         let open: Vec<(u64, u64, u64)> = Vec::take(r)?;
         let open: Vec<EpochStakingBudget> = open.into_iter().map(|(e, b, c)| EpochStakingBudget::new(e, Amount::from_atomic(b), Amount::from_atomic(c)).ok()).collect::<Option<_>>()?;
-        EpochSupplyState::new(Amount::from_atomic(issued), Amount::from_atomic(burned), epoch, &open).ok()
+        EpochSupplyState::new_for(z0_core::EmissionParams::widest_claim_window(), Amount::from_atomic(issued), Amount::from_atomic(burned), epoch, &open).ok()
     }
 }
 
@@ -368,6 +369,18 @@ mod tests {
         cache: Vec<u8>,
     }
     crate::snap_struct!(S { a, b, c } default { cache });
+
+    #[test]
+    fn a_supply_with_a_week_of_open_epochs_comes_back() {
+        let open: Vec<EpochStakingBudget> = (0..=7u64)
+            .map(|age| EpochStakingBudget::new(30 - age, Amount::from_atomic(1_000 + age), Amount::from_atomic(age)).unwrap())
+            .collect();
+        let s = EpochSupplyState::new_for(z0_core::EmissionParams::widest_claim_window(), Amount::from_atomic(1_000_000), Amount::from_atomic(5), 30, &open).unwrap();
+        assert_eq!(s.open_epochs().count(), 8);
+        let back = EpochSupplyState::take(&mut Reader::new(&encode(&s))).unwrap();
+        assert_eq!(back.open_epochs().collect::<Vec<_>>(), s.open_epochs().collect::<Vec<_>>());
+        assert_eq!((back.cumulative_issued(), back.cumulative_burned(), back.current_epoch()), (s.cumulative_issued(), s.cumulative_burned(), 30));
+    }
 
     #[test]
     fn values_come_back_and_garbage_is_refused() {

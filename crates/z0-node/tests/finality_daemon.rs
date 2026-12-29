@@ -882,15 +882,20 @@ fn a_week_whose_weekly_keys_are_short_of_a_quorum_still_finalizes() {
 
 const L: u64 = 1440;
 
-/// Like `weekly_setup`, with duty-weighted claims from epoch 22 (`dev_duty_weighted_claims`)
-/// and a second wallet of its own: two files, two 1k bonds, at height 10,153.
-fn weighted_setup(tag: &str) -> (PathBuf, Mutex<Node>, Vec<PathBuf>, Vec<zeroize::Zeroizing<[u8; 32]>>, [u8; 32]) {
-    let d = dir(tag);
+fn open_weighted(d: &std::path::Path, resume: bool) -> (Node, z0_node::node::OpenReport) {
     let mut p = params();
     p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
     p.dev_duty_weighted_claims = true;
     let rewards = Box::new(MintRewards { chain: p.chain().chain_id, protocol: p.chain().protocol_version });
-    let node = Mutex::new(Node::open_test_fixture(&d.join("node"), p.clone(), p.chain(), rewards).unwrap().0);
+    let open = if resume { Node::resume_test_fixture } else { Node::open_test_fixture };
+    open(&d.join("node"), p.clone(), p.chain(), rewards).unwrap()
+}
+
+/// Like `weekly_setup`, with duty-weighted claims from epoch 22 (`dev_duty_weighted_claims`)
+/// and a second wallet of its own: two files, two 1k bonds, at height 10,153.
+fn weighted_setup(tag: &str) -> (PathBuf, Mutex<Node>, Vec<PathBuf>, Vec<zeroize::Zeroizing<[u8; 32]>>, [u8; 32]) {
+    let d = dir(tag);
+    let node = Mutex::new(open_weighted(&d, false).0);
     let paths: Vec<PathBuf> = (0..2).map(|i| d.join(format!("wallet{i}.json"))).collect();
     let wallets: Vec<Wallet> = paths
         .iter()
@@ -1012,6 +1017,10 @@ fn claims_after_the_upgrade_follow_the_keys_votes() {
     mine(&node, &[]);
     let p = rpc.call("getparticipation", json!({"epoch": 21, "key_id": hex::encode(z0_ledger::finality::key_id(&theirs))})).unwrap();
     assert_eq!((p["known"].as_bool(), p["claimed"].as_bool()), (Some(true), Some(true)), "{p}");
+    // an epoch whose key periods do not fit a u64 is answered, not a stop of the node
+    let id = hex::encode(z0_ledger::finality::key_id(&theirs));
+    assert!(rpc.call("getparticipation", json!({"epoch": u64::MAX, "key_id": id})).is_err());
+    assert_eq!(rpc.call("getparticipation", json!({"epoch": u64::MAX - 1, "key_id": id})).unwrap()["voted"], 0);
 
     // Epoch 23: A's key voted in epoch 22 while A claimed; the voter did not vote at all.
     let va2 = voted(&mut rpc, 22, &ours);
@@ -1020,6 +1029,14 @@ fn claims_after_the_upgrade_follow_the_keys_votes() {
     mine_to(&node, 23 * L + 60);
     let (claim_a, _) = claim_of(&node, &mut a, 23, 200).expect("A's claim for epoch 23");
     assert_eq!(claim_a, share(&mut rpc, va2));
+    // Built again before it is mined, as after a restart: the same claim, which the journal
+    // signs again.
+    drop(a);
+    let again = DaemonConfig { resubmit_after_blocks: 0, ..cfg() };
+    let (mut a, _) = StakingDaemon::start_with_rng(&paths[0], keys[0].clone(), chain, &mut rpc, again, instant).unwrap();
+    let r = a.step(&mut rpc).unwrap();
+    assert!(r.submitted.iter().any(|s| s.1 == 23 && s.2 == claim_a), "{r:?}");
+    drop(a);
     let (claim_b, msgs) = claim_of(&node, &mut b, 23, 200).expect("B's answer for epoch 23");
     assert_eq!(claim_b, 0, "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("no finality vote in epoch 22")), "{msgs:?}");
@@ -1031,5 +1048,16 @@ fn claims_after_the_upgrade_follow_the_keys_votes() {
     }
     let log = z0_wallet::stake_daemon::read_daemon_log(&paths[1], &keys[1], &chain).unwrap();
     assert_eq!(log.events.iter().filter(|e| e.status == "unpaid").count(), 1);
+
+    // The budgets of the last seven epochs are open: the checkpoint written at the stop holds
+    // them, and the next start takes it.
+    let mut node = node.into_inner().unwrap();
+    let height = node.height();
+    assert!(node.chain().ledger().epoch_supply().open_epochs().count() > 2);
+    assert_eq!(node.checkpoint_at_stop(), Ok(true));
+    drop(node);
+    let (node, report) = open_weighted(&d, true);
+    assert_eq!((node.height(), report.checkpoint, report.replayed), (height, Some(height), 0));
+    drop(node);
     std::fs::remove_dir_all(&d).ok();
 }

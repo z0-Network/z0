@@ -190,6 +190,11 @@ impl StakePool {
         self.entries.iter().find(|e| e.id == *id).map(|e| &e.tx)
     }
 
+    /// A pooled transaction that is off the stem: one this node announces and sends on request.
+    pub fn get_fluffed(&self, id: &Digest64) -> Option<&StakeTx> {
+        self.entries.iter().find(|e| e.id == *id && !e.embargoed).map(|e| &e.tx)
+    }
+
     /// Keep a pooled transaction out of templates while it is on the Dandelion stem (`true`),
     /// or release it. False if it is not pooled.
     pub fn set_embargoed(&mut self, id: &Digest64, on: bool) -> bool {

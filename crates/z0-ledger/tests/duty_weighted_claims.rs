@@ -92,14 +92,20 @@ struct H {
 impl H {
     /// Four bonds of 1k, the chain mined to the first block where weekly keys for week 3 may land.
     fn new() -> Self {
+        Self::with([D1000; 4])
+    }
+
+    /// As [`Self::new`], bond `i` of `denominations[i]`.
+    fn with(denominations: [u64; 4]) -> Self {
         let mut l = Ledger::new(params(), [0; 64], Box::new(NoPayments), Box::new(MintRewards { chain: NET.chain, protocol: NET.protocol }));
         l.set_emission(EmissionParams::dev_upgrade_rehearsal()).unwrap();
         l.set_stake_verifier(Box::new(NativeStakeVerifier)).unwrap();
         l.set_finality(finality()).unwrap();
         l.set_finality_depth(Some(DEPTH)).unwrap();
         let ids = vec![l.tip_id()];
-        let mut h = H { l, leaves: vec![], counts: vec![0], ids, bonds: (0..4).map(bond).collect() };
-        let coins: Vec<Coin> = (0..4).map(|i| Coin::new(NET.chain, 0x20 + i as u8, D1000 + FEE)).collect();
+        let bonds = (0..4).map(|i| Bond { denomination: denominations[i], ..bond(i) }).collect();
+        let mut h = H { l, leaves: vec![], counts: vec![0], ids, bonds };
+        let coins: Vec<Coin> = (0..4).map(|i| Coin::new(NET.chain, 0x20 + i as u8, denominations[i] + FEE)).collect();
         h.block(&coins.iter().collect::<Vec<_>>(), vec![]).unwrap();
         h.mine_to(10_080);
         let creates = h.bonds.iter().zip(&coins).map(|(b, c)| h.create(b, c, 10_080)).collect();
@@ -354,4 +360,28 @@ fn claims_after_the_upgrade_pay_for_the_periods_the_voting_key_voted() {
     let (tx, st) = h.attest(3, 0xA3, Some(h.binding(3, period_seed(3), WEIGHTED)), Some(share(1)));
     h.block(&[], vec![tx]).unwrap();
     assert_eq!(h.l.vote(&st.vote_nullifier).unwrap().claim_amount, share(1));
+}
+
+/// A claim names a key registered for a bond of its own denomination: the key of a larger
+/// bond does not back the claim of a smaller one, nor the other way round.
+#[test]
+fn a_claim_names_a_key_of_its_own_denomination() {
+    let large = 10 * D1000;
+    let mut h = H::with([D1000, D1000, D1000, large]);
+    h.register(&[0, 3], &[]);
+    h.vote_in_period(P, &[weekly_seed(0), weekly_seed(3)]);
+    h.mine_to(WEIGHTED * L + 60 - 1);
+    let ctx = h.l.attestation_context().unwrap();
+    assert_eq!((ctx.epoch, ctx.eligible_weight.atomic()), (WEIGHTED, 3 * D1000 + large));
+    let share = |d: u64| claim_share(Amount::from_atomic(d), ctx.reward_budget, ctx.eligible_weight, 1, PERIODS).unwrap().atomic();
+    assert!(share(D1000) > 0 && share(D1000) < share(large));
+
+    let words = "another denomination";
+    claim_refusal(h.block(&[], vec![h.attest(0, 0xA0, Some(h.binding(0, weekly_seed(3), WEIGHTED)), Some(share(D1000))).0]), words);
+    claim_refusal(h.block(&[], vec![h.attest(3, 0xA3, Some(h.binding(3, weekly_seed(0), WEIGHTED)), Some(share(D1000))).0]), words);
+    for (i, d) in [(0, D1000), (3, large)] {
+        let (tx, st) = h.attest(i, 0xA0 + i as u8, Some(h.binding(i, weekly_seed(i), WEIGHTED)), Some(share(d)));
+        h.block(&[], vec![tx]).unwrap();
+        assert_eq!(h.l.vote(&st.vote_nullifier).unwrap().claim_amount, share(d));
+    }
 }

@@ -638,6 +638,9 @@ fn height_param(p: &Value, k: &str) -> Result<Option<u64>, String> {
     }
 }
 
+/// Blocks below the tip of the anchor `getfreeregistration` hands out.
+const FREE_REG_ANCHOR_BACK: u64 = 6;
+
 fn hex64_list(p: &Value, k: &str, max: usize) -> Result<Vec<[u8; 64]>, String> {
     let list = p.get(k).and_then(Value::as_array).ok_or_else(|| format!("missing {k} (array)"))?;
     if list.is_empty() || list.len() > max {
@@ -1032,7 +1035,7 @@ fn vote_json(n: &Node, p: &Value) -> Result<Value, String> {
 /// a counted vote in, and whether it already backs a claim for the epoch after.
 fn participation_json(n: &Node, p: &Value) -> Result<Value, String> {
     let l = n.chain().ledger();
-    let epoch = p.get("epoch").and_then(Value::as_u64).ok_or("epoch")?;
+    let epoch = p.get("epoch").and_then(Value::as_u64).filter(|e| *e < u64::MAX).ok_or("epoch")?;
     let key = hex64_value(p.get("key_id").unwrap_or(&Value::Null), "key_id")?;
     Ok(json!({
         "epoch": epoch,
@@ -1460,6 +1463,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
             let n = lock_node(&node);
             let l = n.chain().ledger();
             let next = l.tip_height() + 1;
+            // a few blocks below the tip, where two tips of one height have been settled
+            let anchor = l.tip_height().checked_sub(FREE_REG_ANCHOR_BACK).filter(|h| *h > 0).and_then(|h| Some((h, l.block_at(h)?))).unwrap_or((l.tip_height(), l.tip_id()));
             Ok(match l.free_registration() {
                 None => json!({"active_next": false}),
                 Some(f) => json!({
@@ -1468,8 +1473,8 @@ pub fn handle_with(node: &Mutex<Node>, request: &Value, net: Option<&Network>) -
                     "memory_kib": f.memory_kib,
                     "target": f.target.to_string(),
                     "anchor_window": z0_ledger::freereg::ANCHOR_WINDOW,
-                    "anchor_height": l.tip_height(),
-                    "anchor_id": hex::encode(l.tip_id()),
+                    "anchor_height": anchor.0,
+                    "anchor_id": hex::encode(anchor.1),
                     "max_per_block": z0_ledger::freereg::MAX_BLOCK_FREE_REGISTRATIONS,
                 }),
             })
@@ -1674,11 +1679,14 @@ fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str
                 net.shutdown();
             }
             // Every block write happens under this lock and is synced, so nothing is half written.
+            // After a panic under the lock the state may be half updated: no checkpoint of it.
+            let sound = !node.is_poisoned();
             let mut held = node.lock().unwrap_or_else(|e| e.into_inner());
-            match held.checkpoint_at_stop() {
-                Ok(true) => eprintln!("z0d: checkpoint written at height {}", held.height()),
-                Ok(false) => {}
-                Err(e) => eprintln!("z0d: checkpoint not written: {e}"),
+            match sound.then(|| held.checkpoint_at_stop()) {
+                Some(Ok(true)) => eprintln!("z0d: checkpoint written at height {}", held.height()),
+                Some(Ok(false)) => {}
+                Some(Err(e)) => eprintln!("z0d: checkpoint not written: {e}"),
+                None => eprintln!("z0d: checkpoint not written: the node stopped on an error"),
             }
             eprintln!("z0d: stopped by RPC");
             std::process::exit(0);

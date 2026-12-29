@@ -198,17 +198,25 @@ fn apply(store: &File, rewrites: &[Rewrite]) -> io::Result<()> {
 /// name is still there; otherwise the journal belongs to a store since replaced and is dropped.
 /// Opening the store calls it first.
 pub fn recover(path: &Path) -> io::Result<()> {
+    finish(path, apply).map(|_| ())
+}
+
+/// Finish the rewrites the journal still holds, through `rewrite`, and return the cursor to
+/// go on from. A pass never goes on behind rewrites it has not finished.
+fn finish(path: &Path, rewrite: impl FnOnce(&File, &[Rewrite]) -> io::Result<()>) -> io::Result<u64> {
     let (cursor, rewrites) = read_journal(path)?;
     if rewrites.is_empty() {
-        return Ok(());
+        return Ok(cursor);
     }
     let store = OpenOptions::new().read(true).write(true).open(path)?;
     if !rewrites.iter().all(|r| store::is_rewrite_of(&store, r.at, r.slot, &r.payload)) {
         eprintln!("z0d: prune journal does not match the block store; dropped");
-        return write_journal(path, 0, &[]);
+        write_journal(path, 0, &[])?;
+        return Ok(0);
     }
-    apply(&store, &rewrites)?;
-    write_journal(path, cursor, &[])
+    rewrite(&store, &rewrites)?;
+    write_journal(path, cursor, &[])?;
+    Ok(cursor)
 }
 
 /// Give back the unused bytes of every record already in digest form: a store copied without
@@ -241,7 +249,10 @@ pub fn run(node: &Mutex<Node>) -> io::Result<Pruned> {
         }
         (n.store_path(), n.block_reader())
     };
-    let (mut cursor, _) = read_journal(&path)?;
+    let mut cursor = finish(&path, |store, rewrites| {
+        let offsets: Vec<u64> = rewrites.iter().map(|r| r.at + 8).collect();
+        reader.rewriting(&offsets, || apply(store, rewrites))
+    })?;
     let file = File::open(&path)?;
     let store = OpenOptions::new().write(true).open(&path)?;
     // A cursor left behind by a store cut short since is no record start: walk from the top.
@@ -340,6 +351,32 @@ mod tests {
         assert!(store.reader().read_loaded(ra).unwrap().stripped);
         assert_eq!(blocks[1], block(2, 10));
         assert_eq!(read_journal(&path).unwrap(), (777, vec![]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pass_finishes_the_rewrites_an_earlier_pass_left() {
+        let dir = std::env::temp_dir().join(format!("z0prune-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blocks.z0");
+        let (mut store, _, _) = BlockStore::open(&path).unwrap();
+        let ra = store.append(&block(1, 100_000)).unwrap();
+        store.append(&block(2, 10)).unwrap();
+        let reader = store.reader();
+        let file = File::open(&path).unwrap();
+        let size = file.metadata().unwrap().len();
+        let (slot, payload, check) = store::strip_record(&file, ra.offset - 8, size).unwrap();
+        write_journal(&path, ra.offset - 8 + 1, &[Rewrite { at: ra.offset - 8, slot, payload: payload.clone(), check }]).unwrap();
+        // The write failed after the new payload, before its check; the node kept running.
+        store::overwrite(&OpenOptions::new().write(true).open(&path).unwrap(), ra.offset - 8, slot, &payload, &[0; 64]).unwrap();
+        assert!(reader.read_loaded(ra).is_err(), "damaged until the rewrite is finished");
+        // A failure again leaves the journal as it is; then the pass finishes the rewrite.
+        assert!(finish(&path, |_, _| Err(io::Error::other("disk"))).is_err());
+        assert_eq!(read_journal(&path).unwrap().1.len(), 1);
+        assert_eq!(finish(&path, apply).unwrap(), ra.offset - 8 + 1);
+        assert!(reader.read_loaded(ra).unwrap().stripped);
+        assert_eq!(read_journal(&path).unwrap(), (ra.offset - 8 + 1, vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

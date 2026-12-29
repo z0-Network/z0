@@ -161,6 +161,25 @@ pub struct DaemonLog {
     pub barrier: Option<u64>,
     #[serde(default)]
     pub events: Vec<AttestEvent>,
+    /// The voting key each claim of an open epoch was built with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<SavedBinding>,
+}
+
+/// The voting key and signature a claim names, kept so the claim built again for the same
+/// checkpoint is the same statement: the journal signs one statement per bond and epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBinding {
+    pub epoch: u64,
+    pub bond: u32,
+    /// Hex checkpoint id.
+    pub checkpoint: String,
+    /// Hex key id.
+    pub key_id: String,
+    /// Hex signature.
+    pub signature: String,
+    pub voted: u64,
+    pub periods: u64,
 }
 
 impl DaemonLog {
@@ -281,6 +300,9 @@ struct ClaimBinding {
     voted: u64,
     periods: u64,
 }
+
+/// Epochs a saved binding is kept: past the longest claim window.
+const BINDING_EPOCHS: u64 = 8;
 
 /// Worker thread -> daemon.
 enum WorkerMsg {
@@ -555,6 +577,28 @@ impl StakingDaemon {
     fn save_log(&self) -> Result<(), WalletError> {
         let plain = Zeroizing::new(serde_json::to_vec(&self.log).expect("log serializes"));
         crate::store::write_private(&daemon_log_path(&self.wallet_path), &seal_file(&self.key, &self.chain, b"daemon-log", &plain)?)
+    }
+
+    /// The binding the claim of `bond` for `epoch` and `checkpoint` was built with before.
+    fn saved_binding(&self, bond: u32, epoch: u64, checkpoint: &Digest64) -> Option<ClaimBinding> {
+        let s = self.log.bindings.iter().find(|s| s.bond == bond && s.epoch == epoch && s.checkpoint == hex::encode(checkpoint))?;
+        Some(ClaimBinding { key_id: hex::decode(&s.key_id).ok()?.try_into().ok()?, signature: hex::decode(&s.signature).ok()?, voted: s.voted, periods: s.periods })
+    }
+
+    /// Keeps `b` for the claim of `bond` for `epoch`, on disk before the claim is signed.
+    /// Bindings of epochs whose claim window is over are dropped.
+    fn save_binding(&mut self, bond: u32, epoch: u64, checkpoint: &Digest64, b: &ClaimBinding) -> Result<(), WalletError> {
+        self.log.bindings.retain(|s| s.epoch + BINDING_EPOCHS >= epoch && !(s.bond == bond && s.epoch == epoch));
+        self.log.bindings.push(SavedBinding {
+            epoch,
+            bond,
+            checkpoint: hex::encode(checkpoint),
+            key_id: hex::encode(b.key_id),
+            signature: hex::encode(&b.signature),
+            voted: b.voted,
+            periods: b.periods,
+        });
+        self.save_log()
     }
 
     fn event(&mut self, hb: &HotBond, epoch: u64, status: &str, checkpoint: &Digest64, height: u64, detail: impl Into<String>) {
@@ -1122,7 +1166,18 @@ impl StakingDaemon {
             if self.log.last(hb.index, epoch).is_some_and(|e| e.status == "unpaid") {
                 return Ok(false);
             }
-            match self.claim_binding(rpc, info, hb, epoch, &vote_nullifier)? {
+            let saved = self.saved_binding(hb.index, epoch, &ctx.checkpoint_id);
+            let found = match saved {
+                Some(b) => Some(b),
+                None => {
+                    let b = self.claim_binding(rpc, info, hb, epoch, &vote_nullifier)?;
+                    if let Some(b) = &b {
+                        self.save_binding(hb.index, epoch, &ctx.checkpoint_id, b)?;
+                    }
+                    b
+                }
+            };
+            match found {
                 Some(b) => Some(b),
                 None => {
                     self.event(hb, epoch, "unpaid", &ctx.checkpoint_id, info.height, format!("no counted finality vote of this bond's keys in epoch {}: nothing to claim", epoch - 1));

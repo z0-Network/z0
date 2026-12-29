@@ -1024,6 +1024,20 @@ impl Node {
         Self::open_parts(dir, params, chain, verifier, (None, None), rewards, false)
     }
 
+    /// As [`Self::open_test_fixture`], from the checkpoint in `dir`; a checkpoint that does
+    /// not load is an error.
+    #[cfg(feature = "test-hooks")]
+    pub fn resume_test_fixture(
+        dir: &Path,
+        initial: NetworkParams,
+        chain: ChainParams,
+        rewards: Box<dyn RewardPolicy>,
+    ) -> Result<(Self, OpenReport), NodeError> {
+        let params = Self::load_params(dir, initial)?;
+        let verifier = configured_verifier(&params, dir)?;
+        Self::open_parts(dir, params, chain, verifier, (None, None), rewards, true)
+    }
+
     fn load_params(dir: &Path, initial: NetworkParams) -> Result<NetworkParams, NodeError> {
         std::fs::create_dir_all(dir).map_err(|e| NodeError::Store(StoreError::Io(e)))?;
         let params = NetworkParams::load_or_create_with(dir, initial).map_err(|e| NodeError::Params(e.to_string()))?;
@@ -2340,6 +2354,11 @@ impl Node {
         self.stake_pool.get(id).cloned().or_else(|| self.vote_pool.get(id))
     }
 
+    /// As [`Self::pooled_stake`], without the transactions still on the stem.
+    pub fn fluffed_stake(&self, id: &z0_relation::Digest64) -> Option<StakeTx> {
+        self.stake_pool.get_fluffed(id).cloned().or_else(|| self.vote_pool.get_fluffed(id))
+    }
+
     pub fn vote_pool(&self) -> &VotePool {
         &self.vote_pool
     }
@@ -2593,6 +2612,16 @@ impl Node {
 
     pub fn set_prune_depth(&mut self, depth: Option<u64>) {
         self.prune_depth = depth;
+        self.trim_reorg_data();
+    }
+
+    /// Undo data reaches as deep as the proofs kept. A start that replayed the store holds it
+    /// for the longest horizon until the depth is set.
+    fn trim_reorg_data(&mut self) {
+        let horizon = self.reorg_horizon();
+        if horizon < REORG_HORIZON {
+            prune_reorg_data(&mut self.chain, horizon, self.params.finality_depth);
+        }
     }
 
     /// Whether proofs go below the finalized height too, not only below the checkpoint.
@@ -2602,6 +2631,7 @@ impl Node {
 
     pub fn set_prune_past_checkpoint(&mut self, on: bool) {
         self.prune_past_checkpoint = on;
+        self.trim_reorg_data();
     }
 
     pub fn statements_index(&self) -> Arc<crate::statements::StatementsIndex> {
@@ -2697,6 +2727,17 @@ const STAKE_ADMISSION_ROUNDS: usize = 4;
 /// then the admission repeats and takes the verified proofs as checked (`stake_gate`).
 /// Finality votes (kind 5, signatures only) are admitted in the first round.
 pub fn submit_stake(node: &Mutex<Node>, tx: StakeTx) -> Result<(z0_relation::Digest64, z0_ledger::StakeSummary), StakeRefusal> {
+    // The memory-hard work of a free registration is evaluated here, not under the lock.
+    let work = match tx.kind {
+        z0_ledger::StakeKind::FreeRegistration => lock_node(&node).chain().ledger().free_registration_work(&tx.statement),
+        _ => None,
+    };
+    if let Some(work) = work {
+        if !work.holds() {
+            return Err(StakeRefusal::Invalid(z0_ledger::StakeReject::FreeRegistration(z0_ledger::freereg::FreeRegReject::Work)));
+        }
+        lock_node(&node).chain().ledger().free_registration_work_held(&work);
+    }
     for _ in 0..STAKE_ADMISSION_ROUNDS {
         let (result, jobs) = {
             let mut n = lock_node(&node);

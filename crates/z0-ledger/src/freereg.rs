@@ -10,7 +10,7 @@
 //!
 //! * the statement is canonical and its capability decodes as a version 3 capability of this
 //!   chain (ML-KEM key check included);
-//! * `h - ANCHOR_WINDOW <= anchor < h`: the work names a block of the last two days on this
+//! * `h - ANCHOR_WINDOW <= anchor < h`: the work names a block of the last day on this
 //!   branch, so stored work goes stale;
 //! * [`work_value`] over (chain, anchor block id, capability, nonce) is below `target`;
 //! * the handle is not registered and not in an earlier free registration of the block;
@@ -31,7 +31,7 @@ use z0_relation::{ChainId, Digest64};
 pub const FREE_REGISTRATION_VERSION: u8 = 1;
 /// Most free registrations in one block.
 pub const MAX_BLOCK_FREE_REGISTRATIONS: usize = 8;
-/// Blocks back the anchor may be (two days at 60 s).
+/// Blocks back the anchor may be (one day).
 pub const ANCHOR_WINDOW: u64 = 2_880;
 
 const DOMAIN: &[u8] = b"z0.ledger.free-registration.v1";
@@ -140,6 +140,24 @@ pub fn work_value(memory_kib: u32, chain_id: &ChainId, anchor_id: &Digest64, cap
     let a = hasher(memory_kib)?;
     let mut memory = vec![argon2::Block::default(); memory_kib as usize];
     evaluate(&a, &salt(chain_id, anchor_id), capability, nonce, &mut memory)
+}
+
+/// The work of one free registration with everything its check needs.
+pub struct WorkCheck {
+    pub(crate) memory_kib: u32,
+    pub(crate) target: u64,
+    pub(crate) chain_id: ChainId,
+    pub(crate) anchor_id: Digest64,
+    pub(crate) capability: Vec<u8>,
+    pub(crate) nonce: u64,
+    pub(crate) fact: Digest64,
+}
+
+impl WorkCheck {
+    /// Whether the work value is below the target (one Argon2id evaluation).
+    pub fn holds(&self) -> bool {
+        work_value(self.memory_kib, &self.chain_id, &self.anchor_id, &self.capability, self.nonce).is_ok_and(|v| v < self.target)
+    }
 }
 
 /// Search nonces from `start` for one whose work value is below `params.target`. `tried` is

@@ -721,8 +721,11 @@ fn a_wallet_without_coins_registers_its_short_address_for_free() {
 
     // Work the node cannot verify is refused and not relayed.
     let (other, _) = Wallet::create_with_phrase_as(V3_NETWORK, PASS, KdfParams::insecure_for_tests(), CapabilityForm::V3(None)).unwrap();
-    let anchor = ex.tip();
-    let anchor_id: [u8; 64] = hex::decode(ex.node_rpc("getfreeregistration", json!({}))["anchor_id"].as_str().unwrap()).unwrap().try_into().unwrap();
+    ex.mine(8);
+    let info = ex.node_rpc("getfreeregistration", json!({}));
+    let anchor = info["anchor_height"].as_u64().unwrap();
+    assert_eq!(anchor + 6, ex.tip(), "a settled block, not the tip");
+    let anchor_id: [u8; 64] = hex::decode(info["anchor_id"].as_str().unwrap()).unwrap().try_into().unwrap();
     let nonce = (0..).find(|n| z0_ledger::freereg::work_value(8, &ex.chain_id, &anchor_id, other.capability(), *n).unwrap() >= u64::MAX / 4).unwrap();
     let bad = z0_ledger::freereg::FreeRegistration { anchor_height: anchor, nonce, capability: other.capability().to_vec() };
     let refused = http(&ex.node_url, NODE_TOKEN, "submitfreeregistration", json!({"registration_hex": hex::encode(bad.to_bytes())})).unwrap_err();

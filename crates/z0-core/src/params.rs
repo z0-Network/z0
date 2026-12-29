@@ -233,7 +233,17 @@ const DEV_LONG_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window
 /// epoch 22 (height 31,680): for dev networks that rehearse the 2027 upgrade.
 const DEV_UPGRADE_REHEARSAL: EmissionParams = EmissionParams { duty_weighted_claims_from: Some(22 * DEV.staking_epoch_blocks), ..DEV_LONG_CLAIM_WINDOW };
 
+/// The dev profile with the long claim window from the first epoch: the widest window of any
+/// profile.
+const DEV_WIDEST_CLAIM_WINDOW: EmissionParams = EmissionParams { long_claim_window_from: Some(0), ..DEV };
+
 impl EmissionParams {
+    /// The profile a codec reads staking counters under before it knows the chain's own: no
+    /// profile keeps an epoch open longer.
+    pub const fn widest_claim_window() -> &'static Self {
+        &DEV_WIDEST_CLAIM_WINDOW
+    }
+
     /// Dev networks without a `profile` (also the default of `EpochSupplyState::genesis`).
     pub const fn dev() -> &'static Self {
         &DEV

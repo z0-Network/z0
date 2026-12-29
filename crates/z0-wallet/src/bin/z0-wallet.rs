@@ -529,7 +529,7 @@ enum Command {
         node: NodeOpts,
     },
     /// Note version 3 networks: register the short address with proof of work, without coins
-    /// (a few seconds to a minute here; the node checks it). Usable once a block takes it and
+    /// (about a minute here; the node checks it). Usable once a block takes it and
     /// it is final.
     RegisterFree {
         #[command(flatten)]

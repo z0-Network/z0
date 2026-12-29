@@ -322,6 +322,11 @@ impl Mempool {
         self.entries.get(id).map(|e| &e.tx)
     }
 
+    /// An admitted payment that is off the stem: one this node announces and sends on request.
+    pub fn get_fluffed(&self, id: &PaymentId) -> Option<&PaymentTx> {
+        self.get(id).filter(|_| !self.embargoed.contains(id))
+    }
+
     /// Every admitted payment with its statement and proof digests, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (&PaymentTx, &TxDigests)> {
         self.entries.values().map(|e| (&e.tx, &e.digests))

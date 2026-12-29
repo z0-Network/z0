@@ -498,12 +498,12 @@ pub mod rules {
     pub const ROWS_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
     /// First height of free address registration: the rules height of the 2027 upgrade.
     pub const FREE_REG_HEIGHT: u64 = z0_ledger::z0_core::RULES_HEIGHT;
-    /// Free address registration (docs/short-addresses.md): Argon2id with 16 MiB, about 300
-    /// evaluations per registration (20 to 30 s on a phone, a few seconds on a computer).
-    pub const FREE_REGISTRATION: crate::params::FreeRegPins = crate::params::FreeRegPins { activation_height: FREE_REG_HEIGHT, memory_kib: 16 * 1024, target: u64::MAX / 300 };
-    /// Blocks suite 4 stays accepted after suite 5 starts: seven days at 60 s, so a wallet or
-    /// exchange that updates late still pays.
-    pub const ROWS_OVERLAP: u64 = 10_080;
+    /// Free address registration (docs/short-addresses.md): Argon2id with 16 MiB, about 3,000
+    /// evaluations per registration (under a minute on a computer, a few minutes on a phone).
+    pub const FREE_REGISTRATION: crate::params::FreeRegPins = crate::params::FreeRegPins { activation_height: FREE_REG_HEIGHT, memory_kib: 16 * 1024, target: u64::MAX / 3_000 };
+    /// Blocks suite 4 stays accepted after suite 5 starts: seven days, so a wallet or exchange
+    /// that updates late still pays.
+    pub const ROWS_OVERLAP: u64 = 20_160;
 
     /// The aggregation rule of main and test: the root suite, its key packages, its
     /// activation height and size cap, and the leaf suites the root key covers.

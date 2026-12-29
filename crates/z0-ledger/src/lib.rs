@@ -1124,6 +1124,34 @@ impl Ledger {
         self.free_registration.as_ref()
     }
 
+    /// The work of the free registration `statement`, to be checked without the ledger: for a
+    /// statement whose work the next block would look at and that has not been checked yet.
+    pub fn free_registration_work(&self, statement: &[u8]) -> Option<freereg::WorkCheck> {
+        let height = self.tip_height() + 1;
+        let params = self.free_registration.filter(|p| p.active_at(height))?;
+        let reg = freereg::FreeRegistration::from_bytes(statement)?;
+        let capability = z0_relation::RecipientCapability::from_bytes(&reg.capability, self.params.chain_id).ok()?;
+        if capability.to_bytes() != reg.capability || self.registry.get(&capability.registry_handle()).is_some() {
+            return None;
+        }
+        if reg.anchor_height >= height || height - reg.anchor_height > freereg::ANCHOR_WINDOW {
+            return None;
+        }
+        let anchor_id = self.block_at(reg.anchor_height)?;
+        let fact = freereg::fact(&anchor_id, statement);
+        if self.stake_facts.lock().map(|mut f| f.contains(&fact)).unwrap_or(false) {
+            return None;
+        }
+        Some(freereg::WorkCheck { memory_kib: params.memory_kib, target: params.target, chain_id: self.params.chain_id, anchor_id, capability: reg.capability, nonce: reg.nonce, fact })
+    }
+
+    /// `check` held: the admission of its registration does not evaluate the work again.
+    pub fn free_registration_work_held(&self, check: &freereg::WorkCheck) {
+        if let Ok(mut f) = self.stake_facts.lock() {
+            f.insert(check.fact);
+        }
+    }
+
     /// Check one free registration statement for a block at `height` (parent = tip) against
     /// the branch and the block's earlier free registrations `staged`. Returns its entry.
     pub(crate) fn stage_free_registration(

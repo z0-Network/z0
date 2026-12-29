@@ -130,12 +130,24 @@ pub fn carries_proof(method: &str) -> bool {
 /// Tokens of a submission the node verifies a proof or a memory-hard hash for.
 const PROOF_COST: f64 = 30.0;
 
+/// Votes a public `submitvote` may carry: a wallet sends its own, one a key.
+pub const MAX_PUBLIC_VOTES: usize = 8;
+
+/// The votes in the batch a `submitvote` carries, from its length.
+fn vote_count(params: &Value) -> usize {
+    use z0_ledger::finality::{VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
+    let bytes = params.get("statement_hex").and_then(Value::as_str).map_or(0, |s| s.len() / 2);
+    (bytes.saturating_sub(VOTE_HEADER_BYTES) / VOTE_ENTRY_BYTES).max(1)
+}
+
 /// Rate-limit tokens a request of `method` takes.
 pub fn method_cost(method: &str, params: &Value) -> f64 {
     match method {
         m if carries_proof(m) => PROOF_COST,
         "submitfreeregistration" => PROOF_COST,
-        "submitvote" | "getvotekeys" => 5.0,
+        // A vote costs a signature check; a batch pays for each of its votes.
+        "submitvote" => 5.0 * vote_count(params) as f64,
+        "getvotekeys" => 5.0,
         // One note-tree and one origin-tree path per commitment.
         "getspendwitness" => 4.0 + 4.0 * params.get("commitments").and_then(Value::as_array).map_or(1, Vec::len).min(64) as f64,
         "getnotepath" | "getoriginpath" => 4.0,
@@ -174,6 +186,9 @@ pub fn handle_public_bounded(node: &Mutex<Node>, request: &Value, net: Option<&N
             Ok((v, read)) => (json!({ "result": v }), read),
             Err(e) => (json!({ "error": e }), 0),
         };
+    }
+    if method == "submitvote" && vote_count(request.get("params").unwrap_or(&Value::Null)) > MAX_PUBLIC_VOTES {
+        return (json!({ "error": format!("a submitvote here carries at most {MAX_PUBLIC_VOTES} votes") }), 0);
     }
     let relay = if method.starts_with("submit") { net } else { None };
     (rpc::handle_with(node, request, relay), 0)
@@ -224,7 +239,7 @@ impl Default for PublicRpcConfig {
             global_burst: 2000.0,
             max_request: 1024 * 1024,
             max_small_request: 1024 * 1024,
-            large_slots: 4,
+            large_slots: 8,
             max_response: 24 * 1024 * 1024,
             header_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(30),
@@ -453,17 +468,28 @@ impl Limiter {
     pub fn take_large(&self, key: ClientKey) -> bool {
         let now = Instant::now();
         let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        match entry(&mut t.clients, key, &self.cfg, 1.0, now) {
-            Some(c) if c.large == 0 => {
-                c.large = 1;
-                true
-            }
-            _ => false,
+        let Tables { clients, nets } = &mut *t;
+        // an IPv6 /48 holds one slot, whatever the number of /64s used inside it
+        let net = key.net();
+        if net.is_some_and(|n| nets.get(&n).is_some_and(|c| c.large > 0)) {
+            return false;
         }
+        match entry(clients, key, &self.cfg, 1.0, now) {
+            Some(c) if c.large == 0 => c.large = 1,
+            _ => return false,
+        }
+        if let Some(c) = net.and_then(|n| entry(nets, n, &self.cfg, NET_CLIENTS as f64, now)) {
+            c.large = 1;
+        }
+        true
     }
 
     pub fn release_large(&self, key: ClientKey) {
-        if let Some(c) = self.tables.lock().unwrap_or_else(|e| e.into_inner()).clients.get_mut(&key) {
+        let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = t.clients.get_mut(&key) {
+            c.large = c.large.saturating_sub(1);
+        }
+        if let Some(c) = key.net().and_then(|n| t.nets.get_mut(&n)) {
             c.large = c.large.saturating_sub(1);
         }
     }
@@ -581,7 +607,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             continue;
         }
         let s = shared.clone();
-        let spawned = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(256 * 1024).spawn(move || {
+        let spawned = std::thread::Builder::new().name("public-rpc-conn".into()).stack_size(CONNECTION_STACK).spawn(move || {
             connection(&s, stream, client.is_some());
             s.connections.fetch_sub(1, Ordering::SeqCst);
             if let Some(key) = client {
@@ -596,6 +622,14 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
     }
 }
+
+/// Stack of a connection thread: the public methods verify ML-DSA signatures and ML-KEM keys
+/// on it.
+const CONNECTION_STACK: usize = 2 * 1024 * 1024;
+
+/// The slowest an answer may be read, in bytes a second, once [`ANSWER_GRACE`] is over.
+const MIN_ANSWER_RATE: u64 = 32 * 1024;
+const ANSWER_GRACE: Duration = Duration::from_secs(30);
 
 static ACCEPT_FAILED: crate::fds::Every = crate::fds::Every::new(Duration::from_secs(60));
 
@@ -629,9 +663,27 @@ fn respond_text(mut stream: &TcpStream, code: u16, body: &str, extra: &[(&str, S
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
+    let deadline = Instant::now() + ANSWER_GRACE + Duration::from_secs(body.len() as u64 / MIN_ANSWER_RATE);
+    write_until(stream, head.as_bytes(), deadline)?;
+    write_until(stream, body.as_bytes(), deadline)?;
     stream.flush()
+}
+
+/// `write_all` with one deadline for all of `bytes`: a client that reads a little now and
+/// then does not hold an answer and its thread for as long as it likes.
+fn write_until(mut stream: &TcpStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "answer not read in time"));
+        }
+        match stream.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The parsed request head.
@@ -916,6 +968,49 @@ mod tests {
         l.debit(k, 30.0);
         assert!(matches!(l.charge(k, 1.0), Err(Refusal::RateLimited(_))));
         assert!(l.charge(other, 1.0).is_ok());
+    }
+
+    #[test]
+    fn one_ipv6_48_holds_one_large_slot() {
+        let l = Limiter::new(PublicRpcConfig::default());
+        let key = |s: &str| ClientKey::of(s.parse().unwrap());
+        let (a, b, c) = (key("2001:db8:1:2::1"), key("2001:db8:1:3::1"), key("2001:db8:2:2::1"));
+        assert!(l.take_large(a));
+        assert!(!l.take_large(b), "another /64 of the same /48");
+        assert!(l.take_large(c), "another /48");
+        l.release_large(a);
+        assert!(l.take_large(b));
+    }
+
+    #[test]
+    fn a_vote_batch_pays_for_each_vote_and_is_bounded() {
+        use z0_ledger::finality::{VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
+        let batch = |votes: usize| json!({"statement_hex": "00".repeat(VOTE_HEADER_BYTES + votes * VOTE_ENTRY_BYTES)});
+        assert_eq!(method_cost("submitvote", &json!({"key_index": 1, "signature_hex": "00"})), 5.0);
+        assert_eq!(method_cost("submitvote", &batch(1)), 5.0);
+        assert_eq!(method_cost("submitvote", &batch(8)), 40.0);
+        assert_eq!((vote_count(&batch(MAX_PUBLIC_VOTES)), vote_count(&batch(MAX_PUBLIC_VOTES + 1))), (MAX_PUBLIC_VOTES, MAX_PUBLIC_VOTES + 1));
+    }
+
+    #[test]
+    fn a_slowly_read_answer_ends_at_its_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while client.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let body = vec![b'x'; 64 << 20];
+        let started = Instant::now();
+        let e = write_until(&server, &body, started + Duration::from_millis(500)).unwrap_err();
+        assert!(e.to_string().contains("not read in time"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(server);
+        reader.join().unwrap();
     }
 
     #[test]
