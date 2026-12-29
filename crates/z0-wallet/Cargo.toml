@@ -43,7 +43,7 @@ hex = "=0.4.3"
 ureq = { version = "=2.12.1", default-features = false, features = ["json", "tls", "gzip"] }
 clap = { version = "=4.6.1", features = ["derive", "env"] }
 # z0-wallet-rpc HTTP server (the same server crate as z0d).
-tiny_http = "=0.12.0"
+tiny_http = "=0.12.2"
 
 [dev-dependencies]
 # Test-only hooks (fixture chains, template rewards) and dev-native stake verification for
