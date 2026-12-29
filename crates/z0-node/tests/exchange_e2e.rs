@@ -1970,8 +1970,13 @@ fn a_wallet_server_with_several_provers_proves_at_the_same_time() {
     let left = rpc_of(&server, "get_balance", json!({}));
     assert_eq!(left["balance"].as_u64(), Some(2_000_000 - 3 * (100_000 + FEE) - 1_500_000 - FEE), "{left}");
     // Mined sends stay pending until a stake checkpoint makes them final; none holds a note back.
-    let on_disk = Wallet::open(&file, PASS).unwrap();
+    // The file is some minutes behind the chain at most: it catches up as at a restart.
+    server.cancel_jobs();
+    let mut on_disk = Wallet::open(&file, PASS).unwrap();
+    let keys = on_disk.unlock(PASS).unwrap();
+    let mut rpc = InProcess(&ex.node);
+    sync(&mut on_disk, &mut rpc).unwrap();
+    receive(&mut on_disk, &keys, &mut rpc).unwrap();
     let scan = on_disk.scan();
     assert!(scan.pending.iter().all(|p| p.mined_height.is_some_and(|h| h <= scan.spendable_height())), "no lock and no reservation is left");
-    server.cancel_jobs();
 }
