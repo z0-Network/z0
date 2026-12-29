@@ -241,7 +241,8 @@ pub fn batch_bytes(max_message: u32) -> usize {
 /// Connection and rate limits of the peer network (module docs). `Default` is z0d's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeerLimits {
-    /// Inbound connections at once (handshaking ones included).
+    /// Inbound peers at once. Connections still in the handshake count too, except that a
+    /// newcomer for which a peer may be evicted is let in to finish its handshake first.
     pub max_inbound: usize,
     /// Inbound connections per address (IPv4 address, IPv6 /64), loopback exempt.
     pub max_inbound_per_ip: usize,
@@ -733,6 +734,8 @@ type InboundKeys = Option<(ClientKey, [u8; 16])>;
 #[derive(Default)]
 struct InboundCount {
     total: usize,
+    /// Those past their handshake.
+    settled: usize,
     per_ip: HashMap<ClientKey, usize>,
     per_subnet: HashMap<[u8; 16], usize>,
 }
@@ -794,11 +797,24 @@ impl InboundCount {
 struct InboundSlot {
     count: Arc<Mutex<InboundCount>>,
     keys: InboundKeys,
+    settled: bool,
+}
+
+impl InboundSlot {
+    /// The connection finished its handshake. Returns how many others had.
+    fn settle(&mut self) -> usize {
+        self.settled = true;
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        count.settled += 1;
+        count.settled - 1
+    }
 }
 
 impl Drop for InboundSlot {
     fn drop(&mut self) {
-        self.count.lock().unwrap_or_else(|e| e.into_inner()).give_back(self.keys);
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        count.settled -= usize::from(self.settled);
+        count.give_back(self.keys);
     }
 }
 
@@ -2284,21 +2300,19 @@ impl Network {
                     continue;
                 }
                 let ip = peer.map(|p| p.ip());
-                // An address at its own cap is closed; near the limit a peer makes way when one
-                // may, so that newcomers find a slot; at the limit with none to go, a redirect.
+                // An address at its own cap is closed. At the limit a newcomer is let in when a
+                // peer may make way for it once it finished its handshake, else redirected.
                 let (total, keys) = {
                     let count = net.inbound.lock().unwrap_or_else(|e| e.into_inner());
                     (count.total, count.keys_for(ip, &limits))
                 };
                 let Some(keys) = keys else { continue };
-                let near = total >= limits.max_inbound.saturating_sub(spare_inbound(limits.max_inbound));
-                let evicted = near && limits.evict && net.evict(&limits, ip.map(subnet));
-                if !evicted && total >= limits.max_inbound {
+                if total >= limits.max_inbound && !net.may_evict(&limits, ip.map(subnet)) {
                     net.redirect(stream);
                     continue;
                 }
                 net.inbound.lock().unwrap_or_else(|e| e.into_inner()).add(keys);
-                let slot = InboundSlot { count: net.inbound.clone(), keys };
+                let slot = InboundSlot { count: net.inbound.clone(), keys, settled: false };
                 let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
                 try_spawn(move || {
@@ -2314,14 +2328,9 @@ impl Network {
         Ok(local)
     }
 
-    /// Disconnect one inbound peer to make room for a new connection from `joining`
-    /// ([`eviction_for`]); false when none may go.
-    fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
-        let height = lock_node(&self.node).height();
-        let now = Instant::now();
-        let mut last = self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
-        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let inbound: Vec<Candidate> = peers
+    /// The inbound peers among `peers` as the eviction sees them, on a node at `height`.
+    fn candidates(peers: &[Peer], height: u64) -> Vec<Candidate> {
+        peers
             .iter()
             .filter(|p| !p.info.outbound)
             .map(|p| Candidate {
@@ -2331,7 +2340,29 @@ impl Network {
                 block: p.tx.last_block(),
                 behind: p.tx.height().saturating_add(BEHIND_BLOCKS) <= height,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Whether [`Network::evict`] would find a peer now.
+    fn may_evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
+        if !limits.evict {
+            return false;
+        }
+        let height = lock_node(&self.node).height();
+        let now = Instant::now();
+        let last = *self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
+        let inbound = Self::candidates(&self.peers.lock().unwrap_or_else(|e| e.into_inner()), height);
+        eviction_for(&inbound, joining, now, limits, last.map(|at| now.duration_since(at))).is_some()
+    }
+
+    /// Disconnect one inbound peer to make room for a new connection from `joining`
+    /// ([`eviction_for`]); false when none may go.
+    fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
+        let height = lock_node(&self.node).height();
+        let now = Instant::now();
+        let mut last = self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let inbound = Self::candidates(&peers, height);
         let since_last = last.map(|at| now.duration_since(at));
         let Some((id, spreads)) = eviction_for(&inbound, joining, now, limits, since_last) else { return false };
         let Some(i) = peers.iter().position(|p| p.info.id == id) else { return false };
@@ -2399,7 +2430,7 @@ impl Network {
         transport::write_message(&mut timed, &mut session.send, &bytes)
     }
 
-    fn accept(&self, stream: TcpStream, slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
+    fn accept(&self, stream: TcpStream, mut slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
         let session = first_bytes(&stream, HELLO_WAIT)
             .and_then(|()| transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey).map_err(handshake_error_of));
         drop(hs);
@@ -2415,6 +2446,14 @@ impl Network {
         if session.peer == self.identity.fingerprint() || self.is_stopped() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Ok(());
+        }
+        // Near the limit a peer makes way when one may, so that newcomers find a slot.
+        let (limits, others) = (self.limits(), slot.settle());
+        let near = others >= limits.max_inbound.saturating_sub(spare_inbound(limits.max_inbound));
+        let evicted = near && limits.evict && self.evict(&limits, addr.map(|a| subnet(a.ip())));
+        if !evicted && others >= limits.max_inbound {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(std::io::Error::other("no free slot"));
         }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
@@ -5285,6 +5324,26 @@ mod tests {
         assert!(matches!(refused.recv().unwrap(), Msg::Full { .. }), "no second eviction within the interval");
         assert!(refused.recv().is_err(), "then closed");
         assert_eq!(net.peer_count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_silent_connection_evicts_nobody() {
+        let limits = PeerLimits { max_inbound: 2, ..PeerLimits::default() };
+        let (net, addr, dir) = quiet_node("silent", limits);
+        let _first = raw(addr);
+        wait_for("first", || net.peer_count() == 1);
+        let mut second = raw(addr);
+        wait_for("second", || net.peer_count() == 2);
+        let silent = TcpStream::connect(addr).unwrap();
+        wait_for("the silent connection", || net.inbound.lock().unwrap().total == 3);
+        assert_eq!((net.peer_count(), net.inbound.lock().unwrap().settled), (2, 2));
+        drop(silent);
+        wait_for("its slot back", || net.inbound.lock().unwrap().total == 2);
+        // One that shakes hands takes the place of the newer idle peer.
+        let _third = raw(addr);
+        assert!(closed_after(&mut second).is_some());
+        wait_for("two peers again", || net.peer_count() == 2 && net.inbound.lock().unwrap().settled == 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
