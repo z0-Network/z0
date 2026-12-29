@@ -20,7 +20,7 @@ z0-core = { path = "../z0-core" }
 z0-mining = { path = "../z0-mining" }
 # Treasury scripts as parent-chain addresses (base58check).
 sha2 = { version = "=0.10.9", default-features = false }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 tiny_http = "=0.12.0"
 clap = { version = "=4.6.1", features = ["derive", "env"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
