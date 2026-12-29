@@ -1252,7 +1252,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
                     eprintln!("working: {n} tries (about {expected} expected)");
                 }
             };
-            match z0_wallet::free_register(&w.chain_id(), w.capability(), &mut rpc, &cancel, &mut report)? {
+            match z0_wallet::free_register_checked(&w.chain_id(), w.capability(), &w.scan().headers, &mut rpc, &cancel, &mut report)? {
                 Some(id) => println!("submitted {id}: the short address is usable once the registration is final"),
                 None => println!("nothing to do: the short address is registered already, or the network takes no free registration now"),
             }
@@ -1706,7 +1706,7 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             z0_wallet::node::attach_owner_binder(&mut w, &mut rpc, None)?;
             let added = stake::recover_bonds(&mut w, &keys, &mut rpc, &cli.wallet)?;
             stake::rebuild_keystore(&mut w, &keys, &cli.wallet)?;
-            w.scan_mut().reset();
+            w.scan_mut().rescan();
             print_sync(&sync(&mut w, &mut rpc)?);
             stake::refresh_bonds(&mut w, &mut rpc, &cli.wallet)?;
             w.save(&cli.wallet)?;

@@ -64,6 +64,16 @@ msgstr "aucun bond actif cette époque"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "barrière de restauration : l'époque {} est ignorée"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Barrière de restauration : l'époque {} est ignorée."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Contrôle de restauration sur l'époque {} : attestée tard dans sa fenêtre, sauf si elle est déjà sur la chaîne."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Mineur"
@@ -633,6 +643,11 @@ msgstr "Nœud en synchronisation"
 msgid "Node syncing {}%"
 msgstr "Nœud en synchronisation {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Chargement de la chaîne {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "Confirmation"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "Maturation"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Staké"
 
 #: ui/pages/balance.slint:180
 #, c-format

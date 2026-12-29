@@ -462,7 +462,7 @@ impl RegistrationQueue {
     /// after the queue is saved.
     pub fn release(&mut self, rpc: &mut dyn NodeRpc, key_on_chain: impl Fn(&mut dyn NodeRpc, &PendingRegistration) -> bool) -> Result<(usize, usize), WalletError> {
         let height = rpc.call("getblockcount", json!({}))?.as_u64().unwrap_or(0);
-        let next = height + 1;
+        let next = height.saturating_add(1);
         let (mut released, mut expired) = (0, 0);
         let mut keep = vec![];
         let mut failed = None;

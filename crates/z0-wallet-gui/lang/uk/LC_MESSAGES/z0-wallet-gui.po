@@ -64,6 +64,16 @@ msgstr "немає активного бонду в цій епосі"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "бар'єр відновлення: епоха {} пропускається"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Бар'єр відновлення: епоха {} пропускається."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Перевірка відновлення для епохи {}: атестується наприкінці свого вікна, якщо її ще немає в ланцюзі."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Майнер"
@@ -633,6 +643,11 @@ msgstr "Вузол синхронізується"
 msgid "Node syncing {}%"
 msgstr "Вузол синхронізується {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Завантаження ланцюга {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "Підтверджується"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "Дозріває"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "У стейку"
 
 #: ui/pages/balance.slint:180
 #, c-format

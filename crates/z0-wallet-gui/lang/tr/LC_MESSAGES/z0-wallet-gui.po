@@ -64,6 +64,16 @@ msgstr "bu dönemde etkin bond yok"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "geri yükleme sınırı: {} dönemi atlanır"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Geri yükleme sınırı: {} dönemi atlanır."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "{} dönemi için geri yükleme denetimi: zincirde değilse penceresinin sonlarında tasdik edilir."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Madenci"
@@ -633,6 +643,11 @@ msgstr "Düğüm senkronize oluyor"
 msgid "Node syncing {}%"
 msgstr "Düğüm %{} senkronize oluyor"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Zincir yükleniyor %{}"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "Onaylanıyor"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "Olgunlaşan"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Stake edilen"
 
 #: ui/pages/balance.slint:180
 #, c-format

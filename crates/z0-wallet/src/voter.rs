@@ -795,13 +795,20 @@ impl Voter {
             }
         }
         let before = self.issued.len() + self.counted.len();
-        self.issued.retain(|(_, w)| *w + 1 >= week);
-        self.counted.retain(|(_, w), _| *w + 1 >= week);
+        self.issued.retain(|(_, w)| still_signs(*w, week));
+        self.counted.retain(|(_, w), _| still_signs(*w, week));
         if self.issued.len() + self.counted.len() != before {
             self.save()?;
         }
         Ok(out)
     }
+}
+
+/// Whether the keys of week `w` are kept in week `now`: the claim window is a week long and a
+/// claim names a key of the epoch before, so a late claim early in week `now` can still need a
+/// key of the week before last.
+fn still_signs(w: u64, now: u64) -> bool {
+    w.saturating_add(2) >= now
 }
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -1085,6 +1092,17 @@ mod tests {
         let read: PairingFile = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(read.code().unwrap().secret, key.pairing("203.0.113.5:39771"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keys_are_kept_while_a_late_claim_can_name_them() {
+        let weekly = z0_ledger::finality::WEEK_EPOCHS;
+        for now in 20..60u64 {
+            // the oldest epoch whose claim is still open, paid for the votes of the one before
+            let oldest = (now - z0_core::LONG_CLAIM_WINDOW_EPOCHS - 1) / weekly;
+            assert!(still_signs(oldest, now / weekly), "epoch {now}");
+        }
+        assert!(still_signs(3, 5) && !still_signs(2, 5));
     }
 
     #[test]

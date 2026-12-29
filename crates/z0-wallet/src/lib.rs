@@ -71,7 +71,7 @@ use sha3::{Digest, Sha3_256};
 pub use address_book::{AddressBook, Contact};
 pub use light::{connect, NodeChoice, NodeClient, PublicNodes};
 pub use node::{sync, sync_until, HttpNode, NodeInfo, NodeRpc, SyncReport};
-pub use free_register::{free_register, free_registration_info, FreeRegInfo};
+pub use free_register::{free_register, free_register_checked, free_registration_info, FreeRegInfo};
 pub use prover::{check_suite, follow_node, follow_node_among, key_manifest_digest, prove, Pa2Config, Pa2Options, ProveProgress, ProverConfig};
 pub use receive::{receive, receive_until, ReceiveReport};
 pub use scan::{Balance, BlockRef, Note, NoteRole, PendingSpend, ScanBlock, ScanState, TransferRequest};

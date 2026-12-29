@@ -586,6 +586,31 @@ fn u(v: &Value, k: &str) -> Result<u64, WalletError> {
     v.get(k).and_then(Value::as_u64).ok_or_else(|| err(format!("node response: {k}")))
 }
 
+/// The highest height or epoch taken from a node: far past any chain, and small enough that
+/// sums and the first height of such an epoch stay in a u64.
+pub(crate) const MAX_HEIGHT: u64 = 1 << 40;
+/// The longest staking epoch taken from a node, in blocks (the profiles have 1440 and 2880).
+const MAX_EPOCH_BLOCKS: u64 = 1 << 20;
+/// The most key periods per staking epoch taken from a node (the networks have 8 and 24); each
+/// one may cost a call.
+const MAX_VOTE_PERIODS: u64 = 288;
+/// The longest activation delay or unlock lag taken from a node, in epochs.
+const MAX_LAG_EPOCHS: u64 = 10_000;
+/// The most bonds or unbond requests read from a node.
+const MAX_REGISTRY: u64 = 1_000_000;
+
+/// The height or epoch `k` of a node's answer.
+pub(crate) fn height_field(v: &Value, k: &str) -> Result<u64, WalletError> {
+    at_most(k, u(v, k)?, MAX_HEIGHT)
+}
+
+fn at_most(k: &str, n: u64, max: u64) -> Result<u64, WalletError> {
+    if n > max {
+        return Err(err(format!("node response: {k} {n}")));
+    }
+    Ok(n)
+}
+
 /// An attestation context as the node reports it (`getstakinginfo`, `getfinality.weekly`).
 pub fn attestation_context(c: &Value) -> Result<z0_stake::TransportAttestationContext, WalletError> {
     Ok(z0_stake::TransportAttestationContext {
@@ -593,7 +618,7 @@ pub fn attestation_context(c: &Value) -> Result<z0_stake::TransportAttestationCo
         protocol_version: u32::try_from(u(c, "protocol_version")?).map_err(|_| err("protocol_version"))?,
         validation_tag: h32(c, "validation_tag")?,
         snapshot_anchor: h64(c, "snapshot_anchor")?,
-        epoch: u(c, "epoch")?,
+        epoch: height_field(c, "epoch")?,
         checkpoint_id: h64(c, "checkpoint_id")?,
         reward_budget: Amount::from_atomic(u(c, "reward_budget")?),
         eligible_weight: Amount::from_atomic(u(c, "eligible_weight")?),
@@ -611,35 +636,46 @@ pub fn staking_info(rpc: &mut dyn NodeRpc) -> Result<StakingInfo, WalletError> {
         Some(c) => c.reward_budget.atomic(),
         None => v.get("open_epochs").and_then(Value::as_array).and_then(|a| a.iter().rev().find_map(|e| e.get("budget").and_then(Value::as_u64))).unwrap_or(0),
     };
-    let epoch_blocks = v.get("epoch_blocks").and_then(Value::as_u64).filter(|b| *b > 0).unwrap_or(EPOCH_BLOCKS);
-    let unlock_lag_epochs = v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS);
+    let epoch_blocks = at_most("epoch_blocks", v.get("epoch_blocks").and_then(Value::as_u64).filter(|b| *b > 0).unwrap_or(EPOCH_BLOCKS), MAX_EPOCH_BLOCKS)?;
+    let unlock_lag_epochs = at_most("unlock_lag_epochs", v.get("unlock_lag_epochs").and_then(Value::as_u64).unwrap_or(UNLOCK_LAG_EPOCHS), MAX_LAG_EPOCHS)?;
+    let activation_epochs = v.get("activation_epochs").and_then(Value::as_u64).unwrap_or(activation_delay_for(epoch_blocks).min(unlock_lag_epochs));
+    let epoch = height_field(&w, "epoch")?;
+    let (window_first, window_last) = (height_field(&w, "first_height")?, height_field(&w, "last_height")?);
+    if window_first > window_last {
+        return Err(err("node response: attestation_window"));
+    }
     let mut late = Vec::new();
     for item in v.get("late_attestations").and_then(Value::as_array).into_iter().flatten() {
         if let Some(c) = item.get("context").filter(|c| c.is_object()) {
-            late.push((u(item, "epoch")?, attestation_context(c)?));
+            let (e, c) = (height_field(item, "epoch")?, attestation_context(c)?);
+            // Only epochs a claim window can hold, each once.
+            if c.epoch == e && e < epoch && e + z0_core::LONG_CLAIM_WINDOW_EPOCHS >= epoch {
+                late.push((e, c));
+            }
         }
     }
     late.sort_by_key(|(e, _)| *e);
+    late.dedup_by_key(|(e, _)| *e);
     Ok(StakingInfo {
         enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-        height: u(&v, "height")?,
-        epoch: u(&w, "epoch")?,
+        height: height_field(&v, "height")?,
+        epoch,
         epoch_blocks,
-        window_first: u(&w, "first_height")?,
-        window_last: u(&w, "last_height")?,
+        window_first,
+        window_last,
         eligible_weight: v.get("eligible_weight").and_then(Value::as_u64).unwrap_or(0),
         next_epoch_eligible_weight: v.get("next_epoch_eligible_weight").and_then(Value::as_u64).unwrap_or(0),
         reward_budget,
         dev_native: v.get("verifier").and_then(Value::as_str).is_none_or(|s| s == "dev-native"),
         open_bonds: v.get("open_bonds").and_then(Value::as_bool).unwrap_or(false),
-        activation_epochs: v.get("activation_epochs").and_then(Value::as_u64).unwrap_or(activation_delay_for(epoch_blocks).min(unlock_lag_epochs)),
+        activation_epochs: at_most("activation_epochs", activation_epochs, MAX_LAG_EPOCHS)?,
         unlock_lag_epochs,
         ended_root: match v.get("attestation_context").and_then(|c| c.get("ended_root")) {
             Some(Value::String(_)) => Some(h64(v.get("attestation_context").expect("present"), "ended_root")?),
             _ => None,
         },
         duty_weighted_from: v.get("duty_weighted_from").and_then(Value::as_u64),
-        vote_periods: v.get("vote_periods").and_then(Value::as_u64).unwrap_or(0),
+        vote_periods: at_most("vote_periods", v.get("vote_periods").and_then(Value::as_u64).unwrap_or(0), MAX_VOTE_PERIODS)?,
         context,
         late,
     })
@@ -649,6 +685,13 @@ impl StakingInfo {
     /// Whether claims for staking epoch `epoch` name a voting key and are paid by its votes.
     pub fn duty_weighted(&self, epoch: u64) -> bool {
         self.duty_weighted_from.is_some_and(|h| epoch >= h / self.epoch_blocks.max(1))
+    }
+
+    /// The context an attestation for `epoch` is checked against in the next block: the current
+    /// epoch's or, inside the claim window, an earlier one's.
+    pub fn context_of(&self, epoch: u64) -> Option<&TransportAttestationContext> {
+        let late = self.late.iter().filter(|(e, _)| *e == epoch).map(|(_, c)| c);
+        self.context.iter().chain(late).find(|c| c.epoch == epoch)
     }
 }
 
@@ -673,11 +716,11 @@ pub fn sample_context(epoch: u64) -> TransportAttestationContext {
 /// Estimated reward per attested epoch for a bond of `denomination` atoms: `floor(D*B/W)` with
 /// the current budget and the eligible weight (plus `denomination` itself when `add_self`).
 pub fn estimate_epoch_reward(denomination: u64, info: &StakingInfo, add_self: bool) -> u64 {
-    let w = info.eligible_weight.max(info.next_epoch_eligible_weight) + if add_self { denomination } else { 0 };
+    let w = info.eligible_weight.max(info.next_epoch_eligible_weight).saturating_add(if add_self { denomination } else { 0 });
     if w == 0 {
         return 0;
     }
-    (u128::from(denomination) * u128::from(info.reward_budget) / u128::from(w)) as u64
+    u64::try_from(u128::from(denomination) * u128::from(info.reward_budget) / u128::from(w)).unwrap_or(u64::MAX)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1954,7 +1997,7 @@ pub fn refresh_bonds(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, path: &Path) ->
     } else {
         for b in live {
             let v = rpc.call("getunbond", json!({"end_tag": b.exit_tag}))?;
-            let rec = if v.get("requested").and_then(Value::as_bool) == Some(true) { Some((u(&v, "request_epoch")?, u(&v, "height")?)) } else { None };
+            let rec = if v.get("requested").and_then(Value::as_bool) == Some(true) { Some((height_field(&v, "request_epoch")?, height_field(&v, "height")?)) } else { None };
             requests.insert(b.index, rec);
         }
     }
@@ -2082,19 +2125,33 @@ fn drop_other_chain(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<(usize
     Ok((n, gone.into_iter().map(|b| (b.index, b.commitment)).collect()))
 }
 
+/// Entries asked for in one page of the registry or the unbond list.
+const PAGE: usize = 1000;
+
+/// The length of a paged list, as its first page `first` gave it: entries added while it is read
+/// wait for the next reading. A list or a page beyond its bound is refused.
+fn page_total(page: &Value, first: &mut Option<u64>, len: usize) -> Result<u64, WalletError> {
+    let total = *first.get_or_insert(at_most("total", u(page, "total")?, MAX_REGISTRY)?);
+    if len > PAGE {
+        return Err(err(format!("node response: a page of {len} entries")));
+    }
+    Ok(total)
+}
+
 /// Every unbond request on the best chain: end tag -> (request epoch, height).
 fn unbond_requests(rpc: &mut dyn NodeRpc) -> Result<BTreeMap<String, (u64, u64)>, WalletError> {
     let mut all = BTreeMap::new();
-    let mut from = 0u64;
+    let (mut from, mut first) = (0u64, None);
     loop {
-        let v = rpc.call("getunbonds", json!({"from": from, "count": 1000}))?;
+        let v = rpc.call("getunbonds", json!({"from": from, "count": PAGE}))?;
         let list = rfield(&v, "unbonds")?.as_array().ok_or_else(|| err("unbonds"))?;
+        let total = page_total(&v, &mut first, list.len())?;
         for r in list {
             let tag = r.get("end_tag").and_then(Value::as_str).ok_or_else(|| err("unbond end tag"))?;
-            all.insert(tag.to_string(), (u(r, "request_epoch")?, u(r, "height")?));
+            all.insert(tag.to_string(), (height_field(r, "request_epoch")?, height_field(r, "height")?));
         }
         from += list.len() as u64;
-        if list.is_empty() || from >= u(&v, "total")? {
+        if list.is_empty() || from >= total {
             return Ok(all);
         }
     }
@@ -2106,16 +2163,18 @@ const BOND_GROUP: usize = 8;
 /// The commitments to ask a third-party node for when the wallet needs the path of its bond
 /// `commitment` (hex) under the anchor at `height`: the bond's group, the registry's bonds of
 /// one denomination taken eight at a time in creation order. Every owner in a group asks for
-/// the same set, now and later, so the set names none of them.
+/// the same set, now and later, so the set names none of them. A last group still short of
+/// eight is filled with the bonds before it.
 pub(crate) fn bond_group(rpc: &mut dyn NodeRpc, commitment: &str, height: u64) -> Result<Vec<String>, WalletError> {
     group_of(&get_registry(rpc)?.list, commitment, height).ok_or_else(|| WalletError::Node("the bond is not under a final anchor yet; try again in a few blocks".into()))
 }
 
 fn group_of(list: &[(String, u64, u64, u64, u64, u64, u64)], commitment: &str, height: u64) -> Option<Vec<String>> {
     let denomination = list.iter().find(|b| b.0 == commitment)?.1;
-    let same: Vec<_> = list.iter().filter(|b| b.1 == denomination).collect();
-    let group = same.chunks(BOND_GROUP).find(|g| g.iter().any(|b| b.0 == commitment && b.6 <= height))?;
-    Some(group.iter().filter(|b| b.6 <= height).map(|b| b.0.clone()).collect())
+    let same: Vec<_> = list.iter().filter(|b| b.1 == denomination && b.6 <= height).collect();
+    let start = same.iter().position(|b| b.0 == commitment)? / BOND_GROUP * BOND_GROUP;
+    let start = start.min(same.len().saturating_sub(BOND_GROUP));
+    Some(same[start..].iter().take(BOND_GROUP).map(|b| b.0.clone()).collect())
 }
 
 /// Whether the node's registry holds the bond `commitment` (hex), without naming it.
@@ -2125,18 +2184,18 @@ pub(crate) fn in_registry(rpc: &mut dyn NodeRpc, commitment: &str) -> Result<boo
 
 fn get_registry(rpc: &mut dyn NodeRpc) -> Result<Registry, WalletError> {
     let mut reg = Registry { bonds: BTreeMap::new(), list: Vec::new(), slashed: Vec::new(), forfeited: Vec::new() };
-    let mut from = 0u64;
+    let (mut from, mut first) = (0u64, None);
     loop {
-        let v = rpc.call("getbonds", json!({"from": from, "count": 1000}))?;
-        let total = u(&v, "total")?;
+        let v = rpc.call("getbonds", json!({"from": from, "count": PAGE}))?;
         let list = rfield(&v, "bonds")?.as_array().ok_or_else(|| err("bonds"))?;
+        let total = page_total(&v, &mut first, list.len())?;
         for b in list {
             let c = b.get("commitment").and_then(Value::as_str).ok_or_else(|| err("bond commitment"))?.to_string();
-            let h = u(b, "height")?;
+            let h = height_field(b, "height")?;
             reg.bonds.insert(c.clone(), h);
             // An open-ended bond (stake statement v3) has no unlock epoch in the registry.
-            let unlock = if b.get("open").and_then(Value::as_bool) == Some(true) { OPEN_UNLOCK_EPOCH } else { u(b, "unlock_epoch")? };
-            reg.list.push((c, u(b, "denomination")?, u(b, "term_epochs")?, u(b, "creation_epoch")?, u(b, "activation_epoch")?, unlock, h));
+            let unlock = if b.get("open").and_then(Value::as_bool) == Some(true) { OPEN_UNLOCK_EPOCH } else { height_field(b, "unlock_epoch")? };
+            reg.list.push((c, u(b, "denomination")?, height_field(b, "term_epochs")?, height_field(b, "creation_epoch")?, height_field(b, "activation_epoch")?, unlock, h));
         }
         let tags = |f: &Value| f.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
         reg.slashed = tags(rfield(&v, "slashed")?);
@@ -2589,6 +2648,20 @@ pub fn bond_views(wallet: &Wallet, info: &StakingInfo) -> Vec<BondView> {
         .collect()
 }
 
+/// Atoms in this wallet's bonds: those starting, staked, unbonding and not withdrawn yet. A bond
+/// counts while its input is out of [`crate::scan::Balance::total`] and until its withdrawal is
+/// a note in it; a forfeited one does not count.
+pub fn staked(wallet: &Wallet) -> u64 {
+    let scan = wallet.scan();
+    let tip = scan.cursor().map_or(0, |c| c.height);
+    let created = |b: &BondEntry| b.registered_height.is_some() || scan.pending.iter().any(|p| p.outputs.contains(&b.commitment));
+    let withdrawn = |b: &BondEntry| {
+        let output = b.exit.as_ref().and_then(|e| e.output.as_ref());
+        b.exited_height.is_some_and(|h| h <= tip) || output.is_some_and(|c| scan.notes.iter().any(|n| n.commitment == *c))
+    };
+    wallet.staking().bonds.iter().filter(|b| !b.slashed && created(b) && !withdrawn(b)).fold(0, |sum, b| sum.saturating_add(b.denomination))
+}
+
 /// The staking parameters, for menus (fixed-term chains: stake statement v2).
 pub fn menu() -> (Vec<u64>, Vec<u64>) {
     (DENOMINATIONS.iter().map(|d| d.atomic()).collect(), TERM_MENU_EPOCHS.to_vec())
@@ -2642,6 +2715,77 @@ mod tests {
         // Bonds above the anchor have no path under it.
         assert_eq!(group_of(&list, "c0", 7).unwrap(), ["c0", "c3", "c6"]);
         assert!(group_of(&list, "c9", 7).is_none() && group_of(&list, "other", 90).is_none());
+        // A short last group takes the bonds before it; the full group they are from stays.
+        assert_eq!(group_of(&list, "c24", 30).unwrap(), ["c9", "c12", "c15", "c18", "c21", "c24", "c27", "c30"]);
+        assert_eq!(group_of(&list, "c30", 30), group_of(&list, "c24", 30));
+        assert_eq!(group_of(&list, "c21", 30).unwrap(), group);
+        assert_eq!(group_of(&list, "c24", 45).unwrap(), ["c24", "c27", "c30", "c33", "c36", "c39", "c42", "c45"]);
+    }
+
+    /// Answers every call with the same value.
+    struct Says(Value, usize);
+
+    impl NodeRpc for Says {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, WalletError> {
+            self.1 += 1;
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn staking_info_refuses_values_no_chain_has() {
+        let context = |e: u64| {
+            json!({
+                "chain_id": "11".repeat(32), "protocol_version": 1, "validation_tag": "22".repeat(32), "snapshot_anchor": "33".repeat(64),
+                "epoch": e, "checkpoint_id": "44".repeat(64), "reward_budget": u64::MAX, "eligible_weight": 1,
+            })
+        };
+        let late = |e: u64| json!({"epoch": e, "context": context(e)});
+        let good = json!({
+            "enabled": true, "height": 28_870, "epoch_blocks": 1440, "vote_periods": 24, "attestation_context": context(20),
+            "attestation_window": {"epoch": 20, "first_height": 28_860, "last_height": 30_239},
+            "late_attestations": [late(19), late(13), late(12), late(20), late(19), {"epoch": 18, "context": context(17)}],
+        });
+        let info = staking_info(&mut Says(good.clone(), 0)).unwrap();
+        assert_eq!(info.late.iter().map(|(e, _)| *e).collect::<Vec<_>>(), [13, 19], "each epoch of the claim window once");
+        assert_eq!(estimate_epoch_reward(1000, &info, true), u64::MAX);
+        for (field, wrong) in [
+            ("height", json!(u64::MAX)),
+            ("epoch_blocks", json!(u64::MAX)),
+            ("vote_periods", json!(1_000_000)),
+            ("unlock_lag_epochs", json!(u64::MAX)),
+            ("activation_epochs", json!(u64::MAX)),
+            ("attestation_window", json!({"epoch": u64::MAX, "first_height": 1, "last_height": 2})),
+            ("attestation_window", json!({"epoch": 20, "first_height": 3, "last_height": 2})),
+            ("attestation_context", context(u64::MAX)),
+            ("late_attestations", json!([late(u64::MAX)])),
+        ] {
+            let mut v = good.clone();
+            v[field] = wrong;
+            assert!(staking_info(&mut Says(v, 0)).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_registry_that_never_ends_is_not_read_for_ever() {
+        let request = json!({"end_tag": "aa", "request_epoch": 3, "height": 5000});
+        let bond = json!({"commitment": "bb", "height": 5, "open": true, "denomination": 1, "term_epochs": 0, "creation_epoch": 0, "activation_epoch": 1});
+        let page = |total: u64, n: usize| json!({"unbonds": vec![request.clone(); n], "bonds": vec![bond.clone(); n], "slashed": [], "total": total});
+        let mut node = Says(page(3, 1), 0);
+        assert_eq!((unbond_requests(&mut node).unwrap().len(), node.1), (1, 3));
+        node.1 = 0;
+        assert_eq!((get_registry(&mut node).unwrap().list.len(), node.1), (3, 3));
+        for wrong in [page(u64::MAX, 1), page(3, PAGE + 1)] {
+            let mut node = Says(wrong, 0);
+            assert!(unbond_requests(&mut node).is_err() && get_registry(&mut node).is_err());
+            assert_eq!(node.1, 2);
+        }
+        let mut far = bond.clone();
+        far["creation_epoch"] = json!(u64::MAX);
+        assert!(get_registry(&mut Says(json!({"bonds": [far], "slashed": [], "total": 1}), 0)).is_err());
+        // The first page decides the length.
+        let mut first = Some(2);
+        assert_eq!(page_total(&page(9, 1), &mut first, 1).unwrap(), 2);
     }
 
     #[test]

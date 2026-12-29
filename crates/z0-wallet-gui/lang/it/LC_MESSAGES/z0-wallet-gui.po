@@ -64,6 +64,16 @@ msgstr "nessun bond attivo in questa epoca"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "barriera di ripristino: l'epoca {} viene saltata"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Barriera di ripristino: l'epoca {} viene saltata."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Controllo di ripristino sull'epoca {}: attestata tardi nella sua finestra, salvo che sia già sulla catena."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Miner"
@@ -633,6 +643,11 @@ msgstr "Nodo in sincronizzazione"
 msgid "Node syncing {}%"
 msgstr "Nodo in sincronizzazione {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Caricamento della catena {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "In conferma"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "In maturazione"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "In stake"
 
 #: ui/pages/balance.slint:180
 #, c-format

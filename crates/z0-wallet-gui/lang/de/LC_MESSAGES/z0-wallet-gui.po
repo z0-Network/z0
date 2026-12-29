@@ -64,6 +64,16 @@ msgstr "kein aktiver Bond in dieser Epoche"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "Wiederherstellungsgrenze: Epoche {} wird übersprungen"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "Wiederherstellungsgrenze: Epoche {} wird übersprungen."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Wiederherstellungsprüfung für Epoche {}: Sie wird spät im Fenster attestiert, falls sie nicht schon in der Kette steht."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Miner"
@@ -633,6 +643,11 @@ msgstr "Knoten synchronisiert"
 msgid "Node syncing {}%"
 msgstr "Knoten synchronisiert {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Kette wird geladen {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "Bestätigung"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "Reifend"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Gestakt"
 
 #: ui/pages/balance.slint:180
 #, c-format

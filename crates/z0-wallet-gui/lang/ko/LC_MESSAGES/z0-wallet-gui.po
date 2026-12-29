@@ -64,6 +64,16 @@ msgstr "이번 에포크에 활성 본드 없음"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "복원 경계: 에포크 {} 건너뜀"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "복원 경계: 에포크 {} 건너뜀."
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "에포크 {} 복원 확인: 이미 체인에 있지 않으면 창의 후반에 증명합니다."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "채굴자"
@@ -633,6 +643,11 @@ msgstr "노드 동기화 중"
 msgid "Node syncing {}%"
 msgstr "노드 동기화 중 {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "체인 불러오는 중 {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "확인 중"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "성숙 중"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "스테이킹됨"
 
 #: ui/pages/balance.slint:180
 #, c-format

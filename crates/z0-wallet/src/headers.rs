@@ -45,7 +45,7 @@ use z0_mining::headers::{beats, check_header, check_seal, HeaderState};
 use z0_mining::work::{WorkParams, MEDIAN_WINDOW};
 
 use crate::node::{get_blocks, node_info, NodeRpc, SyncReport};
-use crate::scan::{Apply, ScanBlock, ScanState};
+use crate::scan::{Apply, ScanBlock};
 use crate::{Wallet, WalletError};
 
 /// Checked headers kept for reorganizations (and saved in the wallet file).
@@ -69,7 +69,7 @@ pub const START_STATES: usize = 64;
 pub const START_DEPTH: u64 = 900;
 /// A new wallet scans from this long before it was made, for clocks that disagree.
 const NEW_WALLET_MARGIN_SECS: u64 = 2 * 3600;
-/// And always this many blocks below the tip, whatever its clock says.
+/// And always this many blocks below the checked tip, whatever its clock says.
 const NEW_WALLET_MARGIN_BLOCKS: u64 = 240;
 
 /// What the wallet holds every header to: the network's work rules and its genesis block.
@@ -517,27 +517,77 @@ fn owned_capabilities(wallet: &Wallet) -> Vec<(u32, Vec<u8>)> {
     crate::node::owned_capabilities(wallet)
 }
 
-/// Whether a new wallet can pass over this block: made well before the wallet, and not among
-/// the newest ones below `tip`.
-fn before_wallet(scan: &ScanState, block: &HeaderState, tip: u64) -> bool {
-    scan.cursor().is_none() && block.time.saturating_add(NEW_WALLET_MARGIN_SECS) < scan.created_unix && block.height.saturating_add(NEW_WALLET_MARGIN_BLOCKS) <= tip
+/// Where the scan of a wallet made here can start when nothing else is known: above the shipped
+/// states (they are older than the wallet), else above the genesis block.
+fn new_wallet_floor(rules: &LightRules, created_unix: u64) -> u64 {
+    rules.start.last().filter(|s| s.time.saturating_add(NEW_WALLET_MARGIN_SECS) < created_unix).map_or(1, |s| s.height + 1)
+}
+
+/// Find the first block a new wallet has to scan, from the headers `rpc` gives, each checked:
+/// blocks well older than the wallet are passed over once the chain reaches the time the wallet
+/// was made, and never the newest [`NEW_WALLET_MARGIN_BLOCKS`]. A chain that ends before that
+/// time shows that this computer's clock was ahead, and nothing is passed over. Leaves `chain`
+/// below the block found; `false`: `until` passed first (what was passed is kept).
+fn find_start(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, now: u64, report: &mut SyncReport, until: Option<std::time::Instant>) -> Result<bool, WalletError> {
+    same_network(wallet, rpc)?;
+    let created = wallet.scan().created_unix;
+    let mut ahead = chain.clone();
+    let mut young: Option<u64> = None;
+    loop {
+        let from = ahead.tip().height + 1;
+        let (tip, items) = get_headers(rpc, from, HEADER_BATCH)?;
+        report.tip_height = tip;
+        if items.is_empty() {
+            if tip >= from {
+                return Err(node_err(format!("the node returned no header at height {from} below its tip {tip}")));
+            }
+            break;
+        }
+        starts_at_genesis(chain.rules(), &items[0])?;
+        for b in ahead.check_branch(&items, now)?.blocks {
+            if young.is_none() && b.state.time.saturating_add(NEW_WALLET_MARGIN_SECS) < created {
+                wallet.scan_mut().passed = b.state.height + 1;
+                chain.push(b.state.clone());
+            } else {
+                young.get_or_insert(b.state.height);
+            }
+            ahead.push(b.state);
+        }
+        if young.is_some_and(|y| ahead.tip().height >= y + NEW_WALLET_MARGIN_BLOCKS) {
+            break;
+        }
+        if young.is_none() && until.is_some_and(|t| std::time::Instant::now() >= t) {
+            return Ok(false);
+        }
+    }
+    let floor = new_wallet_floor(chain.rules(), created);
+    let scan = wallet.scan_mut();
+    scan.passed = match young {
+        Some(y) => y.min(ahead.tip().height.saturating_sub(NEW_WALLET_MARGIN_BLOCKS - 1)).max(floor),
+        None => {
+            scan.created_unix = 0;
+            floor
+        }
+    };
+    let first = scan.first_height();
+    if chain.oldest() < first {
+        chain.rewind_to(first - 1);
+    } else {
+        *chain = HeaderChain::begin(chain.rules().clone(), first);
+    }
+    Ok(true)
 }
 
 /// Scan `blocks` (checked, consecutive, on the header tip) and move the header chain with
-/// them. Blocks below the wallet's birthday only move the header chain, and the birthday of a
-/// new wallet moves up to when it was made. `tip`: the node's height.
-fn apply_checked(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, blocks: &[Checked], tip: u64, report: &mut SyncReport) -> Result<(), WalletError> {
+/// them. Blocks below the first one the wallet scans only move the header chain.
+fn apply_checked(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, blocks: &[Checked], report: &mut SyncReport) -> Result<(), WalletError> {
     let (chain_id, pv) = (wallet.chain_id(), wallet.protocol_version());
     let owned = owned_capabilities(wallet);
     let addresses: Vec<(u32, &[u8])> = owned.iter().map(|(i, c)| (*i, c.as_slice())).collect();
     let mut at = 0;
     while at < blocks.len() {
         let height = blocks[at].state.height;
-        if before_wallet(wallet.scan(), &blocks[at].state, tip) {
-            let scan = wallet.scan_mut();
-            scan.birthday = scan.birthday.max(height + 1);
-        }
-        if height < wallet.scan().birthday {
+        if height < wallet.scan().first_height() {
             chain.push(blocks[at].state.clone());
             at += 1;
             continue;
@@ -580,7 +630,7 @@ fn fetch_range(rpc: &mut dyn NodeRpc, from: u64, to: u64) -> Result<Vec<HeaderIt
 
 /// The scan of the genesis block: its reward outputs are the network's own.
 fn scan_genesis(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &HeaderChain, report: &mut SyncReport) -> Result<(), WalletError> {
-    if wallet.scan().cursor().is_some() || wallet.scan().birthday > 0 {
+    if wallet.scan().cursor().is_some() || wallet.scan().first_height() > 0 {
         return Ok(());
     }
     let rules = chain.rules();
@@ -603,9 +653,8 @@ fn scan_genesis(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &HeaderChain,
     }
 }
 
-/// Follow one node: extend the checked chain with its headers, or move to its branch when
-/// that branch has more work. Returns what the node showed.
-fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, now: u64, report: &mut SyncReport, until: Option<std::time::Instant>) -> Result<View, WalletError> {
+/// The node's state, when it is on the wallet's network.
+fn same_network(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<crate::node::NodeInfo, WalletError> {
     let info = node_info(rpc)?;
     if info.chain_id != wallet.chain_id() || info.protocol_version != wallet.protocol_version() {
         return Err(WalletError::WrongChain {
@@ -613,6 +662,20 @@ fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, n
             node: format!("{} (protocol {})", info.network, info.protocol_version),
         });
     }
+    Ok(info)
+}
+
+fn starts_at_genesis(rules: &LightRules, first: &HeaderItem) -> Result<(), WalletError> {
+    if first.header.height == 1 && first.header.parent != rules.genesis {
+        return Err(node_err("the node's chain does not start at this network's genesis block"));
+    }
+    Ok(())
+}
+
+/// Follow one node: extend the checked chain with its headers, or move to its branch when
+/// that branch has more work. Returns what the node showed.
+fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, now: u64, report: &mut SyncReport, until: Option<std::time::Instant>) -> Result<View, WalletError> {
+    let info = same_network(wallet, rpc)?;
     scan_genesis(wallet, rpc, chain, report)?;
     let mut view = View { tip_height: info.height, finalized: info.finalized_height, anchor: info.anchor_height, other_chain: None, seen: None, moved_from: None };
     // Where the node stands against the checked chain.
@@ -638,15 +701,13 @@ fn follow(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderChain, n
             view.seen = Some((chain.tip().height.min(tip), chain.id_at(chain.tip().height.min(tip)).unwrap_or(chain.tip().id)));
             return Ok(view);
         }
-        if from == 1 && items[0].header.parent != chain.rules().genesis {
-            return Err(node_err("the node's chain does not start at this network's genesis block"));
-        }
+        starts_at_genesis(chain.rules(), &items[0])?;
         if items[0].header.parent != chain.tip().id {
             // Its chain changed under the sync.
             return follow_fork(wallet, rpc, chain, now, report, view, chain.tip().height.min(tip));
         }
         let branch = chain.check_branch(&items, now)?;
-        apply_checked(wallet, rpc, chain, &branch.blocks, tip, report)?;
+        apply_checked(wallet, rpc, chain, &branch.blocks, report)?;
         if until.is_some_and(|t| std::time::Instant::now() >= t) && chain.tip().height < tip {
             report.partial = true;
             view.seen = Some((chain.tip().height, chain.tip().id));
@@ -689,21 +750,30 @@ fn follow_fork(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderCha
     if scan.cursor().is_some_and(|c| c.height > fork) {
         if scan.oldest().is_some_and(|o| o <= fork) {
             report.rewound_blocks += scan.rewind_to(fork);
-        } else if scan.birthday > fork {
+        } else if scan.first_height() > fork {
             // Every scanned block is above the fork.
-            report.rewound_blocks += scan.next_height() - scan.birthday;
+            report.rewound_blocks += scan.next_height() - scan.first_height();
             scan.reset();
         } else {
             scan.reset();
-            *chain = HeaderChain::begin(chain.rules().clone(), scan.birthday);
+            *chain = HeaderChain::begin(chain.rules().clone(), scan.first_height());
             return Err(node_err("the chain changed below the scanned blocks this wallet keeps; sync again to rescan"));
         }
     }
     chain.rewind_to(fork);
-    apply_checked(wallet, rpc, chain, &branch.blocks, tip, report)?;
+    apply_checked(wallet, rpc, chain, &branch.blocks, report)?;
     view.moved_from = Some(fork + 1);
     view.seen = Some((chain.tip().height, chain.tip().id));
     Ok(view)
+}
+
+/// The error of a sync in which no node could be followed.
+fn not_followed(mut failures: Vec<(String, WalletError)>) -> WalletError {
+    let all: Vec<String> = failures.iter().map(|(n, e)| format!("{n}: {e}")).collect();
+    match failures.len() {
+        1 => failures.remove(0).1,
+        _ => node_err(format!("no node could be followed ({})", all.join("; "))),
+    }
 }
 
 /// Bring the wallet to the best chain its nodes show, checking every header and every block
@@ -728,32 +798,59 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
     }
     report.new_chain |= wallet.scan_mut().drop_before_genesis(rules.genesis_time) > 0;
     let scan = wallet.scan_mut();
-    if scan.cursor().is_none() && scan.birthday == 0 && scan.created_unix > 0 {
-        // A new wallet: nothing of its own is in the genesis block or below the shipped states.
-        let older = rules.start.last().filter(|s| s.time.saturating_add(NEW_WALLET_MARGIN_SECS) < scan.created_unix);
-        scan.birthday = older.map_or(1, |s| s.height + 1);
+    let floor = new_wallet_floor(rules, scan.created_unix);
+    let new = scan.cursor().is_none() && scan.created_unix > 0;
+    if new {
+        scan.passed = scan.passed.max(floor);
     }
     let mut chain = match HeaderChain::restore(rules.clone(), &wallet.scan().headers) {
         Some(c) => c,
-        None => HeaderChain::begin(rules.clone(), wallet.scan().birthday),
+        None => HeaderChain::begin(rules.clone(), wallet.scan().first_height()),
     };
     // The scan and the header chain move together. A wallet that was synced without header
     // checks starts again: nothing it holds was checked.
     let in_step = match wallet.scan().cursor() {
         Some(c) => hex::encode(chain.tip().id) == c.id && chain.tip().height == c.height,
-        None => chain.tip().height < wallet.scan().birthday.max(1),
+        None => chain.tip().height < wallet.scan().first_height().max(1),
     };
     let tip_hex = hex::encode(chain.tip().id);
     if !in_step && wallet.scan().id_at(chain.tip().height) == Some(tip_hex.as_str()) {
         // Scanned past the checked tip through a trusted node: scan that part again.
         report.rewound_blocks += wallet.scan_mut().rewind_to(chain.tip().height);
     } else if !in_step {
-        report.rewound_blocks += wallet.scan().next_height().saturating_sub(wallet.scan().birthday);
+        report.rewound_blocks += wallet.scan().next_height().saturating_sub(wallet.scan().first_height());
         wallet.scan_mut().reset();
-        chain = HeaderChain::begin(rules.clone(), wallet.scan().birthday);
+        chain = HeaderChain::begin(rules.clone(), wallet.scan().first_height());
     }
     let mut views: Vec<(String, View)> = Vec::new();
     let mut failures: Vec<(String, WalletError)> = Vec::new();
+    if new {
+        let mut found = None;
+        for s in servers.iter_mut() {
+            match find_start(wallet, s.rpc, &mut chain, now, &mut report, until) {
+                Ok(f) => {
+                    found = Some(f);
+                    break;
+                }
+                Err(e) => failures.push((s.name.clone(), e)),
+            }
+        }
+        match found {
+            Some(true) => failures.clear(),
+            Some(false) => {
+                wallet.scan_mut().headers = chain.saved();
+                report.partial = true;
+                report.verified = true;
+                return Ok(report);
+            }
+            None => {
+                let scan = wallet.scan_mut();
+                scan.passed = 0;
+                scan.headers.clear();
+                return Err(not_followed(failures));
+            }
+        }
+    }
     for s in servers.iter_mut() {
         match follow(wallet, s.rpc, &mut chain, now, &mut report, until) {
             Ok(v) => views.push((s.name.clone(), v)),
@@ -765,13 +862,25 @@ pub fn light_sync_until(wallet: &mut Wallet, servers: &mut [Server<'_>], rules: 
         }
     }
     if views.is_empty() {
-        let all: Vec<String> = failures.iter().map(|(n, e)| format!("{n}: {e}")).collect();
-        return Err(match failures.len() {
-            1 => failures.remove(0).1,
-            _ => node_err(format!("no node could be followed ({})", all.join("; "))),
-        });
+        return Err(not_followed(failures));
     }
     let tip = chain.tip().clone();
+    if !report.partial && wallet.scan().created_unix > 0 && wallet.scan().cursor().is_some() {
+        let scan = wallet.scan_mut();
+        scan.created_unix = 0;
+        if scan.passed > floor && now > tip.time.saturating_add(NEW_WALLET_MARGIN_SECS) {
+            // The clock runs ahead of the chain, so it cannot say which blocks are older than
+            // the wallet: scan them all.
+            scan.passed = floor;
+            scan.reset();
+            scan.headers.clear();
+            let rewound = report.rewound_blocks + report.scanned_blocks;
+            let mut again = light_sync_until(wallet, servers, rules, now, until)?;
+            again.rewound_blocks += rewound;
+            again.new_chain |= report.new_chain;
+            return Ok(again);
+        }
+    }
     for (name, e) in &failures {
         report.warnings.push(format!("{name} was not used: {e}"));
     }

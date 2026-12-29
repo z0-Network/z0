@@ -64,6 +64,16 @@ msgstr "本周期无有效质押"
 msgid "restore barrier: epoch {} is skipped"
 msgstr "恢复屏障：跳过周期 {}"
 
+#: src/model.rs
+#, c-format
+msgid "Restore barrier: epoch {} is skipped."
+msgstr "恢复屏障：跳过周期 {}。"
+
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "周期 {} 的恢复检查：除非已在链上，否则将在其窗口后段进行见证。"
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "矿工"
@@ -633,6 +643,11 @@ msgstr "节点同步中"
 msgid "Node syncing {}%"
 msgstr "节点同步中 {}%"
 
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "正在加载链 {}%"
+
 #: src/settings.rs:140
 #, c-format
 msgid "Could not read settings ({}). Using defaults."
@@ -1064,6 +1079,10 @@ msgstr "确认中"
 #: ui/pages/balance.slint:177 ui/pages/balance.slint:190 ui/pages/stake.slint:412
 msgid "Maturing"
 msgstr "成熟中"
+
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "已质押"
 
 #: ui/pages/balance.slint:180
 #, c-format

@@ -188,10 +188,14 @@ pub struct ScanState {
     /// First height to scan (a restore's `--birthday`; 0 scans from genesis).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub birthday: u64,
-    /// When this wallet's keys were made here (Unix seconds; 0: unknown, or restored). Light
-    /// mode does not scan the blocks before it.
+    /// When this wallet's keys were made here (Unix seconds; 0: unknown, restored, or used
+    /// already: light mode decides once, from the headers it checked, where the scan starts).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub created_unix: u64,
+    /// Blocks below this height were made before this wallet and are not scanned (light mode,
+    /// a new wallet). `birthday` stays as it was given, so [`Self::rescan`] can go back to it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub passed: u64,
     /// Genesis time of the chain this state was scanned on (0: not yet known).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub genesis_time: u64,
@@ -472,7 +476,12 @@ impl ScanState {
 
     /// Height of the next block to scan.
     pub fn next_height(&self) -> u64 {
-        self.cursor().map_or(self.birthday, |c| c.height + 1)
+        self.cursor().map_or(self.first_height(), |c| c.height + 1)
+    }
+
+    /// Height of the first block a scan of this wallet reads.
+    pub fn first_height(&self) -> u64 {
+        self.birthday.max(self.passed)
     }
 
     /// Subaddress index a note was paid to (0: the primary address).
@@ -736,6 +745,14 @@ impl ScanState {
         for p in &mut self.pending {
             p.mined_height = None;
         }
+    }
+
+    /// As [`Self::reset`], and scan again from the birthday the wallet was given, whatever was
+    /// passed over when it was new.
+    pub fn rescan(&mut self) {
+        self.passed = 0;
+        self.created_unix = 0;
+        self.reset();
     }
 
     /// Drop the notes `off` selects; payment notes with an opening go to `rewound`.
