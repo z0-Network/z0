@@ -172,6 +172,33 @@ fn old_blocks_lose_their_proofs_and_keep_everything_else() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An archive node on a store that was pruned knows from which height it is whole.
+#[test]
+fn an_archive_node_on_a_pruned_store_knows_where_it_is_whole() {
+    let d = dir("archive");
+    let node = Mutex::new(Node::open_with_verifier(&d, params(), Arc::new(Padded)).unwrap().0);
+    for h in 1..=12u64 {
+        // Blocks 7 and 8 carry no payment, so there is nothing to drop in them.
+        if h != 7 && h != 8 {
+            pay(&node, h as u8);
+        }
+        assert_eq!(mine(&node, &template(&node, "miner", T0 + 60 * h), T0 + 60 * h), Submitted::Extended);
+    }
+    node.lock().unwrap().set_prune_depth(None);
+    assert_eq!(prune::highest_dropped(&node).unwrap(), None);
+    node.lock().unwrap().set_prune_depth(Some(4));
+    assert_eq!(prune::with_floor(12, || prune::run(&node)).unwrap().records, 6);
+    node.lock().unwrap().set_prune_depth(None);
+    assert_eq!(prune::highest_dropped(&node).unwrap(), Some(6));
+    let mut n = node.lock().unwrap();
+    let whole = n.reorg_horizon();
+    n.set_whole_from(7);
+    assert_eq!((n.whole_from(), n.reorg_horizon()), (7, prune::MIN_DEPTH));
+    assert!(n.reorg_horizon() < whole);
+    drop(n);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A node that keeps two blocks of proofs keeps two blocks of undo data: it follows a
 /// reorganization that deep and refuses a deeper one, and prunes everything below.
 #[test]

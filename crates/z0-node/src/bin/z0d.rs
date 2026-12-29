@@ -41,7 +41,8 @@
 //! below the tip; ids, statements and rewards stay. `--prune-depth N` (z0d.json `prune_depth`,
 //! N at least 2,880) keeps N blocks of proofs instead, 20160 for seven days. A node follows a
 //! reorganization only as deep as the proofs it keeps. `--archive` (z0d.json `archive`) keeps every block
-//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole.
+//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole. It does not
+//! bring back proofs dropped before: an archive node starts on a new data directory.
 //!
 //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
 //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
@@ -522,7 +523,7 @@ fn main() {
     }
     if net_args.archive || config.archive == Some(true) {
         node.set_prune_depth(None);
-        eprintln!("z0d: archive node: every block is kept with its proofs");
+        eprintln!("z0d: archive node: no proofs are dropped");
     } else {
         let depth = net_args.prune_depth.or(config.prune_depth).unwrap_or(z0_node::prune::MIN_DEPTH);
         if depth < z0_node::prune::MIN_DEPTH {
@@ -550,6 +551,17 @@ fn main() {
             Ok(n) if n > 0 => eprintln!("z0d: statements index: {n} blocks added"),
             Ok(_) => {}
             Err(e) => eprintln!("z0d: statements index: {e}"),
+        });
+    }
+    if lock_node(&node).prune_depth().is_none() {
+        let node = node.clone();
+        std::thread::spawn(move || match z0_node::prune::highest_dropped(&node) {
+            Ok(Some(h)) => {
+                lock_node(&node).set_whole_from(h + 1);
+                eprintln!("z0d: WARNING: this data directory was pruned before: blocks up to {h} are held without their proofs and are not served whole; sync a new directory with --archive to hold them all");
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("z0d: looking for dropped proofs: {e}"),
         });
     }
     if lock_node(&node).prune_depth().is_some() {

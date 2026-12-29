@@ -9,7 +9,8 @@
 //! keeps undo data for only `prune_depth` blocks when that is less than the reorg horizon
 //! ([`Node::reorg_horizon`]): it cannot follow a deeper reorganization, which it counts as
 //! beyond its horizon, and takes the chain again from peers once restarted from a snapshot.
-//! A node started with `--archive` prunes nothing.
+//! A node started with `--archive` prunes nothing; on a store pruned before it says from which
+//! height it is whole ([`highest_dropped`]).
 //!
 //! The store is walked in file order from a cursor. Each batch of rewrites is first written to
 //! the journal `blocks.z0.prune` (cursor, then every new payload and check, then a SHA3-512 of
@@ -217,6 +218,29 @@ fn finish(path: &Path, rewrite: impl FnOnce(&File, &[Rewrite]) -> io::Result<()>
     rewrite(&store, &rewrites)?;
     write_journal(path, cursor, &[])?;
     Ok(cursor)
+}
+
+/// The highest best-chain block held without its proofs, looked for from the tip down: an
+/// archive node may run on a store that was pruned, or synced in digest form, before.
+pub fn highest_dropped(node: &Mutex<Node>) -> io::Result<Option<u64>> {
+    let (mut top, reader) = {
+        let n = lock_node(node);
+        (n.height(), n.block_reader())
+    };
+    while top > 0 {
+        let low = top.saturating_sub(BATCH as u64 - 1).max(1);
+        let refs: Vec<_> = {
+            let n = lock_node(node);
+            (low..=top).rev().filter_map(|h| n.best_ref_at(h).map(|(_, r)| (h, r))).collect()
+        };
+        for (h, r) in refs {
+            if reader.read_head(r)?.2 {
+                return Ok(Some(h));
+            }
+        }
+        top = low - 1;
+    }
+    Ok(None)
 }
 
 /// Give back the unused bytes of every record already in digest form: a store copied without

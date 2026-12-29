@@ -905,6 +905,9 @@ pub struct Node {
     prune_depth: Option<u64>,
     /// Proofs may also go above the checkpoint, below the finalized height (`--prune-depth`).
     prune_past_checkpoint: bool,
+    /// On an archive node whose store was pruned before: the lowest height from which the best
+    /// chain has all its proofs. 0 when none were dropped.
+    whole_from: u64,
     statements: Arc<crate::statements::StatementsIndex>,
     /// Epoch roots: the rules of the network and the packages held (`crate::epochs`).
     epochs: Arc<crate::epochs::EpochRoots>,
@@ -1316,6 +1319,7 @@ impl Node {
             stale_relays: Default::default(),
             prune_depth,
             prune_past_checkpoint: false,
+            whole_from: 0,
             statements,
             epochs,
         };
@@ -2040,10 +2044,10 @@ impl Node {
     /// digest form, and a block in digest form cannot be connected again once a reorganization
     /// has disconnected it. So such a node takes no branch that forks from its chain at or below
     /// the checkpoint height, as if each checkpoint were a rule; a block on its tip is still
-    /// taken. An archive node, or a node of another chain, takes any branch.
+    /// taken. An archive node that never pruned, or a node of another chain, takes any branch.
     fn conflicts_with_checkpoints(&self, h: &ChildHeader, id: &BlockId) -> bool {
         let ledger = self.chain.ledger();
-        self.prune_depth.is_some()
+        (self.prune_depth.is_some() || self.whole_from > 0)
             && h.height <= checkpoint_height()
             && h.parent != ledger.tip_id()
             && !assumed_valid(h.height, id)
@@ -2606,12 +2610,25 @@ impl Node {
     pub fn reorg_horizon(&self) -> u64 {
         match self.prune_depth {
             Some(d) if self.prune_past_checkpoint => d.min(REORG_HORIZON),
+            None if self.whole_from > 0 => (self.height() + 1).saturating_sub(self.whole_from).clamp(crate::prune::MIN_DEPTH, REORG_HORIZON),
             _ => REORG_HORIZON,
         }
     }
 
     pub fn set_prune_depth(&mut self, depth: Option<u64>) {
         self.prune_depth = depth;
+        self.trim_reorg_data();
+    }
+
+    /// The lowest height from which an archive node has every proof (0: from the start).
+    pub fn whole_from(&self) -> u64 {
+        self.whole_from
+    }
+
+    /// For an archive node on a store pruned before (`prune::highest_dropped`): blocks below
+    /// `height` are not whole, so it follows no reorganization that deep.
+    pub fn set_whole_from(&mut self, height: u64) {
+        self.whole_from = height;
         self.trim_reorg_data();
     }
 

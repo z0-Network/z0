@@ -3895,7 +3895,7 @@ impl Network {
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
         let full_from = {
             let n = lock_node(&self.node);
-            crate::prune::limits(&n).map_or(0, |(main, _)| main + 1)
+            crate::prune::limits(&n).map_or(n.whole_from(), |(main, _)| main + 1)
         };
         tx.send(Msg::GetBlock { block: EPOCH_SIGNAL });
         tx.send(Msg::GetBlock { block: digest_signal(full_from) });
