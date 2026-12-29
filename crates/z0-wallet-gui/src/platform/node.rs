@@ -266,6 +266,7 @@ impl Running {
     /// Ask it to stop, over RPC (`rpc`) and by closing its standard input, and kill it when it
     /// is still there after `wait`.
     fn end(mut self, rpc: Option<HttpNode>, wait: Duration, pid_file: &Path) {
+        let was = if let Self::Left(pid, _) = &self { process(*pid) } else { None };
         if let Some(mut n) = rpc {
             let _ = n.call("stop", json!({}));
         }
@@ -276,7 +277,8 @@ impl Running {
             crate::log::line(&format!("built-in node: z0d {} did not stop in time, killing it", self.id()));
             match &mut self {
                 Self::Child(c) => drop(c.kill()),
-                Self::Left(pid, _) => kill(*pid),
+                Self::Left(pid, _) if was.is_some() && process(*pid) == was => kill(*pid),
+                Self::Left(..) => return,
             }
             if !self.exits_within(Duration::from_secs(10)) {
                 crate::log::line(&format!("built-in node: z0d {} is still running", self.id()));
@@ -364,7 +366,7 @@ fn process(pid: u32) -> Option<Process> {
         return Some(Process { start: format!("{} {ticks}", boot.trim()), program: proc_program(pid)? });
     }
     let mut cmd = std::process::Command::new("ps");
-    cmd.args(["-o", "lstart=,comm=", "-p", &pid.to_string()]).env("LC_ALL", "C").stdin(Stdio::null());
+    cmd.args(["-o", "lstart=,comm=", "-p", &pid.to_string()]).env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null());
     ps_process(&String::from_utf8_lossy(&cmd.output().ok()?.stdout))
 }
 
