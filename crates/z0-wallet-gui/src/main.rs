@@ -1284,6 +1284,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.show()?;
     let r = slint::run_event_loop_until_quit();
     let _ = ui.hide();
+    // Without a tray, as on macOS, this is ().
+    #[allow(dropping_copy_types)]
     drop(tray);
     drop(age_timer);
     // The UI callbacks hold the other handles: once the window is gone the worker can be
