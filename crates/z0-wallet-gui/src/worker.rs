@@ -233,13 +233,13 @@ struct Open {
     keys: Option<Arc<z0_wallet::WalletKeys>>,
 }
 
+/// Shown once, when auto attest turns itself on for a wallet with a stake.
+pub const ATTEST_NOTICE: &str = "Auto attest is on. Don't run this wallet on two computers at the same time.";
+
 /// The spending keys while a wallet is signed in, wiped at sign-out and at the idle lock, with
 /// a quick check of the passphrase. Without asking they only make stake preparations and
 /// background merges, which pay this wallet alone; every action the user starts still needs
 /// the passphrase.
-/// Shown once, when auto attest turns itself on for a wallet with a stake.
-pub const ATTEST_NOTICE: &str = "Auto attest is on. Don't run this wallet on two computers at the same time.";
-
 #[derive(Clone)]
 struct Held {
     keys: Arc<z0_wallet::WalletKeys>,
