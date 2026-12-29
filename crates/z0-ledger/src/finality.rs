@@ -1791,7 +1791,8 @@ impl crate::Ledger {
         let l = self.stake_epoch_blocks();
         let week = p.week_of_period(period, l);
         let weekly = p.weekly_week(week, l) && reg.duty_id == z0_stake::week_key_duty_id(week);
-        if reg.canonical_bytes().ok().as_deref() != Some(bytes) || !(weekly || reg.duty_id == z0_stake::session_key_duty_id(period)) {
+        // a registration names no voting key
+        if reg.voter.is_some() || reg.canonical_bytes().ok().as_deref() != Some(bytes) || !(weekly || reg.duty_id == z0_stake::session_key_duty_id(period)) {
             return Err(reject(VoteReject::BadRegistration));
         }
         let pk = &reg.session_public_key;

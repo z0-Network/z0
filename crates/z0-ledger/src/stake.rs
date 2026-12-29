@@ -2038,6 +2038,10 @@ impl crate::Ledger {
                     return Err(StakeReject::NotCanonical);
                 }
                 for s in [&evidence.first, &evidence.second] {
+                    // a statement names a voting key only where claims do
+                    if s.voter.is_some() && !self.duty_weighted(s.epoch) {
+                        return Err(StakeReject::StatementDecode);
+                    }
                     self.check_chain(&s.chain_id, s.protocol_version, &s.validation_tag)?;
                 }
                 let (pa, pb) = split_pair(&tx.proof).ok_or_else(|| StakeReject::Proof("evidence proof framing".into()))?;
