@@ -1,7 +1,7 @@
 use std::io::{Error, ErrorKind, Read, Result};
 
 use crate::{
-    codec::{decode_into_vec, vec_with_capped_capacity, DecodableConfig, Decode},
+    codec::{count_vecs, decode_into_vec, vec_with_capped_capacity, DecodableConfig, Decode, VecCount},
     keygen::types::MultiStarkVerifyingKey0,
     proof::{
         BatchConstraintProof, GkrLayerClaims, GkrProof, Proof, StackingProof, TraceVData,
@@ -407,8 +407,10 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
         .into_iter()
         .chain(std::iter::repeat_n(0, num_commits - decoded_widths))
     {
+        count_vecs(1)?;
         let mut queries = vec_with_capped_capacity(initial_queries);
         for _ in 0..initial_queries {
+            count_vecs(1)?;
             let mut rows = vec_with_capped_capacity(k_exp);
             for _ in 0..k_exp {
                 rows.push(SC::decode_base_field_n(reader, width)?);
@@ -420,6 +422,7 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
 
     let mut initial_round_merkle_proofs = vec_with_capped_capacity(num_commits);
     for _ in 0..num_commits {
+        count_vecs(1)?;
         #[cfg(feature = "compact-proof")]
         let queries =
             crate::compact_paths::decode_paths::<SC, _>(reader, initial_queries, initial_depth)?;
@@ -487,6 +490,7 @@ pub(crate) fn decode_whir_proof<SC: DecodableConfig, R: Read>(
         const MAX_SALT_WIDTH: usize = 64;
         let mut initial_round_salts = vec_with_capped_capacity(num_commits);
         for _ in 0..num_commits {
+            count_vecs(1)?;
             let w = decode_len(reader, Some(MAX_SALT_WIDTH), "initial round salt width")?;
             let mut queries = vec_with_capped_capacity(initial_queries);
             for _ in 0..initial_queries {
@@ -533,6 +537,7 @@ impl<SC: DecodableConfig> Proof<SC> {
         mvk: &MultiStarkVerifyingKey0<SC>,
         reader: &mut R,
     ) -> Result<Self> {
+        let _count = VecCount::start();
         let preamble = decode_preamble(reader, Some(mvk))?;
         #[allow(unused_mut)]
         let mut limits = ProofLimits::from_vk(mvk);

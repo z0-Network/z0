@@ -18,6 +18,57 @@ pub(crate) fn vec_with_capped_capacity<T>(len: usize) -> Vec<T> {
     Vec::with_capacity(len.min(DECODE_PREALLOC_CAP))
 }
 
+/// Vectors one proof may hold. A vector of no elements takes no bytes, so the length of the
+/// bytes does not bound how many of them a proof names; this count does.
+pub const MAX_DECODE_VECS: usize = 1 << 20;
+
+const UNCOUNTED: usize = usize::MAX;
+
+thread_local! {
+    static DECODE_VECS: std::cell::Cell<usize> = const { std::cell::Cell::new(UNCOUNTED) };
+}
+
+/// Takes `n` vectors from the count of the proof being decoded on this thread.
+pub fn count_vecs(n: usize) -> Result<()> {
+    DECODE_VECS.with(|left| match left.get() {
+        UNCOUNTED => Ok(()),
+        have => match have.checked_sub(n) {
+            Some(rest) => {
+                left.set(rest);
+                Ok(())
+            }
+            None => Err(io::Error::new(io::ErrorKind::InvalidData, "proof names too many vectors")),
+        },
+    })
+}
+
+/// The count of one proof, from [`VecCount::start`] until it is dropped. One started inside
+/// another shares its count.
+pub struct VecCount {
+    outer: bool,
+}
+
+impl VecCount {
+    pub fn start() -> Self {
+        let outer = DECODE_VECS.with(|left| {
+            let outer = left.get() == UNCOUNTED;
+            if outer {
+                left.set(MAX_DECODE_VECS);
+            }
+            outer
+        });
+        Self { outer }
+    }
+}
+
+impl Drop for VecCount {
+    fn drop(&mut self) {
+        if self.outer {
+            DECODE_VECS.with(|left| left.set(UNCOUNTED));
+        }
+    }
+}
+
 /// Hardware and language independent encoding.
 /// Uses the Writer pattern for more efficient encoding without intermediate buffers.
 // @dev Trait just for implementation sanity
@@ -136,6 +187,7 @@ pub trait DecodableConfig: StarkProtocolConfig {
 
     /// Decode `n` base field elements (known length, no length prefix).
     fn decode_base_field_n<R: Read>(reader: &mut R, n: usize) -> Result<Vec<Self::F>> {
+        count_vecs(1)?;
         let mut vec = vec_with_capped_capacity(n);
         for _ in 0..n {
             vec.push(Self::decode_base_field(reader)?);
@@ -145,6 +197,7 @@ pub trait DecodableConfig: StarkProtocolConfig {
 
     /// Decode `n` extension field elements (known length, no length prefix).
     fn decode_extension_field_n<R: Read>(reader: &mut R, n: usize) -> Result<Vec<Self::EF>> {
+        count_vecs(1)?;
         let mut vec = vec_with_capped_capacity(n);
         for _ in 0..n {
             vec.push(Self::decode_extension_field(reader)?);
@@ -154,6 +207,7 @@ pub trait DecodableConfig: StarkProtocolConfig {
 
     /// Decode `n` digests (known length, no length prefix).
     fn decode_digest_n<R: Read>(reader: &mut R, n: usize) -> Result<Vec<Self::Digest>> {
+        count_vecs(1)?;
         let mut vec = vec_with_capped_capacity(n);
         for _ in 0..n {
             vec.push(Self::decode_digest(reader)?);

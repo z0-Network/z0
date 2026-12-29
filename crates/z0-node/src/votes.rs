@@ -19,6 +19,7 @@
 //!   it keeps: undo data for `REORG_HORIZON` blocks, side-branch bodies for the depth hint.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::time::Duration;
 
 use z0_ledger::finality::{VoteBatch, VoteLink, MAX_BLOCK_VOTE_BATCHES, MAX_BLOCK_VOTE_BYTES, VOTE_ENTRY_BYTES, VOTE_HEADER_BYTES};
@@ -74,6 +75,12 @@ pub struct VotePool {
     revision: u64,
 }
 
+/// The range of the keys of every link with target slot `slot`; the last slot has no next one.
+fn slot_keys(slot: u64) -> (Bound<(u64, u64, Vec<u8>)>, Bound<(u64, u64, Vec<u8>)>) {
+    let end = slot.checked_add(1).map_or(Bound::Unbounded, |next| Bound::Excluded((next, 0, vec![])));
+    (Bound::Included((slot, 0, vec![])), end)
+}
+
 fn link_key(l: &VoteLink) -> (u64, u64, Vec<u8>) {
     (l.target_slot, l.source_slot, l.to_bytes().to_vec())
 }
@@ -107,7 +114,7 @@ impl VotePool {
         }
         // The same key with another link of the same target slot: an offence, not pooled.
         let slot = batch.link.target_slot;
-        if self.links.range((slot, 0, vec![])..(slot + 1, 0, vec![])).any(|(k, (l, e))| *k != key && l.period == batch.link.period && e.contains_key(&index)) {
+        if self.links.range(slot_keys(slot)).any(|(k, (l, e))| *k != key && l.period == batch.link.period && e.contains_key(&index)) {
             return Err(StakeRefusal::Conflict);
         }
         if self.ids.len() >= MAX_POOLED_VOTES {
@@ -220,5 +227,21 @@ impl VotePool {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_of_the_last_slot_have_a_range() {
+        let mut links = BTreeMap::new();
+        links.insert((u64::MAX - 1, 7, vec![1]), ());
+        links.insert((u64::MAX, 0, vec![]), ());
+        links.insert((u64::MAX, 9, vec![2]), ());
+        assert_eq!(links.range(slot_keys(u64::MAX)).count(), 2);
+        assert_eq!(links.range(slot_keys(u64::MAX - 1)).count(), 1);
+        assert_eq!(links.range(slot_keys(3)).count(), 0);
     }
 }

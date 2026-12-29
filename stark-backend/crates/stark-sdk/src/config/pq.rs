@@ -211,6 +211,7 @@ where
 
 #[cfg(feature = "packed-proof")]
 fn decode_packed_elems<R: Read>(reader: &mut R, n: usize, per: usize) -> io::Result<Vec<F>> {
+    openvm_stark_backend::codec::count_vecs(1)?;
     let len = n.checked_mul(per).ok_or_else(|| io::Error::other("packed length overflow"))?;
     Ok(decode_packed31(reader, len, F::ORDER_U32)?.into_iter().map(F::from_u32).collect())
 }

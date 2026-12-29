@@ -589,6 +589,7 @@ impl<SC: DecodableConfig> Proof<SC> {
         reader: &mut R,
         #[allow(unused_variables)] mvk: Option<&crate::keygen::types::MultiStarkVerifyingKey0<SC>>,
     ) -> Result<Self> {
+        let _count = crate::codec::VecCount::start();
         let preamble = decode::decode_preamble(reader, None)?;
         if let Some(vk) = mvk {
             decode::check_log_heights(&preamble.trace_vdata, decode::max_log_height(Some(vk)))?;

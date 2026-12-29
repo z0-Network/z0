@@ -127,7 +127,7 @@ impl Proven {
         let (len, rest) = bytes.split_first_chunk::<4>()?;
         let (vk, proof) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
         let vk: Vk = postcard::from_bytes(vk).ok()?;
-        let proof = Proof::<SC>::decode_from_bytes(proof).ok()?;
+        let proof = Proof::<SC>::decode_from_bytes_using_vk(&vk.inner, proof).ok()?;
         Some(Self { params: vk.inner.params.clone(), vk, proof })
     }
 }
@@ -383,7 +383,7 @@ pub fn root_key(tp: &TreeParams, top: &Proven) -> (SystemParams, Vk) {
 
 /// Verifies `proof` bytes under `key`; the proof's public values on success.
 pub fn verify_bytes(key: &(SystemParams, Vk), proof: &[u8]) -> Result<Vec<BabyBear>, String> {
-    let proof = Proof::<SC>::decode_from_bytes(proof).map_err(|e| format!("root proof decode: {e:?}"))?;
+    let proof = Proof::<SC>::decode_from_bytes_using_vk(&key.1.inner, proof).map_err(|e| format!("root proof decode: {e:?}"))?;
     let engine = PqRefEngine::<SC>::new(key.0.clone());
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.verify(&key.1, &proof).map_err(|e| format!("{e:?}"))));
     match ok {

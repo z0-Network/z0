@@ -80,14 +80,15 @@ pub fn decode_paths<SC: DecodableConfig, R: Read>(
     num_paths: usize,
     depth: usize,
 ) -> Result<Vec<MerkleProof<SC::Digest>>> {
-    let mut paths: Vec<MerkleProof<SC::Digest>> = (0..num_paths.min(MAX_PATHS))
+    if num_paths > MAX_PATHS {
+        return Err(invalid("too many Merkle paths for the compact encoding"));
+    }
+    crate::codec::count_vecs(num_paths)?;
+    let mut paths: Vec<MerkleProof<SC::Digest>> = (0..num_paths)
         .map(|_| vec_with_capped_capacity(depth))
         .collect();
     if num_paths == 0 {
         return Ok(paths);
-    }
-    if num_paths > MAX_PATHS {
-        return Err(invalid("too many Merkle paths for the compact encoding"));
     }
     for _ in 0..depth {
         let count = usize::decode(reader)?;

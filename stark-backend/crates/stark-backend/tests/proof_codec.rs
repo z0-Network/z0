@@ -577,3 +577,30 @@ fn trace_heights_above_the_key_bound_are_refused_at_decode() {
     }
     assert_eq!(decode(&vk, &proof), proof);
 }
+
+#[test]
+fn a_count_of_empty_vectors_is_bounded_at_decode() {
+    let (vk, proof) = fixture();
+    let whir = &proof.whir_proof;
+    let bytes = proof.encode_to_vec().unwrap();
+    let mut bad = bytes[..bytes.len() - whir.encode_to_vec().unwrap().len()].to_vec();
+    ConcreteSC::encode_base_field(&whir.mu_pow_witness, &mut bad).unwrap();
+    whir.whir_sumcheck_polys.len().encode(&mut bad).unwrap();
+    for poly in &whir.whir_sumcheck_polys {
+        ConcreteSC::encode_extension_field_iter(poly.iter(), &mut bad).unwrap();
+    }
+    ConcreteSC::encode_digest_slice(&whir.codeword_commits, &mut bad).unwrap();
+    ConcreteSC::encode_extension_field_iter(whir.ood_values.iter(), &mut bad).unwrap();
+    ConcreteSC::encode_base_field_iter(whir.folding_pow_witnesses.iter(), &mut bad).unwrap();
+    ConcreteSC::encode_base_field_iter(whir.query_phase_pow_witnesses.iter(), &mut bad).unwrap();
+    // commitments without number, each with no query: nothing more to read for any of them
+    (u32::MAX as usize).encode(&mut bad).unwrap();
+    0usize.encode(&mut bad).unwrap();
+
+    let err = Proof::<ConcreteSC>::decode(&mut &bad[..]).unwrap_err();
+    assert!(err.to_string().contains("too many vectors"), "{err}");
+    let err = Proof::<ConcreteSC>::decode_with_links(&mut &bad[..], Some(&vk)).unwrap_err();
+    assert!(err.to_string().contains("too many vectors"), "{err}");
+    assert_eq!(decode(&vk, &proof), proof);
+    assert_eq!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).unwrap(), proof);
+}
