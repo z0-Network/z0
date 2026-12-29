@@ -200,6 +200,11 @@ pub fn port_in_use(port: u16) -> String {
     format!("Port {port} is used by another program")
 }
 
+/// The status text while a z0d runs that may be the one of the last run.
+pub fn already_running(pid: u32) -> String {
+    format!("z0d is already running (process {pid})")
+}
+
 /// The status text while a node has no peers yet.
 pub fn connecting(peers: u64) -> String {
     format!("Connecting to peers ({peers})")
@@ -234,6 +239,10 @@ const RPC_LINE: &str = "z0d: RPC on http://";
 const LOADING_LINE: &str = "z0d: loading blocks ";
 /// How long z0d must outlive that line before the port counts as its own.
 const BIND_GRACE: Duration = Duration::from_secs(2);
+/// How long after a process lookup without an answer the next one is made.
+const LOOKUP_RETRY: Duration = Duration::from_secs(10);
+/// What the Windows lookup prints when the process id is not in use.
+const NO_PROCESS: &str = "none";
 
 /// A z0d to stop: one this wallet started, or one left by an earlier run.
 enum Running {
@@ -305,6 +314,10 @@ pub struct BuiltinNode {
     resting: bool,
     /// Another program holds the RPC port.
     blocked: bool,
+    /// The recorded z0d while the system does not tell whether it is the wallet's own, and when it
+    /// was last asked.
+    unsure: Option<(u32, Instant)>,
+    lookup: fn(u32) -> Lookup,
     taken: fn(u16) -> bool,
     answer_wait: Duration,
     /// When the running z0d's log first showed [`RPC_LINE`] for the RPC port.
@@ -352,22 +365,64 @@ struct Process {
     program: PathBuf,
 }
 
-fn process(pid: u32) -> Option<Process> {
+/// What the system answers about a process id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lookup {
+    Found(Process),
+    /// Not in use, or the process of another user.
+    Gone,
+    /// No answer (PowerShell is missing or blocked, say): the process may be any.
+    Unknown,
+}
+
+fn lookup(pid: u32) -> Lookup {
     if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot")?;
+        let Some(root) = std::env::var_os("SystemRoot") else { return Lookup::Unknown };
         let mut cmd = z0_wallet::prover::command(PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
-        let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $p = Get-Process -Id {pid} -ErrorAction Stop; $p.StartTime.ToFileTimeUtc(); $p.Path");
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; try {{ $p = Get-Process -Id {pid} -ErrorAction Stop; $p.StartTime.ToFileTimeUtc(); $p.Path }} \
+             catch {{ if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') {{ '{NO_PROCESS}' }} }}"
+        );
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdin(Stdio::null()).stderr(Stdio::null());
-        return process_lines(&String::from_utf8_lossy(&cmd.output().ok()?.stdout));
+        return cmd.output().map_or(Lookup::Unknown, |out| powershell_answer(&String::from_utf8_lossy(&out.stdout)));
     }
     if Path::new("/proc/self").exists() {
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        let ticks = stat_start(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
-        return Some(Process { start: format!("{} {ticks}", boot.trim()), program: proc_program(pid)? });
+        let Ok(boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else { return Lookup::Unknown };
+        let ticks = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|t| stat_start(&t));
+        return match ticks.zip(proc_program(pid)) {
+            Some((ticks, program)) => Lookup::Found(Process { start: format!("{} {ticks}", boot.trim()), program }),
+            None => Lookup::Gone,
+        };
     }
     let mut cmd = std::process::Command::new("ps");
     cmd.args(["-o", "lstart=,comm=", "-p", &pid.to_string()]).env("LC_ALL", "C").env("TZ", "UTC").stdin(Stdio::null());
-    ps_process(&String::from_utf8_lossy(&cmd.output().ok()?.stdout))
+    match cmd.output() {
+        Ok(out) if out.status.code().is_some() => ps_answer(&String::from_utf8_lossy(&out.stdout)),
+        _ => Lookup::Unknown,
+    }
+}
+
+/// Process `pid`, when the system describes it.
+fn process(pid: u32) -> Option<Process> {
+    match lookup(pid) {
+        Lookup::Found(p) => Some(p),
+        Lookup::Gone | Lookup::Unknown => None,
+    }
+}
+
+fn powershell_answer(text: &str) -> Lookup {
+    if text.trim_start_matches('\u{feff}').trim() == NO_PROCESS {
+        return Lookup::Gone;
+    }
+    process_lines(text).map_or(Lookup::Unknown, Lookup::Found)
+}
+
+/// `ps` prints nothing for a process id that is not in use.
+fn ps_answer(text: &str) -> Lookup {
+    if text.trim().is_empty() {
+        return Lookup::Gone;
+    }
+    ps_process(text).map_or(Lookup::Unknown, Lookup::Found)
 }
 
 /// The start time (field 22, clock ticks since boot) of `/proc/<pid>/stat`. The program name
@@ -401,17 +456,21 @@ fn same_program(a: &Path, b: &Path) -> bool {
     a == b || (cfg!(windows) && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()))
 }
 
-/// Whether process `pid` is the z0d of the record `recorded` (`z0d.pid`): it started when the
+/// Whether the process `found` is the z0d of the record `recorded` (`z0d.pid`): it started when the
 /// recorded one did. A record of an earlier wallet has no start time: then the process must run
 /// the recorded program or this wallet's own z0d, by full path. A z0d the user runs from
-/// another folder is neither.
-fn is_recorded(pid: u32, recorded: &str, exe: &Path) -> bool {
-    let Some(p) = process(pid) else { return false };
+/// another folder is neither. `None` when the system gave no answer.
+fn is_recorded(found: Lookup, recorded: &str, exe: &Path) -> Option<bool> {
+    let p = match found {
+        Lookup::Found(p) => p,
+        Lookup::Gone => return Some(false),
+        Lookup::Unknown => return None,
+    };
     if let Some(start) = recorded_start(recorded) {
-        return p.start == start;
+        return Some(p.start == start);
     }
     let path = read_pid_file(recorded).1.and_then(|f| f.rsplitn(3, ' ').nth(2));
-    same_program(&p.program, exe) || path.is_some_and(|r| same_program(&p.program, Path::new(r)))
+    Some(same_program(&p.program, exe) || path.is_some_and(|r| same_program(&p.program, Path::new(r))))
 }
 
 /// Add the start time of `pid` to its record, if that is still the one in `pid_file`.
@@ -583,7 +642,7 @@ fn set_aside_other_chain(data: &Path, shipped: &Path) -> Result<(), String> {
 impl BuiltinNode {
     pub fn new(setup: BuiltinSetup) -> Self {
         let off = setup.exe.is_none().then(|| "this wallet has no built-in node".to_string());
-        Self { setup, child: None, adopted: None, unanswered: None, leaving: None, resting: false, blocked: false, taken: port_taken, answer_wait: ANSWER_WAIT, announced: None, grace: BIND_GRACE, stop_wait: STOP_WAIT, off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new(), fetch: None }
+        Self { setup, child: None, adopted: None, unanswered: None, leaving: None, resting: false, blocked: false, unsure: None, lookup, taken: port_taken, answer_wait: ANSWER_WAIT, announced: None, grace: BIND_GRACE, stop_wait: STOP_WAIT, off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new(), fetch: None }
     }
 
     fn url(&self) -> String {
@@ -722,17 +781,31 @@ impl BuiltinNode {
         if self.resting || self.is_leaving() || self.off.is_some() || self.is_running() {
             return;
         }
+        if self.unsure.is_some_and(|(_, asked)| asked.elapsed() < LOOKUP_RETRY) {
+            return;
+        }
+        let unsure = self.unsure.take().map(|(pid, _)| pid);
         self.announced = None;
         // A z0d of an earlier run is found by the process this wallet recorded, never by what
         // answers on the port. It is taken back only when it runs the same program and its log,
         // the one it has been writing since, announced the port; else it is stopped. A process
-        // that only has the recorded id by now is left alone.
+        // that only has the recorded id by now is left alone. While the system does not tell which
+        // of them it is, the record stays and no other z0d starts.
         let recorded = std::fs::read_to_string(self.pid_file()).unwrap_or_default();
         if let (Some(pid), Some(exe)) = (read_pid_file(&recorded).0, self.setup.exe.clone()) {
-            if runs_program(pid, &exe) && !is_recorded(pid, &recorded, &exe) {
+            let runs = runs_program(pid, &exe);
+            let own = if runs { is_recorded((self.lookup)(pid), &recorded, &exe) } else { Some(false) };
+            if own.is_none() {
+                if unsure != Some(pid) {
+                    crate::log::line(&format!("built-in node: cannot tell whether process {pid} is the z0d of the last run, leaving it alone"));
+                }
+                self.unsure = Some((pid, Instant::now()));
+                return;
+            }
+            if runs && own == Some(false) {
                 crate::log::line(&format!("built-in node: process {pid} is not the z0d of the last run, leaving it alone"));
                 let _ = std::fs::remove_file(self.pid_file());
-            } else if runs_program(pid, &exe) {
+            } else if runs {
                 if read_pid_file(&recorded).1 == Some(fingerprint(&exe).as_str()) && self.log_announces() {
                     crate::log::line(&format!("built-in node: using z0d {pid} of the last run"));
                     self.adopted = Some(pid);
@@ -800,6 +873,7 @@ impl BuiltinNode {
         self.announced = None;
         self.unanswered = None;
         self.blocked = false;
+        self.unsure = None;
         // A node that failed is tried again when the user comes back to it.
         if self.setup.exe.is_some() {
             self.off = None;
@@ -894,6 +968,9 @@ impl NodeProvider for BuiltinNode {
         }
         if self.is_leaving() {
             return LocalNode { text: starting(None), ready: false };
+        }
+        if let Some((pid, _)) = self.unsure {
+            return LocalNode { text: already_running(pid), ready: false };
         }
         if self.blocked {
             return LocalNode { text: port_in_use(self.setup.rpc_port), ready: false };
@@ -1040,6 +1117,57 @@ mod tests {
         assert_eq!(stat_start(stat), Some(987_654));
     }
 
+    /// Only an answer that the process id is not in use counts as gone.
+    #[test]
+    fn a_lookup_without_an_answer_is_unknown() {
+        assert_eq!(powershell_answer("\u{feff}none\r\n"), Lookup::Gone);
+        assert!(matches!(powershell_answer("134115048620000000\r\nC:\\z0\\z0d.exe\r\n"), Lookup::Found(_)));
+        for text in ["", "\r\n", "134115048620000000\r\n", "This program is blocked by group policy.\r\n"] {
+            assert_eq!(powershell_answer(text), Lookup::Unknown, "{text:?}");
+        }
+        assert_eq!(ps_answer(""), Lookup::Gone);
+        assert!(matches!(ps_answer("Tue Dec  1 09:01:02 2026 /opt/z0d\n"), Lookup::Found(_)));
+        assert_eq!(ps_answer("Tue Dec  1\n"), Lookup::Unknown);
+        let record = "4312\n/opt/z0/bin/z0d 100 200\nMon Dec 28 09:01:02 2026\n";
+        assert_eq!(is_recorded(Lookup::Unknown, record, Path::new("/opt/z0/bin/z0d")), None);
+        assert_eq!(is_recorded(Lookup::Gone, record, Path::new("/opt/z0/bin/z0d")), Some(false));
+    }
+
+    /// While the system does not tell whose z0d runs, its record stays, it is neither stopped nor
+    /// taken over and no other one starts. It is taken back once the system answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_left_over_node_keeps_its_record_until_the_system_answers() {
+        let _alone = crate::PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let d = data_dir("unsure");
+        let sleep = std::fs::canonicalize("/bin/sleep").unwrap();
+        let mut left = std::process::Command::new(&sleep).arg("30").spawn().unwrap();
+        let started = Instant::now();
+        while !runs_program(left.id(), &sleep) {
+            assert!(started.elapsed() < Duration::from_secs(5), "it never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let record = format!("{}\n{}\n", left.id(), fingerprint(&sleep));
+        std::fs::write(d.join("z0d.pid"), &record).unwrap();
+        std::fs::write(d.join("z0d.log"), "z0d: RPC on http://127.0.0.1:1 (token in x)\n").unwrap();
+        let (mut node, cfg) = builtin(sleep.clone(), &d, 1);
+        node.lookup = |_| Lookup::Unknown;
+        for _ in 0..2 {
+            assert_eq!(node.local(&cfg), LocalNode { text: already_running(left.id()), ready: false });
+            assert!(node.adopted.is_none() && node.leaving.is_none() && node.child.is_none());
+            assert_eq!(std::fs::read_to_string(d.join("z0d.pid")).unwrap(), record);
+        }
+        node.stop();
+        assert!(left.try_wait().unwrap().is_none(), "it still runs");
+        node.lookup = lookup;
+        assert_eq!(node.local(&cfg).text, "Node starting");
+        assert_eq!(node.adopted, Some(left.id()));
+        left.kill().unwrap();
+        left.wait().unwrap();
+        drop(node);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A z0d the user runs from another folder is neither stopped nor taken over: not by the
     /// process id of an old record, not by the port it holds, not by a record of another start.
     #[cfg(target_os = "linux")]
@@ -1062,7 +1190,7 @@ mod tests {
         std::fs::write(d.join("z0d.log"), "z0d: RPC on http://127.0.0.1:1 (token in x)\n").unwrap();
         let start = process(pid).unwrap().start;
         for record in [format!("{pid}\n"), format!("{pid}\n{}\n", fingerprint(&sleep)), format!("{pid}\n{}\n{start}1\n", fingerprint(&sleep))] {
-            assert!(!is_recorded(pid, &record, &sleep), "{record}");
+            assert_eq!(is_recorded(lookup(pid), &record, &sleep), Some(false), "{record}");
             std::fs::write(d.join("z0d.pid"), &record).unwrap();
             let (mut node, cfg) = builtin(sleep.clone(), &d, 1);
             node.taken = |_| true;
@@ -1073,11 +1201,11 @@ mod tests {
         }
         assert!(user.try_wait().unwrap().is_none(), "it still runs");
         // The record of this very process, wherever its program is, is the wallet's own.
-        assert!(is_recorded(pid, &format!("{pid}\n{}\n{start}\n", fingerprint(&sleep)), &sleep));
-        assert!(is_recorded(pid, &format!("{pid}\n{}\n", fingerprint(&theirs)), &sleep));
+        assert_eq!(is_recorded(lookup(pid), &format!("{pid}\n{}\n{start}\n", fingerprint(&sleep)), &sleep), Some(true));
+        assert_eq!(is_recorded(lookup(pid), &format!("{pid}\n{}\n", fingerprint(&theirs)), &sleep), Some(true));
         user.kill().unwrap();
         user.wait().unwrap();
-        assert!(process(pid).is_none());
+        assert_eq!(lookup(pid), Lookup::Gone);
         let _ = std::fs::remove_dir_all(&d);
     }
 
