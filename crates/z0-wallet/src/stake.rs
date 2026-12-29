@@ -2648,6 +2648,20 @@ pub fn bond_views(wallet: &Wallet, info: &StakingInfo) -> Vec<BondView> {
         .collect()
 }
 
+/// Atoms in this wallet's bonds: those starting, staked, unbonding and not withdrawn yet. A bond
+/// counts while its input is out of [`crate::scan::Balance::total`] and until its withdrawal is
+/// a note in it; a forfeited one does not count.
+pub fn staked(wallet: &Wallet) -> u64 {
+    let scan = wallet.scan();
+    let tip = scan.cursor().map_or(0, |c| c.height);
+    let created = |b: &BondEntry| b.registered_height.is_some() || scan.pending.iter().any(|p| p.outputs.contains(&b.commitment));
+    let withdrawn = |b: &BondEntry| {
+        let output = b.exit.as_ref().and_then(|e| e.output.as_ref());
+        b.exited_height.is_some_and(|h| h <= tip) || output.is_some_and(|c| scan.notes.iter().any(|n| n.commitment == *c))
+    };
+    wallet.staking().bonds.iter().filter(|b| !b.slashed && created(b) && !withdrawn(b)).fold(0, |sum, b| sum.saturating_add(b.denomination))
+}
+
 /// The staking parameters, for menus (fixed-term chains: stake statement v2).
 pub fn menu() -> (Vec<u64>, Vec<u64>) {
     (DENOMINATIONS.iter().map(|d| d.atomic()).collect(), TERM_MENU_EPOCHS.to_vec())

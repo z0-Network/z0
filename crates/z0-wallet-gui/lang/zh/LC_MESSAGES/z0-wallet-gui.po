@@ -1070,6 +1070,10 @@ msgstr "确认中"
 msgid "Maturing"
 msgstr "成熟中"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "已质押"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

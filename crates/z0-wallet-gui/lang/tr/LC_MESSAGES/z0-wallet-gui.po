@@ -1070,6 +1070,10 @@ msgstr "Onaylanıyor"
 msgid "Maturing"
 msgstr "Olgunlaşan"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Stake edilen"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

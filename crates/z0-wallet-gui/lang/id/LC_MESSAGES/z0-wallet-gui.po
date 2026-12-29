@@ -1070,6 +1070,10 @@ msgstr "Mengonfirmasi"
 msgid "Maturing"
 msgstr "Mematangkan"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Di-stake"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

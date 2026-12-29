@@ -1070,6 +1070,10 @@ msgstr "확인 중"
 msgid "Maturing"
 msgstr "성숙 중"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "스테이킹됨"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

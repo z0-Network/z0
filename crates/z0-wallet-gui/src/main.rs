@@ -359,6 +359,7 @@ fn show_wallet(ui: &AppWindow, v: Option<WalletView>) {
     s.set_total(v.total.as_str().into());
     s.set_spendable(v.spendable.as_str().into());
     s.set_immature(v.immature.as_str().into());
+    s.set_staked(v.staked.as_str().into());
     s.set_miner(v.miner.as_str().into());
     s.set_development(v.development.as_str().into());
     s.set_staking(v.staking.as_str().into());

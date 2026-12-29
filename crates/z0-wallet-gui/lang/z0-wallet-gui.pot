@@ -1069,6 +1069,10 @@ msgstr ""
 msgid "Maturing"
 msgstr ""
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr ""
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

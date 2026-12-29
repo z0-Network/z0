@@ -1070,6 +1070,10 @@ msgstr "Bestätigung"
 msgid "Maturing"
 msgstr "Reifend"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Gestakt"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

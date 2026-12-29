@@ -45,7 +45,7 @@ use z0_mining::headers::{beats, check_header, check_seal, HeaderState};
 use z0_mining::work::{WorkParams, MEDIAN_WINDOW};
 
 use crate::node::{get_blocks, node_info, NodeRpc, SyncReport};
-use crate::scan::{Apply, ScanBlock, ScanState};
+use crate::scan::{Apply, ScanBlock};
 use crate::{Wallet, WalletError};
 
 /// Checked headers kept for reorganizations (and saved in the wallet file).

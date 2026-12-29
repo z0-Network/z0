@@ -1070,6 +1070,10 @@ msgstr "Đang xác nhận"
 msgid "Maturing"
 msgstr "Đang chín"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "Đã stake"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"

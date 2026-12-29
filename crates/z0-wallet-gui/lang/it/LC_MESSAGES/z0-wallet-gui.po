@@ -1070,6 +1070,10 @@ msgstr "In conferma"
 msgid "Maturing"
 msgstr "In maturazione"
 
+#: ui/pages/balance.slint
+msgid "Staked"
+msgstr "In stake"
+
 #: ui/pages/balance.slint:180
 #, c-format
 msgid "{}, coins have no value"
