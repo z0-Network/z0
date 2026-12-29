@@ -12,7 +12,7 @@ use crate::archived::ArchiveCounts;
 use crate::snap::{Reader, Snap};
 use crate::{accounts, finality, governance, registry, stake, BlockId, HeightEntry, Ledger, LedgerError, StoredBlock, Undo};
 
-const MAGIC: [u8; 8] = *b"z0ledgr1";
+const MAGIC: [u8; 8] = *b"z0ledgr2";
 
 impl Snap for ArchiveCounts {
     fn put(&self, out: &mut Vec<u8>) {

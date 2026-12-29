@@ -127,7 +127,8 @@ pub fn tie_rank(work_params: &WorkParams, height: u64, seal: &Seal) -> u32 {
 
 /// Fork-choice order by work: the higher score, then the higher rank (`tie_rank`; unranked
 /// blocks are 0), then the smaller block id. One total order, so every node picks the same tip
-/// whatever order the blocks arrive in.
+/// whatever order the blocks arrive in. The rank comes from the seal a node holds for a
+/// block: a block sealed twice may rank differently on two nodes until the next block.
 pub fn beats(score: &U320, rank: u32, id: &BlockId, other_score: &U320, other_rank: u32, other: &BlockId) -> bool {
     match score.cmp(other_score).then(rank.cmp(&other_rank)) {
         Ordering::Equal => id < other,

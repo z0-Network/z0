@@ -368,7 +368,9 @@ impl SuiteVerifier {
     pub fn full_proof(&self, statement: &[u8], proof: &[u8], ctx: &TransportContext) -> Result<(Shape, &MultiStarkVerifyingKey<SC>, Proof<SC>), String> {
         let shape = Self::shape_of(statement)?;
         let v = self.shape(shape)?;
-        let full = v.full_proof(proof, statement, ctx).map_err(|e| format!("{e:?}"))?;
+        let full = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.full_proof(proof, statement, ctx)))
+            .map_err(|_| "proof check failed".to_string())?
+            .map_err(|e| format!("{e:?}"))?;
         Ok((shape, &v.inner.vk, full))
     }
 
