@@ -6,7 +6,7 @@
 //! the keys of a depth are the same for every tree of that depth.
 
 use openvm_stark_backend::{
-    codec::{Decode, Encode},
+    codec::Encode,
     keygen::types::{MultiStarkProvingKey, MultiStarkVerifyingKey},
     p3_matrix::Matrix,
     proof::Proof,
