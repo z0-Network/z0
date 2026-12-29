@@ -83,6 +83,9 @@ pub struct LightRules {
     pub chain_id: [u8; 32],
     /// Blocks a reward note ages before it can be spent (the emission profile's).
     pub reward_maturity: u64,
+    pub timing: crate::ChainTiming,
+    /// The finality rules, for the votes a wallet sends through a public node.
+    pub finality: Option<z0_ledger::finality::FinalityParams>,
     pub genesis_time: u64,
     /// First height whose header commits to the chain state after its parent; 0: none.
     pub state_commit_height: u64,
@@ -102,6 +105,8 @@ impl LightRules {
             genesis_outputs: chain.ledger().genesis_body().reward_outputs.clone(),
             chain_id: params.chain().chain_id,
             reward_maturity: params.emission().reward_maturity_blocks,
+            timing: crate::ChainTiming::of(params.emission()),
+            finality: params.finality_params().map_err(WalletError::Format)?,
             genesis_time: params.genesis_time,
             state_commit_height: chain.ledger().state_commitments_from().unwrap_or(0),
             start: Vec::new(),

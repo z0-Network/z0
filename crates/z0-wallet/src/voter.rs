@@ -773,6 +773,9 @@ impl Voter {
     /// Vote on the node's current target with every key given out for its week. Returns
     /// (key, status) for the keys that are registered.
     pub fn step(&mut self, rpc: &mut dyn NodeRpc) -> Result<Vec<(String, String)>, WalletError> {
+        if rpc.third_party() {
+            return Err(WalletError::Refused("a voter needs its own node".into()));
+        }
         let t = rpc.call("getvotetarget", json!({}))?;
         if t.is_null() {
             return Ok(vec![]);

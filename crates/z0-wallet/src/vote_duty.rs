@@ -533,6 +533,65 @@ pub fn registered_on_chain(rpc: &mut dyn NodeRpc, it: &PendingRegistration) -> b
     keys.get("keys").and_then(Value::as_array).is_some_and(|ks| ks.iter().any(|k| k.get("key_id").and_then(Value::as_str) == Some(kid.as_str())))
 }
 
+/// Blocks the chain may be ahead of the height a wallet has checked.
+pub const HEIGHT_MARGIN: u64 = 240;
+
+/// What the answers of a third-party node are held to: the network's own rules and the highest
+/// block the chain can have by the headers the wallet checked itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeLimit {
+    /// The height the wallet checked.
+    pub checked: u64,
+    /// The highest height that is believed.
+    pub height: u64,
+    pub epoch_blocks: u64,
+    /// `(checkpoint interval, key period)` in blocks; none on a chain without finality.
+    pub finality: Option<(u64, u64)>,
+}
+
+impl NodeLimit {
+    /// Under `rules`, for a wallet that checked the chain up to `checked`, `elapsed` ago.
+    pub fn new(rules: &crate::headers::LightRules, checked: u64, elapsed: std::time::Duration) -> Self {
+        // Blocks may come a little faster than their target time.
+        let since = elapsed.as_secs().saturating_mul(9) / (8 * rules.timing.block_seconds.max(1));
+        Self {
+            checked,
+            height: checked.saturating_add(since).saturating_add(HEIGHT_MARGIN),
+            epoch_blocks: rules.timing.epoch_blocks.max(1),
+            finality: rules.finality.map(|p| (p.checkpoint_interval.max(1), p.key_period_blocks.max(1))),
+        }
+    }
+
+    /// The staking epoch of the block at `height`.
+    pub fn epoch_of(&self, height: u64) -> u64 {
+        height / self.epoch_blocks
+    }
+
+    /// Whether `link` is a link of this chain up to the limit: its target is a checkpoint the
+    /// chain can have, in the key period the link names.
+    pub fn allows(&self, link: &VoteLink) -> bool {
+        let Some((interval, period)) = self.finality else { return false };
+        let target = link.target_slot.checked_mul(interval).filter(|h| *h <= self.height);
+        link.source_slot < link.target_slot && target.is_some_and(|h| h / period == link.period)
+    }
+
+    /// Whether a key for `term` may be registered yet: next week's, or one of the next two epochs.
+    pub fn may_register(&self, term: KeyTerm) -> bool {
+        match term {
+            KeyTerm::Week(w) => w <= self.epoch_of(self.height) / z0_ledger::finality::WEEK_EPOCHS + 1,
+            KeyTerm::Period(q) => self.finality.is_some_and(|(_, k)| q <= self.height.saturating_add(2 * self.epoch_blocks) / k),
+        }
+    }
+
+    /// The last height a registration window can end at.
+    pub fn last_deadline(&self) -> u64 {
+        self.height.saturating_add(2 * z0_ledger::finality::WEEK_EPOCHS * self.epoch_blocks)
+    }
+}
+
+/// A step that did not vote: the third-party node's target is not one the wallet can check.
+pub const TARGET_NOT_CHECKED: &str = "no vote through a public node: its target is not on the chain this wallet has checked";
+
 /// What one duty step did, per bond.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VoteReport {
@@ -542,6 +601,8 @@ pub struct VoteReport {
     /// Registrations released from the queue this step, and dropped as expired.
     pub released: usize,
     pub expired: usize,
+    /// Why the node refused a queued registration, or why there was no vote.
+    pub notes: Vec<String>,
     /// (bond label, status): `voted`, `pending`, `not registered by this installation` (no
     /// registration, or another machine's), `ejected`, `journal behind the chain` (an older
     /// copy of the journal: no vote in this period), `refused: ...`, `not accepted: ...`.
@@ -553,11 +614,17 @@ pub struct VoteDuty {
     chain: ChainId,
     journal: VoteJournal,
     queue: Option<RegistrationQueue>,
+    limit: Option<NodeLimit>,
 }
 
 impl VoteDuty {
     pub fn new(chain: ChainId, journal: VoteJournal) -> Self {
-        Self { chain, journal, queue: None }
+        Self { chain, journal, queue: None, limit: None }
+    }
+
+    /// What a third-party node is held to. Without it no vote goes through one.
+    pub fn set_limit(&mut self, limit: Option<NodeLimit>) {
+        self.limit = limit;
     }
 
     /// Release pre-proven registrations from `queue` before voting.
@@ -611,7 +678,12 @@ impl VoteDuty {
     pub fn step(&mut self, rpc: &mut dyn NodeRpc, bonds: &[VoterBond]) -> Result<VoteReport, WalletError> {
         let mut rep = VoteReport::default();
         if let Some(q) = self.queue.as_mut() {
-            (rep.released, rep.expired) = q.release(rpc, registered_on_chain)?;
+            // A registration the node refuses holds back no votes.
+            match q.release(rpc, registered_on_chain) {
+                Ok(done) => (rep.released, rep.expired) = done,
+                Err(e @ WalletError::Node(_)) => rep.notes.push(format!("registration: {e}")),
+                Err(e) => return Err(e),
+            }
         }
         let t = rpc.call("getvotetarget", json!({}))?;
         if t.is_null() {
@@ -620,8 +692,13 @@ impl VoteDuty {
         let bad = || WalletError::Format("node response: vote target".into());
         let link = VoteLink::from_bytes(&hex::decode(t.get("link_hex").and_then(Value::as_str).ok_or_else(bad)?).map_err(|_| bad())?).ok_or_else(bad)?;
         rep.target = Some((link.period, link.source_slot, link.target_slot));
-        let final_slot = rpc.call("getfinality", json!({})).ok().and_then(|f| f.get("final_slot").and_then(Value::as_u64));
-        if let Some(f) = final_slot {
+        if rpc.third_party() {
+            // Records and floor stay as they are: only the wallet's own node says what is final.
+            if !self.limit.is_some_and(|l| l.allows(&link)) {
+                rep.notes.push(TARGET_NOT_CHECKED.into());
+                return Ok(rep);
+            }
+        } else if let Some(f) = rpc.call("getfinality", json!({})).ok().and_then(|f| f.get("final_slot").and_then(Value::as_u64)) {
             self.journal.prune_final(f.min(link.source_slot))?;
         }
         let floor = self.journal.floor().unwrap_or(0);
@@ -758,6 +835,15 @@ mod tests {
         links: Vec<[u64; 2]>,
         votes: usize,
         final_slot: Option<u64>,
+        third_party: bool,
+        /// Refuses every registration.
+        refuses: bool,
+    }
+
+    impl VoteNode {
+        fn new(link: VoteLink, key_id: String) -> Self {
+            Self { link, key_id, links: vec![], votes: 0, final_slot: None, third_party: false, refuses: false }
+        }
     }
 
     impl NodeRpc for VoteNode {
@@ -770,6 +856,8 @@ mod tests {
                 "getvotetarget" => Ok(json!({"link_hex": hex::encode(self.link.to_bytes())})),
                 "getvotekeys" => Ok(json!({"keys": [{"index": 0, "key_id": self.key_id, "ejected": false, "links": self.links}]})),
                 "getfinality" => Ok(json!({"final_slot": self.final_slot})),
+                "getblockcount" => Ok(json!(100)),
+                "submitattestation" if self.refuses => Err(CallFailure::Answer(WalletError::Node("refused: WrongDuty".into()))),
                 "submitvote" => {
                     self.votes += 1;
                     Ok(json!({}))
@@ -777,6 +865,78 @@ mod tests {
                 m => Err(CallFailure::Answer(WalletError::Node(format!("unexpected {m}")))),
             }
         }
+
+        fn third_party(&self) -> bool {
+            self.third_party
+        }
+    }
+
+    /// A public node that names slots far ahead of the chain leaves no trace in the journal, and
+    /// the wallet's own node goes on from where it was.
+    #[test]
+    fn a_public_node_cannot_move_the_journal_past_the_chain() {
+        let d = std::env::temp_dir().join(format!("z0wallet-votelimit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let chain: ChainId = [7; 32];
+        let path = d.join("w.votes");
+        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
+        let link = |period: u64, s: u64, t: u64| VoteLink { sig_suite: 1, period, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [4; 64] };
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        let kid = |duty: &VoteDuty, q: u64| hex::encode(key_id(&duty.session_public_key(&bond, q)));
+        // A checkpoint every 10 blocks, key periods of 60; the chain is at about block 260.
+        let limit = NodeLimit { checked: 200, height: 260, epoch_blocks: 1440, finality: Some((10, 60)) };
+        let far = 1u64 << 62;
+        for (period, s, t, set) in [
+            (far / 60, far - 1, far, Some(limit)),
+            (u64::MAX / 60, u64::MAX - 1, u64::MAX, Some(limit)),
+            // the next slot after the limit, a slot in another key period, a source after its target
+            (4, 25, 27, Some(limit)),
+            (9, 24, 25, Some(limit)),
+            (4, 25, 25, Some(limit)),
+            // an honest link, for a wallet that knows no rules
+            (4, 24, 25, None),
+        ] {
+            let mut node = VoteNode { third_party: true, final_slot: Some(u64::MAX), ..VoteNode::new(link(period, s, t), kid(&duty, period)) };
+            duty.set_limit(set);
+            let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+            assert_eq!((rep.notes, node.votes), (vec![TARGET_NOT_CHECKED.to_string()], 0), "{s} -> {t}");
+            assert_eq!((duty.journal().floor(), duty.journal().records().len()), (None, 0), "{s} -> {t}");
+        }
+        // An honest target is voted for, and a false final slot drops nothing.
+        duty.set_limit(Some(limit));
+        let mut node = VoteNode { third_party: true, final_slot: Some(u64::MAX), ..VoteNode::new(link(4, 24, 25), kid(&duty, 4)) };
+        assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+        assert_eq!((duty.journal().floor(), duty.journal().records().len()), (None, 1));
+        node.link = VoteLink { target_id: [5; 64], ..link(4, 24, 25) };
+        assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "refused: DoubleVote against this journal".to_string())]);
+        drop(duty);
+
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
+        let mut own = VoteNode { links: vec![[24, 25]], final_slot: Some(24), ..VoteNode::new(link(4, 25, 26), kid(&duty, 4)) };
+        assert_eq!(duty.step(&mut own, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
+        assert_eq!(duty.journal().floor(), Some(24));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_refused_registration_holds_back_no_votes() {
+        let d = std::env::temp_dir().join(format!("z0wallet-regvote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let chain: ChainId = [7; 32];
+        let bond = VoterBond { label: 1, voting_seed: Zeroizing::new([1; 32]), stake_secret: Zeroizing::new([2; 32]) };
+        let mut q = RegistrationQueue::open(&d.join("w.registrations")).unwrap();
+        q.push_term(1, KeyTerm::Period(5), 5, &[1], &[0xAA], z0_ledger::DEFAULT_STAKE_PROOF_SUITE, (50, 200), 50).unwrap();
+        let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&d.join("w.votes"), chain).unwrap()).with_queue(q);
+        let link = VoteLink { sig_suite: 1, period: 4, source_slot: 9, source_id: [3; 64], target_slot: 10, target_id: [4; 64] };
+        let kid = hex::encode(key_id(&duty.session_public_key(&bond, 4)));
+        let mut node = VoteNode { refuses: true, ..VoteNode::new(link, kid) };
+        let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
+        assert_eq!((rep.bonds, node.votes), (vec![(1, "voted".to_string())], 1));
+        assert!(rep.notes.len() == 1 && rep.notes[0].contains("WrongDuty"), "{:?}", rep.notes);
+        assert_eq!(duty.queue().unwrap().items().len(), 1, "tried again until its deadline");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
@@ -793,7 +953,7 @@ mod tests {
         let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
         std::fs::copy(&path, &backup).unwrap();
         let key_id = hex::encode(key_id(&duty.session_public_key(&bond, 4)));
-        let mut node = VoteNode { link: link(10, 0xA), key_id, links: vec![], votes: 0, final_slot: None };
+        let mut node = VoteNode::new(link(10, 0xA), key_id);
         let rep = duty.step(&mut node, std::slice::from_ref(&bond)).unwrap();
         assert_eq!((rep.bonds, node.votes), (vec![(1, "voted".to_string())], 1));
         // The vote is counted on the chain; the same journal goes on to the next slot.
@@ -829,7 +989,7 @@ mod tests {
         let link = |period: u64, s: u64, t: u64| VoteLink { sig_suite: 1, period, source_slot: s, source_id: [3; 64], target_slot: t, target_id: [4; 64] };
         let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&d.join("w.votes"), chain).unwrap());
         let kid = |duty: &VoteDuty, q: u64| hex::encode(key_id(&duty.session_public_key(&bond, q)));
-        let mut node = VoteNode { link: link(4, 9, 10), key_id: kid(&duty, 4), links: vec![], votes: 0, final_slot: None };
+        let mut node = VoteNode::new(link(4, 9, 10), kid(&duty, 4));
         assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);
         // Period 5 has another key. After a reorg the node offers 8 -> 30, which surrounds 9 -> 10.
         node.link = link(5, 8, 30);
@@ -879,7 +1039,7 @@ mod tests {
         let path = d.join("d.votes");
         let mut duty = VoteDuty::new(chain, VoteJournal::open_or_create(&path, chain).unwrap());
         let key_id = hex::encode(key_id(&duty.session_public_key(&bond, 4)));
-        let mut node = VoteNode { link: link(9, 10, 0xA), key_id, links: vec![], votes: 0, final_slot: None };
+        let mut node = VoteNode::new(link(9, 10, 0xA), key_id);
         for t in 10..14 {
             node.link = link(t - 1, t, 0xA);
             assert_eq!(duty.step(&mut node, std::slice::from_ref(&bond)).unwrap().bonds, vec![(1, "voted".to_string())]);

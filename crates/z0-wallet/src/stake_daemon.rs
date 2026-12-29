@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -104,7 +104,7 @@ use crate::scan::hex64;
 use crate::stake::{daemon_log_path, journal_path, open_file, read_keystore, rfield, rsiblings, seal_file, staking_info, HeldBonds, HotBond, StakingInfo};
 use crate::stake_history::{HistoryError, HistoryTip, ReservationKey, StakeHistory};
 use crate::stake_signer::{RestrictedStakeSigner, SigningError};
-use crate::vote_duty::{KeyTerm, RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
+use crate::vote_duty::{KeyTerm, NodeLimit, RegistrationQueue, VoteDuty, VoteJournal, VoterBond};
 use crate::WalletError;
 
 const SESSION_DOMAIN: &[u8] = b"z0.wallet.stake-attestation.v1";
@@ -115,6 +115,8 @@ pub const MAX_EVENTS: usize = 4096;
 pub const ATTESTED_ELSEWHERE: &str = "attested from another computer with these keys; run auto attest on one computer only";
 /// A vote for an epoch at or below the restore barrier is already on chain.
 pub const ATTESTED_BEFORE_RESTORE: &str = "already attested before the restore; not signed again";
+/// The third-party node is further than the headers this wallet has checked.
+pub const AHEAD_OF_WALLET: &str = "the node is ahead of the chain this wallet has checked; sync the wallet first";
 
 /// Daemon policy (not consensus).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,11 +128,13 @@ pub struct DaemonConfig {
     pub resubmit_after_blocks: u64,
     /// Sleep between steps in [`StakingDaemon::run`].
     pub poll: Duration,
+    /// The height the wallet has checked ([`StakingDaemon::set_checked_height`]).
+    pub checked_height: Option<u64>,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
-        Self { window_fraction: 0.5, resubmit_after_blocks: 30, poll: Duration::from_secs(10) }
+        Self { window_fraction: 0.5, resubmit_after_blocks: 30, poll: Duration::from_secs(10), checked_height: None }
     }
 }
 
@@ -294,6 +298,8 @@ pub struct StakingDaemon {
     unpaid: BTreeMap<(u32, u64), u64>,
     /// (bond, epoch) whose claim the node refused -> the height it did.
     refused: BTreeMap<(u32, u64), u64>,
+    /// The height the wallet has checked, and when it had.
+    checked: Option<(u64, Instant)>,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -411,8 +417,14 @@ impl StakingDaemon {
         let history = match opened {
             Some(h) => h,
             None => {
+                let limit = node_limit(rpc, cfg.checked_height.map(|h| (h, Instant::now())));
+                if let Some(l) = limit {
+                    if !admits(&l, &info)? {
+                        return Err(WalletError::Refused(AHEAD_OF_WALLET.into()));
+                    }
+                }
+                let mut barrier = Self::barrier_epoch(rpc, &info)?.max(limit.map_or(0, |l| l.epoch_of(l.checked + 1)));
                 let mut h = StakeHistory::create_new(&jp).map_err(history_err)?;
-                let mut barrier = Self::barrier_epoch(rpc, &info)?;
                 if log.tip().is_none() {
                     // The first journal of this installation (no daemon log either): bonds that
                     // `stake` created here have never signed, so their first epochs stay open.
@@ -442,7 +454,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new() };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new(), checked: cfg.checked_height.map(|h| (h, Instant::now())) };
         d.save_log()?;
         Ok((d, report))
     }
@@ -556,6 +568,12 @@ impl StakingDaemon {
         self.held = held;
     }
 
+    /// The height the wallet has checked itself. A third-party node is not followed further than
+    /// that and the time since allow.
+    pub fn set_checked_height(&mut self, height: u64) {
+        self.checked = Some((height, Instant::now()));
+    }
+
     /// Prove attestations with the external OpenVM prover (needed when the node verifies
     /// OpenVM stake proofs; ignored for a dev-native node).
     pub fn set_prover(&mut self, prover: Option<crate::stake_prover::StakeProver>) {
@@ -645,6 +663,16 @@ impl StakingDaemon {
         if !info.enabled {
             rep.messages.push("the node does not accept stake transactions (no stake verifier)".into());
             return Ok(rep);
+        }
+        let limit = node_limit(rpc, self.checked);
+        if let Some(l) = limit {
+            if !admits(&l, &info)? {
+                rep.messages.push(AHEAD_OF_WALLET.into());
+                return Ok(rep);
+            }
+        }
+        if let Some(v) = self.votes.as_mut() {
+            v.set_limit(limit);
         }
         let mut ks = read_keystore(&self.wallet_path, &self.key, &self.chain)?;
         let epoch = info.epoch;
@@ -741,6 +769,7 @@ impl StakingDaemon {
     fn vote(&mut self, rpc: &mut dyn NodeRpc, voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
         let duty = self.votes.as_mut().expect("checked");
         let r = duty.step(rpc, voters)?;
+        rep.messages.extend(r.notes);
         for label in &r.period_keys {
             rep.messages.push(format!("bond #{label}: still votes with per-period keys; weekly keys take over from its next weekly registration"));
         }
@@ -775,8 +804,10 @@ impl StakingDaemon {
         let fin = rpc.call("getfinality", json!({}))?;
         self.bond_forfeit = names_bond(&fin);
         let next = info.height + 1;
+        let limit = node_limit(rpc, self.checked);
+        let in_reach = |term: KeyTerm, last: u64| limit.is_none_or(|l| l.may_register(term) && last <= l.last_deadline());
         // This week's key (voting from the next epoch) first, then next week's.
-        for w in weekly_windows(&fin)?.into_iter().filter(|w| w.last >= next) {
+        for w in weekly_windows(&fin)?.into_iter().filter(|w| w.last >= next && in_reach(KeyTerm::Week(w.week), w.last)) {
             let keys = rpc.call("getvotekeys", json!({"period": w.first_period}))?;
             let term = KeyTerm::Week(w.week);
             self.fetch_voter_keys(w.week, active, rep)?;
@@ -829,6 +860,7 @@ impl StakingDaemon {
             .flatten()
             .filter_map(|r| Some((r.get("period")?.as_u64()?, r.get("first_height")?.as_u64()?, r.get("deadline_height")?.as_u64()?)))
             .filter(|(q, first, deadline)| *deadline >= next && [q, first, deadline].iter().all(|n| **n <= crate::stake::MAX_HEIGHT))
+            .filter(|(q, _, deadline)| in_reach(KeyTerm::Period(*q), *deadline))
             .take(MAX_OPEN_PERIODS)
             .collect();
         let mut noticed = std::collections::BTreeSet::new();
@@ -1516,6 +1548,65 @@ pub fn first_journal_barrier(ks: &crate::stake::Keystore, barrier: u64) -> u64 {
     barrier.min(first.saturating_sub(1))
 }
 
+/// What a third-party node is held to, for a wallet that knows the network's rules and has
+/// `checked` the chain up to a height. `None` for the wallet's own node.
+fn node_limit(rpc: &mut dyn NodeRpc, checked: Option<(u64, Instant)>) -> Option<NodeLimit> {
+    if !rpc.third_party() {
+        return None;
+    }
+    let (height, at) = checked?;
+    rpc.verified().map(|v| NodeLimit::new(v.rules, height, at.elapsed()))
+}
+
+/// Whether the node's staking answer is within `limit`: false when the node is further than the
+/// wallet can tell, an error when its epochs are not those of its height.
+fn admits(limit: &NodeLimit, info: &StakingInfo) -> Result<bool, WalletError> {
+    if info.height > limit.height {
+        return Ok(false);
+    }
+    let epoch = limit.epoch_of(info.height + 1);
+    if info.epoch != epoch || info.epoch_blocks != limit.epoch_blocks || info.late.iter().any(|(e, _)| *e >= epoch) {
+        return Err(WalletError::Node("the node's staking epochs do not match its height".into()));
+    }
+    Ok(true)
+}
+
+/// Whether the chain shows that another installation of these keys attests for a bond of the
+/// wallet at `wallet_path`: a vote of the last epochs, or a weekly voting key of this week or the
+/// next, that this installation's journal did not sign. Returns the node's epoch then.
+pub fn attested_elsewhere(wallet_path: &Path, key: &[u8; 32], chain: &ChainId, rpc: &mut dyn NodeRpc) -> Result<Option<u64>, WalletError> {
+    let ks = read_keystore(wallet_path, key, chain)?;
+    let info = staking_info(rpc)?;
+    let jp = journal_path(wallet_path);
+    let own = match jp.exists().then(|| StakeHistory::open_self_anchored(&jp)) {
+        Some(Ok(h)) => Some(h),
+        Some(Err(e @ (HistoryError::Busy | HistoryError::Io(_)))) => return Err(history_err(e)),
+        // One that is missing or damaged signed nothing this installation knows of.
+        Some(Err(_)) | None => None,
+    };
+    let mut duties: Vec<(u64, [u8; 32])> = (info.epoch.saturating_sub(ELSEWHERE_EPOCHS)..=info.epoch).map(|e| (e, checkpoint_duty_id())).collect();
+    if rpc.call("getfinality", json!({})).is_ok_and(|f| f.get("weekly").is_some_and(Value::is_object)) {
+        let week = info.epoch / WEEK_EPOCHS;
+        duties.extend([week, week + 1].into_iter().filter(|w| *w > 1).map(|w| ((w - 1) * WEEK_EPOCHS, KeyTerm::Week(w).duty_id())));
+    }
+    for hb in ks.bonds.iter().filter(|b| info.epoch < b.unlock_epoch) {
+        let bytes: [u8; 32] = hex::decode(&hb.stake_secret).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| WalletError::Format("keystore stake secret".into()))?;
+        let secret = StakeSecret::from_backup(Zeroizing::new(bytes)).map_err(|e| WalletError::Format(format!("{e}")))?;
+        let bond_commitment = hex64(&hb.commitment, "bond commitment")?;
+        for (epoch, duty_id) in &duties {
+            let ours = ReservationKey { chain_id: *chain, duty_id: *duty_id, epoch: *epoch, bond_commitment };
+            if own.as_ref().is_some_and(|h| h.reservation(&ours).is_some()) {
+                continue;
+            }
+            let nullifier = secret.vote_nullifier(chain, *epoch, duty_id);
+            if !rpc.call("getvote", json!({"vote_nullifier": hex::encode(nullifier)}))?.is_null() {
+                return Ok(Some(info.epoch));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// A weekly key registration window (`getfinality.weekly.registration` for the next week,
 /// `current_registration` for this week's key that votes from the next epoch).
 struct WeeklyWindow {
@@ -1671,6 +1762,14 @@ mod tests {
         fails: Option<&'static str>,
         /// Statements of the calls of `submitattestation`.
         submitted: Vec<Value>,
+        /// Vote nullifiers on chain (hex).
+        voted: BTreeSet<String>,
+        /// The chain has weekly voting keys.
+        weekly: bool,
+        /// The network's rules, as a client that checks headers knows them.
+        rules: Option<crate::headers::LightRules>,
+        /// The epoch the node claims, whatever its height.
+        claims_epoch: Option<u64>,
     }
 
     impl NodeRpc for Fake {
@@ -1681,7 +1780,7 @@ mod tests {
             if self.fails == Some(method) {
                 return Err(WalletError::Node(format!("{method} refused")));
             }
-            let epoch = (self.height + 1) / L;
+            let epoch = self.claims_epoch.unwrap_or((self.height + 1) / L);
             let anchor = hex::encode(self.anchor.unwrap_or([0x33; 64]));
             let context = |e: u64| {
                 json!({
@@ -1696,11 +1795,12 @@ mod tests {
                     "late_attestations": [{"epoch": epoch - 1, "context": context(epoch - 1)}],
                     "duty_weighted_from": self.participation.as_ref().map(|_| 0), "vote_periods": 2,
                 }),
-                "getfinality" => json!({"enabled": self.participation.is_some(), "params": {"bond_forfeit": false}}),
+                "getfinality" => json!({"enabled": self.participation.is_some(), "params": {"bond_forfeit": false}, "weekly": if self.weekly { json!({}) } else { Value::Null }}),
                 "getparticipation" => {
                     self.asked += 1;
                     self.participation.clone().unwrap_or_default()
                 }
+                "getvote" if self.voted.contains(params["vote_nullifier"].as_str().unwrap()) => json!({"registration": "weekly"}),
                 "getvote" => Value::Null,
                 "getnotepath" => json!({"leaf_index": 0, "siblings": ["0c".repeat(64)]}),
                 "submitattestation" => json!({}),
@@ -1711,6 +1811,81 @@ mod tests {
         fn third_party(&self) -> bool {
             self.third_party
         }
+
+        fn verified(&mut self) -> Option<crate::headers::Verified<'_>> {
+            self.rules.as_ref().map(|rules| crate::headers::Verified { rules, servers: vec![] })
+        }
+    }
+
+    /// A vote of the last epochs or a weekly voting key on chain that this installation's journal
+    /// does not hold belongs to another computer; its own do not count.
+    #[test]
+    fn another_installation_shows_by_its_votes_and_weekly_keys() {
+        let path = wallet_path("elsewhere");
+        let key = [9; 32];
+        let (hb, anchor) = real_bond();
+        crate::stake::save_keystore_for_tests(&path, &key, &CHAIN, vec![hb.clone()]);
+        let mut node = Fake { height: 20 * L + 70, anchor: Some(anchor), ..Fake::default() };
+        let secret = StakeSecret::from_backup(Zeroizing::new([7; 32])).unwrap();
+        let vote = |epoch: u64, duty: &[u8; 32]| hex::encode(secret.vote_nullifier(&CHAIN, epoch, duty));
+        let checkpoint = checkpoint_duty_id();
+        let found = |node: &mut Fake| attested_elsewhere(&path, &key, &CHAIN, node).unwrap();
+        assert_eq!(found(&mut node), None);
+        assert!(!journal_path(&path).exists(), "a look makes no journal");
+        for (epoch, elsewhere) in [(17, None), (18, Some(20)), (20, Some(20))] {
+            node.voted = [vote(epoch, &checkpoint)].into();
+            assert_eq!(found(&mut node), elsewhere, "a vote for epoch {epoch}");
+        }
+        // Epoch 20 is in week 2: its key is proven against epoch 7, the next week's against 14.
+        node.weekly = true;
+        for (week, epoch, elsewhere) in [(2, 7, Some(20)), (3, 14, Some(20)), (1, 0, None), (4, 21, None)] {
+            node.voted = [vote(epoch, &KeyTerm::Week(week).duty_id())].into();
+            assert_eq!(found(&mut node), elsewhere, "the key of week {week}");
+        }
+        // This installation's own vote is no other computer's.
+        node.voted.clear();
+        let mut d = daemon(&path, &mut node);
+        node.height = 21 * L + 70;
+        let info = staking_info(&mut node).unwrap();
+        assert!(d.attest_bond(&mut node, &info, &hb, &checkpoint, &mut StepReport::default(), &AtomicBool::new(false)).unwrap());
+        drop(d);
+        node.voted = [vote(21, &checkpoint)].into();
+        assert_eq!(found(&mut node), None);
+        node.voted.insert(vote(20, &checkpoint));
+        assert_eq!(found(&mut node), Some(21));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The barrier of a new journal and the epochs of a step follow a public node only as far as
+    /// the wallet has checked the chain.
+    #[test]
+    fn a_public_node_cannot_move_the_epochs_past_the_chain() {
+        let path = wallet_path("limit");
+        let rules = crate::headers::LightRules::from_params(&z0_node::NetworkParams::dev(1)).unwrap();
+        let mut node = Fake { third_party: true, height: 20 * L + 70, rules: Some(rules), ..Fake::default() };
+        let start = |node: &mut Fake, checked: u64| {
+            let cfg = DaemonConfig { checked_height: Some(checked), ..DaemonConfig::default() };
+            StakingDaemon::start_with_rng(&path, Zeroizing::new([9; 32]), CHAIN, node, cfg, || 0.0)
+        };
+        // Ahead of the wallet, or with epochs that are not those of its height: no journal yet.
+        assert!(start(&mut node, 20 * L - 200).err().unwrap().to_string().contains(AHEAD_OF_WALLET));
+        node.claims_epoch = Some(100_000);
+        assert!(start(&mut node, 20 * L + 60).err().unwrap().to_string().contains("do not match its height"));
+        assert!(!journal_path(&path).exists());
+        // A node behind the wallet does not lower the barrier.
+        node.claims_epoch = None;
+        node.height = 18 * L + 70;
+        let (mut d, start) = start(&mut node, 20 * L + 60).unwrap();
+        assert_eq!(start.barrier, Some(20));
+        node.height = 20 * L + 70;
+        assert!(d.step(&mut node).unwrap().messages.is_empty());
+        node.height = 30 * L;
+        assert_eq!(d.step(&mut node).unwrap().messages, [AHEAD_OF_WALLET]);
+        d.set_checked_height(30 * L);
+        assert!(d.step(&mut node).unwrap().messages.is_empty());
+        node.claims_epoch = Some(400);
+        assert!(d.step(&mut node).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn wallet_path(tag: &str) -> PathBuf {

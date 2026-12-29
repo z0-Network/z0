@@ -2477,6 +2477,11 @@ pub fn read_keystore(path: &Path, key: &[u8; 32], chain: &ChainId) -> Result<Key
     }
 }
 
+#[cfg(test)]
+pub(crate) fn save_keystore_for_tests(path: &Path, key: &[u8; 32], chain: &ChainId, bonds: Vec<HotBond>) {
+    write_keystore(path, key, chain, &Keystore { bonds }).unwrap();
+}
+
 fn write_keystore(path: &Path, key: &[u8; 32], chain: &ChainId, ks: &Keystore) -> Result<(), WalletError> {
     let plain = Zeroizing::new(serde_json::to_vec(ks).expect("keystore serializes"));
     crate::store::write_private(&keystore_path(path), &seal_file(key, chain, b"keystore", &plain)?)

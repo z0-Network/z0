@@ -1731,13 +1731,18 @@ fn run(cli: &Cli) -> Result<(), WalletError> {
             find_bonds_elsewhere(cli, &mut w, &keys, &mut rpc)?;
             top_up_claim_keys(cli, &mut w, &keys, &mut rpc)?;
             drop(keys);
+            // The daemon follows a public node only as far as the headers checked here.
+            if !node.public_nodes.is_empty() {
+                print_sync(&sync(&mut w, &mut rpc)?);
+            }
             let key = stake::keystore_key(&mut w)?;
             w.staking_mut().auto_attest = true;
             w.save(&cli.wallet)?;
             let chain = w.chain_id();
             let held = stake::HeldBonds::of(&w);
+            let checked_height = w.scan().cursor().map(|c| c.height);
             drop(w);
-            let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), ..Default::default() };
+            let cfg = DaemonConfig { window_fraction: *window_fraction, poll: std::time::Duration::from_secs((*poll).max(1)), checked_height, ..Default::default() };
             let (mut daemon, start) = StakingDaemon::start(&cli.wallet, key, chain, &mut rpc, cfg)?;
             daemon.set_prover(prover.config());
             daemon.set_held_bonds(Some(held));
