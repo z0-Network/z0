@@ -15,7 +15,7 @@ use crate::{NodeRpc, WalletError};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FreeRegInfo {
     pub params: FreeRegParams,
-    /// The block the work is bound to (the node's tip).
+    /// The block the work is bound to, a few blocks below the node's tip.
     pub anchor_height: u64,
     pub anchor_id: Digest64,
 }

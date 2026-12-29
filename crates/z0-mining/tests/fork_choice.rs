@@ -367,7 +367,7 @@ fn build_qpow(c: &Chain, parent: Id, time: u64, number: u8) -> Block {
     (header, Seal::Qpow(seal), b)
 }
 
-/// From the split height, two QPoW siblings of equal weight resolve to the seal on the higher
+/// From the tie rank height, two QPoW siblings of equal weight resolve to the seal on the higher
 /// Quantus height, whichever arrives first and whatever their ids. Below it, and for any
 /// other family, the smaller id still decides.
 #[test]

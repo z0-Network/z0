@@ -784,7 +784,6 @@ impl Core {
         self.daemon_status = DaemonStatus::default();
     }
 
-    /// One daemon step when due (also while the wallet is locked).
     /// Start and watch the built-in node on its own clock, so a long sync never holds it back.
     /// Once it has caught up, a sync is due at once to move over to it.
     fn check_local(&mut self, now: Instant, out: &mut Vec<Event>) {
@@ -803,6 +802,7 @@ impl Core {
         self.local_due = Instant::now() + if builtin { LOCAL_POLL } else { self.sched.interval() };
     }
 
+    /// One daemon step when due (also while the wallet is locked).
     fn step_daemon(&mut self, now: Instant, out: &mut Vec<Event>) {
         let (Some(daemon), Some(due)) = (self.daemon.as_mut(), self.daemon_due) else { return };
         // A stake proof waits for a background merge's proof: one proof at a time.
@@ -1412,9 +1412,6 @@ impl Core {
         self.prepare_and_prove_with(&req, 1, &SendOptions { tag: [0; 4], register: true, others: vec![] }, keys, out)
     }
 
-    /// Report this wallet's short address as the node's registry has it (`rpc` `None`: no node
-    /// could be reached). Without a usable answer the state is "status unavailable", never
-    /// "not created", except that an address already seen final stays final.
     /// Register the short address with proof of work while the wallet has no coins to pay for
     /// it: once a session, on another thread, with automatic registration on. A wallet with
     /// spendable notes registers with its first payment instead.
@@ -1454,6 +1451,9 @@ impl Core {
         self.free_reg_tried = Some(short);
     }
 
+    /// Report this wallet's short address as the node's registry has it (`rpc` `None`: no node
+    /// could be reached). Without a usable answer the state is "status unavailable", never
+    /// "not created", except that an address already seen final stays final.
     fn refresh_registration(&mut self, rpc: Option<&mut dyn z0_wallet::NodeRpc>, out: &mut Vec<Event>) {
         let Some(o) = self.open.as_ref() else { return };
         let Some(short) = o.wallet.short_address(0) else { return };

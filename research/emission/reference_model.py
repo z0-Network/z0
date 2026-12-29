@@ -344,7 +344,7 @@ for _s in V2_PERIODS:
     V2_BEFORE.append(V2_BEFORE[-1] + V2_INTERVAL * _s)
 
 # The 2027 upgrade: the base subsidy restarts at RESET_S0 and drops 1/75 per interval.
-# The upgrade is scheduled for block 89,280, 12 January 2027 00:00 UTC.
+# The reset takes effect at block 72,000, 6 January 2027 00:00 UTC.
 RESET_HEIGHT = 72_000
 RESET_S0 = 892_000_000
 

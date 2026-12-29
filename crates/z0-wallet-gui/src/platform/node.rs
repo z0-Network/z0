@@ -539,20 +539,20 @@ impl BuiltinNode {
         self.announced.is_some_and(|t| t.elapsed() >= self.grace) && self.is_running()
     }
 
-    /// Whether this wallet's z0d is the process listening on the RPC port. Asked of the
-    /// system where the node log cannot be read (Windows only; elsewhere the log is used).
+    /// Whether this wallet's z0d is the process listening on the RPC port, asked of the system
+    /// while the node log does not say so.
     fn listens(&self) -> bool {
         let pid = self.child.as_ref().map(Child::id).or(self.adopted);
         pid.is_some_and(|pid| port_listener(self.setup.rpc_port) == Some(pid))
     }
 
-    /// Whether the node log shows z0d announcing this wallet's RPC port.
     /// The share of its block store z0d has loaded, from the last loading line of its log.
     fn loading(&self) -> Option<u64> {
         let log = std::fs::read(self.setup.data.join("z0d.log")).ok()?;
         String::from_utf8_lossy(&log).lines().rev().find_map(|l| l.strip_prefix(LOADING_LINE)?.strip_suffix('%')?.parse().ok())
     }
 
+    /// Whether the node log shows z0d announcing this wallet's RPC port.
     fn log_announces(&self) -> bool {
         let line = format!("{RPC_LINE}127.0.0.1:{} ", self.setup.rpc_port);
         std::fs::read(self.setup.data.join("z0d.log")).is_ok_and(|log| String::from_utf8_lossy(&log).contains(&line))

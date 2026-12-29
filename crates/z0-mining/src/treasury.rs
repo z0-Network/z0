@@ -28,8 +28,9 @@
 //!
 //! Split. From `WorkParams::parent_split_height` the miners keep a share of every parent
 //! reward: 5% for the first two months, then 10%, rising 5% a quarter to 45% and 15% a
-//! quarter after that, 100% exactly three years in (`SPLIT_MINER_PPM`); the treasury output
-//! only has to carry the rest. Quantus cannot split one block, so its share is taken across
+//! quarter after that (`SPLIT_MINER_PPM`); the treasury output only has to carry the rest.
+//! From `WorkParams::treasury_end_height` (main and test: 3,153,601) nothing is owed and the
+//! miners keep 100%, whatever step the schedule is at. Quantus cannot split one block, so its share is taken across
 //! blocks: `quantus_miner_slot` gives the miners' heights, on which any rewards preimage is
 //! accepted.
 //!
@@ -50,12 +51,13 @@ pub const SPLIT_INTRO_PPM: u64 = 50_000;
 /// blocks (three months at 30 s).
 pub const SPLIT_STEP: u64 = 262_800;
 
-/// Blocks from the split height to the full miner share (three years at 30 s).
+/// Blocks from the split height to the full miner share of the schedule (three years at 30 s).
+/// On main and test the treasury rule ends earlier, at `WorkParams::treasury_end_height`.
 pub const SPLIT_FULL: u64 = 3_153_600;
 
 /// Miner share of parent rewards (ppm) per step after the opening share: +5% a quarter to
-/// 45%, then +15%. The last step runs a month longer, so the share reaches 100% exactly
-/// three years after the split height.
+/// 45%, then +15%. The last step lasts until [`SPLIT_FULL`] or the end of the treasury rule,
+/// whichever comes first.
 pub const SPLIT_MINER_PPM: [u64; 11] = [
     100_000, 150_000, 200_000, 250_000, 300_000, 350_000, 400_000, 450_000, 600_000, 750_000, 900_000,
 ];

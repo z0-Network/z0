@@ -23,7 +23,7 @@
 //! to its family's reference work, scaled by the geometric mean of the family references, and
 //! a quarter of that while its family holds more than six of the latest twelve blocks. A side branch
 //! replaces the tip with a higher score, or with an equal score and the smaller block id, so
-//! every node resolves a tie the same way; from the parent split height two QPoW tips of equal
+//! every node resolves a tie the same way; from the tie rank height two QPoW tips of equal
 //! score go first by the higher Quantus height of their seals (`headers::tie_rank`). Only
 //! through the ledger's full re-validation, and
 //! never across finalized history. With one family the score orders like cumulative work.
