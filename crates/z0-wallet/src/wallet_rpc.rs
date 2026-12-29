@@ -113,7 +113,7 @@ use crate::send::{
     expected_submitted, fee_floor_of_shape, prepare_send_many, prepare_send_notes_with, prepare_send_with, record_pending, resolve_short_address, select_inputs, short_address_state,
     submit_outcome, Payee, PreparedSend, SendOptions, SendRequest, ShortState, SubmitOutcome, MAX_MULTI_INPUTS, MAX_RECIPIENTS, MAX_REGISTRATIONS,
 };
-use crate::journal::{self, Outcome};
+use crate::journal::{self, Outcome, Outcomes};
 use crate::{payproof, receive, sync, transfers, Wallet, WalletError};
 
 /// How long a `transfer` request id and a finished job are remembered by default: 30 days.
@@ -260,24 +260,61 @@ struct Proving {
     shapes: Vec<(usize, usize)>,
 }
 
-struct State {
+/// The served wallet. Every mutable access counts as a change.
+struct Tracked {
     wallet: Wallet,
+    changes: u64,
+}
+
+impl std::ops::Deref for Tracked {
+    type Target = Wallet;
+
+    fn deref(&self) -> &Wallet {
+        &self.wallet
+    }
+}
+
+impl std::ops::DerefMut for Tracked {
+    fn deref_mut(&mut self) -> &mut Wallet {
+        self.changes += 1;
+        &mut self.wallet
+    }
+}
+
+/// How long the file may stay behind the chain. A restart scans those blocks again.
+const SYNC_SAVE_EVERY: Duration = Duration::from_secs(300);
+
+/// Syncs made on a copy before the wallet is locked for one.
+const SYNC_TRIES: usize = 3;
+
+struct State {
+    wallet: Tracked,
     path: PathBuf,
     keys: Option<Arc<WalletKeys>>,
-    /// [`Wallet::content_digest`] of what the file holds, once this server wrote it.
-    saved: Option<[u8; 32]>,
+    /// [`Tracked::changes`] of what the file holds and when this server wrote it.
+    saved: Option<(u64, Instant)>,
 }
 
 impl State {
     /// Write the wallet file, unless it holds this state already.
     fn save(&mut self) -> Result<(), WalletError> {
-        let digest = self.wallet.content_digest();
-        if self.saved == Some(digest) {
+        if self.saved.is_some_and(|(changes, _)| changes == self.wallet.changes) {
             return Ok(());
         }
+        // A write that fails is due again at the next sync.
+        self.saved = None;
         self.wallet.save(&self.path)?;
-        self.saved = Some(digest);
+        self.saved = Some((self.wallet.changes, Instant::now()));
         Ok(())
+    }
+
+    /// Write what a sync found, unless the file was written a short time ago. For state that
+    /// comes from the chain alone; a job saves its own steps at once.
+    fn save_synced(&mut self) -> Result<(), WalletError> {
+        if self.saved.is_some_and(|(_, at)| at.elapsed() < SYNC_SAVE_EVERY) {
+            return Ok(());
+        }
+        self.save()
     }
 }
 
@@ -331,24 +368,32 @@ impl Syncer {
     }
 
     /// The copy is taken in when the wallet did not change meanwhile. When a job changed it (it
-    /// reserved notes or recorded a payment), the sync is made again on the wallet itself,
-    /// locked; jobs change the wallet a few times per proof, so that is rare.
+    /// reserved notes or recorded a payment), a new copy is synced; after [`SYNC_TRIES`] of
+    /// them the sync is made on the wallet itself, locked.
     fn sync_copy(&self, state: &Shared) -> Result<(), WalletError> {
-        let (mut copy, before, keys) = {
-            let st = state.lock().unwrap();
-            (st.wallet.clone(), st.wallet.content_digest(), st.keys.clone())
-        };
         let mut rpc = (self.node)();
-        sync_and_receive(&mut copy, keys.as_deref(), rpc.as_mut())?;
+        for _ in 0..SYNC_TRIES {
+            let (mut copy, before, keys) = {
+                let st = state.lock().unwrap();
+                (Wallet::clone(&st.wallet), st.wallet.changes, st.keys.clone())
+            };
+            sync_and_receive(&mut copy, keys.as_deref(), rpc.as_mut())?;
+            settle_jobs(copy.scan_mut());
+            let mut g = state.lock().unwrap();
+            let st = &mut *g;
+            if st.wallet.changes == before {
+                if !copy.same_content(&st.wallet) {
+                    *st.wallet = copy;
+                }
+                return st.save_synced();
+            }
+        }
         let mut g = state.lock().unwrap();
         let st = &mut *g;
-        if st.wallet.content_digest() == before {
-            st.wallet = copy;
-        } else {
-            sync_and_receive(&mut st.wallet, keys.as_deref(), rpc.as_mut())?;
-        }
+        let keys = st.keys.clone();
+        sync_and_receive(&mut st.wallet, keys.as_deref(), rpc.as_mut())?;
         settle_jobs(st.wallet.scan_mut());
-        st.save()
+        st.save_synced()
     }
 
     /// Wait up to `every` or until a sync is asked for.
@@ -665,16 +710,17 @@ fn set_job(state: &Shared, id: u64, f: impl FnOnce(&mut JobRecord)) {
     let _ = st.save();
 }
 
-/// Decide jobs from what the scan has seen since ([`journal::outcome`]): a payment that went
+/// Decide jobs from what the scan has seen since ([`Outcomes`]): a payment that went
 /// out without the node's answer is `submitted` once mined, and a payment of either kind whose
 /// window passed with its inputs unspent has `failed`. A submitted job keeps the height its
 /// payment was mined at, for its confirmations.
 fn settle_jobs(scan: &mut ScanState) {
+    let outcomes = Outcomes::new(scan);
     let decided: Vec<(u64, Outcome)> = scan
         .jobs
         .iter()
         .filter(|(_, j)| matches!(j.status.as_str(), "unconfirmed" | "submitted"))
-        .filter_map(|(id, j)| Some((*id, journal::outcome(scan, j.payment_id.as_deref()?))))
+        .filter_map(|(id, j)| Some((*id, outcomes.of(j.payment_id.as_deref()?))))
         .collect();
     for (id, outcome) in decided {
         let Some(j) = scan.jobs.get_mut(&id) else { continue };
@@ -1027,7 +1073,7 @@ impl WalletService {
         let scan = wallet.scan();
         let next_job = scan.transfer_requests.values().map(|r| r.job).chain(scan.jobs.keys().copied()).max().unwrap_or(0) + 1;
         Self {
-            state: Arc::new(Mutex::new(State { wallet, path, keys: keys.map(Arc::new), saved: None })),
+            state: Arc::new(Mutex::new(State { wallet: Tracked { wallet, changes: 0 }, path, keys: keys.map(Arc::new), saved: None })),
             syncer: Arc::new(Syncer::new(node.clone())),
             node,
             seats: prove.map(|prove| Arc::new(Seats::new(vec![Seat { prove, local: true }]))),
@@ -2787,5 +2833,113 @@ mod tests {
         assert!(!super::token_matches("Bearer abd", "Bearer abc"));
         assert!(!super::token_matches("Bearer ab", "Bearer abc"));
         assert!(!super::token_matches("", "Bearer abc"));
+    }
+
+    /// A chain of empty blocks up to `tip`. `during` runs once, at the first block request.
+    #[derive(Clone)]
+    struct Chain {
+        tip: Arc<std::sync::atomic::AtomicU64>,
+        during: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    }
+
+    impl Chain {
+        fn at(tip: u64) -> Self {
+            Self { tip: Arc::new(tip.into()), during: Arc::default() }
+        }
+    }
+
+    impl NodeRpc for Chain {
+        fn call(&mut self, method: &str, p: Value) -> Result<Value, WalletError> {
+            let tip = self.tip.load(Ordering::SeqCst);
+            let id = |h: u64| format!("{h:0128x}");
+            match method {
+                "getinfo" => Ok(json!({"network": "z0-dev", "chain_id": hex::encode(crate::chain_id_for_network("z0-dev")), "protocol_version": 1, "height": tip, "finalized_height": tip})),
+                "getblocks" => {
+                    let first = self.during.lock().unwrap().take();
+                    if let Some(f) = first {
+                        f();
+                    }
+                    let (from, count) = (p["from"].as_u64().unwrap(), p["count"].as_u64().unwrap());
+                    let blocks: Vec<Value> = (from..=tip)
+                        .take(count as usize)
+                        .map(|h| json!({"height": h, "id": id(h + 1), "parent": id(h), "reward_outputs": [], "reward_openings": [], "payment_statements": []}))
+                        .collect();
+                    Ok(json!({"tip_height": tip, "blocks": blocks}))
+                }
+                _ => Err(WalletError::Node("unknown method".into())),
+            }
+        }
+    }
+
+    fn on_chain(tag: &str, chain: &Chain, fill: impl FnOnce(&mut ScanState)) -> (WalletService, PathBuf) {
+        let d = std::env::temp_dir().join(format!("z0wallet-rpc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("w.json");
+        let mut wallet = Wallet::create("z0-dev", b"correct horse battery", crate::KdfParams::insecure_for_tests()).unwrap();
+        fill(wallet.scan_mut());
+        let keys = wallet.unlock(b"correct horse battery").unwrap();
+        let c = chain.clone();
+        (WalletService::new(wallet, path.clone(), Some(keys), Arc::new(move || Box::new(c.clone()) as Box<dyn NodeRpc>), None), path)
+    }
+
+    /// The file may trail the chain for a while, but it holds every step of a job at once.
+    #[test]
+    fn a_sync_waits_to_be_written_and_a_job_does_not() {
+        let chain = Chain::at(5);
+        let (s, path) = on_chain("save", &chain, |_| ());
+        let height = || Wallet::open(&path, b"correct horse battery").unwrap().scan().next_height();
+        s.syncer.run(&s.state).unwrap();
+        assert_eq!(height(), 6, "the first sync is written");
+        let file = std::fs::read(&path).unwrap();
+        chain.tip.store(9, Ordering::SeqCst);
+        s.syncer.run(&s.state).unwrap();
+        assert_eq!(s.state.lock().unwrap().wallet.scan().next_height(), 10);
+        assert!(std::fs::read(&path).unwrap() == file, "written a moment ago");
+
+        let id = s.add_job(&mut s.state.lock().unwrap(), job("preparing", 1, "p-1"), Some("d".into())).unwrap();
+        let on_disk = Wallet::open(&path, b"correct horse battery").unwrap();
+        assert_eq!(on_disk.scan().jobs[&id].status, "preparing");
+        assert_eq!(on_disk.scan().transfer_requests["p-1"].job, id);
+        assert_eq!(on_disk.scan().next_height(), 10, "and what the sync found goes with it");
+        set_job(&s.state, id, |j| "proving".clone_into(&mut j.status));
+        assert_eq!(Wallet::open(&path, b"correct horse battery").unwrap().scan().jobs[&id].status, "proving");
+
+        // Nothing new: nothing to write, even when the last write is long ago.
+        let file = std::fs::read(&path).unwrap();
+        s.state.lock().unwrap().saved.as_mut().unwrap().1 -= SYNC_SAVE_EVERY;
+        s.syncer.run(&s.state).unwrap();
+        s.state.lock().unwrap().save().unwrap();
+        assert!(std::fs::read(&path).unwrap() == file);
+        chain.tip.store(11, Ordering::SeqCst);
+        s.syncer.run(&s.state).unwrap();
+        assert_eq!(height(), 12, "due again");
+
+        // A write that failed is made up for at the next sync.
+        let dir = path.parent().unwrap().to_path_buf();
+        let away = dir.with_extension("away");
+        std::fs::rename(&dir, &away).unwrap();
+        set_job(&s.state, id, |j| "consolidating".clone_into(&mut j.status));
+        std::fs::rename(&away, &dir).unwrap();
+        s.syncer.run(&s.state).unwrap();
+        assert_eq!(Wallet::open(&path, b"correct horse battery").unwrap().scan().jobs[&id].status, "consolidating");
+    }
+
+    /// A job recorded while a sync runs on its copy is not lost with the old wallet.
+    #[test]
+    fn a_change_during_a_sync_is_kept() {
+        let chain = Chain::at(5);
+        let (s, path) = on_chain("during", &chain, |_| ());
+        let s = Arc::new(s);
+        let other = s.clone();
+        *chain.during.lock().unwrap() = Some(Box::new(move || {
+            other.add_job(&mut other.state.lock().unwrap(), job("preparing", 1, "p-1"), Some("d".into())).unwrap();
+        }));
+        s.syncer.run(&s.state).unwrap();
+        for wallet in [&*s.state.lock().unwrap().wallet, &Wallet::open(&path, b"correct horse battery").unwrap()] {
+            assert_eq!(wallet.scan().jobs.len(), 1);
+            assert_eq!(wallet.scan().transfer_requests.len(), 1);
+        }
+        assert_eq!(s.state.lock().unwrap().wallet.scan().next_height(), 6);
     }
 }

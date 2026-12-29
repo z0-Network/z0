@@ -176,6 +176,34 @@ struct Payload {
     address_form: Option<AddressForm>,
 }
 
+/// [`Payload`] for writing, without a copy of the wallet.
+#[derive(Serialize)]
+struct PayloadRef<'a> {
+    chain_id: &'a str,
+    protocol_version: u32,
+    capability: &'a str,
+    #[serde(skip_serializing_if = "SealedKeys::is_empty")]
+    keys: &'a SealedKeys,
+    scan: &'a ScanState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phrase: &'a Option<SealedPhrase>,
+    #[serde(skip_serializing_if = "no_addresses")]
+    addresses: &'a [AddressEntry],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watch: &'a Option<WatchKeys>,
+    #[serde(skip_serializing_if = "StakingState::is_empty")]
+    staking: &'a StakingState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address_form: &'a Option<AddressForm>,
+}
+
+fn no_addresses(a: &&[AddressEntry]) -> bool {
+    a.is_empty()
+}
+
+/// How a version 2 file ends after its ciphertext.
+const FILE_END: &[u8] = b"\"\n}";
+
 /// The key bundle sealed by `WalletKeys::encrypted_backup` and its wrapped recovery key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -965,32 +993,37 @@ impl Wallet {
         Self::parse_any(bytes, passphrase).map(|(w, _, _)| w)
     }
 
-    /// SHA3-256 of what the file holds besides its nonce: equal digests, nothing to write.
-    pub fn content_digest(&self) -> [u8; 32] {
-        use sha3::{Digest, Sha3_256};
-        let plain = Zeroizing::new(serde_json::to_vec(&self.payload()).expect("wallet payload serializes"));
-        Sha3_256::digest(&*plain).into()
-    }
-
-    fn payload(&self) -> Payload {
-        Payload {
-            chain_id: hex::encode(self.chain_id),
-            protocol_version: self.protocol_version,
-            capability: self.capability_hex.clone(),
-            keys: self.keys.clone(),
-            scan: self.scan.clone(),
-            phrase: self.phrase.clone(),
-            addresses: self.addresses.clone(),
-            watch: self.watch.clone(),
-            staking: self.staking.clone(),
-            address_form: self.form.clone(),
-        }
+    /// Whether the file of `other` would hold the same.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.scan == other.scan
+            && self.staking == other.staking
+            && self.addresses == other.addresses
+            && self.keys == other.keys
+            && self.phrase == other.phrase
+            && self.watch == other.watch
+            && self.form == other.form
+            && self.capability == other.capability
+            && (&self.chain_id, self.protocol_version) == (&other.chain_id, other.protocol_version)
     }
 
     /// The encrypted file contents, with a fresh nonce.
     pub fn to_bytes(&self) -> Result<Vec<u8>, WalletError> {
-        let plain = Zeroizing::new(serde_json::to_vec(&self.payload()).expect("wallet payload serializes"));
+        let chain_id = hex::encode(self.chain_id);
+        let payload = PayloadRef {
+            chain_id: &chain_id,
+            protocol_version: self.protocol_version,
+            capability: &self.capability_hex,
+            keys: &self.keys,
+            scan: &self.scan,
+            phrase: &self.phrase,
+            addresses: &self.addresses,
+            watch: &self.watch,
+            staking: &self.staking,
+            address_form: &self.form,
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&payload).expect("wallet payload serializes"));
         let (nonce, ct) = seal(&self.data_key, |n| header_ad(VERSION, &self.network, &self.kdf, &self.salt, n), &plain)?;
+        drop(plain);
         let f = FileV2 {
             format: FORMAT.into(),
             version: VERSION,
@@ -1001,9 +1034,18 @@ impl Wallet {
             p_cost: self.kdf.p_cost,
             salt: hex::encode(&self.salt),
             nonce: hex::encode(nonce),
-            ciphertext: hex::encode(ct),
+            ciphertext: String::new(),
         };
-        Ok(serde_json::to_vec_pretty(&f).expect("wallet file serializes"))
+        // The ciphertext is the last field: its hex goes in before the closing quote.
+        let mut out = serde_json::to_vec_pretty(&f).expect("wallet file serializes");
+        let end = out.split_off(out.len() - FILE_END.len());
+        debug_assert_eq!(end, FILE_END);
+        let at = out.len();
+        out.reserve_exact(ct.len() * 2 + end.len());
+        out.resize(at + ct.len() * 2, 0);
+        hex::encode_to_slice(&ct, &mut out[at..]).expect("sized above");
+        out.extend_from_slice(&end);
+        Ok(out)
     }
 
     fn open_inner(path: &Path, passphrase: &[u8]) -> Result<(Self, FileKeys), WalletError> {

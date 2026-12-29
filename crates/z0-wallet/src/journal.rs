@@ -11,6 +11,8 @@
 //! * `unknown`: the payment went out and the node's answer was lost. The chain decides it
 //!   (mined, or its window passes with the inputs unspent); never pay it again before.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use crate::node::NodeRpc;
@@ -56,20 +58,43 @@ pub enum Outcome {
     Unknown,
 }
 
-/// What the scanned chain says of payment `id`: from its pending send while there is one, else
-/// from its inputs (all known: spent means mined, unspent means its window passed).
-pub fn outcome(scan: &ScanState, id: &str) -> Outcome {
-    if let Some(p) = scan.pending.iter().find(|p| p.id == id) {
-        return p.mined_height.map_or(Outcome::Waiting, Outcome::Mined);
+/// What the scanned chain says of the wallet's payments, for many of them at a time.
+pub struct Outcomes<'a> {
+    /// By payment id: the height of a pending send.
+    pending: HashMap<&'a str, Option<u64>>,
+    /// By payment id: the inputs.
+    sent: HashMap<&'a str, &'a [String]>,
+    /// By commitment: the height the note was spent at.
+    notes: HashMap<&'a str, Option<u64>>,
+}
+
+impl<'a> Outcomes<'a> {
+    pub fn new(scan: &'a ScanState) -> Self {
+        let mut all = Self { pending: HashMap::new(), sent: HashMap::new(), notes: HashMap::new() };
+        for p in &scan.pending {
+            all.pending.entry(&p.id).or_insert(p.mined_height);
+        }
+        for s in &scan.sent {
+            all.sent.entry(&s.id).or_insert(&s.inputs);
+        }
+        for n in &scan.notes {
+            all.notes.entry(&n.commitment).or_insert(n.spent_height);
+        }
+        all
     }
-    let Some(s) = scan.sent.iter().find(|s| s.id == id) else { return Outcome::Unknown };
-    let inputs: Vec<_> = s.inputs.iter().filter_map(|c| scan.notes.iter().find(|n| &n.commitment == c)).collect();
-    if inputs.is_empty() || inputs.len() != s.inputs.len() {
-        return Outcome::Unknown;
-    }
-    match inputs.iter().filter_map(|n| n.spent_height).max() {
-        Some(h) => Outcome::Mined(h),
-        None => Outcome::Expired,
+
+    /// Payment `id`: from its pending send while there is one, else from its inputs (all known:
+    /// spent means mined, unspent means its window passed).
+    pub fn of(&self, id: &str) -> Outcome {
+        if let Some(mined) = self.pending.get(id) {
+            return mined.map_or(Outcome::Waiting, Outcome::Mined);
+        }
+        let Some(inputs) = self.sent.get(id).filter(|i| !i.is_empty()) else { return Outcome::Unknown };
+        let Some(spent) = inputs.iter().map(|c| self.notes.get(c.as_str()).copied()).collect::<Option<Vec<_>>>() else { return Outcome::Unknown };
+        match spent.into_iter().flatten().max() {
+            Some(h) => Outcome::Mined(h),
+            None => Outcome::Expired,
+        }
     }
 }
 
@@ -165,13 +190,13 @@ mod tests {
         });
         s.sent = vec![sent("p1", "n1"), sent("p2", "n2"), sent("p3", "n3"), sent("p4", "n4")];
         s.notes = vec![note("n1", None), note("n2", Some(95)), note("n3", None)];
-        assert_eq!(outcome(&s, "p1"), Outcome::Waiting);
+        assert_eq!(Outcomes::new(&s).of("p1"), Outcome::Waiting);
         s.pending[0].mined_height = Some(97);
-        assert_eq!(outcome(&s, "p1"), Outcome::Mined(97));
-        assert_eq!(outcome(&s, "p2"), Outcome::Mined(95));
-        assert_eq!(outcome(&s, "p3"), Outcome::Expired);
-        assert_eq!(outcome(&s, "p4"), Outcome::Unknown, "its input is not known");
-        assert_eq!(outcome(&s, "p5"), Outcome::Unknown);
+        assert_eq!(Outcomes::new(&s).of("p1"), Outcome::Mined(97));
+        assert_eq!(Outcomes::new(&s).of("p2"), Outcome::Mined(95));
+        assert_eq!(Outcomes::new(&s).of("p3"), Outcome::Expired);
+        assert_eq!(Outcomes::new(&s).of("p4"), Outcome::Unknown, "its input is not known");
+        assert_eq!(Outcomes::new(&s).of("p5"), Outcome::Unknown);
     }
 
     struct Status;
