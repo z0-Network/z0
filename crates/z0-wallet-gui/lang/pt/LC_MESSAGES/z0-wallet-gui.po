@@ -2803,6 +2803,11 @@ msgstr "a carteira parou por um erro interno. Feche-a e abra-a novamente"
 msgid "Port {} is used by another program"
 msgstr "A porta {} está sendo usada por outro programa"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d já está em execução (processo {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Abrir no explorador"

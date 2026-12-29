@@ -2805,6 +2805,11 @@ msgstr "гаманець зупинився через внутрішню пом
 msgid "Port {} is used by another program"
 msgstr "Порт {} зайнятий іншою програмою"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d уже запущено (процес {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Відкрити в оглядачі"

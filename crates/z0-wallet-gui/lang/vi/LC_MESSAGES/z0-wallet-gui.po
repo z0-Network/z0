@@ -2801,6 +2801,11 @@ msgstr "ví đã dừng do lỗi nội bộ. Hãy đóng và mở lại"
 msgid "Port {} is used by another program"
 msgstr "Cổng {} đang được một chương trình khác sử dụng"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d đang chạy rồi (tiến trình {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Mở trong trình khám phá"

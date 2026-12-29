@@ -2801,6 +2801,11 @@ msgstr ""
 #, c-format
 msgid "Port {} is used by another program"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr ""
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr ""

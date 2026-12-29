@@ -2803,6 +2803,11 @@ msgstr "cüzdan bir iç hata nedeniyle durdu. Kapatıp yeniden açın"
 msgid "Port {} is used by another program"
 msgstr "{} numaralı bağlantı noktasını başka bir program kullanıyor"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d zaten çalışıyor (işlem {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Gezginde aç"

@@ -2801,6 +2801,11 @@ msgstr "내부 오류로 지갑이 멈췄습니다. 닫고 다시 여세요"
 msgid "Port {} is used by another program"
 msgstr "다른 프로그램이 포트 {}을(를) 사용 중입니다"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d가 이미 실행 중입니다 (프로세스 {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "탐색기에서 열기"

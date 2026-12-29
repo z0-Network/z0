@@ -2801,6 +2801,11 @@ msgstr "dompet berhenti karena kesalahan internal. Tutup dan buka lagi"
 msgid "Port {} is used by another program"
 msgstr "Port {} digunakan oleh program lain"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d sudah berjalan (proses {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Buka di explorer"

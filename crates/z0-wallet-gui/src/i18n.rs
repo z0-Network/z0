@@ -408,6 +408,7 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             crate::format::age(12),
             crate::platform::node::connecting(3),
             crate::platform::node::port_in_use(9934),
+            crate::platform::node::already_running(4711),
             crate::format::maturity_span(z0_wallet::REWARD_MATURITY, 30),
             crate::network::Profile::new(crate::DEFAULT_NETWORK).proof_notice,
             "Confirming, spendable at block 24,534 (about 10 min)".into(),

@@ -2801,6 +2801,11 @@ msgstr "内部エラーでウォレットが停止しました。閉じてから
 msgid "Port {} is used by another program"
 msgstr "ポート {} は別のプログラムが使用中です"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d はすでに実行中です (プロセス {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "エクスプローラーで開く"

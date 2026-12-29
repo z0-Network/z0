@@ -2805,6 +2805,11 @@ msgstr "portfel zatrzymał się z powodu błędu wewnętrznego. Zamknij go i otw
 msgid "Port {} is used by another program"
 msgstr "Port {} jest używany przez inny program"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d już działa (proces {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Otwórz w eksploratorze"

@@ -2803,6 +2803,11 @@ msgstr "die Wallet wurde durch einen internen Fehler angehalten. Schließe und �
 msgid "Port {} is used by another program"
 msgstr "Port {} wird von einem anderen Programm verwendet"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d läuft bereits (Prozess {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Im Explorer öffnen"

@@ -2803,6 +2803,11 @@ msgstr "el monedero se detuvo por un error interno. Ciérralo y ábrelo de nuevo
 msgid "Port {} is used by another program"
 msgstr "Otro programa usa el puerto {}"
 
+#: src/platform/node.rs
+#, c-format
+msgid "z0d is already running (process {})"
+msgstr "z0d ya está en ejecución (proceso {})"
+
 #: ui/pages/balance.slint
 msgid "Open in the explorer"
 msgstr "Abrir en el explorador"
