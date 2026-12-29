@@ -1825,6 +1825,8 @@ mod tests {
         let mut d = daemon(&path, &mut node);
         let (duty, no) = (checkpoint_duty_id(), AtomicBool::new(false));
         node.height = 20 * L + 70;
+        // the journal starts with its barrier record
+        let held = d.signer.history().len();
         let mut rep = StepReport::default();
         let mut attest = |d: &mut StakingDaemon, node: &mut Fake| {
             let info = staking_info(node).unwrap();
@@ -1833,12 +1835,12 @@ mod tests {
         // Two periods are counted, but the step ends before anything is signed.
         node.fails = Some("getnotepath");
         assert!(attest(&mut d, &mut node).unwrap_err().contains("getnotepath"));
-        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 2, 0));
+        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 2, held));
         // One period is left after a reorg: the claim is for that one.
         node.participation = Some(json!({"voted": 1}));
         node.fails = Some("submitattestation");
         assert!(attest(&mut d, &mut node).unwrap_err().contains("submitattestation"));
-        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 1, 1));
+        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 1, held + 1));
         node.height += d.cfg.resubmit_after_blocks - 1;
         assert_eq!((attest(&mut d, &mut node), node.submitted.len()), (Ok(false), 1));
         // Signed by now: the count that came back changes nothing.
