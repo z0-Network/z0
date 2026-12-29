@@ -1128,41 +1128,72 @@ impl PeerTx {
     }
 
     fn send_with(&self, m: Msg, served: Option<Served>) -> bool {
-        if let Msg::NewStake { statement, .. } | Msg::NewStemStake { statement, .. } = &m {
-            if statement.len() > z0_relation::MAX_STATEMENT_BYTES && !self.same_rules.load(Ordering::SeqCst) {
-                return true;
+        self.withholds(&m) || self.queue(Out::Msg(m), served)
+    }
+
+    /// Whether `m` waits for the peer to say it follows the same rules.
+    fn withholds(&self, m: &Msg) -> bool {
+        match m {
+            Msg::NewStake { statement, .. } | Msg::NewStemStake { statement, .. } => {
+                statement.len() > z0_relation::MAX_STATEMENT_BYTES && !self.same_rules.load(Ordering::SeqCst)
             }
+            _ => false,
         }
-        self.queue(Out::Msg(m), served)
+    }
+
+    /// Queue the announcement `m` if the peer keeps up.
+    fn announce(&self, m: Msg) -> Queued {
+        if self.withholds(&m) {
+            return Queued::Skipped;
+        }
+        self.put(Out::Msg(m), None, Some((self.max_bytes / 4, self.capacity / 2)))
+    }
+
+    /// Queue the transaction `m` the peer asked for. It has more room than an announcement and
+    /// still leaves some for blocks. One that does not fit is left out, and the peer asks another.
+    fn answer(&self, m: Msg) -> Queued {
+        if self.withholds(&m) {
+            return Queued::Skipped;
+        }
+        self.put(Out::Msg(m), None, Some((self.max_bytes / 2, self.capacity - self.capacity / 4)))
     }
 
     fn queue(&self, m: Out, served: Option<Served>) -> bool {
-        let size = m.wire_size();
         // Announcements are skipped for a peer that is not keeping up (one still syncing, or
         // on a slow link): it asks for what it misses, and is not dropped for them.
         let gossip = matches!(&m, Out::Msg(Msg::CompactBlock(_) | Msg::NewPayment { .. } | Msg::NewStemPayment { .. } | Msg::NewStake { .. } | Msg::NewStemStake { .. } | Msg::HaveTx { .. } | Msg::Addr { .. }));
-        if gossip && (self.queued.load(Ordering::SeqCst) + size > self.max_bytes / 4 || self.pending.load(Ordering::SeqCst) >= self.capacity / 2) {
-            return true;
+        self.put(m, served, gossip.then_some((self.max_bytes / 4, self.capacity / 2))) != Queued::Gone
+    }
+
+    /// Queue `m`. With `room` (bytes, messages) it is skipped when the queue would hold more;
+    /// without, a full queue disconnects the peer.
+    fn put(&self, m: Out, served: Option<Served>, room: Option<(usize, usize)>) -> Queued {
+        let size = m.wire_size();
+        if room.is_some_and(|(bytes, messages)| self.queued.load(Ordering::SeqCst).saturating_add(size) > bytes || self.pending.load(Ordering::SeqCst) >= messages) {
+            return Queued::Skipped;
         }
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
         // One message always fits an empty queue (the message cap bounds it).
         if before > 0 && before + size > self.max_bytes {
             self.queued.fetch_sub(size, Ordering::SeqCst);
+            if room.is_some() {
+                return Queued::Skipped;
+            }
             self.drop_slow(&format!("{before} bytes queued"));
-            return false;
+            return Queued::Gone;
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         match self.tx.try_send((m, size, served)) {
-            Ok(()) => true,
+            Ok(()) => Queued::Sent,
             Err(e) => {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
                 self.queued.fetch_sub(size, Ordering::SeqCst);
                 match e {
                     TrySendError::Disconnected(_) => self.disconnect(),
-                    TrySendError::Full(_) if gossip => return true,
+                    TrySendError::Full(_) if room.is_some() => return Queued::Skipped,
                     TrySendError::Full(_) => self.drop_slow(&format!("message queue full, {before} bytes")),
                 }
-                false
+                Queued::Gone
             }
         }
     }
@@ -1179,6 +1210,17 @@ impl PeerTx {
         self.disconnect();
     }
 }
+
+/// What became of a message for a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    Sent,
+    /// Left out: the peer is behind, or cannot take the message yet.
+    Skipped,
+    /// The peer is disconnected.
+    Gone,
+}
+
 /// What a peer's writer sends. Answers from a held block keep a handle on it and are encoded
 /// when written, so the same block queued for many peers is not copied for each.
 enum Out {
@@ -3222,7 +3264,7 @@ impl Network {
                 continue;
             }
             let m = if p.tx.announces.load(Ordering::SeqCst) { Msg::HaveTx { ids: vec![(kind, id)] } } else { msg.clone() };
-            if p.tx.send(m) {
+            if p.tx.announce(m) == Queued::Sent {
                 sent.push(p.info.id);
             }
         }
@@ -4459,9 +4501,10 @@ impl Network {
                             if !wait.is_zero() {
                                 thread::sleep(wait);
                             }
-                            self.note_tx_source(txid, id);
-                            if !tx.send(m) {
-                                return "send queue full".into();
+                            match tx.answer(m) {
+                                Queued::Sent => self.note_tx_source(txid, id),
+                                Queued::Skipped => {}
+                                Queued::Gone => return "peer gone".into(),
                             }
                         }
                     }
@@ -4829,6 +4872,26 @@ mod tests {
         assert!(tx.send(Msg::GetBlocks { locator: vec![] }));
         assert!(tx.send(Msg::GetAddr));
         assert!(!tx.dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_answer_has_more_room_than_an_announcement_and_never_drops_the_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let (sender, _rx) = sync_channel(8);
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
+        let payment = |n: usize| Msg::NewPayment { statement: vec![0], proof: vec![0xab; n], reference_height: 0, proof_suite: 1 };
+        assert_eq!(tx.answer(payment(300)), Queued::Sent);
+        // More than a quarter of the queue is taken: no more announcements, but answers still.
+        assert_eq!(tx.announce(payment(10)), Queued::Skipped);
+        assert_eq!(tx.answer(payment(100)), Queued::Sent);
+        assert_eq!(tx.answer(payment(600)), Queued::Skipped);
+        // A statement above the genesis size waits until the peer's rules are known.
+        let stake = Msg::NewStake { kind: 1, statement: vec![0; z0_relation::MAX_STATEMENT_BYTES + 1], proof: vec![], reference_height: 0, proof_suite: 1 };
+        assert_eq!(tx.announce(stake), Queued::Skipped);
+        assert!(!tx.dropped.load(Ordering::SeqCst), "the peer stays connected");
+        assert_eq!(tx.pending.load(Ordering::SeqCst), 2);
     }
 
     #[test]
