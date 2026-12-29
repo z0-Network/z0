@@ -554,7 +554,9 @@ fn test_whir_arithmetic_edges() {
     for queries in [&[0, 0][..], &[1][..], &[1, 0][..]] {
         WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, queries, 0)).unwrap();
     }
-    let err = WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 1], 0)).unwrap_err();
+    // depth zero in the first round stands for no paths in any round
+    WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 1], 0)).unwrap();
+    let err = WhirProof::<ConcreteSC>::decode_from_bytes(&whir_bytes(0, &[0, 0, 1], 1)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert!(err.to_string().contains("depth underflow"));
 }
