@@ -132,8 +132,9 @@ pub(crate) struct ProofPreamble<SC: StarkProtocolConfig> {
     pub public_values: Vec<Vec<SC::F>>,
 }
 
-/// The largest trace height a proof may name when no key gives the bound.
-pub(crate) const MAX_LOG_HEIGHT: usize = 40;
+/// The largest trace height a proof may name when no key gives the bound: above what any
+/// parameter set reaches, and a shift by it fits a 32-bit `usize`.
+pub(crate) const MAX_LOG_HEIGHT: usize = 30;
 
 /// The largest trace height a proof under `mvk` may name (as `verify_proof_shape` checks).
 pub(crate) fn max_log_height<SC: StarkProtocolConfig>(mvk: Option<&MultiStarkVerifyingKey0<SC>>) -> usize {
