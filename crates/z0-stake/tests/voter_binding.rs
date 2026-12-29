@@ -70,6 +70,9 @@ fn the_share_follows_the_periods_voted() {
     assert_eq!(claim_share(d, b, w, 25, 24), Err(StakeError::InvalidRewardInputs));
     assert_eq!(claim_share(d, b, w, 1, 0), Err(StakeError::InvalidRewardInputs));
     assert_eq!(claim_share(w, b, d, 1, 24), Err(StakeError::InvalidRewardInputs), "a bond above the eligible weight");
+    let most = Amount::from_atomic(u64::MAX);
+    assert_eq!(claim_share(most, most, most, 1, 1), Ok(most));
+    assert_eq!(claim_share(most, most, most, 2, 2), Err(StakeError::AmountOverflow));
 }
 
 #[test]

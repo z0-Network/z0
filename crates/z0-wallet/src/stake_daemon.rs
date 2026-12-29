@@ -307,6 +307,9 @@ struct ClaimBinding {
     periods: u64,
 }
 
+/// Key periods open for registration that are taken from one node answer (each costs a call).
+const MAX_OPEN_PERIODS: usize = 256;
+
 /// Epochs a saved binding is kept: past the longest claim window.
 const BINDING_EPOCHS: u64 = 8;
 
@@ -823,7 +826,8 @@ impl StakingDaemon {
             .into_iter()
             .flatten()
             .filter_map(|r| Some((r.get("period")?.as_u64()?, r.get("first_height")?.as_u64()?, r.get("deadline_height")?.as_u64()?)))
-            .filter(|(_, _, deadline)| *deadline >= next)
+            .filter(|(q, first, deadline)| *deadline >= next && [q, first, deadline].iter().all(|n| **n <= crate::stake::MAX_HEIGHT))
+            .take(MAX_OPEN_PERIODS)
             .collect();
         let mut noticed = std::collections::BTreeSet::new();
         for (q, first, deadline) in periods {
@@ -1074,7 +1078,7 @@ impl StakingDaemon {
     fn release_in(&self, window: (u64, u64)) -> u64 {
         let (lo, hi) = window;
         let span = hi.saturating_sub(lo);
-        lo + (((self.rand)() * (span + 1) as f64) as u64).min(span)
+        lo.saturating_add((((self.rand)() * span.saturating_add(1) as f64) as u64).min(span))
     }
 
     /// Attest `hb` for the next block's epoch if due. Returns whether the log changed.
@@ -1243,7 +1247,7 @@ impl StakingDaemon {
     /// installation's weekly key, then its per-period keys), with that key's signature over
     /// the claim's binding message. `None` when none of them voted: the claim would be zero.
     fn claim_binding(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, hb: &HotBond, epoch: u64, vote_nullifier: &Digest64) -> Result<Option<ClaimBinding>, WalletError> {
-        let prev = epoch - 1;
+        let prev = epoch.checked_sub(1).ok_or_else(|| WalletError::Format("no claim in epoch 0".into()))?;
         let week = prev / WEEK_EPOCHS;
         let periods = info.vote_periods.max(1);
         let vb = voter_bond(hb)?;
@@ -1514,7 +1518,7 @@ fn weekly_windows(fin: &Value) -> Result<Vec<WeeklyWindow>, WalletError> {
     for (field, current) in [("current_registration", true), ("registration", false)] {
         let Some(r) = fin.get("weekly").and_then(|w| w.get(field)).filter(|r| r.is_object()) else { continue };
         let Some(c) = r.get("context").filter(|c| c.is_object()) else { continue };
-        let num = |k: &str| r.get(k).and_then(Value::as_u64).ok_or_else(|| WalletError::Format(format!("node response: weekly {k}")));
+        let num = |k: &str| crate::stake::height_field(r, k);
         out.push(WeeklyWindow {
             week: num("week")?,
             first_period: num("first_period")?,

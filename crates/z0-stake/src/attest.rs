@@ -201,8 +201,8 @@ pub fn claim_share(denomination: Amount, reward_budget: Amount, eligible_weight:
     if periods == 0 || voted > periods || eligible_weight == Amount::ZERO || denomination > eligible_weight {
         return Err(StakeError::InvalidRewardInputs);
     }
-    let amount = u128::from(denomination.atomic()) * u128::from(reward_budget.atomic()) * u128::from(voted)
-        / (u128::from(eligible_weight.atomic()) * u128::from(periods));
+    let share = (u128::from(denomination.atomic()) * u128::from(reward_budget.atomic())).checked_mul(u128::from(voted)).ok_or(StakeError::AmountOverflow)?;
+    let amount = share / (u128::from(eligible_weight.atomic()) * u128::from(periods));
     Ok(Amount::from_atomic(u64::try_from(amount).map_err(|_| StakeError::AmountOverflow)?))
 }
 
