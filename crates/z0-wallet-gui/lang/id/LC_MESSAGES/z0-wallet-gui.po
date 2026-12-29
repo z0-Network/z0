@@ -2777,3 +2777,31 @@ msgstr "dompet berhenti karena kesalahan internal. Tutup dan buka lagi"
 #, c-format
 msgid "Port {} is used by another program"
 msgstr "Port {} digunakan oleh program lain"
+
+#: ui/pages/balance.slint
+msgid "Open in the explorer"
+msgstr "Buka di explorer"
+
+#: ui/pages/balance.slint
+msgid "Copy the payment ID"
+msgstr "Salin ID pembayaran"
+
+#: ui/pages/balance.slint
+msgid "Copy the note commitment"
+msgstr "Salin komitmen catatan"
+
+#: ui/pages/settings.slint
+msgid "Block explorer"
+msgstr "Block explorer"
+
+#: ui/pages/settings.slint
+msgid "Payment IDs open here from Balance and Send."
+msgstr "ID pembayaran dibuka di sini dari Saldo dan Kirim."
+
+#: src/main.rs
+msgid "Could not open the explorer."
+msgstr "Explorer tidak dapat dibuka."
+
+#: src/worker.rs
+msgid "The explorer address must start with https:// or http://"
+msgstr "Alamat explorer harus diawali https:// atau http://"

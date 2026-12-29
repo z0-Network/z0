@@ -2779,3 +2779,31 @@ msgstr "die Wallet wurde durch einen internen Fehler angehalten. Schließe und �
 #, c-format
 msgid "Port {} is used by another program"
 msgstr "Port {} wird von einem anderen Programm verwendet"
+
+#: ui/pages/balance.slint
+msgid "Open in the explorer"
+msgstr "Im Explorer öffnen"
+
+#: ui/pages/balance.slint
+msgid "Copy the payment ID"
+msgstr "Zahlungs-ID kopieren"
+
+#: ui/pages/balance.slint
+msgid "Copy the note commitment"
+msgstr "Notenverpflichtung kopieren"
+
+#: ui/pages/settings.slint
+msgid "Block explorer"
+msgstr "Block-Explorer"
+
+#: ui/pages/settings.slint
+msgid "Payment IDs open here from Balance and Send."
+msgstr "Zahlungs-IDs öffnen sich hier aus Guthaben und Senden."
+
+#: src/main.rs
+msgid "Could not open the explorer."
+msgstr "Der Explorer konnte nicht geöffnet werden."
+
+#: src/worker.rs
+msgid "The explorer address must start with https:// or http://"
+msgstr "Die Explorer-Adresse muss mit https:// oder http:// beginnen"

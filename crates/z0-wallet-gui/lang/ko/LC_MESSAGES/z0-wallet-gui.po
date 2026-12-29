@@ -2777,3 +2777,31 @@ msgstr "내부 오류로 지갑이 멈췄습니다. 닫고 다시 여세요"
 #, c-format
 msgid "Port {} is used by another program"
 msgstr "다른 프로그램이 포트 {}을(를) 사용 중입니다"
+
+#: ui/pages/balance.slint
+msgid "Open in the explorer"
+msgstr "탐색기에서 열기"
+
+#: ui/pages/balance.slint
+msgid "Copy the payment ID"
+msgstr "결제 ID 복사"
+
+#: ui/pages/balance.slint
+msgid "Copy the note commitment"
+msgstr "노트 커밋먼트 복사"
+
+#: ui/pages/settings.slint
+msgid "Block explorer"
+msgstr "블록 탐색기"
+
+#: ui/pages/settings.slint
+msgid "Payment IDs open here from Balance and Send."
+msgstr "잔액과 보내기의 결제 ID가 여기에서 열립니다."
+
+#: src/main.rs
+msgid "Could not open the explorer."
+msgstr "탐색기를 열 수 없습니다."
+
+#: src/worker.rs
+msgid "The explorer address must start with https:// or http://"
+msgstr "탐색기 주소는 https:// 또는 http://로 시작해야 합니다"

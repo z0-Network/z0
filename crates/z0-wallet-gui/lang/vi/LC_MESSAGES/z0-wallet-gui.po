@@ -2777,3 +2777,31 @@ msgstr "ví đã dừng do lỗi nội bộ. Hãy đóng và mở lại"
 #, c-format
 msgid "Port {} is used by another program"
 msgstr "Cổng {} đang được một chương trình khác sử dụng"
+
+#: ui/pages/balance.slint
+msgid "Open in the explorer"
+msgstr "Mở trong trình khám phá"
+
+#: ui/pages/balance.slint
+msgid "Copy the payment ID"
+msgstr "Sao chép ID thanh toán"
+
+#: ui/pages/balance.slint
+msgid "Copy the note commitment"
+msgstr "Sao chép cam kết của ghi chú"
+
+#: ui/pages/settings.slint
+msgid "Block explorer"
+msgstr "Trình khám phá khối"
+
+#: ui/pages/settings.slint
+msgid "Payment IDs open here from Balance and Send."
+msgstr "ID thanh toán được mở tại đây từ Số dư và Gửi."
+
+#: src/main.rs
+msgid "Could not open the explorer."
+msgstr "Không thể mở trình khám phá."
+
+#: src/worker.rs
+msgid "The explorer address must start with https:// or http://"
+msgstr "Địa chỉ trình khám phá phải bắt đầu bằng https:// hoặc http://"

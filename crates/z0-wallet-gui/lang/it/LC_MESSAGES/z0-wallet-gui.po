@@ -2779,3 +2779,31 @@ msgstr "il portafoglio si è fermato per un errore interno. Chiudilo e riaprilo"
 #, c-format
 msgid "Port {} is used by another program"
 msgstr "La porta {} è usata da un altro programma"
+
+#: ui/pages/balance.slint
+msgid "Open in the explorer"
+msgstr "Apri nell'explorer"
+
+#: ui/pages/balance.slint
+msgid "Copy the payment ID"
+msgstr "Copia l'ID del pagamento"
+
+#: ui/pages/balance.slint
+msgid "Copy the note commitment"
+msgstr "Copia l'impegno della nota"
+
+#: ui/pages/settings.slint
+msgid "Block explorer"
+msgstr "Block explorer"
+
+#: ui/pages/settings.slint
+msgid "Payment IDs open here from Balance and Send."
+msgstr "Gli ID di pagamento si aprono qui da Saldo e Invia."
+
+#: src/main.rs
+msgid "Could not open the explorer."
+msgstr "Impossibile aprire l'explorer."
+
+#: src/worker.rs
+msgid "The explorer address must start with https:// or http://"
+msgstr "L'indirizzo dell'explorer deve iniziare con https:// o http://"
