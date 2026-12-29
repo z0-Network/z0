@@ -2772,3 +2772,8 @@ msgstr "thư mục ví thiếu pa2-prover. Hãy khôi phục tệp từ vùng c�
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "ví đã dừng do lỗi nội bộ. Hãy đóng và mở lại"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Cổng {} đang được một chương trình khác sử dụng"

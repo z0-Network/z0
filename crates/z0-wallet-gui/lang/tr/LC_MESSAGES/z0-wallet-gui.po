@@ -2774,3 +2774,8 @@ msgstr "cüzdan klasöründe pa2-prover yok. Antivirüs karantinasından geri y�
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "cüzdan bir iç hata nedeniyle durdu. Kapatıp yeniden açın"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "{} numaralı bağlantı noktasını başka bir program kullanıyor"

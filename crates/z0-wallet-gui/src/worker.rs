@@ -2106,6 +2106,8 @@ impl Core {
         if self.daemon.as_ref().is_some_and(|d| d.wallet_path() != path.as_path()) {
             self.stop_daemon();
         }
+        self.provider.resume();
+        self.local_due = now;
         self.held = None;
         self.prep = None;
         self.bonds_searched = false;
@@ -2209,6 +2211,12 @@ impl Core {
                 self.requeue_proving();
                 let queued = self.open.as_ref().is_some_and(|o| !o.wallet.scan().queued_sends.is_empty());
                 self.sign_out(&mut out);
+                // Bonds that attest go on without the wallet, and need the node.
+                if self.daemon.is_none() {
+                    self.provider.rest();
+                    self.local = LocalNode::default();
+                    out.push(Event::Local(self.local.clone()));
+                }
                 if queued {
                     out.push(Event::Done { op: Op::SignOut, result: Ok("Signed out. The queued payments wait for the next sign-in.".into()) });
                 }
@@ -2970,6 +2978,52 @@ mod tests {
         // Quit from the tray.
         w.shutdown(Duration::from_secs(5));
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+
+    /// Whether the node was told to rest.
+    struct Rests(std::sync::Arc<AtomicBool>);
+    impl NodeProvider for Rests {
+        fn ensure_running(&mut self, _: &NodeConfig) -> Result<(), WalletError> {
+            Ok(())
+        }
+        fn connect(&mut self, cfg: &NodeConfig) -> Result<Box<dyn NodeRpc>, WalletError> {
+            Offline.connect(cfg)
+        }
+        fn rest(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        fn resume(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+        fn shutdown(&mut self) {
+            self.rest();
+        }
+        fn describe(&self) -> &'static str {
+            "rests"
+        }
+    }
+
+    #[test]
+    fn the_node_runs_on_through_the_idle_lock_and_stops_at_sign_out() {
+        let d = dir("node-rest");
+        let t0 = Instant::now();
+        let resting = std::sync::Arc::new(AtomicBool::new(false));
+        let mut c = core(Box::new(Rests(resting.clone()))).with_idle_lock(Some(Duration::from_secs(600)));
+        let wp = d.join("w.json");
+        let pass = "a good passphrase";
+        c.handle(Command::Create { path: wp.clone(), pass: Secret::new(pass), backup: None }, t0);
+        let ev = c.tick(t0 + Duration::from_secs(601));
+        assert!(done(&ev, Op::AutoLock).is_ok() && !c.is_signed_in());
+        c.tick(t0 + Duration::from_secs(700));
+        assert!(!resting.load(Ordering::SeqCst), "the lock leaves the node running");
+        let t1 = t0 + Duration::from_secs(701);
+        c.handle(Command::SignIn { path: wp.clone(), pass: Secret::new(pass) }, t1);
+        assert!(!resting.load(Ordering::SeqCst));
+        let ev = c.handle(Command::SignOut, t1);
+        assert!(resting.load(Ordering::SeqCst) && ev.contains(&Event::Local(LocalNode::default())));
+        c.handle(Command::SignIn { path: wp, pass: Secret::new(pass) }, t1);
+        assert!(c.is_signed_in() && !resting.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// An empty dev network: only genesis.

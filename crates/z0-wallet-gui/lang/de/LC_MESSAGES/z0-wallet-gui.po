@@ -2774,3 +2774,8 @@ msgstr "pa2-prover fehlt im Ordner der Wallet. Stelle die Datei aus der Quarant�
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "die Wallet wurde durch einen internen Fehler angehalten. Schließe und öffne sie erneut"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Port {} wird von einem anderen Programm verwendet"

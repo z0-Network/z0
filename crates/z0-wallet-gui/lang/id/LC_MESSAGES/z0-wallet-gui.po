@@ -2772,3 +2772,8 @@ msgstr "pa2-prover tidak ada di folder dompet. Pulihkan dari karantina antivirus
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "dompet berhenti karena kesalahan internal. Tutup dan buka lagi"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Port {} digunakan oleh program lain"

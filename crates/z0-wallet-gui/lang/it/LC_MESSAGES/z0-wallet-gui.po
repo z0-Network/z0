@@ -2774,3 +2774,8 @@ msgstr "pa2-prover manca dalla cartella del portafoglio. Ripristinalo dalla quar
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "il portafoglio si è fermato per un errore interno. Chiudilo e riaprilo"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "La porta {} è usata da un altro programma"

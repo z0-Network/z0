@@ -76,6 +76,8 @@
 //! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
+//! `--parent-stdin` ends z0d when its standard input closes: a program that starts z0d holds
+//! the other end, so the node never outlives it.
 //! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way),
 //! and so do SIGINT and SIGTERM (`z0_node::signals`).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
@@ -349,6 +351,7 @@ fn main() {
     let mut max_inbound: Option<usize> = None;
     let mut min_relay_fee: Option<u64> = None;
     let mut net_args = NetArgs::default();
+    let mut parent_stdin = false;
     let mut voter = VoterArgs::default();
     let mut args: Vec<String> = Vec::new();
     let mut raw = std::env::args().skip(1);
@@ -405,6 +408,8 @@ fn main() {
             net_args.epoch_threads = Some(v.parse().ok().filter(|n| (1..=64).contains(n)).unwrap_or_else(|| fail("--epoch-threads needs 1..=64".into())));
         } else if a == "--no-discovery" {
             net_args.no_discovery = true;
+        } else if a == "--parent-stdin" {
+            parent_stdin = true;
         } else if a == "--upnp" {
             net_args.upnp = true;
         } else if a == "--outbound" || a.starts_with("--outbound=") {
@@ -437,6 +442,9 @@ fn main() {
     let rpc_addr = args.get(1).cloned().unwrap_or_else(|| format!("127.0.0.1:{rpc_port}"));
     let mut p2p_addr = args.get(2).cloned().unwrap_or_else(|| format!("127.0.0.1:{p2p_port}"));
     z0_node::signals::catch().unwrap_or_else(|e| fail(format!("signals: {e}")));
+    if parent_stdin {
+        z0_node::signals::stop_with_stdin().unwrap_or_else(|e| fail(format!("--parent-stdin: {e}")));
+    }
     let open_files = z0_node::fds::raise_limit();
     // Main and test run only from the genesis.json that `z0d genesis` wrote: z0d never
     // invents genesis values. A dev network.json is created with dev defaults on first start.

@@ -2776,3 +2776,8 @@ msgstr "w folderze portfela brakuje pa2-prover. Przywróć go z kwarantanny anty
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "portfel zatrzymał się z powodu błędu wewnętrznego. Zamknij go i otwórz ponownie"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "Port {} jest używany przez inny program"

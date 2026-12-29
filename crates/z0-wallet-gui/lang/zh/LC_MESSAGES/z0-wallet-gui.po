@@ -2772,3 +2772,8 @@ msgstr "钱包文件夹中缺少 pa2-prover。请从杀毒软件的隔离区恢�
 #: src/worker.rs
 msgid "the wallet stopped on an internal error. Close and open it again"
 msgstr "钱包因内部错误而停止。请关闭后重新打开"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Port {} is used by another program"
+msgstr "端口 {} 正被其他程序占用"
