@@ -61,7 +61,10 @@ pub struct TrustedAnchorDirectory {
 impl TrustedAnchorDirectory {
     pub fn open_independently_trusted(path: &Path) -> Result<Self, SigningError> {
         #[cfg(not(unix))]
-        return Err(SigningError::UnsupportedPlatform);
+        {
+            let _ = path;
+            Err(SigningError::UnsupportedPlatform)
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
