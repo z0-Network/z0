@@ -1151,9 +1151,7 @@ fn spent_between_reference_and_inclusion_is_refused() {
     assert_eq!(payment_error(l.accept_block(l.tip_id(), block(3, &[], vec![b]))), PaymentReject::NullifierSpent);
 }
 
-// ---------------------------------------------------------------------------------------------
 // Duplicate-commitment rule (burning attack)
-// ---------------------------------------------------------------------------------------------
 
 fn duplicate_error(r: Result<(BlockId, Accepted), LedgerError>) -> Digest64 {
     match r {

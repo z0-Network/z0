@@ -613,7 +613,6 @@ fn exchange_deposits_withdrawals_proofs_and_watch_only() {
     assert_eq!(history["points"].as_array().unwrap().last().unwrap()["issued"].as_u64(), Some(issued));
 }
 
-// ---------------------------------------------------------------------------------------------
 // Note version 3: registration, short tagged deposit addresses, burns.
 
 /// Automatic registration (docs/short-addresses.md 2.3): a version 3 wallet's first payment
@@ -881,7 +880,6 @@ fn version_3_exchange_registers_takes_short_tagged_deposits_and_burns() {
     assert_eq!((&again["job"], &again["status"]), (&Value::Null, &json!("already registered")));
 }
 
-// ---------------------------------------------------------------------------------------------
 // Documentation against the servers.
 
 /// The shape a document gives for a JSON object: field -> nested shape when the document
@@ -1401,7 +1399,6 @@ fn documented_rpc_is_what_the_servers_serve() {
     assert!(problems.is_empty(), "documentation and servers disagree:\n  {}", problems.join("\n  "));
 }
 
-// ---------------------------------------------------------------------------------------------
 // The payment-air prover behind `z0-wallet-rpc` (`--prover-kind pa2`).
 
 /// The node as a wallet server with a payment-air prover sees it, for a test without the real

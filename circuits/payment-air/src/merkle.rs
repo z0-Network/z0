@@ -77,7 +77,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for MerkleAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 pub const INDEX_BITS: usize = 32;
 
 /// Row per origin path: preprocessed `[real, label_base]`, main `[b_0..b_31, s_0..s_31]`, public

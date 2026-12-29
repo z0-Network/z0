@@ -73,7 +73,6 @@ pub(crate) fn commitment_domain(note_version: u16) -> &'static [u8] {
 const SECRET_V2: &[u8] = b"z0.relation.nullifier-secret-binding.v2";
 const NULLIFIER_V2: &[u8] = b"z0.relation.note-nullifier.v2";
 
-// ------------------------------------------------------------------------------------------
 // input
 
 #[derive(Clone)]
@@ -173,7 +172,6 @@ pub fn encode_create_input(f: &CreateFields) -> Vec<u8> {
     o
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement
 
 #[derive(Clone, Debug)]
@@ -269,7 +267,6 @@ pub fn public_create_with(statement_bytes: &[u8], ctx: &TransportBondCreateConte
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // program
 
 #[derive(Clone, Debug)]

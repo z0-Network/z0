@@ -13,9 +13,7 @@ use z0_relation::{
 };
 use z0_stake::*;
 
-// ----------------------------------------------------------------------------------------
 // Parameters
-// ----------------------------------------------------------------------------------------
 
 #[test]
 fn approved_parameters() {
@@ -59,9 +57,7 @@ fn claim_amount_is_floor_of_pro_rata_share() {
     );
 }
 
-// ----------------------------------------------------------------------------------------
 // Bond creation
-// ----------------------------------------------------------------------------------------
 
 #[test]
 fn bond_creation_accepts_exact_inputs_into_one_bond() {
@@ -242,9 +238,7 @@ fn statements_round_trip_canonically() {
     assert_eq!(AttestationStatement::from_bytes(&extra), Err(StakeError::InvalidEncoding));
 }
 
-// ----------------------------------------------------------------------------------------
 // Bond exit
-// ----------------------------------------------------------------------------------------
 
 #[test]
 fn bond_exit_accepted_from_unlock_plus_lag() {
@@ -373,9 +367,7 @@ fn payment_relation_still_refuses_bond_spends() {
     );
 }
 
-// ----------------------------------------------------------------------------------------
 // Attestation and claim
-// ----------------------------------------------------------------------------------------
 
 #[test]
 fn attestation_accepts_active_bond_and_mints_exact_claim() {
@@ -540,9 +532,7 @@ fn claim_opening_matches_the_ledger_reward_opening_codec() {
     assert_eq!(ClaimOpening::from_bytes(&miner), Err(StakeError::UnsupportedEncoding));
 }
 
-// ----------------------------------------------------------------------------------------
 // Equivocation
-// ----------------------------------------------------------------------------------------
 
 #[test]
 fn equivocation_on_two_checkpoints_reveals_the_stake_secret() {
@@ -599,9 +589,7 @@ fn equivocation_extraction_refuses_non_evidence() {
     );
 }
 
-// ----------------------------------------------------------------------------------------
 // Linkage
-// ----------------------------------------------------------------------------------------
 
 /// Every public field of an attestation statement, by name.
 fn public_fields(statement: &AttestationStatement) -> Vec<(&'static str, Vec<u8>)> {

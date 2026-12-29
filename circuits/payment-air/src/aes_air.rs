@@ -67,7 +67,6 @@ macro_rules! base_air {
     };
 }
 
-// ------------------------------------------------------------------------------------------
 #[derive(Clone, Debug)]
 pub struct SboxAir {
     pub prep: Prep,
@@ -91,7 +90,6 @@ pub fn sbox_prep() -> Prep {
     prep
 }
 
-// ------------------------------------------------------------------------------------------
 // Key expansion. Preprocessed `[real, kid, i, is_key, k1, k2, k3, rcon, key_obj, key_off]`.
 // Main `[w4, prev4, back4, xin4, sub4, sub2_4, t0x, temp4, mult4]`.
 const KE_W: usize = 0;
@@ -148,7 +146,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for KeyExpAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // AES rounds. Preprocessed `[real, kid, blk, r, is_r0, is_mid, is_last, cont, sbx]`.
 // Main: in, s, s2, x1, x2, x3, mc, pre, rk, after (16 each).
 const AR_IN: usize = 0;
@@ -210,7 +207,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for AesRoundAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Block inputs and CTR. Preprocessed `[real, blk, ctr, use_nonce, nonce_obj, pt_obj, pt_off, ct_obj,
 // ct_off, const[16], valid[16]]`. Main `[in16, ks16, pt16, c16, cmult16]`.
 pub const GC_PREP: usize = 9 + 32;
@@ -251,7 +247,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for GcmCtrAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // GHASH. Preprocessed `[real, first, last, blk_h, blk_j0, tag_obj, tag_off, src[16 x 5]]`.
 const GH_X: usize = 0;
 const GH_B: usize = 128;
@@ -361,7 +356,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for GhashAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Narrow GHASH (circuit revision 2): one multiply `(X xor B) * H` over four rows, 32 bits of
 // `Y = X xor B` per row by Horner, from the high coefficients down:
 // `acc' = acc * x^32 + sum_q y_(127 - 32 t - q) x^(31 - q) H` (mod the GCM polynomial), so after
@@ -618,7 +612,6 @@ impl NarrowGhash {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// One envelope: key object (32 bytes at `key_off`), nonce object (12), plaintext object,
 /// AAD segments, and the external ciphertext||tag object it produces.
 #[derive(Clone, Debug)]

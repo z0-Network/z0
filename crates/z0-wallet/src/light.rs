@@ -323,7 +323,6 @@ impl NodeRpc for PublicNodes {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Spend witnesses with decoys
 
 /// Commitments in one witness request to a third-party node: the real inputs plus decoys

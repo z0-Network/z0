@@ -67,7 +67,6 @@ const ENCRYPTION_DOMAIN: &[u8] = b"z0.crypto.recipient-envelope.v1";
 const RECIPIENT_DOMAIN: &[u8] = b"z0.crypto.recipient-key.v1";
 const KDF_DOMAIN: &[u8] = b"z0.crypto.sha3-kdf.v1";
 
-// ------------------------------------------------------------------------------------------
 // input
 
 #[derive(Clone)]
@@ -140,7 +139,6 @@ pub fn encode_exit_input(f: &ExitFields) -> Vec<u8> {
     o
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement
 
 #[derive(Clone, Debug)]
@@ -226,7 +224,6 @@ pub fn public_exit_with(statement_bytes: &[u8], ctx: &TransportBondExitContext, 
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // program
 
 /// Object ids of one ordinary output (payment-air's output program).

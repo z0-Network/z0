@@ -45,7 +45,6 @@ use crate::{
 
 pub const DEPTH: usize = 32;
 
-// ------------------------------------------------------------------------------------------
 // input
 
 #[derive(Clone)]
@@ -103,7 +102,6 @@ pub fn encode_unbond_input(f: &UnbondFields) -> Vec<u8> {
     o
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement
 
 #[derive(Clone, Debug)]
@@ -156,7 +154,6 @@ pub fn public_unbond_with(statement_bytes: &[u8], ctx: &TransportUnbondContext, 
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // program
 
 #[derive(Clone, Debug)]

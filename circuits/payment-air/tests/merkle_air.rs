@@ -98,7 +98,6 @@ fn membership_tampered_node_byte_rejected() {
     }));
 }
 
-// ------------------------------------------------------------------------------------------
 
 fn framed(domain: &[u8], fields: &[&[u8]]) -> [u8; 64] {
     let mut h = Sha3_512::new();

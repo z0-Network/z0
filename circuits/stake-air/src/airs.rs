@@ -80,7 +80,6 @@ pub fn cmp_witness(a: &[u8], b: &[u8], strict: bool) -> (Vec<i64>, Vec<i64>, boo
     (d, br, bin == 0)
 }
 
-// ------------------------------------------------------------------------------------------
 /// `a <= b` (strict = 0) or `a < b` (strict = 1) over `n`-byte big-endian integers. Preprocessed
 /// `[real, obj_a, off_a, obj_b, off_b, strict]`; main `[a n, b n, d n, br n]`.
 #[derive(Clone, Debug)]
@@ -130,7 +129,6 @@ pub struct Cmp {
     pub strict: bool,
 }
 
-// ------------------------------------------------------------------------------------------
 /// 64-byte digests differ. Preprocessed `[real, obj_a, off_a, obj_b, off_b]`; main
 /// `[a 64, b 64, dsum, inv]` with `dsum = sum (a_i - b_i)^2` (< 64*255^2 < p) and `real*(dsum*inv - 1) = 0`.
 #[derive(Clone, Debug)]
@@ -165,7 +163,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for NeqAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// The equivocation tag relation. One row, no preprocessing. Main:
 /// `[A 64 (BE), k 32 (BE), c 32 (BE), t 32 (BE), q 33 (LE limbs), carry 64, dk 32 (BE), brk 32]`.
 #[derive(Clone, Debug)]
@@ -259,7 +256,6 @@ impl<AB: InteractionBuilder> Air<AB> for TagAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // minimal unsigned big integers (little-endian u64 limbs) for the tag witness
 
 fn big_from_be(b: &[u8]) -> Vec<u64> {
@@ -401,7 +397,6 @@ pub fn tag_row(a: &[u8; 64], k: &[u8; 32], c: &[u8; 32], t: &[u8; 32], rc: &Vari
     r
 }
 
-// ------------------------------------------------------------------------------------------
 /// The extra checks of one stake program: comparisons, distinct digests, an optional tag.
 #[derive(Clone, Debug, Default)]
 pub struct StakeChecks {

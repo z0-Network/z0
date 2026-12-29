@@ -61,7 +61,6 @@ macro_rules! base_air {
     };
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per candidate. Preprocessed `[real, first, last, last_real, obj, off, poly]`.
 /// Main `[b0, b1, b2, lo7, top, v, a, rc0, rc1, j, take, done, inv]`.
 #[derive(Clone, Debug)]
@@ -109,7 +108,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for RejNttDsaAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per 5 bytes of t1 of each key. Preprocessed `[real, off, poly, idx, pk_obj]`.
 /// Main `[b0..b4, l1, h1, l2, h2, l3, h3, c0..c3]`.
 #[derive(Clone, Debug)]
@@ -152,7 +150,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for T1DecodeAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Program objects of the v1 key derivation.
 #[derive(Clone, Debug)]
 pub struct V1KeyObjs {

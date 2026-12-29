@@ -59,7 +59,6 @@ fn byte_key<AB: InteractionBuilder>(
     LookupBus::new(BYTE_BUS).add_key_with_lookups(builder, [obj, off, byte], mult);
 }
 
-// ------------------------------------------------------------------------------------------
 /// Private bytes. Preprocessed `[is_real, obj, off]`; main `[bit0..bit7, mult]`.
 #[derive(Clone, Debug)]
 pub struct BlobAir {
@@ -93,7 +92,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BlobAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Public bytes, `PUB_W` per row: cell `(r, j)` holds public value `r*PUB_W + j` with key
 /// `keys[r*PUB_W + j]` (cells past the end: value 0, object 0, never looked up).
 /// Preprocessed `[obj_j, off_j (j < PUB_W), sel_r (r < rows)]` with `sel` one-hot on the real rows;
@@ -168,7 +166,6 @@ impl<AB: InteractionBuilder + AirBuilderWithPublicValues + PairBuilder> Air<AB> 
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Sponge output block -> bytes. Preprocessed `[is_real, inst, blk, obj, base]`;
 /// main `[bits (8 * rate_bytes), mult (rate_bytes)]`.
 #[derive(Clone, Debug)]
@@ -221,7 +218,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for DigestBytesAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Byte equality. Preprocessed `[is_real, obj_a, obj_b, off_a, off_b]`; main `[byte]`.
 #[derive(Clone, Debug)]
 pub struct EqAir {
@@ -252,7 +248,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for EqAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Constant bytes. Preprocessed `[is_real, obj, off, value]`; main `[unused]`. Looks up
 /// `(obj, off, value)` on BYTE: the object byte must equal the constant.
 #[derive(Clone, Debug)]

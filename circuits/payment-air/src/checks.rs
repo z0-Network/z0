@@ -161,7 +161,6 @@ fn objc<AB: AirBuilder>(o: ObjId) -> AB::Expr {
     AB::Expr::from_u32(o)
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per input note: `creation_version <= protocol_version`. Preprocessed `[real, opening_obj]`;
 /// main `[a4, b4, d4, br4]`.
 #[derive(Clone, Debug)]
@@ -190,7 +189,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for VersionLeAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per input's origin record: maturity. Preprocessed `[real, record_obj]`;
 /// main `[h8, kind, t0_8, t1_8, t1v, thr8, d8, br8]`.
 #[derive(Clone, Debug)]
@@ -233,7 +231,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for MaturityAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Per-asset conservation of an `n_in -> n_out` payment, exactly the v1 rule: for every asset,
 /// `sum inputs = sum outputs (+ fee if native)` over u64 with `checked_add` (no total may reach 2^64),
 /// zero amounts skipped.
@@ -342,7 +339,6 @@ impl<AB: InteractionBuilder> Air<AB> for ConservationAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 use std::sync::Arc;
 
 use openvm_circuit_primitives::var_range::VariableRangeCheckerChip;

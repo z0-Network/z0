@@ -103,7 +103,6 @@ fn framed(hash: &mut impl Digest, field: &[u8]) {
     hash.update(field);
 }
 
-// ---------------------------------------------------------------------------------------------
 // Derivation
 
 /// The wallet's staking root (secret: derives every bond and claim key).
@@ -315,7 +314,6 @@ pub fn keys_for_note(keys: &WalletKeys, chain: &ChainId, note: &Note) -> Result<
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Wallet state (encrypted payload)
 
 fn is_false(v: &bool) -> bool {
@@ -539,7 +537,6 @@ pub fn bond_status(b: &BondEntry, epoch: u64) -> BondStatus {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Node staking info
 
 /// `getstakinginfo`, as the wallet needs it.
@@ -731,7 +728,6 @@ pub fn estimate_epoch_reward(denomination: u64, info: &StakingInfo, add_self: bo
     u64::try_from(u128::from(denomination) * u128::from(info.reward_budget) / u128::from(w)).unwrap_or(u64::MAX)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Helpers shared with the daemon
 
 pub(crate) fn rfield<'a>(v: &'a Value, k: &str) -> Result<&'a Value, WalletError> {
@@ -783,7 +779,6 @@ fn read_witness(w: &Value, commitment: &[u8; 64]) -> Result<(u64, TransportConte
     Ok((u(w, "anchor_height")?, context, path, rfield(item, "origin")?.clone()))
 }
 
-// ---------------------------------------------------------------------------------------------
 // Exact-amount input (P1: one input of exactly denomination + fee, no change)
 
 /// Whether the wallet holds a spendable note of exactly `denomination + fee`.
@@ -823,7 +818,6 @@ pub fn explain_missing(need: u64, spendable: u64, covering: Option<u64>) -> Stri
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Timing of stake proofs (prover slot, reference window, epoch boundary)
 
 /// When a stake witness is built and when a finished proof is still worth submitting.
@@ -938,7 +932,6 @@ pub fn wait_for_height(rpc: &mut dyn NodeRpc, height: u64, timing: &StakeTiming)
     Ok(last)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bond creation
 
 /// A submitted bond creation.
@@ -1307,7 +1300,6 @@ pub fn top_up_open_bonds(wallet: &mut Wallet, keys: &WalletKeys, path: &Path, no
     Ok(n)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bond exit
 
 /// Exit bond `index` (at `unlock + 7` or later): its principal minus `fee` returns as an ordinary
@@ -1459,7 +1451,6 @@ pub fn exit_bond_timed(
     Ok(id)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Unstaking an open-ended bond (stake statement v3)
 
 /// Which bonds [`request_unstake`] ends.
@@ -1668,7 +1659,6 @@ pub fn exitable_bonds(wallet: &Wallet, epoch: u64) -> Vec<u32> {
     wallet.staking().bonds.iter().filter(|b| bond_status(b, epoch) == BondStatus::Exitable).map(|b| b.index).collect()
 }
 
-// ---------------------------------------------------------------------------------------------
 // Any-amount staking: split, queue
 
 /// Most bonds one Stake action creates (the smallest are dropped first).
@@ -1974,7 +1964,6 @@ pub fn exact_supply(scan: &ScanState, need: u64) -> usize {
     notes + sent
 }
 
-// ---------------------------------------------------------------------------------------------
 // Refresh from the node, recovery after restore
 
 /// Update every bond's registry state from the node (`getbonds`): registration, slashing and,
@@ -2332,7 +2321,6 @@ fn match_registry(wallet: &Wallet, keys: &WalletKeys, root: &StakeRoot, list: &[
     Ok((hits, last_hit))
 }
 
-// ---------------------------------------------------------------------------------------------
 // Keystore file
 
 /// The hot staking material of one bond (see the module docs).

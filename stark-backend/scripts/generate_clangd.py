@@ -41,7 +41,7 @@ def main():
     with open(".clangd", "w") as f:
         yaml.dump(clangd_config, f, sort_keys=False)
 
-    print("✅ .clangd file generated successfully.")
+    print(".clangd file generated successfully.")
 
 if __name__ == "__main__":
     main()

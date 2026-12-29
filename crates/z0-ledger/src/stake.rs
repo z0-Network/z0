@@ -1175,9 +1175,7 @@ fn carried_attestation_context(s: &AttestationStatement) -> TransportAttestation
 }
 
 impl crate::Ledger {
-    // ------------------------------------------------------------------------------------
     // Read access (RPC, wallets, stakers)
-    // ------------------------------------------------------------------------------------
 
     /// Registry entry of a bond commitment on the active branch.
     pub fn bond(&self, commitment: &Digest64) -> Option<&BondRecord> {
@@ -1405,9 +1403,7 @@ impl crate::Ledger {
         })
     }
 
-    // ------------------------------------------------------------------------------------
     // Admission and template selection (no state change)
-    // ------------------------------------------------------------------------------------
 
     fn next_stage(&self) -> Result<(u64, StakeStage), StakeReject> {
         let height = self.tip_height() + 1;

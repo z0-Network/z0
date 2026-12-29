@@ -115,7 +115,6 @@ macro_rules! base_air {
     };
 }
 
-// ==========================================================================================
 // z decoding
 
 /// Row per coefficient pair. Preprocessed `[real, sig_off, poly, idx, sig_obj]`. Main: `b[5], lo,
@@ -168,7 +167,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for ZDecodeAir {
     }
 }
 
-// ==========================================================================================
 // hint decoding (one row)
 
 /// Row per instance. Preprocessed `[real, sig_obj, u]`. Main: `y[83]`, `cmask[8][75]`
@@ -287,7 +285,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for HintRowsAir {
     }
 }
 
-// ==========================================================================================
 // SampleInBall
 
 /// Row per instance. Preprocessed `[real, stream_obj, u]`. Main `bytes[8]`, `bits[64]`; sends
@@ -414,7 +411,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for CMemAir {
     }
 }
 
-// ==========================================================================================
 // pointwise
 
 /// Product gadget columns: `[k0, k1, t0, t1, te0, te1, c0, c1]` for `a*b = k*q + t`.
@@ -590,7 +586,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for PointwiseRowsAir {
     }
 }
 
-// ==========================================================================================
 // UseHint + w1Encode
 
 /// Per coefficient: `[w, h, r1, inv, sp, a0, a1, b0, b1, r1c, pos, pc0, pc1, e, w1]`.
@@ -668,7 +663,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for UseHintAir {
     }
 }
 
-// ==========================================================================================
 // assembly
 
 pub const SIGNATURE_CONTEXT: &[u8] = b"z0 authorization v2";

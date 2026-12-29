@@ -1698,11 +1698,9 @@ fn serve_requests(server: &tiny_http::Server, node: &Mutex<Node>, expected: &str
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Staking-checkpoint finality (S2a): getfinality, getcheckpoint, getvotekeys, getvotetarget,
 // submitvote, submitvoteevidence. A voter (the wallet's stake daemon or a light z0-voter) needs
 // only these plus getstakinginfo (attestation context) and the bond path for registrations.
-// ---------------------------------------------------------------------------------------------
 
 fn link_json(l: &VoteLink, chain: &[u8; 32]) -> Value {
     json!({

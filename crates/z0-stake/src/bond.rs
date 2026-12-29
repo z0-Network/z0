@@ -327,9 +327,7 @@ fn read_count(reader: &mut Reader<'_>, max: usize) -> Result<usize, StakeError> 
     Ok(count)
 }
 
-// ---------------------------------------------------------------------------------------
 // Bond creation
-// ---------------------------------------------------------------------------------------
 
 /// Public bond creation statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -602,9 +600,7 @@ pub fn check_bond_creation_bound(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------
 // Bond exit
-// ---------------------------------------------------------------------------------------
 
 /// Public bond exit statement.
 #[derive(Clone, Debug, Eq, PartialEq)]

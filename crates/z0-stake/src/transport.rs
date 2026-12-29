@@ -325,9 +325,7 @@ fn check_params(params: &StakeParams) -> Result<(), TransportStakeError> {
     }
 }
 
-// ---------------------------------------------------------------------------------------
 // Bond creation
-// ---------------------------------------------------------------------------------------
 
 /// Expected bond creation context, from the verifier's own authenticated node state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -619,9 +617,7 @@ pub fn expected_transport_bond_create_output_with(
     Ok(public_output(KIND_BOND_CREATE, statement_bytes, &fields))
 }
 
-// ---------------------------------------------------------------------------------------
 // Bond exit
-// ---------------------------------------------------------------------------------------
 
 /// Expected bond exit context, from the verifier's own authenticated node state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -795,9 +791,7 @@ pub fn expected_transport_bond_exit_output_with(
     Ok(public_output(KIND_BOND_EXIT, statement_bytes, &fields))
 }
 
-// ---------------------------------------------------------------------------------------
 // Attestation and claim
-// ---------------------------------------------------------------------------------------
 
 /// Expected attestation context, from the verifier's own authenticated node state.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -972,9 +966,7 @@ pub fn expected_transport_attestation_output_for_duty(
     Ok(attestation_output(statement_bytes, expected, duty))
 }
 
-// ---------------------------------------------------------------------------------------
 // Unbond request (stake statement v3)
-// ---------------------------------------------------------------------------------------
 
 /// Expected unbond request context, from the verifier's own authenticated node state (the
 /// fields of a bond exit's: the request epoch is that of height `parent_height + 1`).
@@ -1109,9 +1101,7 @@ pub fn expected_transport_unbond_output(
     Ok(public_output(KIND_UNBOND, statement_bytes, &fields))
 }
 
-// ---------------------------------------------------------------------------------------
 // Private fixture encoders
-// ---------------------------------------------------------------------------------------
 
 #[cfg(feature = "prover-input")]
 mod encode {

@@ -57,7 +57,6 @@ use crate::{
 
 pub const DEPTH: usize = 32;
 
-// ------------------------------------------------------------------------------------------
 // input (private)
 
 #[derive(Clone)]
@@ -151,7 +150,6 @@ pub fn encode_attestation_input(f: &AttestFields) -> Vec<u8> {
     o
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement (verifier side)
 
 #[derive(Clone, Debug)]
@@ -246,7 +244,6 @@ pub fn public_attestation(statement_bytes: &[u8], ctx: &TransportAttestationCont
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // the program
 
 #[derive(Clone, Debug)]
@@ -453,7 +450,6 @@ pub fn expected_statement(ids: &AttestIds, pubs: &PublicAttestation) -> Expected
     s
 }
 
-// ------------------------------------------------------------------------------------------
 // prover
 
 pub struct BuiltStake<I> {
@@ -557,7 +553,6 @@ fn assemble(p: Program, ids: AttestIds, nv: &Native, key: &D2Key, nat: &MldsaNat
     BuiltStake { program: p, ids, airs, traces, n_program_airs }
 }
 
-// ------------------------------------------------------------------------------------------
 // verifier
 
 /// Attestation verifier: the pinned key of the attestation program and the public value rebuild.

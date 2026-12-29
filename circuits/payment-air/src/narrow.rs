@@ -277,7 +277,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for NarrowDigestBytesAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Byte providers with their multiplicities in the preprocessed trace. A BYTE multiplicity is the
 // number of lookups of `(obj, off)` in the program, a constant of the shape, so the key pins it
 // and the proof carries no column for it.

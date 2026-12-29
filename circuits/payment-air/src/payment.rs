@@ -128,7 +128,6 @@ impl Shape {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // input (private) - framing of `encode_private_transport_input`
 
 #[derive(Clone, Debug)]
@@ -259,7 +258,6 @@ pub fn parse_transport_input(bytes: &[u8]) -> Option<TransportFields> {
     Some(fields)
 }
 
-// ------------------------------------------------------------------------------------------
 // public statement (verifier side)
 
 /// Public bytes the proof binds, rebuilt from the canonical statement bytes and the context.
@@ -376,7 +374,6 @@ pub fn public_payment_v(statement_bytes: &[u8], ctx: &TransportContext, maturity
     })
 }
 
-// ------------------------------------------------------------------------------------------
 // the program of the shape
 
 /// Object ids of one input.
@@ -623,7 +620,6 @@ pub fn expected_statement(ids: &PaymentIds, pubp: &PublicPayment) -> ExpectedSta
     s
 }
 
-// ------------------------------------------------------------------------------------------
 // prover
 
 pub struct BuiltPayment {
@@ -837,7 +833,6 @@ fn resolve_segs(segs: &[Seg], vals: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-// ------------------------------------------------------------------------------------------
 // verifier
 
 /// Verifier of payment proofs of one shape: pinned verifying key (from the AIRs of a setup

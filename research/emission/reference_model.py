@@ -83,7 +83,6 @@ def main():
     w.writeheader()
     w.writerows(rows)
 
-# ---------------------------------------------------------------------------------------------
 # Epoch-level staking model (staking design D9, phase P3): python3 reference_model.py
 # --staking-epochs > staking_epochs.csv. Written independently of crates/z0-core/src/staking.rs.
 #   * epoch(h) = h // 1440; every block issues miner + development now and adds
@@ -93,7 +92,6 @@ def main():
 #   * when the chain enters epoch > e + K, B[e] - claimed[e] is discarded (never issued);
 #   * cap by reservation: c = min(scheduled, CAP - issued - reserved), where reserved is the
 #     unclaimed budget of every epoch still in its window, so issued + reserved <= CAP always.
-# ---------------------------------------------------------------------------------------------
 EPOCH = 1440
 K = 1
 
@@ -299,7 +297,6 @@ def epochs_main():
     w.writerows(epoch_rows())
 
 
-# ---------------------------------------------------------------------------------------------
 # Mainnet emission v2 (owner decisions 2026-11-30): python3 reference_model.py --v2 >
 # golden_vectors_v2.csv. Written independently of crates/z0-core/src/params.rs; the initial
 # subsidy is derived here, not copied.
@@ -312,7 +309,6 @@ def epochs_main():
 #     still ends by paying the remainder of the same budget;
 #   * founders: q = F // N per block, plus 1 atom on heights 1..F % N;
 #   * base split 60/30/10 exactly as above (staking floor(3c/10), dev floor(c/10), miner rest).
-# ---------------------------------------------------------------------------------------------
 V2_INTERVAL = 87_600
 V2_PREMINE = 1_890_000 * 100_000_000
 V2_FOUNDER = 1_260_000 * 100_000_000

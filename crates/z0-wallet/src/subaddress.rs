@@ -167,7 +167,6 @@ pub fn keys(keys: &WalletKeys, index: u32) -> Result<WalletKeys, WalletError> {
     ))
 }
 
-// ---------------------------------------------------------------------------------------------
 // Note opening bytes (RecipientV2 and V3 framing, `NoteOpening::private_opening_bytes`).
 
 /// Public fields of a payment opening (note version 2 or 3).
@@ -249,7 +248,6 @@ pub fn opening_pays(bytes: &[u8], cap: &RecipientCapability, commitment: &[u8; 6
     ok.then_some(f)
 }
 
-// ---------------------------------------------------------------------------------------------
 // The set of identities one wallet scans for.
 
 /// One address of this wallet: index, capability and (if known) its nullifier secret.

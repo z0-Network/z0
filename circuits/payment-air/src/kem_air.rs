@@ -99,7 +99,6 @@ macro_rules! base_air {
     };
 }
 
-// ------------------------------------------------------------------------------------------
 /// Preprocessed `[real, obj, off, poly, idx]`; main `[b0, b1, b2, lo, hi, d1, d2, rc1, rc2]`.
 #[derive(Clone, Debug)]
 pub struct EkDecodeAir {
@@ -135,7 +134,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for EkDecodeAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per candidate pair. Preprocessed `[real, first, last, last_real, obj, off, poly]`.
 /// Main `[b0, b1, b2, lo, hi, d1, d2, a1, a2, rc1, rc2, j, take1, done0, inv0, j1, done1, inv1, take2]`.
 #[derive(Clone, Debug)]
@@ -189,7 +187,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for SampleNttAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Row per PRF byte. Preprocessed `[real, obj, off, poly, idx]`; main `[byte, bits[8], f0q, n0, f1q, n1, g0[4], g1[4]]`.
 #[derive(Clone, Debug)]
 pub struct CbdAir {
@@ -223,7 +220,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for CbdAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Base-case multiplication: row per pair index p.
 // Inputs (receives): y^[j] (2 values each), A^[j][i] for u_i (32 values), t^[j] (8 values).
 // Per (o, j) product: [k, t] with a1*b1 = k*q + t, t canonical (group 4).
@@ -366,7 +362,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for BasemulRowsAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Compress + ByteEncode: row per 8 coefficients of one polynomial.
 // Per coefficient: [w, e, kx, xg(4), y, rem, rem2, inv, wy, bits(d)] (+ x = xg[0]).
 // v rows add [mbyte, mbits(8)] and receive mu from m.
@@ -462,7 +457,6 @@ impl<AB: InteractionBuilder + PairBuilder> Air<AB> for CompressAir {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 /// Program objects of one encapsulation.
 #[derive(Clone, Debug)]
 pub struct KemObjs {

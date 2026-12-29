@@ -173,7 +173,6 @@ pub fn apply(q: u64, layers: &[Vec<Bfly>], input: &[u64]) -> Vec<Vec<u64>> {
     states
 }
 
-// ------------------------------------------------------------------------------------------
 // Column layout
 
 pub const RANGE_MAX_BITS: usize = 14;
@@ -543,7 +542,6 @@ pub fn ntt_trace(mp: ModParams, rows: &[[u64; NTT_WIDTH]], height: usize) -> Row
     RowMajorMatrix::new(values, NTT_WIDTH)
 }
 
-// ------------------------------------------------------------------------------------------
 /// Test / glue AIR: sends `(poly, stage, idx, value)` (inputs, canonical-checked) or receives
 /// them (outputs). Preprocessed `[send, recv, poly, stage, idx]`; main `[value, canon group]`.
 #[derive(Clone, Debug)]

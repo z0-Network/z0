@@ -130,7 +130,6 @@ impl KdfParams {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // On-disk structures.
 
 /// Version 2 file: plaintext header fields + the encrypted payload.
@@ -303,7 +302,6 @@ impl fmt::Debug for Wallet {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Key derivation and AEAD helpers.
 
 /// Subkeys of one passphrase + salt.
@@ -450,7 +448,6 @@ pub(crate) fn probe_version(bytes: &[u8], format: &str, what: &str) -> Result<u3
     Ok(p.version)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Parsed version 2 header.
 
 struct Header {
@@ -1259,7 +1256,6 @@ impl Wallet {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
 // Recovery phrase, subaddresses and watch-only wallets.
 
 impl Wallet {
