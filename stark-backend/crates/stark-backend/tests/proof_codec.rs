@@ -11,7 +11,7 @@ use std::io::{Cursor, ErrorKind};
 
 use itertools::Itertools;
 use openvm_stark_backend::{
-    codec::{Decode, Encode},
+    codec::{Decode, EncodableConfig, Encode},
     keygen::types::MultiStarkVerifyingKey0,
     proof::{Proof, WhirProof},
     test_utils::{
