@@ -64,7 +64,7 @@ component BondLine inherits Rectangle {
 }
 
 export component StakePage inherits Rectangle {
-    property <bool> narrow: root.width < 860px;
+    property <bool> narrow: root.width < 1040px;
     property <string> amount;
     property <RecipientCheck> plan: WalletState.check-stake(root.amount);
     property <bool> can-edit: WalletState.stake-enabled && !WalletState.stake-running;
