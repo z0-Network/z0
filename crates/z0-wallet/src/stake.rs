@@ -650,6 +650,13 @@ impl StakingInfo {
     pub fn duty_weighted(&self, epoch: u64) -> bool {
         self.duty_weighted_from.is_some_and(|h| epoch >= h / self.epoch_blocks.max(1))
     }
+
+    /// The context an attestation for `epoch` is checked against in the next block: the current
+    /// epoch's or, inside the claim window, an earlier one's.
+    pub fn context_of(&self, epoch: u64) -> Option<&TransportAttestationContext> {
+        let late = self.late.iter().filter(|(e, _)| *e == epoch).map(|(_, c)| c);
+        self.context.iter().chain(late).find(|c| c.epoch == epoch)
+    }
 }
 
 pub use z0_stake::TransportAttestationContext;

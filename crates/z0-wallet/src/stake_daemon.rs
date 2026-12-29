@@ -528,14 +528,15 @@ impl StakingDaemon {
     }
 
     /// The prover slot for a stake proof of `ctx` (none without a prover). Taken before the
-    /// witness is built; after a wait the attestation context must still be the node's.
+    /// witness is built; after a wait the node must still accept `ctx`, as the current epoch's or
+    /// as a late one's.
     fn take_slot(&self, rpc: &mut dyn NodeRpc, ctx: &TransportAttestationContext) -> Result<crate::prover_slot::SlotGuard, WalletError> {
         let slot = self.prover.as_ref().map(|p| p.slot.clone()).unwrap_or_default();
         let mut waited = false;
         let guard = slot.acquire(&mut || waited = true)?;
         if waited {
             let now = staking_info(rpc)?;
-            if now.context.as_ref().map(|c| (c.epoch, c.checkpoint_id)) != Some((ctx.epoch, ctx.checkpoint_id)) {
+            if now.context_of(ctx.epoch).map(|c| c.checkpoint_id) != Some(ctx.checkpoint_id) {
                 return Err(WalletError::Format("the attestation context changed while waiting for the prover slot; retried at the next step".into()));
             }
         }
@@ -1679,6 +1680,34 @@ mod tests {
 
     fn daemon(path: &Path, node: &mut Fake) -> StakingDaemon {
         StakingDaemon::start_with_rng(path, Zeroizing::new([9; 32]), CHAIN, node, DaemonConfig::default(), || 0.0).unwrap().0
+    }
+
+    /// An attestation for an earlier epoch, or for the epoch that ended during the wait, keeps
+    /// its context after a wait for the prover slot; one whose checkpoint changed does not.
+    #[test]
+    fn a_wait_for_the_prover_slot_keeps_a_late_epochs_context() {
+        let path = wallet_path("slot");
+        let mut node = Fake { third_party: false, height: 20 * L + 70 };
+        let mut d = daemon(&path, &mut node);
+        let slot = crate::prover_slot::ProverSlot::at(path.with_extension("slot"));
+        let mut prover = crate::stake_prover::StakeProver::new("prover".into(), "openvm.toml".into(), "bond.vmexe".into(), "stake.vmexe".into());
+        prover.slot = slot.clone();
+        d.set_prover(Some(prover));
+        let info = staking_info(&mut node).unwrap();
+        let (current, late) = (info.context.clone().unwrap(), info.late[0].1.clone());
+        let changed = TransportAttestationContext { checkpoint_id: [0xee; 64], ..late.clone() };
+        let gone = TransportAttestationContext { epoch: 5, ..late.clone() };
+        for (ctx, height, ok) in [(&current, 20 * L + 70, true), (&late, 20 * L + 70, true), (&current, 21 * L + 70, true), (&changed, 20 * L + 70, false), (&gone, 20 * L + 70, false)] {
+            node.height = height;
+            let held = slot.acquire(&mut || {}).unwrap();
+            let free = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+            });
+            assert_eq!(d.take_slot(&mut node, ctx).is_ok(), ok, "epoch {} at {height}", ctx.epoch);
+            free.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// A new journal never signs at or below its barrier on the word of a third-party node; with
