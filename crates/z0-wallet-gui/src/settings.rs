@@ -45,8 +45,7 @@ pub struct NodeConfig {
     pub url: String,
     /// z0d's `<data_dir>/rpc-token`.
     pub token_file: PathBuf,
-    /// Light wallet: reach the chain through `public_urls` instead of the own node. Sending and
-    /// receiving work; staking needs an own node.
+    /// Light wallet: reach the chain through `public_urls` instead of the own node.
     #[serde(default)]
     pub public: bool,
     /// Public light-wallet nodes (`z0d --public-rpc`), tried in order.

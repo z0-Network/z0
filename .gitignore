@@ -5,3 +5,29 @@ target/
 
 # Release archives; published as release assets only.
 /dist/
+/release-out/
+/target-release/
+
+# Logs, caches
+*.log
+__pycache__/
+*.pyc
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local configuration, node data, wallets and keys
+.env
+/z0-data/
+/z0-dev-data/
+blocks.z0
+rpc-token
+p2p-identity
+z0-wallet.json
+voter.key
+*.pass

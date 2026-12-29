@@ -1,5 +1,5 @@
 # payment-air-zk: payment-air's sources (../src) in the zero-knowledge configuration (cfg feature
-# `pqzk`), built against the z0 fork's stark-backend (snapshot ../../zk-backend-m5, mainnet engine
+# `pqzk`), built against the z0 fork's stark-backend (snapshot ../../../stark-backend, mainnet engine
 # format: zk + shared-preprocessed + compact-proof) rather than by patching the upstream git
 # source. This lets one binary (z0d) link payment-air for both backends: `payment-air` (upstream
 # v2.1.0, suites pa2-d2 / pa2-v1) and `payment-air-zk` (suites pa2-d2-pqzk / pa2-v1-pqzk).

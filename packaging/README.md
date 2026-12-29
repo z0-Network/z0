@@ -10,7 +10,7 @@
 | `systemd/z0-explorer@.service` | optional explorer, `DynamicUser`, localhost only |
 | `systemd/env/{main,test,dev}.env` | network, ports and peers, installed as `/etc/z0/<network>.env` |
 | `systemd/sysusers.d/z0.conf` | the `z0` and `z0-wallet` system users |
-| `windows/README.md` | Windows service notes |
+| `windows/README.md` | data directory, stopping and firewall on Windows |
 | `repro/build.sh` | reproducible-build check: two clean builds, SHA-256 compared |
 | `tools/suite-params` | parameters and security estimate of every verifying key in a key package |
 | `tools/block-bytes.py` | size breakdown of a node's `blocks.z0` (headers, seals, openings, statements, proofs) |
@@ -23,7 +23,8 @@ One archive per target, `z0-<version>-x86_64-linux-gnu.tar.gz` and
 ```
 z0-<version>-<target>/
   bin/            z0d, z0-wallet, z0-wallet-rpc, z0-voter, z0-explorer, pa2-prover, sa2-prover,
-                  z0-verify-release, and the pool and miner binaries
+                  and, when their sources sit next to this repository, z0-verify-release and
+                  the pool and miner binaries
   network/        the pinned key packages (payment-suites/, stake-suites/) and genesis.json
   systemd/        the units above and z0-poold.service (Linux)
   examples/       main.env, test.env, poold.example.json

@@ -20,15 +20,15 @@ ledger derives.
 |---|---|
 | `src/` | stake-specific AIRs, one program per relation, prover and verifiers |
 | `src/bin/sa2-prover.rs` | the wallet prover |
-| `zk/`, `pqzk/` | the zero-knowledge PQ128 configuration on the `zk-backend-m5` fork |
+| `zk/`, `pqzk/` | the zero-knowledge PQ128 configuration on the fork in `stark-backend/` |
 | `gpu/` | CUDA benchmark build |
 | `tests/` | differential tests against the native checkers in `z0-stake` |
 | `bench/` | benchmark harness, fixtures and recorded results |
 
 ## Build and test
 
-The crate expects the z0 repository, `payment-air` and the `zk-backend-m5` fork as siblings of
-this checkout.
+The crate builds inside the z0 repository, against `crates/`, `circuits/payment-air` and
+`stark-backend/`.
 
 ```
 cargo build --release --locked --bin sa2-prover

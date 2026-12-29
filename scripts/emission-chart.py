@@ -3,14 +3,17 @@
 
 usage: scripts/emission-chart.py [out.svg]
 
-Integer arithmetic as in z0-core: s_0 = 1,337,671,661 atoms, s_{k+1} = floor(s_k * 49 / 50)
-every 87,600 blocks, base budget 58,590,000 Z0, plus the 1,890,000 Z0 premine and two founders'
-rewards of 1,260,000 Z0 over the first 3,153,600 blocks.
+Integer arithmetic as in z0-core: 1,337,671,661 atoms a block until block 72,000, then
+r_0 = 892,000,000 atoms and r_{j+1} = floor(r_j * 74 / 75) every 87,600 blocks, base budget
+58,590,000 Z0, plus the 1,890,000 Z0 premine and two founders' rewards of 1,260,000 Z0 over the
+first 3,153,600 blocks.
 """
 import sys
 
 ATOM = 100_000_000
 S0 = 1_337_671_661
+RESET_HEIGHT = 72_000
+R0 = 892_000_000
 MONTH = 87_600
 BUDGET = 58_590_000 * ATOM
 PREMINE = 1_890_000 * ATOM
@@ -22,16 +25,32 @@ YEARS = 30
 
 
 def schedule():
-    """(month index, base subsidy per block in atoms, issued at the end of that month)."""
-    rows, s, base = [], S0, 0
-    for k in range(YEARS * 12 + 1):
-        paid = min(s * MONTH, BUDGET - base)
-        base += paid
-        end = (k + 1) * MONTH
-        founders = FOUNDERS * min(end, FOUNDER_BLOCKS) // FOUNDER_BLOCKS
-        rows.append((k, s, PREMINE + founders + base))
-        s = s * 49 // 50
+    """(first height, last height, base subsidy in atoms, base issued before) of each step."""
+    rows, first, s, base = [], 1, S0, 0
+    while base < BUDGET:
+        end = RESET_HEIGHT - 1 if first < RESET_HEIGHT else first + MONTH - 1
+        # the block that reaches the budget pays the remainder
+        last = min(end, first + (BUDGET - base + s - 1) // s - 1)
+        rows.append((first, last, s, base))
+        base = min(base + s * (last - first + 1), BUDGET)
+        s = R0 if first < RESET_HEIGHT else s * 74 // 75
+        first = last + 1
     return rows
+
+
+ROWS = schedule()
+END = ROWS[-1][1]
+
+
+def subsidy(height):
+    return next((s for first, last, s, _ in ROWS if first <= height <= last), 0)
+
+
+def issued(height):
+    """Everything scheduled through `height`, in atoms."""
+    base = next((b + min(s * (height - first + 1), BUDGET - b) for first, last, s, b in ROWS if first <= height <= last), BUDGET)
+    founders = FOUNDERS * min(height, FOUNDER_BLOCKS) // FOUNDER_BLOCKS
+    return PREMINE + founders + base
 
 
 W, H = 760, 560
@@ -41,8 +60,8 @@ TOP1, H1 = 58, 170
 TOP2, H2 = 330, 170
 
 
-def x_of(month):
-    return LEFT + PLOT_W * month / (YEARS * 12)
+def x_of(height):
+    return LEFT + PLOT_W * height / (YEARS * YEAR)
 
 
 def fmt(v):
@@ -51,16 +70,17 @@ def fmt(v):
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "docs/img/emission.svg"
-    rows = schedule()
     y1 = lambda r: TOP1 + H1 - H1 * r / 16.0
     y2 = lambda a: TOP2 + H2 - H2 * a / CAP
 
     step = []
-    for k, s, _ in rows[:-1]:
+    for first, last, s, _ in ROWS:
         z = s / ATOM
-        step.append(f"{x_of(k):.1f},{y1(z):.1f} {x_of(k + 1):.1f},{y1(z):.1f}")
-    supply = [f"{x_of(0):.1f},{y2(PREMINE):.1f}"] + [f"{x_of(k + 1):.1f},{y2(a):.1f}" for k, _, a in rows[:-1]]
-    area = supply + [f"{x_of(YEARS * 12):.1f},{y2(0):.1f}", f"{x_of(0):.1f},{y2(0):.1f}"]
+        step.append(f"{x_of(first - 1):.1f},{y1(z):.1f} {x_of(last):.1f},{y1(z):.1f}")
+    step.append(f"{x_of(END):.1f},{y1(0):.1f} {x_of(YEARS * YEAR):.1f},{y1(0):.1f}")
+    supply = [f"{x_of(0):.1f},{y2(PREMINE):.1f}"] + [f"{x_of(last):.1f},{y2(issued(last)):.1f}" for _, last, _, _ in ROWS]
+    supply.append(f"{x_of(YEARS * YEAR):.1f},{y2(CAP):.1f}")
+    area = supply + [f"{x_of(YEARS * YEAR):.1f},{y2(0):.1f}", f"{x_of(0):.1f},{y2(0):.1f}"]
 
     p = []
     p.append(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
@@ -81,12 +101,12 @@ def main():
 
     def xaxis(top, h):
         for yr in range(0, YEARS + 1, 5):
-            x = x_of(yr * 12)
+            x = x_of(yr * YEAR)
             p.append(f'<text class="t2" x="{x:.1f}" y="{top + h + 18}" font-size="11" text-anchor="middle">{yr}</text>')
         p.append(f'<line class="axis" x1="{LEFT}" y1="{top + h}" x2="{W - RIGHT}" y2="{top + h}" stroke-width="1"/>')
 
     title(TOP1 - 30, "Base block reward (Z0 per block)",
-          "Drops 2% every 87,600 blocks, about one month at 30 s blocks")
+          "13.38 until block 72,000, then 8.92 and 1/75 less every 87,600 blocks, about one month")
     for v in (0, 4, 8, 12, 16):
         y = y1(v)
         p.append(f'<line class="grid" x1="{LEFT}" y1="{y:.1f}" x2="{W - RIGHT}" y2="{y:.1f}" stroke-width="1"/>')
@@ -94,15 +114,15 @@ def main():
     xaxis(TOP1, H1)
     p.append(f'<polyline class="line" fill="none" stroke-width="2" stroke-linejoin="round" points="{" ".join(step)}"/>')
     for yr in (1, 5, 10):
-        k, s, _ = rows[yr * 12]
-        x, y = x_of(k), y1(s / ATOM)
+        s = subsidy(yr * YEAR)
+        x, y = x_of(yr * YEAR), y1(s / ATOM)
         p.append(f'<circle class="dot" cx="{x:.1f}" cy="{y:.1f}" r="4" stroke-width="2"/>')
         p.append(f'<text class="t1" x="{x + 8:.1f}" y="{y - 8:.1f}" font-size="11">year {yr}: {s / ATOM:.2f}</text>')
     p.append(f'<circle class="dot" cx="{x_of(0):.1f}" cy="{y1(S0 / ATOM):.1f}" r="4" stroke-width="2"/>')
     p.append(f'<text class="t1" x="{x_of(0) + 8:.1f}" y="{y1(S0 / ATOM) - 8:.1f}" font-size="11">start: {S0 / ATOM:.2f}</text>')
 
     title(TOP2 - 30, "Total supply (million Z0)",
-          "Premine, founders' reward and base subsidy; cap 63 million, reached in about 72.5 years")
+          f"Premine, founders' reward and base subsidy; cap 63 million, reached in about {END / YEAR:.1f} years")
     for v in (0, 15.75, 31.5, 47.25, 63):
         y = y2(v * 1_000_000 * ATOM)
         p.append(f'<line class="grid" x1="{LEFT}" y1="{y:.1f}" x2="{W - RIGHT}" y2="{y:.1f}" stroke-width="1"/>')
@@ -111,8 +131,8 @@ def main():
     p.append(f'<polygon class="fill" points="{" ".join(area)}"/>')
     p.append(f'<polyline class="line" fill="none" stroke-width="2" stroke-linejoin="round" points="{" ".join(supply)}"/>')
     for yr in (1, 5, 10, 20):
-        _, _, a = rows[yr * 12 - 1]
-        x, y = x_of(yr * 12), y2(a)
+        a = issued(yr * YEAR)
+        x, y = x_of(yr * YEAR), y2(a)
         p.append(f'<circle class="dot" cx="{x:.1f}" cy="{y:.1f}" r="4" stroke-width="2"/>')
         p.append(f'<text class="t1" x="{x + 2:.1f}" y="{y + 20:.1f}" font-size="11">{a / ATOM / 1e6:.1f}M ({100 * a / CAP:.0f}%)</text>')
     p.append(f'<text class="t2" x="{LEFT + PLOT_W / 2:.1f}" y="{H - 10}" font-size="11" text-anchor="middle">years after launch</text>')

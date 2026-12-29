@@ -1,6 +1,6 @@
 [package]
 name = "z0-mining"
-description = "z0 mining: SHA256d merged-mining (AuxPoW) verification, 60 s integer ASERT, time rules, work and fork choice over z0-ledger"
+description = "z0 mining: SHA256d merged-mining (AuxPoW) verification, integer ASERT, time rules, work and fork choice over z0-ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

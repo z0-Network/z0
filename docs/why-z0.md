@@ -5,7 +5,7 @@ An overview for users and exchanges. Every number on this page is the value of t
 ## Status
 
 1. The main network (`z0-main`) has been live since 12 December 2026, 00:00 UTC.
-2. Payment proofs are zero-knowledge proofs of 1.9 MB (one input, two outputs) to 2.8 MB (eight inputs) each.
+2. Payment proofs are zero-knowledge proofs of 1.4 MB (one input, two outputs) to 1.6 MB (eight inputs) each, and 1.0 to 1.4 MB from block 60,480.
 3. Releases carry SHA-256 checksum files. Signed releases and builds reproduced by a second builder do not exist yet.
 
 ## The pitch
@@ -55,7 +55,7 @@ The zero-knowledge property of the proofs rests on a masking construction that i
   An attacker strong in one family needs about 3x that family's honest hashrate.
 
 3. Any pool can merge-mine z0 with the open pool software. Block validation contains no signer and no allowlist.
-4. Treasury rule. Consensus requires that 100% of the value of the parent-chain coinbase goes to the z0 treasury address of that chain. The three treasury addresses are fixed in the source and at genesis and are single-key addresses held by the project. A parent-chain miner who seals z0 blocks is paid in Z0 only.
+4. Treasury rule. Consensus requires that 100% of the value of the parent-chain coinbase goes to the z0 treasury address of that chain. From block 72,000 the miner keeps a share of it: 5% at first, rising every quarter, and 100% from block 3,153,601 (`parent-chains.md`). The three treasury addresses are fixed in the source and at genesis and are single-key addresses held by the project. Until block 72,000 a parent-chain miner who seals z0 blocks is paid in Z0 only.
 5. A z0 seal references a recent parent-chain header. The seal hash must meet the z0 target and does not have to be a valid parent block.
 
 ### 4. Final in about 4 minutes, once enough is staked
@@ -80,7 +80,7 @@ The zero-knowledge property of the proofs rests on a masking construction that i
 
 ### 6. Proof size, proving time and memory
 
-Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, main keys `pa2-main` and `sa2-main`. Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
+Measured on 2026-12-09 with the release provers on a laptop with an Intel Core i9-13900H (20 threads, AVX2) and an NVIDIA RTX 4050 Laptop GPU (6 GB), parameter set `fork-pq128-zk-m5pre-k2-list4`, main keys `pa2-main` and `sa2-main`. The payment rows are the launch suite; suite 4 proves the same shapes in 1.4 to 1.6 MB and suite 5, from block 60,480, in 1.0 to 1.4 MB, with less time and memory (`exchanges.md`, "Proving"). Every time includes the prover's own check of the proof against the pinned keys. Single runs vary by about 30% with machine load.
 
 | Proof | Proof bytes | CPU | NVIDIA GPU | Peak RAM | Verify (s) |
 |---|---:|---:|---:|---:|---:|
@@ -143,7 +143,7 @@ Data recorded today can be attacked later. z0 uses the NIST post-quantum standar
 No. They keep mining those chains and add z0 through merged mining. A pool runs a z0 node next to its parent-chain node. For Quantus, a pool needs the patched quantus-node from this repository and the z0 miner (`parent-chains.md`).
 
 **Who gets the parent-chain rewards?**
-For every z0 block, consensus requires the parent-chain coinbase used in the seal to pay 100% of its value to the z0 treasury address of that chain. Miners are paid in Z0. The treasury addresses are single-key addresses held by the project, and the protocol does not constrain how those funds are used.
+For every z0 block, consensus requires the parent-chain coinbase used in the seal to pay 100% of its value to the z0 treasury address of that chain, and miners are paid in Z0. From block 72,000 the miner keeps 5% of the parent reward, a share that rises every quarter and reaches 100% at block 3,153,601. The treasury addresses are single-key addresses held by the project, and the protocol does not constrain how those funds are used.
 
 **How long until a deposit is safe?**
 When the wallet shows `final`: 6 to 10 blocks, about 4 minutes, once at least 10% of the issued supply is staked in at least 16 bonds. Before that, and whenever stakers are offline, the chain runs on proof of work alone and an exchange counts confirmations (`exchanges.md` section 5).
@@ -161,14 +161,14 @@ Yes. The genesis block issues 1,890,000 Z0 to one output that the code names the
 |---|---:|---:|---|
 | Genesis premine (launch reserve) | 1,890,000 | 3.00% | one output in the genesis block, unlocked |
 | Founders' reward | 2,520,000 | 4.00% | 1,260,000 Z0 to each of two founders, paid per block over heights 1 to 3,153,600 (three years at 30 s): 0.39954338 Z0 per founder per block for the first 2,836,800 blocks, then 0.39954337 Z0. Each output has the reward maturity of 20,160 blocks |
-| Development share | about 3,027,855 | 4.81% | 10% of the base subsidy of every block for the first three years (heights 1 to 3,153,600), then 0 |
-| Staking budget | about 20,408,145 | 32.39% | 30% of the base subsidy of every block, 40% after the first three years, paid only against staking claims. Unclaimed budget is never issued |
+| Development share | about 2,301,950 | 3.65% | 10% of the base subsidy of every block for the first three years (heights 1 to 3,153,600), then 0 |
+| Staking budget | about 21,134,050 | 33.55% | 30% of the base subsidy of every block, 40% after the first three years, paid only against staking claims. Unclaimed budget is never issued |
 | Miners | 35,154,000 | 55.80% | 60% of the base subsidy of every block, plus rounding atoms and fees |
 | Total | 63,000,000 | 100.00% | |
 
-The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 7,437,855 Z0, 11.81% of the cap. `issuance.md` has the schedule by height.
+The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 6,711,950 Z0, 10.65% of the cap. `issuance.md` has the schedule by height.
 
 **How does the block reward change over time?**
-It started at 13.38 Z0 per block and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. At block 72,000 (6 January 2027) the community vote resets it to 8.92 Z0, and from there it falls by 1/75 per interval: 7.70 Z0 after one year and 4.04 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 25.5 years after launch.
+It is 13.38 Z0 per block until block 72,000 (6 January 2027), where the community vote resets it to 8.92 Z0. From there it falls by 1/75 every 87,600 blocks, about once a month at 30 s blocks: 7.70 Z0 after one year and 4.04 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 25.5 years after launch.
 
 ![z0 block reward and total supply over 30 years](img/emission.svg)

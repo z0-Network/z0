@@ -56,7 +56,9 @@ writes the RPC token on first start.
 bin/z0-wallet --wallet hot.json create --network z0-main       # prints 24 words once: store offline
 bin/z0-wallet-rpc --wallet hot.json --passphrase-file hot.pass \
   --node http://127.0.0.1:9930 --node-token-file /var/lib/z0d/rpc-token \
-  --prover-kind pa2 --pa2-prover bin/pa2-prover --pa2-keys /var/lib/z0d/payment-suites/pa2-main
+  --prover-kind pa2 --pa2-prover bin/pa2-prover \
+  --pa2-keys /var/lib/z0d/payment-suites/pa2-main-d2g8 \
+  --pa2-next-keys /var/lib/z0d/payment-suites/pa2-main-d2w
 ```
 
 The server listens on 127.0.0.1:9940 and writes its own bearer token (`--token-file`). Calls:
@@ -69,9 +71,9 @@ curl -s -H "Authorization: Bearer $T" -d '{"method":"transfer","params":{"addres
 ```
 
 1. One subaddress per customer (`new_address`). Credit each incoming transfer once, keyed by its
-   `commitment`, when `final` is true.
+   `commitment`, when `safe` is true.
 2. Withdrawals: `transfer` returns a job; poll `get_transfer_status`. A CPU proof takes about
-   1 to 3 minutes and about 1.7 GiB (one input) to 5.4 GiB (eight inputs) of memory.
+   13 s (one input) to 40 s (eight inputs) on 8 threads and 0.8 to 2.4 GB of memory.
 3. Cold storage: keep the spending wallet offline and run a watch-only file
    (`z0-wallet export-view-key`, `create-watch`).
 4. Supply: `getsupply` on the node.

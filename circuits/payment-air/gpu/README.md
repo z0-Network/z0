@@ -1,6 +1,6 @@
 # GPU bench (Windows, local only)
 
-Built on Windows from a copy of the sibling checkouts (it depends on this repo by relative
+Built on Windows from a copy of the z0 repository (the crates depend on each other by relative
 path). The WSL distro has the NVIDIA driver (`nvidia-smi`, `libcuda`) but **no Linux CUDA toolkit
 (no `nvcc`)**; Windows has CUDA 13.2 and MSVC, so the CUDA backend is built natively on Windows.
 
@@ -24,9 +24,8 @@ by the same engine; proof sizes are byte-identical to the CPU backend's for the 
 
 `pqzk/` builds `pa2-prover-cuda` for the launch parameter set `fork-pq128-zk-m5pre-k2-list4`
 (fork features `zk`, `shared-preprocessed`, `compact-proof`). On Windows run
-`pqzk/build-windows.cmd` from a Windows drive with `payment-air`, `zk-backend-m5` and `project`
-side by side (VS 2022 x64 tools, CUDA 13.x, Rust). It builds for `CUDA_ARCH=75,86,89,120` and links
-the C runtime statically, so the binary needs only system DLLs. On Linux
+`pqzk/build-windows.cmd` from a copy of the z0 repository on a Windows drive (VS 2022 x64
+tools, CUDA 13.x, Rust). It builds for `CUDA_ARCH=75,86,89,120` and links the C runtime statically, so the binary needs only system DLLs. On Linux
 `packaging/desktop/build.sh linux` builds it when nvcc is on PATH.
 
 Ship it beside the CPU build of `pa2-prover`: the CPU build hands `serve` and `info` to

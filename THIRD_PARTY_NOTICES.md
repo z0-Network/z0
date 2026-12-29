@@ -12,6 +12,8 @@ The collection includes root LICENSE, COPYING and NOTICE files, explicit license
 
 The 20 p3 0.8.0 subcrate archives declare MIT OR Apache-2.0 but omit the workspace root license texts. Their archive authenticated VCS metadata identifies release commit `a21e3ed42905040ad49c519e402f018381c12d0c`. The [original workspace license sources](research/crypto/license-sources/p3-0.8.0) preserve both texts from that exact commit. Inventory records include their repository paths, commit, Git blob identifiers, SHA256 hashes and local source inputs. Generation verifies both hashes before copying their original bytes. The tiny-keccak 2.0.2 package declares CC0-1.0 and places its repository URL in the homepage field. The inventory records that reviewed metadata exception and retains the complete original CC0 text.
 
+The proof engine in `stark-backend/` vendors three Plonky3 0.4.3 crates with changes, `p3-baby-bear`, `p3-field` and `p3-monty-31`, under `stark-backend/vendor/`. Their manifests declare MIT OR Apache-2.0. The registry archives of these versions carry no license texts either. `stark-backend/UPSTREAM.md` states the base versions and the changes.
+
 ## Reproduction and byte verification
 
 The generator uses Python 3.11 or later and captures `cargo metadata --format-version 1 --locked --offline` internally. Cargo.lock is parsed with the standard library TOML reader. Every cached registry archive is verified against its lock checksum before notice bytes are read. Archive notice bytes must also match the resolved source package. The separately preserved workspace originals are checked against their reviewed commit and content hashes. Full Cargo metadata, local paths, environment details and host identifiers are not published.

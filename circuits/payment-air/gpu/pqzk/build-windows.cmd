@@ -1,7 +1,7 @@
 @echo off
-rem pa2-prover-cuda.exe for the desktop wallet (project packaging/desktop/build.sh --pa2-cuda).
-rem Needs Visual Studio 2022 with the x64 C++ tools, CUDA 13.x and Rust. Run it from a Windows
-rem drive (nvcc cannot read UNC paths) with payment-air, zk-backend-m5 and project side by side.
+rem pa2-prover-cuda.exe for the desktop wallet (packaging/desktop/build.sh --pa2-cuda).
+rem Needs Visual Studio 2022 with the x64 C++ tools, CUDA 13.x and Rust. Run it from a
+rem copy of the repository on a Windows drive (nvcc cannot read UNC paths).
 rem CUDA_ARCH lists the GPU generations (default 75,86,89,120). The C runtime is linked
 rem statically, so the binary needs no Visual C++ redistributable. It is built with AVX2
 rem (as pa2-prover-avx2); pa2-prover uses it only on such a CPU.
@@ -12,7 +12,7 @@ if not defined vs (echo build-windows: Visual Studio with the x64 C++ tools is r
 call "%vs%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 where nvcc >nul 2>nul || (echo build-windows: nvcc is not on PATH & exit /b 1)
 cd /d "%~dp0" || exit /b 1
-for %%i in ("%~dp0..\..\..") do set "src=%%~fi"
+for %%i in ("%~dp0..\..\..\..") do set "src=%%~fi"
 set "compat=%~dp0..\compat\msvc_compat.h"
 set "compat=%compat:\=/%"
 if not defined CUDA_ARCH set CUDA_ARCH=75,86,89,120

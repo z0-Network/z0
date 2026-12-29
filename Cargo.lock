@@ -7682,7 +7682,7 @@ dependencies = [
 
 [[package]]
 name = "z0-address"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "blake2b_simd",
  "f4jumble",
@@ -7694,11 +7694,11 @@ dependencies = [
 
 [[package]]
 name = "z0-core"
-version = "2.0.0"
+version = "3.0.0"
 
 [[package]]
 name = "z0-crypto"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.3",
@@ -7713,7 +7713,7 @@ dependencies = [
 
 [[package]]
 name = "z0-explorer"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
@@ -7735,7 +7735,7 @@ dependencies = [
 
 [[package]]
 name = "z0-ledger"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "argon2",
  "getrandom 0.4.3",
@@ -7751,7 +7751,7 @@ dependencies = [
 
 [[package]]
 name = "z0-mining"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "hex",
  "scrypt",
@@ -7767,7 +7767,7 @@ dependencies = [
 
 [[package]]
 name = "z0-node"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.3",
@@ -7804,7 +7804,7 @@ dependencies = [
 
 [[package]]
 name = "z0-qpow"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "hex",
  "primitive-types",
@@ -7843,7 +7843,7 @@ dependencies = [
 
 [[package]]
 name = "z0-relation"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "sha3 0.12.0",
@@ -7854,7 +7854,7 @@ dependencies = [
 
 [[package]]
 name = "z0-stake"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "sha3 0.12.0",
@@ -7868,7 +7868,7 @@ dependencies = [
 
 [[package]]
 name = "z0-wallet"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -7897,7 +7897,7 @@ dependencies = [
 
 [[package]]
 name = "z0-wallet-gui"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "hex",

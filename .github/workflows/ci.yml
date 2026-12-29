@@ -57,16 +57,17 @@ jobs:
 
   audit:
     runs-on: ubuntu-22.04
+    env:
+      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
-      # Offline: the advisory list is the copy kept in the repository (advisory-db/). While
-      # there is none the step reports that nothing was audited.
-      - name: Dependency audit against the vendored advisory list
-        run: |
-          if [ ! -d advisory-db ]; then
-            echo "::warning::no advisory-db directory in the repository: dependencies were NOT audited"
-            exit 0
-          fi
-          command -v cargo-audit >/dev/null || { echo "cargo-audit is not installed on the runner"; exit 1; }
-          cargo audit --no-fetch --db advisory-db --deny warnings
+      - run: cargo install --locked cargo-audit
+      # Fails on a known vulnerability in any lock file; unmaintained crates are only listed.
+      - run: |
+          rc=0
+          for f in $(git ls-files '*Cargo.lock'); do
+            echo "== $f"
+            cargo audit --file "$f" || rc=1
+          done
+          exit $rc

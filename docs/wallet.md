@@ -23,13 +23,13 @@ the computer, so it needs more than a light client.
   proved in a separate process whose peak is the rest: about 0.7 GB for one input and two
   outputs, 1.1 GB for two inputs and 2.2 GB for eight, whatever the number of cores. With 8 GB
   the wallet proves every shape next to the node; with less it puts fewer notes in each proof.
-* Disk: the node keeps every block, and a payment adds 1.4 to 2.8 MB of proof to the chain, so
-  the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
+* Disk: the built-in node keeps the proofs of the last day (1.0 to 1.6 MB a payment) and the
+  statements of every block, so the size follows the use of the chain. The proving keys the wallet caches take about 200 MB.
 * Processor: a one-input payment takes about 20 s on eight cores with the fork suite; fewer cores take longer. The
   wallet works while it proves; a closed window keeps proving in the tray.
 * Network: the node needs inbound and outbound TCP on its P2P port; the wallet alone needs only
   outbound access. Public nodes (Settings, Public nodes only) need no disk and little memory,
-  but then staking is off and the node sees your queries.
+  but then the node sees your queries.
 
 ## Architecture
 
@@ -567,7 +567,8 @@ z0-wallet recover-bonds                    # after a restore
   of this wallet (derived per bond and epoch) as a `staking` reward note. It matures after the
   reward maturity: 20,160 blocks (about 7 days) on main, 2,880 on test. `sync` finds the notes;
   `bonds` and the GUI list them. Spending one uses its derived keys automatically. From block
-  63,360 (epoch 22, paying for votes counted from 60,480) the attestation names the bond's finality voting key and the reward is that key's share:
+  63,360 (epoch 22, paying for votes counted from 60,480) the attestation names a finality voting
+  key registered for a bond of the same denomination, and the reward is that key's share:
   the full amount when the key voted in every key period of the epoch before, a half when it
   voted in half of them, nothing when it cast no vote (the daemon then logs `unpaid` and skips
   the proof). A wallet or voter that is online all the time collects the whole reward.

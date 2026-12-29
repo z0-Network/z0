@@ -223,7 +223,7 @@ No parameters. The registry in force for the next block and the relayed tip of e
 
 | Field | Meaning |
 |---|---|
-| `enabled` | Anchoring is configured. When false, the answer is `{"enabled": false}` only. |
+| `enabled` | Anchoring is configured. When false, the answer has only `enabled`, `next_height` and `parent_split`. |
 | `required_from` | First z0 height at which every seal needs an anchor (0 on main and test). |
 | `next_height` | Height the state applies to. |
 | `chains[].families`, `parent`, `cochild_aux_chain_id` | Families and positions the chain may take. |
@@ -536,7 +536,7 @@ Take the treasury scripts and the Quantus inner hash from `getregistry` (or `tre
 
 ### 7.4 Aux lock (from height `H_lock`)
 
-Every anchor chain a seal's work also mines pays its treasury 100%, solo or pool. Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. On main `H_lock` is block 18,750, the height of the 1.1.0 network upgrade (`profile::rules::AUX_LOCK_HEIGHT`); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
+Every anchor chain a seal's work also mines pays its treasury, solo or pool: 100%, and from `H_split` 100% less the miner share (7.5). Other merge-mined chains (Fractal Bitcoin, other Scrypt children) stay free and pay whoever the pool chooses. On main `H_lock` is block 18,750, the height of the 1.1.0 network upgrade (`profile::rules::AUX_LOCK_HEIGHT`); `getanchorstate` shows it as `aux_lock {height, free_parents, active}` (`free_parents` is false on main and test). Below `H_lock` every rule is the one above.
 
 1. Dogecoin is the only anchor chain that can be merge-mined as a child (DigiByte, Litecoin and Quantus have no AuxPoW). On Scrypt, take the tree's nonce `n` and depth `d` from the parent coinbase commitment; Dogecoin's slot is `expected_chain_index(n, 0x62, d)`. Unless Dogecoin is declared `cochild`, that slot must provably hold no Dogecoin block, or the block is refused (`Anchor(HiddenChild(2))`):
    - it is z0's own slot (every tree of depth 0 or 1: with z0's chain id Dogecoin's slot is z0's at depth 1 and two further at depth 2), or
@@ -560,14 +560,15 @@ What pools change:
 
 ### 7.5 Parent split (from height `H_split`)
 
-From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is the
+From `H_split` the miner keeps a share of each parent reward. On main and test `H_split` is
 block 72,000, the 6 January 2027 network upgrade (`profile::rules::SPLIT_HEIGHT`). The share opens at 5% for
-two months of z0 blocks, then steps up every 262,800 blocks (a quarter), counted from `H_split`;
-the 90% step runs a month longer, so 100% lands exactly three years in:
+two months of z0 blocks, then steps up every 262,800 blocks (a quarter), counted from `H_split`.
+From block 3,153,601, three years after launch, no treasury output is required and the miner keeps
+100%:
 
-| Blocks from `H_split` | first 175,200 (2 months) | then per 262,800 (a quarter) | | | | | | | | | | | last step + 87,600 | from 3,153,600 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 90% | 100% |
+| Z0 height (main) | 72,000 to 247,199 | then per 262,800 blocks (a quarter) | | | | | | | | | | 2,875,200 to 3,153,600 | from 3,153,601 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 100% |
 
 `getanchorstate` shows `parent_split {height, active}` and, per chain, `miner_share_ppm` for
 `next_height`.

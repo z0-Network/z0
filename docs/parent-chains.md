@@ -40,13 +40,13 @@ The registry code is generic. The `Bitcoin80` header format and the Bitcoin and 
 
 Implemented in `crates/z0-mining/src/treasury.rs` and `anchor.rs` (rule R5). Tests: `tests/treasury.rs` and the pool's `e2e_treasury.rs`.
 
-1. AuxPoW anchors. The parent coinbase always pays its own chain's treasury, on SHA256d and on Scrypt, and so does every declared co-child coinbase. Each must pay the chain's treasury script at least 100% (`share_ppm` 1,000,000) of the larger of the coinbase total and the subsidy at that height. Integer rule: `paid >= ceil(total * share_ppm / 1e6)`.
-2. Quantus. The seal's Quantus header must name the treasury's rewards preimage, so the whole Quantus block reward goes to the treasury account.
-3. Parent split. From the split height (block 72,000 on main, the 6 January 2027 network upgrade) the miner keeps a share of the parent reward: 5% for the first two months of z0 blocks, then a quarterly ladder counted from the split height, 100% exactly three years in:
+1. AuxPoW anchors. The parent coinbase always pays its own chain's treasury, on SHA256d and on Scrypt, and so does every declared co-child coinbase. Below the split height (item 3) each must pay the chain's treasury script at least 100% (`share_ppm` 1,000,000) of the larger of the coinbase total and the subsidy at that height. Integer rule: `paid >= ceil(total * share_ppm / 1e6)`.
+2. Quantus. The seal's Quantus header must name the treasury's rewards preimage, so the whole Quantus block reward goes to the treasury account. From the split height a miner slot is excepted (item 3).
+3. Parent split. From the split height (block 72,000 on main, the 6 January 2027 network upgrade) the miner keeps a share of the parent reward: 5% for the first two months of z0 blocks, then a quarterly ladder counted from the split height. From block 3,153,601, where the founders' reward ends, the treasury rule ends too and the miners keep 100%:
 
-| Blocks from `H_split` | first 175,200 (2 months) | then per 262,800 (a quarter) | | | | | | | | | | | last step + 87,600 | from 3,153,600 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 90% | 100% |
+| Z0 height (main) | 72,000 to 247,199 | then per 262,800 blocks (a quarter) | | | | | | | | | | 2,875,200 to 3,153,600 | from 3,153,601 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Miner share | 5% | 10% | 15% | 20% | 25% | 30% | 35% | 40% | 45% | 60% | 75% | 90% | 100% |
 
    On SHA256d and Scrypt the treasury output carries the rest, rounded up. On Quantus the split is by block: Quantus block `n` is a miner slot when `floor(n * s) > floor((n - 1) * s)`, and only a slot may pay another account. Details and pool steps: `POOL-OPERATORS.md` 7.5.
 4. Below the split height miners and pools are paid in Z0 only for the blocks they seal for z0. A miner keeps a parent-chain reward only by mining that parent block without sealing z0.
@@ -86,7 +86,7 @@ Any pool can merge-mine z0 without asking anyone.
 5. **Fork choice:**
    - Each family keeps a reference work that follows its blocks slowly (at most 1/1024 up and 1/256 down per block). A block weighs the geometric mean of the references times its own work over its family's reference, capped at 1.
    - A block whose family holds more than 6 of the latest 12 blocks of its branch weighs a quarter.
-   - The tip is the branch with the highest sum of weights, ties to the smaller block id. A justified or final checkpoint comes before weight (`finality.md`).
+   - The tip is the branch with the highest sum of weights. From block 60,480 on main and test a tie between two QPoW tips goes to the one whose seal builds on the higher Quantus block; other ties go to the smaller block id. A justified or final checkpoint comes before weight (`finality.md`).
    - In the simulation one family alone, at 10x or more of its honest hashrate, replaced 6 blocks in about half of the trials and 20 blocks in at most 2 %. A family with almost no honest hashrate together with most of a second family can replace more, until a checkpoint is final.
 
 ## Tests and measurements
