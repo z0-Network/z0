@@ -64,10 +64,12 @@ jobs:
       - run: rustup show
       - run: cargo install --locked cargo-audit
       # Fails on a known vulnerability in any lock file; unmaintained crates are only listed.
+      # RUSTSEC-2026-0620 is in curve25519-dalek's AVX-512 backend, which is compiled only by a
+      # nightly compiler; rust-toolchain.toml pins a stable one.
       - run: |
           rc=0
           for f in $(git ls-files '*Cargo.lock'); do
             echo "== $f"
-            cargo audit --file "$f" || rc=1
+            cargo audit --ignore RUSTSEC-2026-0620 --file "$f" || rc=1
           done
           exit $rc
