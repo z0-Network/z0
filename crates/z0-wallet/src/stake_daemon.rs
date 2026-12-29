@@ -292,6 +292,8 @@ pub struct StakingDaemon {
     weekly_taken: BTreeSet<(u32, u64)>,
     /// (bond, epoch) without a counted vote of the bond's keys -> the height the node said so.
     unpaid: BTreeMap<(u32, u64), u64>,
+    /// (bond, epoch) whose claim the node refused -> the height it did.
+    refused: BTreeMap<(u32, u64), u64>,
 }
 
 /// Proves one session-key registration: `(transport, duty, cancel) -> (proof, suite)`. Runs on
@@ -440,7 +442,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new() };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new() };
         d.save_log()?;
         Ok((d, report))
     }
@@ -1167,6 +1169,10 @@ impl StakingDaemon {
                 return Ok(false);
             }
         }
+        // A refused claim is proved again only after a while: the node's answer rarely changes.
+        if self.refused.get(&(hb.index, epoch)).is_some_and(|h| info.height < h + self.cfg.resubmit_after_blocks) {
+            return Ok(false);
+        }
 
         if restore_check && !rpc.call("getvote", json!({"vote_nullifier": hex::encode(vote_nullifier)}))?.is_null() {
             // Landed meanwhile: an earlier copy of these keys attested this epoch.
@@ -1181,7 +1187,10 @@ impl StakingDaemon {
             if self.unpaid.get(&(hb.index, epoch)).is_some_and(|h| info.height < h + self.cfg.resubmit_after_blocks) {
                 return Ok(false);
             }
-            let saved = self.saved_binding(hb.index, epoch, &ctx.checkpoint_id);
+            // The journal holds the statement of the saved binding: only that one is signed again.
+            // Before it does, the count may still change with the chain and is asked anew.
+            let reserved = self.signer.history().reservation(&key).is_some();
+            let saved = if reserved { self.saved_binding(hb.index, epoch, &ctx.checkpoint_id) } else { None };
             let found = match saved {
                 Some(b) => Some(b),
                 None => {
@@ -1219,14 +1228,19 @@ impl StakingDaemon {
         drop(slot);
         drop(transport);
         let request = json!({"statement_hex": hex::encode(statement.canonical_bytes().map_err(|e| WalletError::Format(format!("{e}")))?), "proof_hex": hex::encode(&proof)});
-        let r = rpc.call("submitattestation", crate::stake::with_suite(request, suite));
+        let r = rpc.request("submitattestation", crate::stake::with_suite(request, suite));
         let claim = statement.claim.amount.atomic();
         let claim_commitment = hex::encode(statement.claim_commitment().map_err(|e| WalletError::Format(format!("{e}")))?);
         match r {
             Ok(_) => {}
             // Already pooled (our own earlier submission) or mined meanwhile: fine.
-            Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("conflicts") || m.contains("VoteNullifierUsed") => {}
-            Err(e) => return Err(e),
+            Err(CallFailure::Answer(WalletError::Node(m))) if m.contains("already pending") || m.contains("conflicts") || m.contains("VoteNullifierUsed") => {}
+            Err(CallFailure::Answer(e)) => {
+                self.refused.retain(|(_, e), _| *e + BINDING_EPOCHS >= epoch);
+                self.refused.insert((hb.index, epoch), info.height);
+                return Err(e);
+            }
+            Err(f) => return Err(f.into_error()),
         }
         self.log.push(AttestEvent {
             epoch,
@@ -1640,6 +1654,7 @@ mod tests {
 
     const CHAIN: ChainId = [0x42; 32];
     const L: u64 = 1440;
+    const D: u64 = z0_stake::DENOMINATIONS[0].atomic();
 
     /// A node in epoch 20 without any vote on chain.
     #[derive(Default)]
@@ -1650,15 +1665,28 @@ mod tests {
         participation: Option<Value>,
         /// Calls of `getparticipation`.
         asked: usize,
+        /// The snapshot anchor of every epoch.
+        anchor: Option<Digest64>,
+        /// The method that fails.
+        fails: Option<&'static str>,
+        /// Statements of the calls of `submitattestation`.
+        submitted: Vec<Value>,
     }
 
     impl NodeRpc for Fake {
-        fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            if method == "submitattestation" {
+                self.submitted.push(params["statement_hex"].clone());
+            }
+            if self.fails == Some(method) {
+                return Err(WalletError::Node(format!("{method} refused")));
+            }
             let epoch = (self.height + 1) / L;
+            let anchor = hex::encode(self.anchor.unwrap_or([0x33; 64]));
             let context = |e: u64| {
                 json!({
-                    "chain_id": hex::encode(CHAIN), "protocol_version": 1, "validation_tag": "22".repeat(32), "snapshot_anchor": "33".repeat(64),
-                    "epoch": e, "checkpoint_id": hex::encode([e as u8; 64]), "reward_budget": 1_000_000, "eligible_weight": 1_000_000,
+                    "chain_id": hex::encode(CHAIN), "protocol_version": 1, "validation_tag": "22".repeat(32), "snapshot_anchor": anchor,
+                    "epoch": e, "checkpoint_id": hex::encode([e as u8; 64]), "reward_budget": 1_000_000, "eligible_weight": 10 * D,
                 })
             };
             Ok(match method {
@@ -1674,6 +1702,8 @@ mod tests {
                     self.participation.clone().unwrap_or_default()
                 }
                 "getvote" => Value::Null,
+                "getnotepath" => json!({"leaf_index": 0, "siblings": ["0c".repeat(64)]}),
+                "submitattestation" => json!({}),
                 m => return Err(WalletError::Node(format!("fake node: {m}"))),
             })
         }
@@ -1763,6 +1793,61 @@ mod tests {
             assert!(attest(&mut d, &mut node).unwrap_err().contains("getparticipation"));
         }
         assert_eq!(rep.messages.len(), 1, "{:?}", rep.messages);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A bond of `D` that attests from epoch 9 to 51, and the anchor its path in [`Fake`] leads to.
+    fn real_bond() -> (HotBond, Digest64) {
+        let auth = |seed: u8| AuthorizationKey::from_backup_seed(Zeroizing::new([seed; 32])).unwrap();
+        let nf = z0_relation::NullifierSecret::from_bytes([6; 32]);
+        let secret = StakeSecret::from_backup(Zeroizing::new([7; 32])).unwrap();
+        let parameters = z0_stake::BondParameters { chain_id: CHAIN, creation_version: 1, denomination: Amount::from_atomic(D), activation_epoch: 9, unlock_epoch: 52, serial: [10; 32] };
+        let note = BondNote::new(parameters, &auth(1).public_key(), &auth(8).public_key(), &nf, &secret, [11; 32]).unwrap();
+        let kem = z0_crypto::RecipientKey::from_backup_seed(Zeroizing::new([5; 64])).unwrap();
+        let capability = z0_relation::RecipientCapability::new(CHAIN, &auth(4).public_key(), &kem.public_key(), &nf).unwrap();
+        let mut hb = bond();
+        hb.commitment = hex::encode(note.commitment());
+        hb.denomination = D;
+        hb.unlock_epoch = 52;
+        hb.opening = hex::encode(note.private_opening_bytes());
+        hb.claim_capabilities = vec![hex::encode(capability.to_bytes()); 43];
+        let anchor = MerklePath::new(0, vec![[0x0c; 64]]).unwrap().root(&CHAIN, &note.commitment());
+        (hb, anchor)
+    }
+
+    /// A claim follows the votes the node counts until the journal holds its statement, and is the
+    /// same statement from then on. One the node refuses waits `resubmit_after_blocks`.
+    #[test]
+    fn a_claim_follows_the_counted_votes_until_it_is_signed() {
+        let path = wallet_path("binding");
+        let (hb, anchor) = real_bond();
+        let mut node = Fake { height: 19 * L + 70, participation: Some(json!({"voted": 2})), anchor: Some(anchor), ..Fake::default() };
+        let mut d = daemon(&path, &mut node);
+        let (duty, no) = (checkpoint_duty_id(), AtomicBool::new(false));
+        node.height = 20 * L + 70;
+        let mut rep = StepReport::default();
+        let mut attest = |d: &mut StakingDaemon, node: &mut Fake| {
+            let info = staking_info(node).unwrap();
+            d.attest_bond(node, &info, &hb, &duty, &mut rep, &no).map_err(|e| e.to_string())
+        };
+        // Two periods are counted, but the step ends before anything is signed.
+        node.fails = Some("getnotepath");
+        assert!(attest(&mut d, &mut node).unwrap_err().contains("getnotepath"));
+        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 2, 0));
+        // One period is left after a reorg: the claim is for that one.
+        node.participation = Some(json!({"voted": 1}));
+        node.fails = Some("submitattestation");
+        assert!(attest(&mut d, &mut node).unwrap_err().contains("submitattestation"));
+        assert_eq!((d.log().bindings.len(), d.log().bindings[0].voted, d.signer.history().len()), (1, 1, 1));
+        node.height += d.cfg.resubmit_after_blocks - 1;
+        assert_eq!((attest(&mut d, &mut node), node.submitted.len()), (Ok(false), 1));
+        // Signed by now: the count that came back changes nothing.
+        node.participation = Some(json!({"voted": 2}));
+        node.fails = None;
+        node.height += 1;
+        assert_eq!((attest(&mut d, &mut node), node.submitted.len()), (Ok(true), 2));
+        assert_eq!(node.submitted[0], node.submitted[1]);
+        assert_eq!(rep.submitted, [(3, 20, 50_000)]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
