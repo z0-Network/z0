@@ -125,20 +125,21 @@ impl Archived {
 
 /// Rewrite a heights column written with two open budgets per record into the current eight.
 /// The key index stays: record numbers do not change. A column that is already in the current
-/// format, or empty, is left alone; a partial rewrite is redone on the next open.
+/// format, or empty, is left alone; a partial rewrite is redone on the next open. The first
+/// record tells the format: an append cut short may have left part of a record at the end.
 fn widen_heights(dir: &Path) -> io::Result<()> {
     let path = dir.join("heights.col");
     let fresh = dir.join("heights.col.v2");
     let Ok(meta) = std::fs::metadata(&path) else { return Ok(()) };
     let stride = |width: usize| (width + archive::CHECK) as u64;
-    let (v1, v2) = (meta.len() % stride(HEIGHT_BYTES_V1) == 0, meta.len() % stride(HEIGHT_BYTES) == 0);
-    if meta.len() == 0 || !v1 {
-        return if v2 || meta.len() == 0 { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "heights column of an unknown record size")) };
-    }
-    if v2 && Column::open(&path, HEIGHT_TAG, HEIGHT_BYTES)?.get(0).is_ok() {
+    if meta.len() == 0 || Column::open(&path, HEIGHT_TAG, HEIGHT_BYTES)?.get(0).is_ok() {
         return Ok(());
     }
     let old = Column::open(&path, HEIGHT_TAG_V1, HEIGHT_BYTES_V1)?;
+    if old.get(0).is_err() {
+        let current = meta.len() < stride(HEIGHT_BYTES) || meta.len() % stride(HEIGHT_BYTES) == 0;
+        return if current { Ok(()) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "heights column of an unknown record size")) };
+    }
     let _ = std::fs::remove_file(&fresh);
     let mut new = Column::open(&fresh, HEIGHT_TAG, HEIGHT_BYTES)?;
     for i in 0..old.len() {
@@ -149,6 +150,8 @@ fn widen_heights(dir: &Path) -> io::Result<()> {
     new.sync()?;
     drop((old, new));
     std::fs::rename(&fresh, &path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -550,6 +553,29 @@ mod widen_tests {
         let k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
         assert_eq!(k.len(), n);
         assert!(!d.0.join("heights.col.v2").exists());
+    }
+
+    #[test]
+    fn part_of_a_record_at_the_end_is_ignored() {
+        let d = Dir::new("widen-torn");
+        let tear = |bytes: usize| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(d.0.join("heights.col")).unwrap();
+            std::io::Write::write_all(&mut f, &vec![7u8; bytes]).unwrap();
+        };
+        {
+            let mut old = Keyed::open(&d.0, "heights", HEIGHT_TAG_V1, HEIGHT_BYTES_V1).unwrap();
+            for i in 0..5 {
+                old.push(&record(i, HEIGHT_BYTES_V1)).unwrap();
+            }
+        }
+        tear(100);
+        widen_heights(&d.0).unwrap();
+        // The same after the column was widened.
+        tear(HEIGHT_BYTES_V1);
+        widen_heights(&d.0).unwrap();
+        let k = Keyed::open(&d.0, "heights", HEIGHT_TAG, HEIGHT_BYTES).unwrap();
+        assert_eq!(k.len(), 5);
+        assert_eq!(k.get(4).unwrap()[..HEIGHT_BYTES_V1], record(4, HEIGHT_BYTES_V1)[..]);
     }
 
     #[test]
