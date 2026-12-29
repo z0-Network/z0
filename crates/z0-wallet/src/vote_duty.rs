@@ -655,35 +655,55 @@ pub fn vote_with_seed(
     seed: &Zeroizing<[u8; 32]>,
     bond: &[u8; 32],
 ) -> Result<Option<String>, WalletError> {
-    let bad = || WalletError::Format("node response: vote keys".into());
     let signer = VoteSigner::from_seed(seed);
     let kid = key_id(&signer.public_key());
     let kid_hex = hex::encode(kid);
-    let Some(k) = keys.iter().find(|k| k.get("key_id").and_then(Value::as_str) == Some(kid_hex.as_str())) else {
-        return Ok(None);
-    };
+    // a key may be listed more than once: it votes at every place that names it
+    let mut status = None;
+    for k in keys.iter().filter(|k| k.get("key_id").and_then(Value::as_str) == Some(kid_hex.as_str())) {
+        let s = vote_at(journal, chain, rpc, link, floor, k, &signer, &kid, bond)?;
+        if status.is_none() || s == "voted" {
+            status = Some(s);
+        }
+    }
+    Ok(status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vote_at(
+    journal: &mut VoteJournal,
+    chain: &ChainId,
+    rpc: &mut dyn NodeRpc,
+    link: &VoteLink,
+    floor: u64,
+    k: &Value,
+    signer: &VoteSigner,
+    kid: &Digest64,
+    bond: &[u8; 32],
+) -> Result<String, WalletError> {
+    let bad = || WalletError::Format("node response: vote keys".into());
     if k.get("ejected").and_then(Value::as_bool) == Some(true) {
-        return Ok(Some("ejected".into()));
+        return Ok("ejected".into());
     }
     let index = k.get("index").and_then(Value::as_u64).ok_or_else(bad)?;
     let counted = k.get("links").and_then(Value::as_array).cloned().unwrap_or_default();
     let unknown = counted.iter().any(|l| match (l.get(0).and_then(Value::as_u64), l.get(1).and_then(Value::as_u64)) {
-        (Some(s), Some(t)) => t > floor && !journal.holds(&kid, link.period, s, t),
+        (Some(s), Some(t)) => t > floor && !journal.holds(kid, link.period, s, t),
         _ => true,
     });
     if unknown {
-        return Ok(Some("journal behind the chain".into()));
+        return Ok("journal behind the chain".into());
     }
-    if let Err(r) = journal.reserve_for(link, &kid, bond)? {
-        return Ok(Some(format!("refused: {r:?} against this journal")));
+    if let Err(r) = journal.reserve_for(link, kid, bond)? {
+        return Ok(format!("refused: {r:?} against this journal"));
     }
     let sig = signer.sign(chain, link).map_err(|e| WalletError::Keys(format!("vote signature: {e:?}")))?;
     let r = rpc.call("submitvote", json!({"link_hex": hex::encode(link.to_bytes()), "key_index": index, "signature_hex": hex::encode(sig)}));
-    Ok(Some(match r {
+    Ok(match r {
         Ok(_) => "voted".to_string(),
         Err(WalletError::Node(m)) if m.contains("already pending") || m.contains("AlreadyCounted") => "pending".to_string(),
         Err(e) => format!("not accepted: {e}"),
-    }))
+    })
 }
 
 #[cfg(test)]

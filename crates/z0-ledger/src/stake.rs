@@ -1896,15 +1896,15 @@ impl crate::Ledger {
                 let paid = s.claim.amount.atomic();
                 let backed = match (&s.voter, !registers && self.duty_weighted(epoch)) {
                     (Some(v), true) => {
-                        let voted = self.voted_periods(epoch - 1, &v.key_id) + stage.finality.voted.iter().filter(|(q, k)| *k == v.key_id && q / self.vote_periods().max(1) == epoch - 1).count() as u64;
+                        // a key votes with the weight of the bond it was registered for: only
+                        // its votes for a bond of this denomination count
+                        let per = self.vote_periods().max(1);
+                        let staged: std::collections::BTreeSet<u64> = stage.finality.voted.iter().filter(|(q, k, x)| *k == v.key_id && *x == d && q / per == epoch - 1).map(|(q, _, _)| *q).collect();
+                        let voted = self.voted_periods_for(epoch - 1, &v.key_id, d) + staged.len() as u64;
                         let Some(key) = self.staged_voter_key(&stage.finality, &v.key_id).filter(|_| voted > 0) else {
-                            return Err(StakeReject::BadClaim(format!("the voting key cast no counted vote in epoch {}: nothing to claim", epoch - 1)));
+                            return Err(StakeReject::BadClaim(format!("the voting key cast no counted vote for a bond of this denomination in epoch {}: nothing to claim", epoch - 1)));
                         };
-                        // a key votes with the weight of the bond it was registered for
-                        if key.denomination != d {
-                            return Err(StakeReject::BadClaim("the voting key was registered for a bond of another denomination".into()));
-                        }
-                        if !crate::finality::verify_binding(&key.public_key, &z0_stake::voter_binding_message(&self.params.chain_id, epoch, &n, &v.key_id), &v.signature) {
+                        if !crate::finality::verify_binding(key, &z0_stake::voter_binding_message(&self.params.chain_id, epoch, &n, &v.key_id), &v.signature) {
                             return Err(StakeReject::BadClaim("the voting key's signature does not verify".into()));
                         }
                         if self.key_claimed(epoch, &v.key_id) || stage.finality.claimed.contains(&(epoch, v.key_id)) {

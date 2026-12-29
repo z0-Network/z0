@@ -376,7 +376,7 @@ fn a_claim_names_a_key_of_its_own_denomination() {
     let share = |d: u64| claim_share(Amount::from_atomic(d), ctx.reward_budget, ctx.eligible_weight, 1, PERIODS).unwrap().atomic();
     assert!(share(D1000) > 0 && share(D1000) < share(large));
 
-    let words = "another denomination";
+    let words = "of this denomination";
     claim_refusal(h.block(&[], vec![h.attest(0, 0xA0, Some(h.binding(0, weekly_seed(3), WEIGHTED)), Some(share(D1000))).0]), words);
     claim_refusal(h.block(&[], vec![h.attest(3, 0xA3, Some(h.binding(3, weekly_seed(0), WEIGHTED)), Some(share(D1000))).0]), words);
     for (i, d) in [(0, D1000), (3, large)] {
@@ -384,4 +384,41 @@ fn a_claim_names_a_key_of_its_own_denomination() {
         h.block(&[], vec![tx]).unwrap();
         assert_eq!(h.l.vote(&st.vote_nullifier).unwrap().claim_amount, share(d));
     }
+}
+
+/// A key two bonds registered counts for each of them by the place it voted at: its votes
+/// for the larger bond back no claim of the smaller one.
+#[test]
+fn a_key_of_two_bonds_counts_by_the_place_it_voted_at() {
+    let large = 10 * D1000;
+    let mut h = H::with([D1000, D1000, D1000, large]);
+    let shared = weekly_seed(0);
+    let ctx = h.l.week_registration_context(3).expect("epoch 14 is on the chain");
+    let tx = h.with_duty(0, &ctx, shared, z0_stake::week_key_duty_id(3)).0;
+    h.block(&[], vec![tx]).unwrap();
+    h.mine_to(28_860 - 1);
+    let ctx = h.l.attestation_context().unwrap();
+    let tx = h.with_duty(3, &ctx, shared, z0_stake::session_key_duty_id(P)).0;
+    h.block(&[], vec![tx]).unwrap();
+    h.mine_to(WEEKLY - 1);
+
+    let t = P * (K / 10) + 2;
+    h.mine_to(t * 10);
+    let link = h.link(ROOT, t);
+    let places: Vec<_> = h.l.vote_keys(P).into_iter().filter(|k| k.public_key == key(shared).public_key()).collect();
+    assert_eq!(places.len(), 2, "the key is listed for both bonds");
+    let place = places.iter().find(|k| k.denomination == large).unwrap();
+    let batch = VoteBatch { link, entries: vec![(place.index, key(shared).sign(&NET.chain, &link).unwrap())] };
+    h.block(&[], vec![batch.to_tx()]).unwrap();
+    let id = kid(shared);
+    assert_eq!((h.l.voted_periods_for(WEIGHTED - 1, &id, large), h.l.voted_periods_for(WEIGHTED - 1, &id, D1000)), (1, 0));
+    assert_eq!(h.l.voted_periods(WEIGHTED - 1, &id), 1);
+
+    h.mine_to(WEIGHTED * L + 60 - 1);
+    let ctx = h.l.attestation_context().unwrap();
+    let share = |d: u64| claim_share(Amount::from_atomic(d), ctx.reward_budget, ctx.eligible_weight, 1, PERIODS).unwrap().atomic();
+    claim_refusal(h.block(&[], vec![h.attest(0, 0xA0, Some(h.binding(0, shared, WEIGHTED)), Some(share(D1000))).0]), "of this denomination");
+    let (tx, st) = h.attest(3, 0xA3, Some(h.binding(3, shared, WEIGHTED)), Some(share(large)));
+    h.block(&[], vec![tx]).unwrap();
+    assert_eq!(h.l.vote(&st.vote_nullifier).unwrap().claim_amount, share(large));
 }

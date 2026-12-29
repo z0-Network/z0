@@ -1262,7 +1262,7 @@ impl StakingDaemon {
         let mut best: Option<(Digest64, u64, Option<KeyTerm>)> = None;
         for (pk, term) in keys {
             let kid = key_id(&pk);
-            let voted = voted_periods(rpc, prev, &kid, periods)?;
+            let voted = voted_periods(rpc, prev, &kid, periods, hb.denomination)?;
             if voted > best.as_ref().map_or(0, |b| b.1) {
                 best = Some((kid, voted, term));
             }
@@ -1271,7 +1271,7 @@ impl StakingDaemon {
             if let Some(duty) = self.votes.as_ref() {
                 for q in prev * periods..(prev + 1) * periods {
                     let kid = key_id(&duty.term_public_key(&vb, KeyTerm::Period(q)));
-                    let voted = voted_periods(rpc, prev, &kid, periods)?;
+                    let voted = voted_periods(rpc, prev, &kid, periods, hb.denomination)?;
                     if voted > best.as_ref().map_or(0, |b| b.1) {
                         best = Some((kid, voted, Some(KeyTerm::Period(q))));
                     }
@@ -1593,9 +1593,9 @@ fn block_count(rpc: &mut dyn NodeRpc) -> Result<u64, WalletError> {
 }
 
 /// The key periods of staking epoch `epoch`, of `periods`, in which the voting key `key` cast a
-/// counted vote (`getparticipation`).
-fn voted_periods(rpc: &mut dyn NodeRpc, epoch: u64, key: &Digest64, periods: u64) -> Result<u64, WalletError> {
-    rpc.call("getparticipation", json!({"epoch": epoch, "key_id": hex::encode(key)}))?
+/// counted vote for a bond of `denomination` (`getparticipation`).
+fn voted_periods(rpc: &mut dyn NodeRpc, epoch: u64, key: &Digest64, periods: u64, denomination: u64) -> Result<u64, WalletError> {
+    rpc.call("getparticipation", json!({"epoch": epoch, "key_id": hex::encode(key), "denomination": denomination}))?
         .get("voted")
         .and_then(Value::as_u64)
         .filter(|v| *v <= periods)

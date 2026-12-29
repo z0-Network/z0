@@ -1032,7 +1032,8 @@ fn vote_json(n: &Node, p: &Value) -> Result<Value, String> {
 }
 
 /// `getparticipation`: the key periods of staking epoch `epoch` the voting key `key_id` cast
-/// a counted vote in, and whether it already backs a claim for the epoch after.
+/// a counted vote in (with `denomination`, only its votes for a bond of that size), and
+/// whether it already backs a claim for the epoch after.
 fn participation_json(n: &Node, p: &Value) -> Result<Value, String> {
     let l = n.chain().ledger();
     let epoch = p.get("epoch").and_then(Value::as_u64).filter(|e| *e < u64::MAX).ok_or("epoch")?;
@@ -1040,7 +1041,10 @@ fn participation_json(n: &Node, p: &Value) -> Result<Value, String> {
     Ok(json!({
         "epoch": epoch,
         "key_id": hex::encode(key),
-        "voted": l.voted_periods(epoch, &key),
+        "voted": match p.get("denomination") {
+            None | Some(Value::Null) => l.voted_periods(epoch, &key),
+            Some(d) => l.voted_periods_for(epoch, &key, d.as_u64().ok_or("denomination")?),
+        },
         "periods": l.vote_periods(),
         "known": l.voter_key(&key).is_some(),
         "claimed": l.key_claimed(epoch + 1, &key),

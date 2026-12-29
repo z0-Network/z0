@@ -792,13 +792,9 @@ pub struct Registration {
     pub bond: Option<Digest64>,
 }
 
-/// A voting key with a counted vote: what a claim that names it is checked against.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VoterKey {
-    pub public_key: Vec<u8>,
-    /// The denomination of the bond the key was registered for.
-    pub denomination: u64,
-}
+/// A counted vote towards a claim: key period, key id and the denomination of the bond the
+/// key was registered for.
+pub(crate) type Voted = (u64, Digest64, u64);
 
 /// Votes counted for one link on the active branch: per-period keys in `weight` and `count`,
 /// weekly keys in `weekly_weight` and `weekly_count`.
@@ -845,11 +841,12 @@ pub(crate) struct FinalityState {
     link_count: u64,
     /// Ejected key ids -> height of the evidence.
     ejected: BTreeMap<Digest64, u64>,
-    /// (key period, key id) of every key with a counted vote in that period, from the epoch
-    /// before duty-weighted claims start; kept while a claim may still name the key.
-    voted: BTreeSet<(u64, Digest64)>,
-    /// The keys in `voted`.
-    voter_keys: BTreeMap<Digest64, VoterKey>,
+    /// Every key with a counted vote in a key period, with the denomination it voted for,
+    /// from the epoch before duty-weighted claims start; kept while a claim may still name
+    /// the key.
+    voted: BTreeSet<Voted>,
+    /// The public keys of the keys in `voted`.
+    voter_keys: BTreeMap<Digest64, Vec<u8>>,
     /// (claim epoch, key id) of the voting keys that back an accepted claim.
     claimed: BTreeSet<(u64, Digest64)>,
 }
@@ -863,7 +860,7 @@ pub(crate) struct FinalityUndo {
     tallies: Vec<((u64, u64), LinkTally)>,
     links: Vec<(u64, u32)>,
     ejected: Vec<Digest64>,
-    voted: Vec<(u64, Digest64)>,
+    voted: Vec<Voted>,
     voter_keys: Vec<Digest64>,
     claimed: Vec<(u64, Digest64)>,
 }
@@ -881,8 +878,8 @@ pub(crate) struct FinalityStage {
     vote_bytes: usize,
     batches: usize,
     evidence: usize,
-    pub(crate) voted: Vec<(u64, Digest64)>,
-    pub(crate) voter_keys: Vec<(Digest64, VoterKey)>,
+    pub(crate) voted: Vec<Voted>,
+    pub(crate) voter_keys: Vec<(Digest64, Vec<u8>)>,
     pub(crate) claimed: Vec<(u64, Digest64)>,
 }
 
@@ -954,9 +951,18 @@ impl FinalityState {
         undo
     }
 
-    /// Key periods in `periods` with a counted vote of `key`.
-    fn voted_in(&self, periods: std::ops::Range<u64>, key: &Digest64) -> u64 {
-        self.voted.range((periods.start, [0; 64])..(periods.end, [0; 64])).filter(|(_, k)| k == key).count() as u64
+    /// Key periods in `periods` with a counted vote of `key`: for a bond of `denomination`,
+    /// or for any bond.
+    fn voted_in(&self, periods: std::ops::Range<u64>, key: &Digest64, denomination: Option<u64>) -> u64 {
+        let mut seen = None;
+        let mut n = 0;
+        for (q, k, d) in self.voted.range((periods.start, [0; 64], 0)..(periods.end, [0; 64], 0)) {
+            if k == key && denomination.is_none_or(|x| x == *d) && seen != Some(*q) {
+                seen = Some(*q);
+                n += 1;
+            }
+        }
+        n
     }
 
     pub(crate) fn set_heights(&mut self, undo: &FinalityUndo, height: u64) {
@@ -1032,9 +1038,9 @@ impl FinalityState {
         self.weekly = self.weekly.split_off(&week);
         self.links.retain(|(p, _), _| *p >= period);
         self.tallies.retain(|(_, t), _| *t >= slot);
-        self.voted = self.voted.split_off(&(voted_period, [0; 64]));
+        self.voted = self.voted.split_off(&(voted_period, [0; 64], 0));
         self.claimed = self.claimed.split_off(&(claim_epoch, [0; 64]));
-        let live: HashSet<Digest64> = self.voted.iter().map(|(_, k)| *k).collect();
+        let live: HashSet<Digest64> = self.voted.iter().map(|(_, k, _)| *k).collect();
         self.voter_keys.retain(|k, _| live.contains(k));
     }
 
@@ -1088,9 +1094,10 @@ impl FinalityState {
         }
         if let Some((from_period, from_epoch)) = duty {
             h.update(b"voted");
-            for (q, k) in self.voted.range((from_period, [0; 64])..) {
+            for (q, k, d) in self.voted.range((from_period, [0; 64], 0)..) {
                 h.update(q.to_be_bytes());
                 h.update(k);
+                h.update(d.to_be_bytes());
             }
             h.update([0xFF]);
             h.update(b"claimed");
@@ -1498,22 +1505,32 @@ impl crate::Ledger {
     /// The key periods of staking epoch `epoch` in which the voting key `key` cast a counted
     /// vote on the active branch (only once votes count towards claims).
     pub fn voted_periods(&self, epoch: u64, key: &Digest64) -> u64 {
+        self.voted_periods_of(epoch, key, None)
+    }
+
+    /// [`voted_periods`](Self::voted_periods) counting only the votes `key` cast for a bond of
+    /// `denomination`: what a claim of such a bond is measured by.
+    pub fn voted_periods_for(&self, epoch: u64, key: &Digest64, denomination: u64) -> u64 {
+        self.voted_periods_of(epoch, key, Some(denomination))
+    }
+
+    fn voted_periods_of(&self, epoch: u64, key: &Digest64, denomination: Option<u64>) -> u64 {
         let per = self.vote_periods();
         // an epoch whose periods do not fit a u64 has none
         match (epoch.checked_mul(per), epoch.checked_add(1).and_then(|next| next.checked_mul(per))) {
-            (Some(first), Some(end)) if per != 0 => self.fin.voted_in(first..end, key),
+            (Some(first), Some(end)) if per != 0 => self.fin.voted_in(first..end, key, denomination),
             _ => 0,
         }
     }
 
     /// The public key of a voting key with a counted vote since votes count towards claims.
     pub fn voter_key(&self, key: &Digest64) -> Option<&[u8]> {
-        self.fin.voter_keys.get(key).map(|k| k.public_key.as_slice())
+        self.fin.voter_keys.get(key).map(Vec::as_slice)
     }
 
     /// The voting key `key` with a counted vote, on the chain or in the block being staged.
-    pub(crate) fn staged_voter_key<'a>(&'a self, stage: &'a FinalityStage, key: &Digest64) -> Option<&'a VoterKey> {
-        self.fin.voter_keys.get(key).or_else(|| stage.voter_keys.iter().find(|(k, _)| k == key).map(|(_, v)| v))
+    pub(crate) fn staged_voter_key<'a>(&'a self, stage: &'a FinalityStage, key: &Digest64) -> Option<&'a [u8]> {
+        self.fin.voter_keys.get(key).or_else(|| stage.voter_keys.iter().find(|(k, _)| k == key).map(|(_, v)| v)).map(Vec::as_slice)
     }
 
     /// Whether `key` already backs an accepted claim for `epoch`.
@@ -1582,8 +1599,8 @@ impl crate::Ledger {
         let mut added = LinkTally::default();
         let mut new_links: Vec<((u64, u32), (u64, u64))> = vec![];
         let counting = self.counts_votes(height);
-        let mut new_voted: Vec<(u64, Digest64)> = vec![];
-        let mut new_keys: Vec<(Digest64, VoterKey)> = vec![];
+        let mut new_voted: Vec<Voted> = vec![];
+        let mut new_keys: Vec<(Digest64, Vec<u8>)> = vec![];
         for (index, signature) in &batch.entries {
             let (r, weekly) = *voters.get(*index as usize).ok_or(reject(VoteReject::UnknownKey))?;
             if self.fin.ejected.contains_key(&r.key_id) || stage.finality.ejected.contains(&r.key_id) {
@@ -1624,11 +1641,11 @@ impl crate::Ledger {
             }
             new_links.push((k, key));
             // the key's first counted vote of the period counts towards its bond's next claim
-            let entry = (link.period, r.key_id);
+            let entry = (link.period, r.key_id, r.denomination);
             if counting && !self.fin.voted.contains(&entry) && !stage.finality.voted.contains(&entry) && !new_voted.contains(&entry) {
                 new_voted.push(entry);
                 if !self.fin.voter_keys.contains_key(&r.key_id) && !stage.finality.voter_keys.iter().chain(&new_keys).any(|(x, _)| *x == r.key_id) {
-                    new_keys.push((r.key_id, VoterKey { public_key: r.public_key.clone(), denomination: r.denomination }));
+                    new_keys.push((r.key_id, r.public_key.clone()));
                 }
             }
         }
@@ -1819,7 +1836,6 @@ impl crate::Ledger {
         ids
     }
 }
-crate::snap_struct!(VoterKey { public_key, denomination });
 crate::snap_struct!(FinalityState { registrations, weekly, justified, final_slot, tallies, links, link_count, ejected, voted, voter_keys, claimed });
 crate::snap_struct!(FinalityUndo { registrations, weekly, justified, final_slot, tallies, links, ejected , voted, voter_keys, claimed });
 crate::snap_struct!(Registration { key_id, public_key, denomination, height, epoch, vote_nullifier, bond });
