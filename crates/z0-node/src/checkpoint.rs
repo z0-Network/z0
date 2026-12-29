@@ -62,6 +62,13 @@ pub fn binding(params: &NetworkParams) -> Digest64 {
         h.update(b"aux-lock");
         h.update(serde_json::to_vec(&l).unwrap_or_default());
     }
+    let emission = params.emission();
+    let registration = params.free_registration_pins().ok().flatten();
+    let heights = [params.parent_split_height().ok().flatten(), emission.base_reset.map(|r| r.height), emission.long_claim_window_from, emission.duty_weighted_claims_from];
+    if registration.is_some() || heights.iter().any(Option::is_some) {
+        h.update(b"compiled-rules");
+        h.update(serde_json::to_vec(&(registration, heights)).unwrap_or_default());
+    }
     let commit = params.state_commit_height().ok().flatten();
     let weekly = params.finality_params().ok().flatten().and_then(|f| f.weekly_from);
     if commit.is_some() || weekly.is_some() {
@@ -152,7 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_binding_follows_the_state_commitment_and_weekly_key_heights() {
+    fn the_binding_follows_the_rule_heights() {
         let plain = NetworkParams::dev(1_900_000_000);
         let mut commits = plain.clone();
         commits.state_commitments = Some(5_040);
@@ -160,7 +167,9 @@ mod tests {
         weekly.finality = Some(crate::params::FinalityPins::dev(14_400));
         let mut both = weekly.clone();
         both.finality.as_mut().unwrap().weekly_from = Some(30_240);
-        let all = [binding(&plain), binding(&commits), binding(&weekly), binding(&both)];
+        let mut split = plain.clone();
+        split.parent_split = Some(100);
+        let all = [binding(&plain), binding(&commits), binding(&weekly), binding(&both), binding(&split)];
         for (i, a) in all.iter().enumerate() {
             assert!(all[i + 1..].iter().all(|b| b != a), "binding {i} repeats");
         }
