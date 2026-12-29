@@ -572,8 +572,16 @@ fn pa2(exe: &Path, keys: &Path, cache: &Path, work: &Path) -> ProverConfig {
     ProverConfig { nice: None, work_dir: Some(work.into()), device: Some("cpu".into()), ..ProverConfig::pa2(p) }
 }
 
-extern "C" {
-    fn malloc_trim(pad: usize) -> i32;
+/// Give freed heap pages back to the system, where the allocator has a call for it.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's malloc_trim only releases free heap pages.
+        unsafe { malloc_trim(0) };
+    }
 }
 
 /// Resident memory of this process now, in MiB.
@@ -584,8 +592,7 @@ fn own_rss_mib() -> u64 {
 fn pa2_prove(cfg: &ProverConfig, input: &[u8]) -> (Vec<u8>, f64, u64, Vec<String>) {
     z0_wallet::prover::stop_pa2_server();
     // The in-process stake proofs leave gigabytes in the allocator; the 8x2 proof needs them.
-    // SAFETY: glibc's malloc_trim only releases free heap pages.
-    unsafe { malloc_trim(0) };
+    release_freed_memory();
     eprintln!("{}", json!({"test_rss_mib_before_payment_proof": own_rss_mib()}));
     let watch = ChildPeak::start();
     let mut lines: Vec<String> = vec![];
