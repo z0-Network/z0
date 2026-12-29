@@ -211,6 +211,9 @@ fn jerr(m: impl std::fmt::Display) -> WalletError {
     WalletError::Format(format!("vote journal: {m}"))
 }
 
+/// Attempts to take the journal's lock, 50 ms apart.
+const LOCK_TRIES: u32 = 5;
+
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
@@ -228,8 +231,15 @@ impl VoteJournal {
     /// host (older, or made where there is no machine id) is bound to `host` on open.
     pub fn open_on(path: &Path, chain: ChainId, host: Option<[u8; 32]>) -> Result<Self, WalletError> {
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(path))?;
-        if lock.try_lock().is_err() {
-            return Err(jerr("locked: another voting duty uses this journal"));
+        // A program this process has just started holds a copy of an open lock for a moment,
+        // until it runs its own image.
+        let mut tries = 0;
+        while lock.try_lock().is_err() {
+            tries += 1;
+            if tries == LOCK_TRIES {
+                return Err(jerr("locked: another voting duty uses this journal"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let mut j = Self { path: path.to_path_buf(), _lock: lock, chain, installation: [0; 32], host, floor: None, records: vec![] };
         let bytes = match std::fs::read(path) {
