@@ -672,19 +672,33 @@ fn respond_text(mut stream: &TcpStream, code: u16, body: &str, extra: &[(&str, S
 /// `write_all` with one deadline for all of `bytes`: a client that reads a little now and
 /// then does not hold an answer and its thread for as long as it likes.
 fn write_until(mut stream: &TcpStream, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
-    while !bytes.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "answer not read in time"));
+    let late = || std::io::Error::new(std::io::ErrorKind::TimedOut, "answer not read in time");
+    let usual = stream.write_timeout()?;
+    let mut write = || -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            // One write waits no longer than what is left of the deadline.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            stream.set_write_timeout(Some(usual.map_or(left, |u| u.min(left))))?;
+            match stream.write(&bytes[..bytes.len().min(WRITE_CHUNK)]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) && Instant::now() >= deadline => return Err(late()),
+                Err(e) => return Err(e),
+            }
         }
-        match stream.write(bytes) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    let done = write();
+    stream.set_write_timeout(usual)?;
+    done
 }
+
+/// Bytes handed to the socket at a time by [`write_until`].
+const WRITE_CHUNK: usize = 64 << 10;
 
 /// The parsed request head.
 struct Head {
@@ -1008,7 +1022,7 @@ mod tests {
         let started = Instant::now();
         let e = write_until(&server, &body, started + Duration::from_millis(500)).unwrap_err();
         assert!(e.to_string().contains("not read in time"), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         drop(server);
         reader.join().unwrap();
     }
