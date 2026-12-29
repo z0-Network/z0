@@ -69,6 +69,11 @@ msgstr "barriera di ripristino: l'epoca {} viene saltata"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Barriera di ripristino: l'epoca {} viene saltata."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Controllo di ripristino sull'epoca {}: attestata tardi nella sua finestra, salvo che sia già sulla catena."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Miner"
@@ -637,6 +642,11 @@ msgstr "Nodo in sincronizzazione"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Nodo in sincronizzazione {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Caricamento della catena {}%"
 
 #: src/settings.rs:140
 #, c-format

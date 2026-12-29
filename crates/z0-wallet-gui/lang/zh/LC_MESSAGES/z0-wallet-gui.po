@@ -69,6 +69,11 @@ msgstr "恢复屏障：跳过周期 {}"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "恢复屏障：跳过周期 {}。"
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "周期 {} 的恢复检查：除非已在链上，否则将在其窗口后段进行见证。"
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "矿工"
@@ -637,6 +642,11 @@ msgstr "节点同步中"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "节点同步中 {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "正在加载链 {}%"
 
 #: src/settings.rs:140
 #, c-format

@@ -423,6 +423,9 @@ msgstr "Node offline: z0d ist nicht erreichbar"
             "8 claims, 179.57352016 Z0".into(),
             "Earns from epoch 19".into(),
             "Low".into(),
+            "Staked".into(),
+            "Loading chain 37%".into(),
+            "Restore check on epoch 9: attested late in its window unless it is already on chain.".into(),
         ];
         for (i, (code, _)) in languages().iter().enumerate().skip(1) {
             for text in &texts {

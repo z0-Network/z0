@@ -69,6 +69,11 @@ msgstr "barrière de restauration : l'époque {} est ignorée"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Barrière de restauration : l'époque {} est ignorée."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Contrôle de restauration sur l'époque {} : attestée tard dans sa fenêtre, sauf si elle est déjà sur la chaîne."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Mineur"
@@ -637,6 +642,11 @@ msgstr "Nœud en synchronisation"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Nœud en synchronisation {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Chargement de la chaîne {}%"
 
 #: src/settings.rs:140
 #, c-format

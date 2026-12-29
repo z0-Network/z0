@@ -69,6 +69,11 @@ msgstr "barreira de restauração: a época {} é ignorada"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Barreira de restauração: a época {} é ignorada."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Verificação de restauração na época {}: atestada tarde na sua janela, a menos que já esteja na cadeia."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Mineiro"
@@ -637,6 +642,11 @@ msgstr "Nó a sincronizar"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Nó a sincronizar {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "A carregar a cadeia {}%"
 
 #: src/settings.rs:140
 #, c-format

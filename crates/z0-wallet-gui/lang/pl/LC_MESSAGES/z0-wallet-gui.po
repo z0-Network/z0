@@ -69,6 +69,11 @@ msgstr "bariera przywracania: epoka {} jest pomijana"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Bariera przywracania: epoka {} jest pomijana."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Kontrola przywracania dla epoki {}: poświadczana późno w swoim oknie, chyba że jest już w łańcuchu."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Koparka"
@@ -637,6 +642,11 @@ msgstr "Węzeł synchronizuje"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Węzeł synchronizuje {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Wczytywanie łańcucha {}%"
 
 #: src/settings.rs:140
 #, c-format

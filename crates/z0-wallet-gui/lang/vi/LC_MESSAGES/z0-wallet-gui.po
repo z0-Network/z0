@@ -69,6 +69,11 @@ msgstr "rào khôi phục: bỏ qua epoch {}"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Rào khôi phục: bỏ qua epoch {}."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Kiểm tra khôi phục ở epoch {}: chứng thực muộn trong cửa sổ, trừ khi đã có trên chuỗi."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Thợ đào"
@@ -637,6 +642,11 @@ msgstr "Node đang đồng bộ"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Node đang đồng bộ {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Đang tải chuỗi {}%"
 
 #: src/settings.rs:140
 #, c-format

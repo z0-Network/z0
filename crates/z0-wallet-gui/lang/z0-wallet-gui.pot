@@ -68,6 +68,11 @@ msgstr ""
 msgid "Restore barrier: epoch {} is skipped."
 msgstr ""
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr ""
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr ""
@@ -635,6 +640,11 @@ msgstr ""
 #: src/platform/node.rs:458
 #, c-format
 msgid "Node syncing {}%"
+msgstr ""
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
 msgstr ""
 
 #: src/settings.rs:140

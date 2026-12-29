@@ -69,6 +69,11 @@ msgstr "復元バリア：エポック {} はスキップ"
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "復元バリア：エポック {} はスキップされます。"
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "エポック {} の復元チェック：すでにチェーン上にない限り、ウィンドウの終盤に証明します。"
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "マイナー"
@@ -637,6 +642,11 @@ msgstr "ノード同期中"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "ノード同期中 {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "チェーンを読み込み中 {}%"
 
 #: src/settings.rs:140
 #, c-format

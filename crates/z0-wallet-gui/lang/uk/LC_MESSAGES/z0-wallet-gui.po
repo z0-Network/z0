@@ -69,6 +69,11 @@ msgstr "бар'єр відновлення: епоха {} пропускаєть
 msgid "Restore barrier: epoch {} is skipped."
 msgstr "Бар'єр відновлення: епоха {} пропускається."
 
+#: src/model.rs
+#, c-format
+msgid "Restore check on epoch {}: attested late in its window unless it is already on chain."
+msgstr "Перевірка відновлення для епохи {}: атестується наприкінці свого вікна, якщо її ще немає в ланцюзі."
+
 #: src/format.rs:123
 msgid "Miner"
 msgstr "Майнер"
@@ -637,6 +642,11 @@ msgstr "Вузол синхронізується"
 #, c-format
 msgid "Node syncing {}%"
 msgstr "Вузол синхронізується {}%"
+
+#: src/platform/node.rs
+#, c-format
+msgid "Loading chain {}%"
+msgstr "Завантаження ланцюга {}%"
 
 #: src/settings.rs:140
 #, c-format
