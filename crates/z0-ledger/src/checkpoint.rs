@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use z0_core::{EpochStakingBudget, EpochSupplyState};
+use z0_core::{Amount, EpochSupplyState};
 use z0_relation::{CommitmentFrontier, Digest64, OriginFrontier};
 
 use crate::archived::ArchiveCounts;
@@ -25,8 +25,18 @@ impl Snap for ArchiveCounts {
     }
 }
 
+/// `s`, read under the widest claim window, as a state of `params`. An epoch that `params`
+/// has already closed is held as an empty counter there; one with a budget is refused.
 fn under(params: &'static z0_core::EmissionParams, s: EpochSupplyState) -> Option<EpochSupplyState> {
-    let open: Vec<EpochStakingBudget> = s.open_epochs().collect();
+    let bare = EpochSupplyState::new_for(params, s.cumulative_issued(), s.cumulative_burned(), s.current_epoch(), &[]).ok()?;
+    let mut open = Vec::new();
+    for e in s.open_epochs() {
+        if bare.epoch_budget(e.epoch()).is_some() {
+            open.push(e);
+        } else if e.budget() != Amount::ZERO {
+            return None;
+        }
+    }
     EpochSupplyState::new_for(params, s.cumulative_issued(), s.cumulative_burned(), s.current_epoch(), &open).ok()
 }
 
@@ -192,5 +202,27 @@ impl Ledger {
         self.reopen_history()?;
         self.tip_record = self.committing(tip + 1).then(|| self.tip_state());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use z0_core::{EmissionParams, EpochStakingBudget};
+
+    #[test]
+    fn a_state_before_the_long_claim_window_is_read_back() {
+        let main = EmissionParams::main();
+        let amount = Amount::from_atomic;
+        let (issued, burned) = (amount(5_000_000), amount(1_000));
+        let open = [EpochStakingBudget::new(8, amount(700), amount(300)).unwrap(), EpochStakingBudget::new(9, amount(400), Amount::ZERO).unwrap()];
+        let written = EpochSupplyState::new_for(main, issued, burned, 9, &open).unwrap();
+        // As a snapshot reads it: every epoch of the widest window, the closed ones empty.
+        let all: Vec<_> = written.open_epochs().chain((2..8).map(|e| EpochStakingBudget::new(e, Amount::ZERO, Amount::ZERO).unwrap())).collect();
+        let read = EpochSupplyState::new_for(EmissionParams::widest_claim_window(), issued, burned, 9, &all).unwrap();
+        assert_eq!(under(main, read), Some(written));
+        let stray = EpochStakingBudget::new(3, amount(1), Amount::ZERO).unwrap();
+        let read = EpochSupplyState::new_for(EmissionParams::widest_claim_window(), issued, burned, 9, &[stray]).unwrap();
+        assert_eq!(under(main, read), None, "a budget in an epoch main has closed");
     }
 }
