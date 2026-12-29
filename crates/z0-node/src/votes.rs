@@ -151,6 +151,10 @@ impl VotePool {
         Some((e.id, VoteBatch::single(*l, index, e.signature.clone())))
     }
 
+    pub fn contains(&self, id: &Digest64) -> bool {
+        self.ids.contains_key(id)
+    }
+
     /// The pooled vote `id` as its single-vote transaction.
     pub fn get(&self, id: &Digest64) -> Option<StakeTx> {
         let (link, index, e) = self.entry(id)?;

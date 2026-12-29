@@ -185,6 +185,10 @@ impl StakePool {
         self.keys.contains(n)
     }
 
+    pub fn contains(&self, id: &Digest64) -> bool {
+        self.entries.iter().any(|e| e.id == *id)
+    }
+
     /// The pooled transaction with this id.
     pub fn get(&self, id: &Digest64) -> Option<&StakeTx> {
         self.entries.iter().find(|e| e.id == *id).map(|e| &e.tx)
@@ -240,6 +244,30 @@ impl StakePool {
         self.entries.iter().map(|e| (&e.tx, &e.digests))
     }
 
+    /// The checks of the pool alone, before anything is verified for `tx`: its size, whether it
+    /// is pooled already, and room for a free registration. Returns its id.
+    pub fn check_room(&self, tx: &StakeTx) -> Result<Digest64, StakeRefusal> {
+        let size = tx.statement.len() + tx.proof.len();
+        let max_proof = if crate::stripped::drops_stake_proof(tx.kind) { self.limits.max_proof_bytes.min(MAX_STAKE_PROOF_BYTES) } else { MAX_STAKE_PROOF_BYTES };
+        if tx.proof.len() > max_proof || size > self.limits.max_bytes {
+            return Err(StakeRefusal::TooLarge);
+        }
+        let id = stake_id(tx);
+        if self.entries.iter().any(|e| e.id == id) {
+            return Err(StakeRefusal::Duplicate);
+        }
+        if tx.kind == z0_ledger::StakeKind::FreeRegistration
+            && (self.full_for(size) || self.entries.iter().filter(|e| e.tx.kind == tx.kind).count() >= MAX_POOL_FREE_REGISTRATIONS)
+        {
+            return Err(StakeRefusal::PoolFull);
+        }
+        Ok(id)
+    }
+
+    fn full_for(&self, size: usize) -> bool {
+        self.entries.len() >= self.limits.max_entries || self.bytes + size > self.limits.max_bytes
+    }
+
     /// Full admission against the ledger tip (proof verified by the ledger's stake verifier).
     pub fn admit(&mut self, ledger: &Ledger, tx: StakeTx, payment_spends: impl Fn(&Digest64) -> bool) -> Result<(Digest64, StakeSummary), StakeRefusal> {
         // Registry updates (kind 7) carry signatures only, free registrations (kind 9) proof of
@@ -248,24 +276,13 @@ impl StakePool {
             return Err(StakeRefusal::Disabled);
         }
         let size = tx.statement.len() + tx.proof.len();
-        let max_proof = if crate::stripped::drops_stake_proof(tx.kind) { self.limits.max_proof_bytes.min(MAX_STAKE_PROOF_BYTES) } else { MAX_STAKE_PROOF_BYTES };
-        if tx.proof.len() > max_proof || size > self.limits.max_bytes {
-            return Err(StakeRefusal::TooLarge);
-        }
-        let id = stake_id(&tx);
-        if self.entries.iter().any(|e| e.id == id) {
-            return Err(StakeRefusal::Duplicate);
-        }
-        // Before the work is checked: a full pool costs no Argon2 evaluation.
-        if tx.kind == z0_ledger::StakeKind::FreeRegistration && self.entries.iter().filter(|e| e.tx.kind == tx.kind).count() >= MAX_POOL_FREE_REGISTRATIONS {
-            return Err(StakeRefusal::PoolFull);
-        }
+        let id = self.check_room(&tx)?;
         let summary = ledger.precheck_stake_tx(&tx).map_err(StakeRefusal::Invalid)?;
         let k = keys(&summary);
         if k.iter().any(|x| self.keys.contains(x)) || summary.nullifiers.iter().any(&payment_spends) {
             return Err(StakeRefusal::Conflict);
         }
-        if self.entries.len() >= self.limits.max_entries || self.bytes + size > self.limits.max_bytes {
+        if self.full_for(size) {
             return Err(StakeRefusal::PoolFull);
         }
         self.keys.extend(k.iter().copied());
@@ -313,6 +330,91 @@ pub const MAX_POOL_FREE_REGISTRATIONS: usize = 64;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier, Mutex};
+    use z0_ledger::freereg::{work_value, FreeRegReject, FreeRegistration};
+    use z0_ledger::StakeReject;
+
+    const TARGET: u64 = u64::MAX / 4;
+
+    fn registry_node(tag: &str) -> (Arc<Mutex<crate::node::Node>>, std::path::PathBuf) {
+        let mut p = crate::NetworkParams::dev(1_700_000_000);
+        p.note_version = Some(3);
+        p.registry = Some(crate::params::RegistryPins { activation_height: 0, burn: 1_000, max_per_block: 4 });
+        p.free_registration = Some(crate::params::FreeRegPins { activation_height: 1, memory_kib: 8, target: TARGET });
+        let dir = std::env::temp_dir().join(format!("z0stake-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Arc::new(Mutex::new(crate::node::Node::open_with(&dir, p).unwrap().0)), dir)
+    }
+
+    /// A registration of the capability `label` against the genesis block whose work holds, or not.
+    fn registration(node: &Mutex<crate::node::Node>, label: &str, holds: bool) -> StakeTx {
+        let n = node.lock().unwrap();
+        let chain = n.chain().ledger().params().chain_id;
+        let anchor = n.chain().ledger().block_at(0).unwrap();
+        let capability = crate::params::dev_capability_for(chain, label, 3);
+        let nonce = (0..).find(|x| (work_value(8, &chain, &anchor, &capability, *x).unwrap() < TARGET) == holds).unwrap();
+        FreeRegistration { anchor_height: 0, nonce, capability }.to_stake_tx()
+    }
+
+    #[test]
+    fn the_work_of_a_free_registration_is_looked_at_last() {
+        let (node, dir) = registry_node("order");
+        let submit = |tx: &StakeTx| crate::node::submit_stake(&node, tx.clone()).map(|_| ());
+        let refused = |r: FreeRegReject| Err(StakeRefusal::Invalid(StakeReject::FreeRegistration(r)));
+        let bad = registration(&node, "bad", false);
+        assert_eq!(submit(&bad), refused(FreeRegReject::Work));
+        // Something else is wrong with it too: the work is not evaluated.
+        assert_eq!(submit(&StakeTx { proof: vec![1], ..bad.clone() }), refused(FreeRegReject::Decode));
+        assert_eq!(submit(&StakeTx { reference_height: 1, ..bad.clone() }), refused(FreeRegReject::Decode));
+        for i in 0..MAX_POOL_FREE_REGISTRATIONS {
+            assert_eq!(submit(&registration(&node, &format!("wallet {i}"), true)), Ok(()));
+        }
+        assert_eq!(submit(&bad), Err(StakeRefusal::PoolFull));
+        assert_eq!(submit(&registration(&node, "wallet 0", true)), Err(StakeRefusal::Duplicate));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_work_of_a_free_registration_waits_for_a_verify_slot() {
+        let (node, dir) = registry_node("slot");
+        let tx = registration(&node, "wallet", true);
+        let slots = crate::node::verify_slots();
+        let (taken, release) = (Arc::new(Barrier::new(slots + 1)), Arc::new(Barrier::new(slots + 1)));
+        let holders: Vec<_> = (0..slots)
+            .map(|_| {
+                let (taken, release) = (taken.clone(), release.clone());
+                std::thread::spawn(move || {
+                    crate::node::in_verify_slot(|| {
+                        taken.wait();
+                        release.wait();
+                    })
+                })
+            })
+            .collect();
+        taken.wait();
+        let admission = {
+            let node = node.clone();
+            std::thread::spawn(move || crate::node::submit_stake(&node, tx).map(|_| ()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!admission.is_finished(), "evaluated without a slot");
+        assert!(node.try_lock().is_ok(), "the node is not held while it waits");
+        release.wait();
+        assert_eq!(admission.join().unwrap(), Ok(()));
+        holders.into_iter().for_each(|h| h.join().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pooled_transaction_is_found_by_its_id() {
+        let (node, dir) = registry_node("held");
+        let tx = registration(&node, "wallet", true);
+        let id = stake_id(&tx);
+        assert!(!node.lock().unwrap().has_stake(&id));
+        crate::node::submit_stake(&node, tx).unwrap();
+        assert!(node.lock().unwrap().has_stake(&id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn epoch_clock_is_height_based() {

@@ -2358,6 +2358,11 @@ impl Node {
         self.stake_pool.get(id).cloned().or_else(|| self.vote_pool.get(id))
     }
 
+    /// Whether a stake transaction or vote is pooled.
+    pub fn has_stake(&self, id: &z0_relation::Digest64) -> bool {
+        self.stake_pool.contains(id) || self.vote_pool.contains(id)
+    }
+
     /// As [`Self::pooled_stake`], without the transactions still on the stem.
     pub fn fluffed_stake(&self, id: &z0_relation::Digest64) -> Option<StakeTx> {
         self.stake_pool.get_fluffed(id).cloned().or_else(|| self.vote_pool.get_fluffed(id))
@@ -2744,16 +2749,22 @@ const STAKE_ADMISSION_ROUNDS: usize = 4;
 /// then the admission repeats and takes the verified proofs as checked (`stake_gate`).
 /// Finality votes (kind 5, signatures only) are admitted in the first round.
 pub fn submit_stake(node: &Mutex<Node>, tx: StakeTx) -> Result<(z0_relation::Digest64, z0_ledger::StakeSummary), StakeRefusal> {
-    // The memory-hard work of a free registration is evaluated here, not under the lock.
+    // The memory-hard work of a free registration is evaluated here, not under the lock, and
+    // only for one the pool has room for. No node lock inside the slot: blocks are connected
+    // under it and wait for a slot.
     let work = match tx.kind {
-        z0_ledger::StakeKind::FreeRegistration => lock_node(&node).chain().ledger().free_registration_work(&tx.statement),
+        z0_ledger::StakeKind::FreeRegistration => {
+            let n = lock_node(node);
+            n.stake_pool.check_room(&tx)?;
+            n.chain().ledger().free_registration_work(&tx)
+        }
         _ => None,
     };
     if let Some(work) = work {
-        if !work.holds() {
+        if !in_verify_slot(|| work.holds()) {
             return Err(StakeRefusal::Invalid(z0_ledger::StakeReject::FreeRegistration(z0_ledger::freereg::FreeRegReject::Work)));
         }
-        lock_node(&node).chain().ledger().free_registration_work_held(&work);
+        lock_node(node).chain().ledger().free_registration_work_held(&work);
     }
     for _ in 0..STAKE_ADMISSION_ROUNDS {
         let (result, jobs) = {

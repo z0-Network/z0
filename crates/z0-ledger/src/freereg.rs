@@ -111,6 +111,11 @@ impl FreeRegistration {
     }
 }
 
+/// Whether `tx` has the form of a free registration: no proof, reference height or suite.
+pub(crate) fn well_formed(tx: &crate::StakeTx) -> bool {
+    tx.proof.is_empty() && tx.reference_height == 0 && tx.proof_suite == crate::DEFAULT_STAKE_PROOF_SUITE && tx.statement.len() <= crate::stake::MAX_STAKE_STATEMENT_BYTES
+}
+
 fn salt(chain_id: &ChainId, anchor_id: &Digest64) -> [u8; 64] {
     let mut h = Sha3_512::new();
     h.update(DOMAIN);

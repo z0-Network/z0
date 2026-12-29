@@ -1124,14 +1124,19 @@ impl Ledger {
         self.free_registration.as_ref()
     }
 
-    /// The work of the free registration `statement`, to be checked without the ledger: for a
-    /// statement whose work the next block would look at and that has not been checked yet.
-    pub fn free_registration_work(&self, statement: &[u8]) -> Option<freereg::WorkCheck> {
+    /// The work of the free registration `tx`, to be checked without the ledger: for one whose
+    /// work the next block would look at and that has not been checked yet.
+    pub fn free_registration_work(&self, tx: &StakeTx) -> Option<freereg::WorkCheck> {
         let height = self.tip_height() + 1;
         let params = self.free_registration.filter(|p| p.active_at(height))?;
+        self.registry_params.filter(|p| height >= p.activation_height)?;
+        if tx.kind != StakeKind::FreeRegistration || !freereg::well_formed(tx) {
+            return None;
+        }
+        let statement = &tx.statement[..];
         let reg = freereg::FreeRegistration::from_bytes(statement)?;
         let capability = z0_relation::RecipientCapability::from_bytes(&reg.capability, self.params.chain_id).ok()?;
-        if capability.to_bytes() != reg.capability || self.registry.get(&capability.registry_handle()).is_some() {
+        if capability.version() != z0_relation::TAGGED_CAPABILITY_VERSION || capability.to_bytes() != reg.capability || self.registry.get(&capability.registry_handle()).is_some() {
             return None;
         }
         if reg.anchor_height >= height || height - reg.anchor_height > freereg::ANCHOR_WINDOW {

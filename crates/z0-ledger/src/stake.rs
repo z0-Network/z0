@@ -1620,7 +1620,7 @@ impl crate::Ledger {
     ) -> Result<StakeSummary, StakeReject> {
         if tx.kind == StakeKind::FreeRegistration {
             // Proof of work only, no stake verifier: allowed on chains without staking.
-            if !tx.proof.is_empty() || tx.reference_height != 0 || tx.proof_suite != DEFAULT_STAKE_PROOF_SUITE || tx.statement.len() > MAX_STAKE_STATEMENT_BYTES {
+            if !crate::freereg::well_formed(tx) {
                 return Err(StakeReject::FreeRegistration(crate::freereg::FreeRegReject::Decode));
             }
             let entry = self.stage_free_registration(height, &tx.statement, &stage.free_registrations).map_err(StakeReject::FreeRegistration)?;
