@@ -270,10 +270,11 @@ pub fn read_suite_manifest(dir: &Path, manifest_sha3_512: &str) -> Result<Manife
     Ok(Manifest { maturity: maturity.unwrap_or(DEV_MATURITY), note_version: note.unwrap_or(NOTE_V2), entries: out })
 }
 
-/// The verifier of one shape, built when the shape is first used.
+/// The verifier of one shape, built when the shape is first used. The key is held until a build
+/// succeeds: a failed one (a cache that cannot be read, say) is tried again on the next use.
 pub struct LazyVerifier {
     vk: Mutex<Option<MultiStarkVerifyingKey<SC>>>,
-    built: OnceLock<Result<PaymentVerifier, String>>,
+    built: OnceLock<PaymentVerifier>,
 }
 
 /// One suite: a verifier per shape.
@@ -330,16 +331,27 @@ impl SuiteVerifier {
     /// The verifier of `shape`, built on first use.
     pub fn shape(&self, shape: Shape) -> Result<&PaymentVerifier, String> {
         let lazy = self.shapes.get(&shape).ok_or_else(|| format!("no pinned key for shape {}x{}", shape.n_in, shape.n_out))?;
-        let built = lazy.built.get_or_init(|| {
-            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            let vk = lazy.vk.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("verifying key already used")?;
-            let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
-            let mode = self.mode;
-            let airs = check_circuit(&vk, mode, shape, self.note_version)?;
-            let engine = crate::engine_of(&vk, mode)?;
-            PaymentVerifier::from_vk_airs(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref(), airs)
-        });
-        built.as_ref().map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))
+        if let Some(v) = lazy.built.get() {
+            return Ok(v);
+        }
+        let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if lazy.built.get().is_none() {
+            let v = self.build(shape, lazy).map_err(|e| format!("shape {}x{}: {e}", shape.n_in, shape.n_out))?;
+            let _ = lazy.built.set(v);
+        }
+        lazy.built.get().ok_or_else(|| "verifier not built".into())
+    }
+
+    fn build(&self, shape: Shape, lazy: &LazyVerifier) -> Result<PaymentVerifier, String> {
+        let mut key = lazy.vk.lock().unwrap_or_else(|e| e.into_inner());
+        let vk = key.clone().ok_or("verifying key already used")?;
+        let path = self.cache.as_ref().map(|c| c.join(format!("prep_{}x{}.bin", shape.n_in, shape.n_out)));
+        let mode = self.mode;
+        let airs = check_circuit(&vk, mode, shape, self.note_version)?;
+        let engine = crate::engine_of(&vk, mode)?;
+        let v = PaymentVerifier::from_vk_airs(engine, mode, shape, vk, self.maturity, self.note_version, path.as_deref(), airs)?;
+        *key = None;
+        Ok(v)
     }
 
     /// Build every shape now (to have the first payments verified without the wait).

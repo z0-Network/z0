@@ -66,13 +66,27 @@ impl Drop for Zeroed {
 /// Largest input read from stdin.
 const MAX_INPUT: usize = 4 << 20;
 
+/// Standard input without the buffer of `std::io::Stdin`, which would keep part of the input.
+#[cfg(unix)]
+fn raw_stdin() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    Ok(std::io::stdin().as_fd().try_clone_to_owned()?.into())
+}
+
+#[cfg(windows)]
+fn raw_stdin() -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::AsHandle;
+    Ok(std::io::stdin().as_handle().try_clone_to_owned()?.into())
+}
+
 fn read_input(from: &str) -> Result<Zeroed, String> {
     if from != "-" {
         return Ok(Zeroed(std::fs::read(from).map_err(|e| format!("{from}: {e}"))?));
     }
     // One allocation: growing the buffer would leave copies of the input behind.
     let mut input = Zeroed(Vec::with_capacity(MAX_INPUT + 1));
-    std::io::stdin().lock().take(MAX_INPUT as u64 + 1).read_to_end(&mut input.0).map_err(|e| format!("stdin: {e}"))?;
+    let stdin = raw_stdin().map_err(|e| format!("stdin: {e}"))?;
+    stdin.take(MAX_INPUT as u64 + 1).read_to_end(&mut input.0).map_err(|e| format!("stdin: {e}"))?;
     if input.0.len() > MAX_INPUT {
         return Err("the input on stdin is too long".into());
     }

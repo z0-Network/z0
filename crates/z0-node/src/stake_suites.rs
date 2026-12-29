@@ -101,7 +101,7 @@ impl NodeStakeSuite {
 
 /// `check`, with a panic inside it taken as a failed check.
 #[cfg(any(feature = "stake-air", feature = "pqzk"))]
-fn guarded(check: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn guarded<T>(check: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or_else(|_| Err("proof check failed".into()))
 }
 
@@ -141,16 +141,18 @@ macro_rules! stake_air_suite {
             }
             fn public_values(&self, kind: z0_ledger::StakeKind, statement: &[u8], context: &z0_ledger::StakeContext) -> Result<Vec<u32>, String> {
                 use z0_ledger::{StakeContext as C, StakeKind as K};
-                let (program, expected) = match (kind, context) {
-                    (K::BondCreate, C::Create(c)) => self.0.expected_bond_create(statement, c)?,
-                    (K::BondExit, C::Exit(c)) => self.0.expected_bond_exit(statement, c)?,
-                    (K::Unbond, C::Unbond(c)) => self.0.expected_unbond(statement, c)?,
-                    (K::Attestation, C::Attestation(c, duty)) => {
-                        self.0.expected_attestation_for_duty(statement, c, &duty.unwrap_or_else(z0_stake::checkpoint_duty_id))?
-                    }
-                    _ => return Err(format!("no {kind:?} proof against this context")),
-                };
-                self.0.public_values(program, &expected)
+                guarded(|| {
+                    let (program, expected) = match (kind, context) {
+                        (K::BondCreate, C::Create(c)) => self.0.expected_bond_create(statement, c)?,
+                        (K::BondExit, C::Exit(c)) => self.0.expected_bond_exit(statement, c)?,
+                        (K::Unbond, C::Unbond(c)) => self.0.expected_unbond(statement, c)?,
+                        (K::Attestation, C::Attestation(c, duty)) => {
+                            self.0.expected_attestation_for_duty(statement, c, &duty.unwrap_or_else(z0_stake::checkpoint_duty_id))?
+                        }
+                        _ => return Err(format!("no {kind:?} proof against this context")),
+                    };
+                    self.0.public_values(program, &expected)
+                })
             }
         }
 

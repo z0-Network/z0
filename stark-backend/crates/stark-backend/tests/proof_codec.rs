@@ -565,7 +565,7 @@ fn test_whir_arithmetic_edges() {
 fn trace_heights_above_the_key_bound_are_refused_at_decode() {
     let (vk, proof) = fixture();
     let bound = vk.params.l_skip + vk.params.n_stack;
-    for log_height in [bound + 1, 40, 41, 64, 200] {
+    for log_height in [bound + 1, 30, 31, 64, 200] {
         let mut bad = proof.clone();
         let v = bad.trace_vdata.iter_mut().flatten().next().unwrap();
         v.log_height = log_height;
@@ -573,7 +573,7 @@ fn trace_heights_above_the_key_bound_are_refused_at_decode() {
         let err = Proof::<ConcreteSC>::decode_from_bytes_using_vk(&vk, &bytes).unwrap_err();
         assert!(err.to_string().contains("log_height"), "{log_height}: {err}");
         assert!(Proof::<ConcreteSC>::decode_with_links(&mut &bytes[..], Some(&vk)).is_err(), "{log_height}");
-        if log_height > 40 {
+        if log_height > 30 {
             assert!(Proof::<ConcreteSC>::decode(&mut &bytes[..]).is_err(), "{log_height}");
         }
     }

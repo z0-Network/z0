@@ -568,6 +568,12 @@ const _: () = assert!(
         == ISSUANCE_CAP_ATOMIC
 );
 
+// The long claim window fits in the unlock lag, except with the one-epoch lag of test and the
+// one-day build.
+const _: () = assert!(
+    ONE_DAY || crate::LONG_CLAIM_WINDOW_EPOCHS <= MAIN.staking_unlock_lag_epochs
+);
+
 // The unlock lag fits in the reward maturity on every profile.
 const _: () = {
     let profiles = [&DEV, &MAIN, &TEST];

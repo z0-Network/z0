@@ -41,7 +41,8 @@
 //! below the tip; ids, statements and rewards stay. `--prune-depth N` (z0d.json `prune_depth`,
 //! N at least 2,880) keeps N blocks of proofs instead, 20160 for seven days. A node follows a
 //! reorganization only as deep as the proofs it keeps. `--archive` (z0d.json `archive`) keeps every block
-//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole.
+//! whole, as seeds do: only archive nodes serve the blocks a new node needs whole. It does not
+//! bring back proofs dropped before: an archive node starts on a new data directory.
 //!
 //! Epoch roots (`z0_node::epochs`): a node verifies the root a peer offers for an epoch and then
 //! takes that epoch's blocks without their payment proofs. `--epoch-roots` also makes roots for
@@ -77,7 +78,8 @@
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
 //! `--parent-stdin` ends z0d when its standard input closes: a program that starts z0d holds
-//! the other end, so the node never outlives it.
+//! the other end, so the node never outlives it. If its standard error is a file, z0d then
+//! keeps that file below 16 MiB (`z0_node::logfile`).
 //! The RPC method `stop` ends z0d cleanly (the desktop wallet stops its built-in node this way),
 //! and so do SIGINT and SIGTERM (`z0_node::signals`).
 //! The RPC token is created in `<data_dir>/rpc-token` on first start (like bitcoind's cookie);
@@ -521,7 +523,7 @@ fn main() {
     }
     if net_args.archive || config.archive == Some(true) {
         node.set_prune_depth(None);
-        eprintln!("z0d: archive node: every block is kept with its proofs");
+        eprintln!("z0d: archive node: no proofs are dropped");
     } else {
         let depth = net_args.prune_depth.or(config.prune_depth).unwrap_or(z0_node::prune::MIN_DEPTH);
         if depth < z0_node::prune::MIN_DEPTH {
@@ -549,6 +551,17 @@ fn main() {
             Ok(n) if n > 0 => eprintln!("z0d: statements index: {n} blocks added"),
             Ok(_) => {}
             Err(e) => eprintln!("z0d: statements index: {e}"),
+        });
+    }
+    if lock_node(&node).prune_depth().is_none() {
+        let node = node.clone();
+        std::thread::spawn(move || match z0_node::prune::highest_dropped(&node) {
+            Ok(Some(h)) => {
+                lock_node(&node).set_whole_from(h + 1);
+                eprintln!("z0d: WARNING: this data directory was pruned before: blocks up to {h} are held without their proofs and are not served whole; sync a new directory with --archive to hold them all");
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("z0d: looking for dropped proofs: {e}"),
         });
     }
     if lock_node(&node).prune_depth().is_some() {
@@ -748,7 +761,11 @@ fn main() {
         });
     }
     start_voter(&dir, &rpc_addr, &token_path, voter);
-    eprintln!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    let ready = format!("z0d: RPC on http://{rpc_addr} (token in {})", token_path.display());
+    eprintln!("{ready}");
+    if parent_stdin {
+        z0_node::logfile::keep_small(ready);
+    }
     if let Err(e) = rpc::serve_with(node, &rpc_addr, token, Some(net)) {
         fail(format!("RPC server failed: {e}"));
     }

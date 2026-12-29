@@ -117,7 +117,8 @@ pub fn advance(work_params: &WorkParams, parent: &Ancestry<'_>, header: &ChildHe
 }
 
 /// Tie rank of a block: from the tie rank height, a QPoW block ranks by the Quantus height its
-/// seal builds on; every other block is 0.
+/// seal builds on; every other block is 0. That height is the miner's own claim on a dev network
+/// without a Quantus anchor (`dev_qpow_unanchored`).
 pub fn tie_rank(work_params: &WorkParams, height: u64, seal: &Seal) -> u32 {
     match seal {
         Seal::Qpow(q) if work_params.tie_rank_height > 0 && height >= work_params.tie_rank_height => q.header.number,

@@ -44,13 +44,16 @@ pub const STAKING_CLAIM_WINDOW_EPOCHS: u64 = 1;
 /// The claim window from the profile's `long_claim_window_from`: a week of daily epochs, so a
 /// wallet that opens once a week still collects every epoch.
 ///
-/// Neither window may exceed `U = 7` (the unlock and evidence lag): the bond is locked through
-/// `attestation epoch + U`, so it still exists for every claim, and a claim at the end of the
-/// window matures while equivocation evidence against it can still land.
+/// On main neither window exceeds `U = 7` (the unlock and evidence lag): the bond is locked
+/// through `attestation epoch + U`, so it still exists for every claim, and a claim at the end
+/// of the window matures while equivocation evidence against it can still land. Test and the
+/// `one-day` build have the same window with `U = 1`: there a claim may be paid after the bond
+/// could exit and after the evidence window.
 pub const LONG_CLAIM_WINDOW_EPOCHS: u64 = 7;
 
 const CLOSED: usize = LONG_CLAIM_WINDOW_EPOCHS as usize;
-// The windows must not exceed the unlock/evidence lag U = 7 epochs (= REWARD_MATURITY_BLOCKS).
+// On dev the windows do not exceed the unlock/evidence lag U = 7 epochs (= REWARD_MATURITY_BLOCKS);
+// `params` checks main.
 const _: () = assert!(
     STAKING_CLAIM_WINDOW_EPOCHS >= 1
         && STAKING_CLAIM_WINDOW_EPOCHS <= LONG_CLAIM_WINDOW_EPOCHS

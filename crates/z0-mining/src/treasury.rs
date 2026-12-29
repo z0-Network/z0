@@ -88,7 +88,8 @@ pub fn treasury_due_amount(base: u64, share_ppm: u64, miner_ppm: u64) -> u64 {
 
 /// Is the Quantus block at height `number` the miners'? A Quantus block pays one account, so
 /// the split is made across blocks: of every run of heights, `miner_ppm` of them go to the
-/// miners, spread evenly and fixed by height, so a pool knows the slot before it mines.
+/// miners, spread evenly and fixed by height, so a pool knows the slot before it mines. Only a
+/// Quantus anchor proves `number`: without one (dev networks) a miner can name any slot.
 pub fn quantus_miner_slot(number: u64, miner_ppm: u64) -> bool {
     let m = miner_ppm.min(PPM) as u128;
     let n = number as u128;

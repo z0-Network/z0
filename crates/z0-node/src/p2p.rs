@@ -154,7 +154,8 @@
 //! With the signal each node also sends `Rules`, the consensus changes it schedules
 //! ([`crate::rules`]); a peer without the signal has the genesis rules. Once the chain reaches
 //! the first height where a peer's rules differ (a node not upgraded for a fork), the peer
-//! is dropped and its address kept out for a day, not scored as misbehaving.
+//! is dropped, not scored as misbehaving: its address stays out of the address book for a day
+//! and inbound connections from it are refused for half an hour.
 //!
 //! Open (stated plainly): no header-first sync, and message sizes and timing are visible to a
 //! network observer.
@@ -241,7 +242,8 @@ pub fn batch_bytes(max_message: u32) -> usize {
 /// Connection and rate limits of the peer network (module docs). `Default` is z0d's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeerLimits {
-    /// Inbound connections at once (handshaking ones included).
+    /// Inbound peers at once. Connections still in the handshake count too, except that a
+    /// newcomer for which a peer may be evicted is let in to finish its handshake first.
     pub max_inbound: usize,
     /// Inbound connections per address (IPv4 address, IPv6 /64), loopback exempt.
     pub max_inbound_per_ip: usize,
@@ -358,7 +360,6 @@ pub const EPOCH_SIGNAL: BlockKey = {
     k
 };
 
-/// [`DIGEST_SIGNAL`] carrying `full_from`.
 /// The block id a node asks for right after its `Hello` to say it takes transaction
 /// announcements (`HaveTx`) and answers `GetTx`.
 pub const TX_SIGNAL: BlockKey = {
@@ -372,6 +373,7 @@ pub const TX_SIGNAL: BlockKey = {
     k
 };
 
+/// [`DIGEST_SIGNAL`] carrying `full_from`.
 pub fn digest_signal(full_from: u64) -> BlockKey {
     let mut k = DIGEST_SIGNAL;
     k[56..].copy_from_slice(&full_from.to_be_bytes());
@@ -733,6 +735,8 @@ type InboundKeys = Option<(ClientKey, [u8; 16])>;
 #[derive(Default)]
 struct InboundCount {
     total: usize,
+    /// Those past their handshake.
+    settled: usize,
     per_ip: HashMap<ClientKey, usize>,
     per_subnet: HashMap<[u8; 16], usize>,
 }
@@ -794,11 +798,24 @@ impl InboundCount {
 struct InboundSlot {
     count: Arc<Mutex<InboundCount>>,
     keys: InboundKeys,
+    settled: bool,
+}
+
+impl InboundSlot {
+    /// The connection finished its handshake. Returns how many others had.
+    fn settle(&mut self) -> usize {
+        self.settled = true;
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        count.settled += 1;
+        count.settled - 1
+    }
 }
 
 impl Drop for InboundSlot {
     fn drop(&mut self) {
-        self.count.lock().unwrap_or_else(|e| e.into_inner()).give_back(self.keys);
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        count.settled -= usize::from(self.settled);
+        count.give_back(self.keys);
     }
 }
 
@@ -1128,41 +1145,72 @@ impl PeerTx {
     }
 
     fn send_with(&self, m: Msg, served: Option<Served>) -> bool {
-        if let Msg::NewStake { statement, .. } | Msg::NewStemStake { statement, .. } = &m {
-            if statement.len() > z0_relation::MAX_STATEMENT_BYTES && !self.same_rules.load(Ordering::SeqCst) {
-                return true;
+        self.withholds(&m) || self.queue(Out::Msg(m), served)
+    }
+
+    /// Whether `m` waits for the peer to say it follows the same rules.
+    fn withholds(&self, m: &Msg) -> bool {
+        match m {
+            Msg::NewStake { statement, .. } | Msg::NewStemStake { statement, .. } => {
+                statement.len() > z0_relation::MAX_STATEMENT_BYTES && !self.same_rules.load(Ordering::SeqCst)
             }
+            _ => false,
         }
-        self.queue(Out::Msg(m), served)
+    }
+
+    /// Queue the announcement `m` if the peer keeps up.
+    fn announce(&self, m: Msg) -> Queued {
+        if self.withholds(&m) {
+            return Queued::Skipped;
+        }
+        self.put(Out::Msg(m), None, Some((self.max_bytes / 4, self.capacity / 2)))
+    }
+
+    /// Queue the transaction `m` the peer asked for. It has more room than an announcement and
+    /// still leaves some for blocks. One that does not fit is left out, and the peer asks another.
+    fn answer(&self, m: Msg) -> Queued {
+        if self.withholds(&m) {
+            return Queued::Skipped;
+        }
+        self.put(Out::Msg(m), None, Some((self.max_bytes / 2, self.capacity - self.capacity / 4)))
     }
 
     fn queue(&self, m: Out, served: Option<Served>) -> bool {
-        let size = m.wire_size();
         // Announcements are skipped for a peer that is not keeping up (one still syncing, or
         // on a slow link): it asks for what it misses, and is not dropped for them.
         let gossip = matches!(&m, Out::Msg(Msg::CompactBlock(_) | Msg::NewPayment { .. } | Msg::NewStemPayment { .. } | Msg::NewStake { .. } | Msg::NewStemStake { .. } | Msg::HaveTx { .. } | Msg::Addr { .. }));
-        if gossip && (self.queued.load(Ordering::SeqCst) + size > self.max_bytes / 4 || self.pending.load(Ordering::SeqCst) >= self.capacity / 2) {
-            return true;
+        self.put(m, served, gossip.then_some((self.max_bytes / 4, self.capacity / 2))) != Queued::Gone
+    }
+
+    /// Queue `m`. With `room` (bytes, messages) it is skipped when the queue would hold more;
+    /// without, a full queue disconnects the peer.
+    fn put(&self, m: Out, served: Option<Served>, room: Option<(usize, usize)>) -> Queued {
+        let size = m.wire_size();
+        if room.is_some_and(|(bytes, messages)| self.queued.load(Ordering::SeqCst).saturating_add(size) > bytes || self.pending.load(Ordering::SeqCst) >= messages) {
+            return Queued::Skipped;
         }
         let before = self.queued.fetch_add(size, Ordering::SeqCst);
         // One message always fits an empty queue (the message cap bounds it).
         if before > 0 && before + size > self.max_bytes {
             self.queued.fetch_sub(size, Ordering::SeqCst);
+            if room.is_some() {
+                return Queued::Skipped;
+            }
             self.drop_slow(&format!("{before} bytes queued"));
-            return false;
+            return Queued::Gone;
         }
         self.pending.fetch_add(1, Ordering::SeqCst);
         match self.tx.try_send((m, size, served)) {
-            Ok(()) => true,
+            Ok(()) => Queued::Sent,
             Err(e) => {
                 self.pending.fetch_sub(1, Ordering::SeqCst);
                 self.queued.fetch_sub(size, Ordering::SeqCst);
                 match e {
                     TrySendError::Disconnected(_) => self.disconnect(),
-                    TrySendError::Full(_) if gossip => return true,
+                    TrySendError::Full(_) if room.is_some() => return Queued::Skipped,
                     TrySendError::Full(_) => self.drop_slow(&format!("message queue full, {before} bytes")),
                 }
-                false
+                Queued::Gone
             }
         }
     }
@@ -1179,6 +1227,17 @@ impl PeerTx {
         self.disconnect();
     }
 }
+
+/// What became of a message for a peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    Sent,
+    /// Left out: the peer is behind, or cannot take the message yet.
+    Skipped,
+    /// The peer is disconnected.
+    Gone,
+}
+
 /// What a peer's writer sends. Answers from a held block keep a handle on it and are encoded
 /// when written, so the same block queued for many peers is not copied for each.
 enum Out {
@@ -2254,21 +2313,19 @@ impl Network {
                     continue;
                 }
                 let ip = peer.map(|p| p.ip());
-                // An address at its own cap is closed; near the limit a peer makes way when one
-                // may, so that newcomers find a slot; at the limit with none to go, a redirect.
+                // An address at its own cap is closed. At the limit a newcomer is let in when a
+                // peer may make way for it once it finished its handshake, else redirected.
                 let (total, keys) = {
                     let count = net.inbound.lock().unwrap_or_else(|e| e.into_inner());
                     (count.total, count.keys_for(ip, &limits))
                 };
                 let Some(keys) = keys else { continue };
-                let near = total >= limits.max_inbound.saturating_sub(spare_inbound(limits.max_inbound));
-                let evicted = near && limits.evict && net.evict(&limits, ip.map(subnet));
-                if !evicted && total >= limits.max_inbound {
+                if total >= limits.max_inbound && !net.may_evict(&limits, ip.map(subnet)) {
                     net.redirect(stream);
                     continue;
                 }
                 net.inbound.lock().unwrap_or_else(|e| e.into_inner()).add(keys);
-                let slot = InboundSlot { count: net.inbound.clone(), keys };
+                let slot = InboundSlot { count: net.inbound.clone(), keys, settled: false };
                 let hs = Handshaking::start(&net.handshaking);
                 let net = net.clone();
                 try_spawn(move || {
@@ -2284,14 +2341,9 @@ impl Network {
         Ok(local)
     }
 
-    /// Disconnect one inbound peer to make room for a new connection from `joining`
-    /// ([`eviction_for`]); false when none may go.
-    fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
-        let height = lock_node(&self.node).height();
-        let now = Instant::now();
-        let mut last = self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
-        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let inbound: Vec<Candidate> = peers
+    /// The inbound peers among `peers` as the eviction sees them, on a node at `height`.
+    fn candidates(peers: &[Peer], height: u64) -> Vec<Candidate> {
+        peers
             .iter()
             .filter(|p| !p.info.outbound)
             .map(|p| Candidate {
@@ -2301,7 +2353,29 @@ impl Network {
                 block: p.tx.last_block(),
                 behind: p.tx.height().saturating_add(BEHIND_BLOCKS) <= height,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Whether [`Network::evict`] would find a peer now.
+    fn may_evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
+        if !limits.evict {
+            return false;
+        }
+        let height = lock_node(&self.node).height();
+        let now = Instant::now();
+        let last = *self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
+        let inbound = Self::candidates(&self.peers.lock().unwrap_or_else(|e| e.into_inner()), height);
+        eviction_for(&inbound, joining, now, limits, last.map(|at| now.duration_since(at))).is_some()
+    }
+
+    /// Disconnect one inbound peer to make room for a new connection from `joining`
+    /// ([`eviction_for`]); false when none may go.
+    fn evict(&self, limits: &PeerLimits, joining: Option<[u8; 16]>) -> bool {
+        let height = lock_node(&self.node).height();
+        let now = Instant::now();
+        let mut last = self.last_eviction.lock().unwrap_or_else(|e| e.into_inner());
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let inbound = Self::candidates(&peers, height);
         let since_last = last.map(|at| now.duration_since(at));
         let Some((id, spreads)) = eviction_for(&inbound, joining, now, limits, since_last) else { return false };
         let Some(i) = peers.iter().position(|p| p.info.id == id) else { return false };
@@ -2369,7 +2443,7 @@ impl Network {
         transport::write_message(&mut timed, &mut session.send, &bytes)
     }
 
-    fn accept(&self, stream: TcpStream, slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
+    fn accept(&self, stream: TcpStream, mut slot: InboundSlot, hs: Handshaking) -> std::io::Result<()> {
         let session = first_bytes(&stream, HELLO_WAIT)
             .and_then(|()| transport::handshake_responder(&mut Timed::new(&stream, self.limits().handshake_timeout, 0), &self.identity, self.rekey).map_err(handshake_error_of));
         drop(hs);
@@ -2385,6 +2459,14 @@ impl Network {
         if session.peer == self.identity.fingerprint() || self.is_stopped() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
             return Ok(());
+        }
+        // Near the limit a peer makes way when one may, so that newcomers find a slot.
+        let (limits, others) = (self.limits(), slot.settle());
+        let near = others >= limits.max_inbound.saturating_sub(spare_inbound(limits.max_inbound));
+        let evicted = near && limits.evict && self.evict(&limits, addr.map(|a| subnet(a.ip())));
+        if !evicted && others >= limits.max_inbound {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(std::io::Error::other("no free slot"));
         }
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
@@ -3014,7 +3096,7 @@ impl Network {
                 }
                 PeerKind::Inbound => {}
             }
-            eprintln!("z0d: peer {t} has no free slot; trying the community nodes it passed on");
+            eprintln!("z0d: peer {t} has no free slot; trying the peers it passed on");
         }
         "peer full".into()
     }
@@ -3234,7 +3316,7 @@ impl Network {
                 continue;
             }
             let m = if p.tx.announces.load(Ordering::SeqCst) { Msg::HaveTx { ids: vec![(kind, id)] } } else { msg.clone() };
-            if p.tx.send(m) {
+            if p.tx.announce(m) == Queued::Sent {
                 sent.push(p.info.id);
             }
         }
@@ -3833,7 +3915,7 @@ impl Network {
         tx.send(Msg::GetBlock { block: ADDR_SIGNAL });
         let full_from = {
             let n = lock_node(&self.node);
-            crate::prune::limits(&n).map_or(0, |(main, _)| main + 1)
+            crate::prune::limits(&n).map_or(n.whole_from(), |(main, _)| main + 1)
         };
         tx.send(Msg::GetBlock { block: EPOCH_SIGNAL });
         tx.send(Msg::GetBlock { block: digest_signal(full_from) });
@@ -4479,9 +4561,10 @@ impl Network {
                             if !wait.is_zero() {
                                 thread::sleep(wait);
                             }
-                            self.note_tx_source(txid, id);
-                            if !tx.send(m) {
-                                return "send queue full".into();
+                            match tx.answer(m) {
+                                Queued::Sent => self.note_tx_source(txid, id),
+                                Queued::Skipped => {}
+                                Queued::Gone => return "peer gone".into(),
                             }
                         }
                     }
@@ -4849,6 +4932,26 @@ mod tests {
         assert!(tx.send(Msg::GetBlocks { locator: vec![] }));
         assert!(tx.send(Msg::GetAddr));
         assert!(!tx.dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_answer_has_more_room_than_an_announcement_and_never_drops_the_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let (sender, _rx) = sync_channel(8);
+        let tx = PeerTx { tx: sender, queued: Arc::new(AtomicUsize::new(0)), max_bytes: 1000, conn: Arc::new(client), useful: Arc::default(), block: Arc::default(), height: Arc::default(), asked_reach: Arc::default(), same_rules: Arc::default(), digest: Arc::default(), epochs: Arc::default(), asked_roots: Arc::default(), announces: Arc::default(), dropped: Arc::default(), pending: Arc::default(), capacity: 8 };
+        let payment = |n: usize| Msg::NewPayment { statement: vec![0], proof: vec![0xab; n], reference_height: 0, proof_suite: 1 };
+        assert_eq!(tx.answer(payment(300)), Queued::Sent);
+        // More than a quarter of the queue is taken: no more announcements, but answers still.
+        assert_eq!(tx.announce(payment(10)), Queued::Skipped);
+        assert_eq!(tx.answer(payment(100)), Queued::Sent);
+        assert_eq!(tx.answer(payment(600)), Queued::Skipped);
+        // A statement above the genesis size waits until the peer's rules are known.
+        let stake = Msg::NewStake { kind: 1, statement: vec![0; z0_relation::MAX_STATEMENT_BYTES + 1], proof: vec![], reference_height: 0, proof_suite: 1 };
+        assert_eq!(tx.announce(stake), Queued::Skipped);
+        assert!(!tx.dropped.load(Ordering::SeqCst), "the peer stays connected");
+        assert_eq!(tx.pending.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -5244,6 +5347,26 @@ mod tests {
         assert!(matches!(refused.recv().unwrap(), Msg::Full { .. }), "no second eviction within the interval");
         assert!(refused.recv().is_err(), "then closed");
         assert_eq!(net.peer_count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_silent_connection_evicts_nobody() {
+        let limits = PeerLimits { max_inbound: 2, ..PeerLimits::default() };
+        let (net, addr, dir) = quiet_node("silent", limits);
+        let _first = raw(addr);
+        wait_for("first", || net.peer_count() == 1);
+        let mut second = raw(addr);
+        wait_for("second", || net.peer_count() == 2);
+        let silent = TcpStream::connect(addr).unwrap();
+        wait_for("the silent connection", || net.inbound.lock().unwrap().total == 3);
+        assert_eq!((net.peer_count(), net.inbound.lock().unwrap().settled), (2, 2));
+        drop(silent);
+        wait_for("its slot back", || net.inbound.lock().unwrap().total == 2);
+        // One that shakes hands takes the place of the newer idle peer.
+        let _third = raw(addr);
+        assert!(closed_after(&mut second).is_some());
+        wait_for("two peers again", || net.peer_count() == 2 && net.inbound.lock().unwrap().settled == 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

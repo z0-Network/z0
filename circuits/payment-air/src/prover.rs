@@ -112,6 +112,19 @@ impl Prover {
         crate::suite::decode_vk(&bytes)
     }
 
+    /// The parameters most of the suite's keys have, for an engine that serves several shapes.
+    pub fn common_params(&self) -> Result<openvm_stark_backend::SystemParams, String> {
+        let mut sets: Vec<(openvm_stark_backend::SystemParams, usize)> = vec![];
+        for (shape, _, _) in manifest_entries(&self.keys, &self.manifest_sha3_512)? {
+            let params = crate::params_of(&self.pinned_vk(shape)?, self.mode)?;
+            match sets.iter_mut().find(|(p, _)| *p == params) {
+                Some((_, n)) => *n += 1,
+                None => sets.push((params, 1)),
+            }
+        }
+        sets.into_iter().max_by_key(|(_, n)| *n).map(|(p, _)| p).ok_or_else(|| "the manifest names no shape".into())
+    }
+
     /// The CPU engine of `shape`: the parameters of its pinned key ([`crate::stacked_height_of`]).
     pub fn shape_engine(&self, shape: Shape) -> Result<crate::Engine, String> {
         crate::engine_of(&self.pinned_vk(shape)?, self.mode)
