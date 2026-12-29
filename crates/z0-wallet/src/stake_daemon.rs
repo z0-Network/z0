@@ -1031,7 +1031,8 @@ impl StakingDaemon {
             }
         }
         if changed {
-            p.prune(week.saturating_sub(1));
+            // `week` may be next week, and late claims reach a week back from this one.
+            p.prune(week.saturating_sub(3));
             p.save(&self.wallet_path, &self.key)?;
         }
         Ok(())
