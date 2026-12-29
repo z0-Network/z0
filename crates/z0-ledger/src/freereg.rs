@@ -19,7 +19,7 @@
 //! The entries join the block's registrations after its payments: one a payment of the same
 //! block registers already is skipped. Same map, tree, digest and reorg undo as a paid entry.
 //!
-//! **Weight.** Eight entries of about 1.7 KB a block: at most about 20 MB a day if every slot
+//! **Weight.** Eight entries of about 1.7 KB a block: at most about 40 MB a day if every slot
 //! is filled all day. The work only prices a slot; the cap is what bounds the chain.
 
 use argon2::{Algorithm, Argon2, Params, Version};

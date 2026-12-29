@@ -480,7 +480,7 @@ pub mod rules {
     /// Payment suite forks of main and test: suite 3 from [`FORK_HEIGHT`], suite 2 retired one
     /// payment window later; suite 4 from the height of release 2.0.0 ([`WEEKLY_KEYS_FROM`]),
     /// suite 3 retired one payment window after it; suite 5 from the rules of the 2027 upgrade
-    /// ([`ROWS_HEIGHT`]), suite 4 retired one payment window after it.
+    /// ([`ROWS_HEIGHT`]), suite 4 retired [`ROWS_OVERLAP`] blocks after it.
     pub const PAYMENT_FORKS: &[PaymentForkRule] = match WEEKLY_KEYS_FROM {
         Some(h) => &[
             PaymentForkRule::d2g(FORK_HEIGHT, Some(FORK_HEIGHT + PAYMENT_WINDOW)),
@@ -532,8 +532,7 @@ pub mod rules {
     pub const AUX_LOCK_FREE_PARENTS: bool = false;
 
     /// The parent reward split of main and test (`z0_mining::treasury::split_miner_ppm`):
-    /// from this height the parent miners keep a share that rises every quarter, and equal
-    /// QPoW tips go to the newer Quantus parent (`z0_mining::headers::tie_rank`). It is the
+    /// from this height the parent miners keep a share that rises every quarter. It is the
     /// upgrade height of the emission reset, so both change together.
     pub const SPLIT_HEIGHT: u64 = z0_ledger::z0_core::UPGRADE_HEIGHT;
     pub const PARENT_SPLIT_HEIGHT: Option<u64> = Some(SPLIT_HEIGHT);
