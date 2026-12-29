@@ -161,14 +161,14 @@ Yes. The genesis block issues 1,890,000 Z0 to one output that the code names the
 |---|---:|---:|---|
 | Genesis premine (launch reserve) | 1,890,000 | 3.00% | one output in the genesis block, unlocked |
 | Founders' reward | 2,520,000 | 4.00% | 1,260,000 Z0 to each of two founders, paid per block over heights 1 to 3,153,600 (three years at 30 s): 0.39954338 Z0 per founder per block for the first 2,836,800 blocks, then 0.39954337 Z0. Each output has the reward maturity of 20,160 blocks |
-| Development share | about 3,027,855 | 4.81% | 10% of the base subsidy of every block for the first three years (heights 1 to 3,153,600), then 0 |
-| Staking budget | about 20,408,145 | 32.39% | 30% of the base subsidy of every block, 40% after the first three years, paid only against staking claims. Unclaimed budget is never issued |
+| Development share | about 2,301,950 | 3.65% | 10% of the base subsidy of every block for the first three years (heights 1 to 3,153,600), then 0 |
+| Staking budget | about 21,134,050 | 33.55% | 30% of the base subsidy of every block, 40% after the first three years, paid only against staking claims. Unclaimed budget is never issued |
 | Miners | 35,154,000 | 55.80% | 60% of the base subsidy of every block, plus rounding atoms and fees |
 | Total | 63,000,000 | 100.00% | |
 
-The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 7,437,855 Z0, 11.81% of the cap. `issuance.md` has the schedule by height.
+The three shares of the base subsidy are computed per block with floor rounding and the miner receives the rounding atoms, so the development and staking totals are approximate and the miner total is slightly above the figure shown. The base subsidy is 58,590,000 Z0 in total: 63,000,000 minus the premine and the founders' reward. The premine, the founders' reward and the development share together are about 6,711,950 Z0, 10.65% of the cap. `issuance.md` has the schedule by height.
 
 **How does the block reward change over time?**
-It started at 13.38 Z0 per block and falls by 2% every 87,600 blocks, about once a month at 30 s blocks. At block 72,000 (6 January 2027) the community vote resets it to 8.92 Z0, and from there it falls by 1/75 per interval: 7.70 Z0 after one year and 4.04 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 25.5 years after launch.
+It is 13.38 Z0 per block until block 72,000 (6 January 2027), where the community vote resets it to 8.92 Z0. From there it falls by 1/75 every 87,600 blocks, about once a month at 30 s blocks: 7.70 Z0 after one year and 4.04 Z0 after five. There is no halving. About 19% of the cap exists after one year, 60% after five and 98% after twenty. The last block reward is paid about 25.5 years after launch.
 
 ![z0 block reward and total supply over 30 years](img/emission.svg)
