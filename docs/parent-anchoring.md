@@ -156,7 +156,7 @@ format, difficulty rule, BIP34 or subsidy.
 | 3 | Quantus | QPoW | parent | 25 | 7,200 s | 64 | no | none (the runtime mints the whole reward) |
 | 4 | Litecoin | Scrypt | parent | 3 | 7,200 s | 32 | yes | 50 LTC, halving every 840,000 blocks |
 
-Treasury addresses (100% of each anchor coinbase):
+Treasury addresses (100% of each anchor coinbase, from block 72,000 less the miner share, `parent-chains.md`):
 
 | Chain | Address | Script or account |
 |---|---|---|

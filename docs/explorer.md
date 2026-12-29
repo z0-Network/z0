@@ -102,7 +102,7 @@ With `--history-file` it is a JSON lines file, replayed and compacted at start (
 - **Blocks per algorithm, spacing:** counted from the history over the last 24 h (or the part of it the history covers, which the page then says).
 - **Hashrate and difficulty:** difficulty is the expected number of hashes per block, `2^256 / (target + 1)`; hashrate is the sum of that over an algorithm's blocks divided by the time span. Both need the block target (see below).
 - **APR estimate:** `staking budget per block x blocks per year / eligible weight`. It is what a bond earns if it attests in every epoch at today's subsidy and weight. The page states this.
-- **Reward reduction:** from the emission profile; on mainnet rules -2% every 87,600 blocks, first at height 87,601.
+- **Reward reduction:** from the emission profile; on mainnet rules the reset to 8.92 Z0 at height 72,000, then -1/75 every 87,600 blocks, first at height 159,600.
 - **Treasury address:** the registry script encoded as the parent chain's address (P2PKH, P2SH, P2WPKH, P2WSH for DigiByte and Dogecoin). The script is authoritative; an unknown form is shown as the script only.
 
 ## Pool share

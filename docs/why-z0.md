@@ -55,7 +55,7 @@ The zero-knowledge property of the proofs rests on a masking construction that i
   An attacker strong in one family needs about 3x that family's honest hashrate.
 
 3. Any pool can merge-mine z0 with the open pool software. Block validation contains no signer and no allowlist.
-4. Treasury rule. Consensus requires that 100% of the value of the parent-chain coinbase goes to the z0 treasury address of that chain. The three treasury addresses are fixed in the source and at genesis and are single-key addresses held by the project. A parent-chain miner who seals z0 blocks is paid in Z0 only.
+4. Treasury rule. Consensus requires that 100% of the value of the parent-chain coinbase goes to the z0 treasury address of that chain. From block 72,000 the miner keeps a share of it: 5% at first, rising every quarter, and 100% from block 3,153,601 (`parent-chains.md`). The three treasury addresses are fixed in the source and at genesis and are single-key addresses held by the project. Until block 72,000 a parent-chain miner who seals z0 blocks is paid in Z0 only.
 5. A z0 seal references a recent parent-chain header. The seal hash must meet the z0 target and does not have to be a valid parent block.
 
 ### 4. Final in about 4 minutes, once enough is staked
@@ -143,7 +143,7 @@ Data recorded today can be attacked later. z0 uses the NIST post-quantum standar
 No. They keep mining those chains and add z0 through merged mining. A pool runs a z0 node next to its parent-chain node. For Quantus, a pool needs the patched quantus-node from this repository and the z0 miner (`parent-chains.md`).
 
 **Who gets the parent-chain rewards?**
-For every z0 block, consensus requires the parent-chain coinbase used in the seal to pay 100% of its value to the z0 treasury address of that chain. Miners are paid in Z0. The treasury addresses are single-key addresses held by the project, and the protocol does not constrain how those funds are used.
+For every z0 block, consensus requires the parent-chain coinbase used in the seal to pay 100% of its value to the z0 treasury address of that chain, and miners are paid in Z0. From block 72,000 the miner keeps 5% of the parent reward, a share that rises every quarter and reaches 100% at block 3,153,601. The treasury addresses are single-key addresses held by the project, and the protocol does not constrain how those funds are used.
 
 **How long until a deposit is safe?**
 When the wallet shows `final`: 6 to 10 blocks, about 4 minutes, once at least 10% of the issued supply is staked in at least 16 bonds. Before that, and whenever stakers are offline, the chain runs on proof of work alone and an exchange counts confirmations (`exchanges.md` section 5).

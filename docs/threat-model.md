@@ -61,7 +61,7 @@ For each party: what the code lets it do, and what it cannot do.
 
 ### 4.3 Treasury key holders
 
-1. Three addresses, one per parent chain, receive 100% of the parent-chain coinbase of every anchor used in a z0 seal (`crates/z0-node/src/anchoring.rs`). They are single-key addresses. The DigiByte and Dogecoin keys are ECDSA keys.
+1. Three addresses, one per parent chain, receive 100% of the parent-chain coinbase of every anchor used in a z0 seal (`crates/z0-node/src/anchoring.rs`), and from block 72,000 what the miner share leaves (`parent-chains.md`). They are single-key addresses. The DigiByte and Dogecoin keys are ECDSA keys.
 2. Can: spend those parent-chain funds without any on-chain constraint from z0.
 3. Cannot: affect z0 validity. A lost or stolen treasury key loses the funds and does not stop the chain. The addresses change only with a new release.
 
@@ -87,7 +87,7 @@ For each party: what the code lets it do, and what it cannot do.
 
 1. The released miner uses the project-run pool by default and fetches the pool address, certificate pin and token from the pool website over HTTPS.
 2. Can: withhold or misdirect payouts, since the pool holds miner balances in its own wallet until payout, censor payments in its templates, and, with a large share of a family's hashrate, attack that family's lane.
-3. Cannot: change the block reward rules, and cannot redirect the parent-chain coinbase away from the treasury in a valid z0 block.
+3. Cannot: change the block reward rules, and cannot redirect the treasury's part of the parent-chain coinbase in a valid z0 block.
 4. Any pool can run the same open software. Block validation has no signer and no allowlist.
 
 ### 4.8 Parent chains and their registry
@@ -99,7 +99,7 @@ For each party: what the code lets it do, and what it cannot do.
 ### 4.9 Miners
 
 1. Majority hashrate across the families can reorganise blocks that are not yet final and can censor.
-2. The treasury rule gives DigiByte and Dogecoin miners no parent-chain income while they seal z0 blocks, so the two AuxPoW lanes are expected to have little hashrate compared with their parent chains.
+2. The treasury rule gives DigiByte and Dogecoin miners no parent-chain income while they seal z0 blocks, and only the miner share from block 72,000, so the two AuxPoW lanes are expected to have little hashrate compared with their parent chains.
 3. Cannot: forge payments, steal notes, or exceed the issuance of a block.
 
 ### 4.10 Stakers
