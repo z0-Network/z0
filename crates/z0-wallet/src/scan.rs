@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use sha3::{Digest, Sha3_256, Sha3_512};
 use z0_ledger::issuance::{RewardOpening, RewardRole};
 use z0_relation::PaymentStatement;
 
@@ -168,6 +169,10 @@ pub struct ScanState {
     /// Heights of scanned blocks with payments whose outputs were not trial-decrypted yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undecrypted: Vec<u64>,
+    /// Digest of the payments of each block in `undecrypted` ([`payments_digest`]), as it was
+    /// scanned. Absent for a block marked by an older version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub marked_payments: BTreeMap<u64, String>,
     /// Note commitment (hex) to its nullifier (hex), learned with the keys. Kept across rescans.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nullifiers: BTreeMap<String, String>,
@@ -239,6 +244,20 @@ pub struct ScanState {
     /// it is not finished ([`crate::receive`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_search: Option<SpendSearch>,
+}
+
+/// Digest (hex) of a block's payments, from the statement digests its id binds.
+pub(crate) fn payments_digest(statements: impl Iterator<Item = [u8; 64]>) -> String {
+    let mut h = Sha3_256::new();
+    for d in statements {
+        h.update(d);
+    }
+    hex::encode(h.finalize())
+}
+
+/// [`payments_digest`] of the statements themselves.
+pub(crate) fn statements_digest(statements: &[Vec<u8>]) -> String {
+    payments_digest(statements.iter().map(|raw| Sha3_512::digest(raw).into()))
 }
 
 /// How far a search for spends got: blocks below `next` were searched for the notes `notes`.
@@ -584,6 +603,7 @@ impl ScanState {
         }
         if !b.payment_statements.is_empty() {
             self.undecrypted.push(b.height);
+            self.marked_payments.insert(b.height, statements_digest(&b.payment_statements));
         }
         if !self.rewound.is_empty() {
             // Found again another way (a bond exit, trial decryption).
@@ -701,6 +721,7 @@ impl ScanState {
                     }
                 }
                 self.undecrypted.retain(|h| *h <= height);
+                self.marked_payments.retain(|h, _| *h <= height);
                 if let Some(s) = &mut self.spend_search {
                     s.next = s.next.min(height + 1);
                     s.found.retain(|_, h| *h <= height);
@@ -741,6 +762,7 @@ impl ScanState {
         self.recent.clear();
         self.set_aside(|_| true);
         self.undecrypted.clear();
+        self.marked_payments.clear();
         self.spend_search = None;
         for p in &mut self.pending {
             p.mined_height = None;

@@ -16,6 +16,7 @@ use z0_mining::U320;
 use z0_node::{public_rpc, rpc, Node};
 use z0_wallet::headers::{light_sync, light_sync_until, HeaderChain, LightRules, Server, STALE_TIP_SECS};
 use z0_wallet::node::unwrap_response;
+use z0_wallet::receive::{receive, receive_until};
 use z0_wallet::{KdfParams, NodeRpc, SyncReport, Wallet, WalletError};
 
 fn dir(tag: &str) -> PathBuf {
@@ -727,6 +728,78 @@ impl NodeRpc for Registrar<'_> {
     fn verified(&mut self) -> Option<z0_wallet::headers::Verified<'_>> {
         Some(z0_wallet::headers::Verified { rules: self.rules, servers: vec![] })
     }
+}
+
+/// A public node behind the header checks of light mode.
+struct Checking<'a> {
+    rules: &'a LightRules,
+    node: Public<'a>,
+}
+
+impl NodeRpc for Checking<'_> {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        self.node.call(method, params)
+    }
+
+    fn third_party(&self) -> bool {
+        true
+    }
+
+    fn verified(&mut self) -> Option<z0_wallet::headers::Verified<'_>> {
+        Some(z0_wallet::headers::Verified { rules: self.rules, servers: vec![Server { name: "node".into(), rpc: &mut self.node }] })
+    }
+}
+
+/// Blocks an older wallet marked without their payment digest get it from the header, or are
+/// scanned again when their id is no longer kept.
+#[test]
+fn marks_of_an_older_wallet_are_checked_against_the_header() {
+    let mut w = wallet();
+    let keys = w.unlock(b"light passphrase").unwrap();
+    let node = chain("old-marks", &w, 6, &[2]);
+    let rules = rules_of(&node);
+    sync_with(&mut w, &rules, &mut [("a", &mut honest(&node))]).unwrap();
+    w.scan_mut().undecrypted = vec![3, 5];
+    assert!(w.scan().marked_payments.is_empty());
+
+    let mut old = w.clone();
+    let r = receive(&mut old, &keys, &mut Checking { rules: &rules, node: honest(&node) }).unwrap();
+    assert_eq!((r.blocks, r.left), (2, 0));
+    assert!(old.scan().undecrypted.is_empty() && old.scan().marked_payments.is_empty());
+
+    // A payment the header does not bind.
+    let add = |method: &str, v: &mut Value| {
+        if method == "getblocks" {
+            for b in v["blocks"].as_array_mut().unwrap().iter_mut().filter(|b| b["height"] == 5) {
+                b["payment_statements"] = json!(["00ff"]);
+            }
+        }
+    };
+    let mut old = w.clone();
+    let e = receive(&mut old, &keys, &mut Checking { rules: &rules, node: hostile(&node, add) }).unwrap_err();
+    assert!(e.to_string().contains("block 5 does not have the payments"), "{e}");
+
+    // A header that names other payments does not hash to the scanned id: the block stays marked.
+    let mut old = w.clone();
+    let swap = |method: &str, v: &mut Value| {
+        if method == "getheaders" {
+            for h in v["headers"].as_array_mut().unwrap().iter_mut().filter(|h| h["height"] == 5 || h["id"].is_string()) {
+                h["reward_outputs"].as_array_mut().unwrap().pop();
+            }
+        }
+    };
+    receive(&mut old, &keys, &mut Checking { rules: &rules, node: hostile(&node, swap) }).unwrap();
+    assert_eq!(old.scan().undecrypted, [3, 5]);
+
+    // Too old to check: a step gives way to the sync, which scans the blocks again.
+    let mut old = w.clone();
+    old.scan_mut().recent.drain(..4);
+    let mut again = old.clone();
+    let mut rpc = Checking { rules: &rules, node: honest(&node) };
+    let r = receive_until(&mut old, &keys, &mut rpc, Some(std::time::Instant::now())).unwrap();
+    assert_eq!((r.left, old.scan().cursor().is_none()), (2, true));
+    let r = receive(&mut again, &keys, &mut rpc).unwrap();
+    assert_eq!((r.left, again.scan().cursor().unwrap().height, again.scan().notes.len()), (0, 6, 1));
 }
 
 /// The work of a free registration is bound to a block this wallet checked, where it holds one

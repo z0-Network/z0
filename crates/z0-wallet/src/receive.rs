@@ -28,8 +28,9 @@ use std::time::Instant;
 
 use z0_relation::{NoteOpening, NullifierSecret, PaymentStatement, WalletKeys};
 
+use crate::headers::{get_headers, HeaderItem};
 use crate::node::{get_blocks, node_info, NodeRpc, BATCH};
-use crate::scan::{hex64, Note, NoteRole, ScanBlock, SpendSearch};
+use crate::scan::{hex64, payments_digest, statements_digest, Note, NoteRole, ScanBlock, SpendSearch};
 use crate::send::{rebuild_opening_for, spent_or_pending};
 use crate::subaddress::ViewSet;
 use crate::{Wallet, WalletError};
@@ -96,6 +97,17 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
     }
     let mut report = ReceiveReport::default();
     let known_addresses = wallet.addresses().len();
+    let checked = rpc.verified().is_some_and(|v| v.rules.chain_id == chain);
+    if checked && !bind_marks(wallet, rpc)? {
+        // Marked by an older version too long ago to check: scan again.
+        report.left = wallet.scan().undecrypted.len() as u64;
+        wallet.scan_mut().reset();
+        if until.is_some() {
+            return Ok(report);
+        }
+        report.left = 0;
+        crate::node::sync(wallet, rpc)?;
+    }
     let heights: BTreeSet<u64> = wallet.scan().undecrypted.iter().copied().collect();
     let late = || until.is_some_and(|t| Instant::now() >= t);
     let mut fetched = Vec::new();
@@ -117,6 +129,13 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             // Only blocks still on the chain we scanned; otherwise the next sync rewinds them.
             if wallet.scan().id_at(h) != Some(hex::encode(b.id).as_str()) && wallet.scan().id_at(h).is_some() {
                 continue;
+            }
+            match wallet.scan().marked_payments.get(&h) {
+                Some(d) if *d != statements_digest(&b.payment_statements) => {
+                    return Err(WalletError::Node(format!("the node's block {h} does not have the payments this wallet scanned; use another node")));
+                }
+                None if checked => continue,
+                _ => {}
             }
             report.blocks += 1;
             for raw in &b.payment_statements {
@@ -174,6 +193,7 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
             done.push(h);
         }
         wallet.scan_mut().undecrypted.retain(|h| !done.contains(h));
+        wallet.scan_mut().marked_payments.retain(|h, _| !done.contains(h));
         // Blocks the node could not serve stay marked and do not end the step.
         if windows.peek().is_some() && !done.is_empty() && late() {
             report.left = wallet.scan().undecrypted.len() as u64;
@@ -289,6 +309,32 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         }
     }
     failed.map_or(Ok(report), Err)
+}
+
+/// Give the marked blocks without a payment digest theirs, from headers that hash to the
+/// scanned block ids. False when the id of one is no longer kept.
+fn bind_marks(wallet: &mut Wallet, rpc: &mut dyn NodeRpc) -> Result<bool, WalletError> {
+    let scan = wallet.scan();
+    let bare: BTreeSet<u64> = scan.undecrypted.iter().copied().filter(|h| !scan.marked_payments.contains_key(h)).collect();
+    if bare.iter().any(|h| scan.id_at(*h).is_none()) {
+        return Ok(false);
+    }
+    for (from, to) in fetch_windows(&bare) {
+        let (_, items) = get_headers(rpc, from, to - from + 1)?;
+        for item in items.iter().filter(|i| bare.contains(&i.header.height)) {
+            let h = item.header.height;
+            if wallet.scan().id_at(h) == Some(header_id(item).as_str()) {
+                let digest = payments_digest(item.body.payments.iter().map(|p| p.statement));
+                wallet.scan_mut().marked_payments.insert(h, digest);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The block id (hex) a header and its body digests hash to.
+fn header_id(item: &HeaderItem) -> String {
+    hex::encode(z0_ledger::block_id_of_digest(&item.header.parent, item.header.height, &item.body))
 }
 
 /// Most blocks of one window of [`fetch_windows`].
@@ -465,6 +511,46 @@ mod tests {
         }
         .canonical_bytes()
         .unwrap()
+    }
+
+    /// A payment of `amount` to `to`.
+    fn pay(chain_id: [u8; 32], to: &z0_relation::RecipientCapability, amount: u64) -> Vec<u8> {
+        let note = NoteParameters { chain_id, creation_version: 1, asset_id: NATIVE_ASSET_ID, amount: Amount::from_atomic(amount), serial: [3; 32], policy: NotePolicy::Payment };
+        let opening = NoteOpening::new_recipient(note, to, [4; 32]).unwrap();
+        let c = opening.commitment();
+        let ctx = z0_relation::output_encryption_context(chain_id, 1, [0; 32], 0, &c).unwrap();
+        let (envelope, _) = z0_crypto::seal_for_relation(to.recipient_public_key(), &ctx, &opening.private_opening_bytes()).unwrap();
+        let mut s = PaymentStatement::from_bytes(&spend(chain_id, [9; 64], to)).unwrap();
+        s.outputs = vec![z0_relation::PaymentOutput { commitment: c, envelope }];
+        s.canonical_bytes().unwrap()
+    }
+
+    #[test]
+    fn a_payment_counts_only_when_its_block_was_scanned_with_it() {
+        let pass = b"passphrase!";
+        let w = crate::Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
+        let keys = w.unlock(pass).unwrap();
+        let chain_id = w.chain_id();
+        let me = keys.recipient_capability(chain_id).unwrap();
+        let them = WalletKeys::generate().unwrap().recipient_capability(chain_id).unwrap();
+        let them_b = them.to_bytes();
+        let ours = pay(chain_id, &me, 500);
+        let run = |scanned: Vec<u8>, served: Vec<u8>| {
+            let mut w = w.clone();
+            let mut chain = Vec::new();
+            push_block(&mut chain, chain_id, &them_b, &them_b, vec![]);
+            push_block(&mut chain, chain_id, &them_b, &them_b, vec![scanned]);
+            let mut node = FakeNode { chain_id, blocks: chain, third: true, log: vec![] };
+            crate::node::sync(&mut w, &mut node).unwrap();
+            node.blocks[1].payment_statements = vec![served];
+            let r = receive(&mut w, &keys, &mut node);
+            (r.map(|r| r.received), w.scan().notes.len(), w.scan().undecrypted.clone(), w.scan().marked_payments.len())
+        };
+        let (r, notes, marked, digests) = run(ours.clone(), ours.clone());
+        assert_eq!((r.unwrap(), notes, marked, digests), (500, 1, vec![], 0));
+        let (r, notes, marked, digests) = run(spend(chain_id, [8; 64], &them), ours);
+        assert!(r.unwrap_err().to_string().contains("block 1 does not have the payments"));
+        assert_eq!((notes, marked, digests), (0, vec![1], 1));
     }
 
     #[test]
