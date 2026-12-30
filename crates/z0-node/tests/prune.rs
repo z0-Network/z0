@@ -173,6 +173,50 @@ fn old_blocks_lose_their_proofs_and_keep_everything_else() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store holds two branches of the same heights, both pruned since. Its replay goes from one
+/// to the other and back, over blocks whose proofs are gone.
+#[test]
+fn a_pruned_store_with_two_branches_replays() {
+    let dirs = [dir("branches"), dir("branches-other")];
+    let open = |d: &PathBuf| Mutex::new(Node::open_with_verifier(d, params(), Arc::new(Padded)).unwrap().0);
+    let (node, other) = (open(&dirs[0]), open(&dirs[1]));
+    let grow = |n: &Mutex<Node>, h: u64, tag: u8| {
+        pay(n, tag + h as u8);
+        assert_eq!(mine(n, &template(n, "miner", T0 + 60 * h), T0 + 60 * h), Submitted::Extended);
+    };
+    let copy = |from: &Mutex<Node>, to: &Mutex<Node>, h: u64| {
+        let (_, b) = from.lock().unwrap().best_block_at(h).unwrap();
+        to.lock().unwrap().submit(&b.header, &b.seal, &b.body, T0 + 60 * 20).unwrap()
+    };
+    let main = open(&dir("branches-main"));
+    for h in 1..=2 {
+        grow(&main, h, 0);
+        copy(&main, &other, h);
+        copy(&main, &node, h);
+    }
+    (3..=20).for_each(|h| grow(&main, h, 0));
+    (3..=12).for_each(|h| grow(&other, h, 100));
+    (3..=8).for_each(|h| assert_eq!(copy(&main, &node, h), Submitted::Extended));
+    let back = (3..=12).filter(|&h| copy(&other, &node, h) == Submitted::Reorganized).count();
+    let forth = (9..=20).filter(|&h| copy(&main, &node, h) == Submitted::Reorganized).count();
+    assert_eq!((back, forth), (1, 1));
+
+    let at = |n: &Node| (n.chain().ledger().tip_id(), n.chain().ledger().state_digest());
+    let before = at(&node.lock().unwrap());
+    assert_eq!(before, at(&main.lock().unwrap()));
+    node.lock().unwrap().set_prune_depth(Some(2));
+    assert!(prune::with_floor(18, || prune::run(&node)).unwrap().records >= 16);
+    drop(node);
+    let _ = std::fs::remove_file(dirs[0].join(z0_node::checkpoint::CHECKPOINT_FILE));
+    let (n, report) = Node::open_with_verifier(&dirs[0], params(), Arc::new(Padded)).unwrap();
+    assert_eq!(report.replayed, 30);
+    assert_eq!(at(&n), before);
+    drop((n, other, main));
+    for d in dirs.into_iter().chain([std::env::temp_dir().join(format!("z0node-prune-branches-main-{}", std::process::id()))]) {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// An archive node on a store that was pruned knows from which height it is whole.
 #[test]
 fn an_archive_node_on_a_pruned_store_knows_where_it_is_whole() {

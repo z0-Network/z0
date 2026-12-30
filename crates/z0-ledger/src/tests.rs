@@ -1377,12 +1377,14 @@ fn disconnected_blocks_are_pruned_as_side_blocks() {
 struct Shelf(std::sync::Arc<std::sync::Mutex<(HashMap<BlockId, BlockBody>, bool)>>);
 
 impl BodySource for Shelf {
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)> {
         let s = self.0.lock().unwrap();
         if s.1 {
             return None;
         }
-        s.0.get(id).cloned().map(|b| (b, vec![]))
+        let body = s.0.get(id).cloned()?;
+        let digest = BodyDigest::of(&body, &[]);
+        Some((body, vec![], digest))
     }
 }
 

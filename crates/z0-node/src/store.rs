@@ -604,10 +604,12 @@ pub struct StoreBodies {
 }
 
 impl BodySource for StoreBodies {
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)> {
+    /// A block whose proofs were dropped only during replay, which checks none.
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)> {
         let (_, at) = self.index.get(id)?;
         let reader = BlockReader::new(File::open(&self.path).ok()?);
-        decode_block_body(&reader.read(at).ok()?.body)
+        let b = reader.read_opened(at).ok()?;
+        (!b.stripped || crate::node::replaying()).then_some((b.body, b.stake, b.digest))
     }
 }
 

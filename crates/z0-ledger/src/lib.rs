@@ -280,8 +280,9 @@ pub struct BlockBody {
 /// pin their own program/key material; the ledger never supplies or accepts a verdict.
 /// Where the ledger reads back a block body it dropped from memory ([`Ledger::set_body_source`]).
 pub trait BodySource: Send + Sync {
-    /// The body and stake section of block `id` exactly as accepted; `None` if unavailable.
-    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>)>;
+    /// The body and stake section of block `id` as accepted, with their digest; `None` if
+    /// unavailable. A source may leave out proofs only while the verifiers accept any proof.
+    fn load(&self, id: &BlockId) -> Option<(BlockBody, Vec<StakeTx>, BodyDigest)>;
 }
 
 pub trait PaymentProofVerifier: Send + Sync {
@@ -909,8 +910,7 @@ impl Ledger {
     fn restore_body(&mut self, id: &BlockId) -> Result<(), LedgerError> {
         let Some(b) = self.blocks.get(id).filter(|b| b.held.is_none()) else { return Ok(()) };
         let (parent, height) = (b.parent, b.height);
-        let (body, stake) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
-        let digest = BodyDigest::of(&body, &stake);
+        let (body, stake, digest) = self.bodies.as_ref().and_then(|(s, _)| s.load(id)).ok_or(LedgerError::Internal("block body not available"))?;
         if block_id_of_digest(&parent, height, &digest) != *id {
             return Err(LedgerError::Internal("block body read back does not match its id"));
         }

@@ -1233,7 +1233,7 @@ impl Node {
             by_id.insert(id, header.height, r);
             recent_headers.insert(header.commitment());
             if leaves_error.is_none() {
-                let load = |at: &BlockId| if *at == id { Some(statements.clone()) } else { disk.load(at) };
+                let load = |at: &BlockId| if *at == id { Some(statements.clone()) } else { disk.load(at).map(|(body, stake, _)| (body, stake)) };
                 leaves_error = leaves.update(chain.ledger(), load).err();
             }
             refs.catch_up(chain.ledger(), &by_id).map_err(store_err)?;
