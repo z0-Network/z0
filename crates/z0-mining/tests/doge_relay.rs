@@ -84,6 +84,21 @@ fn real_mainnet_header_with_legacy_parent_coinbase() {
 }
 
 #[test]
+fn a_stored_header_does_not_excuse_a_broken_auxpow() {
+    let c = mainnet_from(6_485_092);
+    let raw = relay_header(6_485_093);
+    let mut warm = store(&c);
+    warm.prevalidate(&c, &raw).unwrap();
+    for at in [80 + 10, 80 + 150, raw.len() - 200, raw.len() - 10] {
+        let mut bad = raw.clone();
+        bad[at] ^= 1;
+        assert_eq!(warm.prevalidate(&c, &bad).map(|_| ()), store(&c).prevalidate(&c, &bad).map(|_| ()), "bit flip at {at}");
+        assert!(warm.prevalidate(&c, &bad).is_err(), "bit flip at {at}");
+    }
+    warm.prevalidate(&c, &raw).unwrap();
+}
+
+#[test]
 fn the_block_that_froze_the_feed_relays_after_it() {
     // Dogecoin 6485095 carries its parent coinbase in segwit serialization. The test network's
     // feed stopped at 6485094 on it ("auxpow: WitnessSerializedCoinbase").

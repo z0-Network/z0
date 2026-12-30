@@ -617,7 +617,7 @@ impl RelayStore {
     /// parent; inserts it on success.
     fn validate_insert(&mut self, chain: &AnchorChain, h: &ParsedHeader, raw: &[u8]) -> Result<(), RelayError> {
         if self.get(chain.id, &h.hash).is_some() {
-            return Ok(());
+            return check_unhashed(chain.format, h, raw);
         }
         let parent = self.get(chain.id, &h.prev).ok_or(RelayError::UnknownPrev)?.clone();
         if chain.format == HeaderFormat::QuantusSubstrate {
@@ -707,6 +707,18 @@ fn mul_mod256(a: U320, b: U320) -> U320 {
         le[8 * i..8 * i + 8].copy_from_slice(&l.to_le_bytes());
     }
     U320::from_le_bytes(&le)
+}
+
+/// The parts of a relay encoding that the header hash does not cover: the AuxPoW of a Dogecoin
+/// header, the read proof of a Quantus header. Every copy of a header is held to them, also
+/// when the store has the header already, so a block is judged the same on every node.
+fn check_unhashed(format: HeaderFormat, h: &ParsedHeader, raw: &[u8]) -> Result<(), RelayError> {
+    match format {
+        HeaderFormat::Bitcoin80(_) | HeaderFormat::DgbMultiAlgo { .. } => Ok(()),
+        HeaderFormat::DogeAuxPow => check_header_pow(format, h, &compact_to_target(h.bits).ok_or(RelayError::BadTarget)?),
+        // The work was checked when the header was stored, and the hash covers it.
+        HeaderFormat::QuantusSubstrate => z0_qpow::relay::verify(raw, z0_qpow::relay::U512::one()).map(|_| ()).map_err(|_| RelayError::BadState),
+    }
 }
 
 /// Proof of work of a relayed header at `target` (its own chain's rules).

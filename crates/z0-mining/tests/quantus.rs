@@ -167,6 +167,9 @@ fn qpow_seal_anchored_on_a_relayed_quantus_tip() {
     let mut bad = h1.clone();
     bad.proof = case("absent").1;
     assert_eq!(err(mine(&mut c, vec![RelayBatch { chain: QTC, headers: vec![bad.to_bytes()] }], bad.hash(), CP_NUMBER as u32 + 2, preimage, true)), AnchorError::Relay(RelayError::BadState));
+    // Nor does it pass once the store has the header with its real proof.
+    c.prevalidate_relay(QTC, &h1.to_bytes()).unwrap();
+    assert_eq!(err(mine(&mut c, vec![RelayBatch { chain: QTC, headers: vec![bad.to_bytes()] }], bad.hash(), CP_NUMBER as u32 + 2, preimage, true)), AnchorError::Relay(RelayError::BadState));
     // Wrong number, or a rewards preimage paying someone else.
     assert_eq!(err(mine(&mut c, batch.clone(), tip, CP_NUMBER as u32 + 3, preimage, true)), AnchorError::ParentVersion);
     assert!(matches!(err(mine(&mut c, batch.clone(), tip, CP_NUMBER as u32 + 2, [0x11; 32], true)), AnchorError::Underpaid { .. }));
