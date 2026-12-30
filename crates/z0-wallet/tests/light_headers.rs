@@ -708,7 +708,7 @@ struct Registrar<'a> {
 impl NodeRpc for Registrar<'_> {
     fn call(&mut self, method: &str, _: Value) -> Result<Value, WalletError> {
         Ok(match method {
-            "resolveaddress" => json!({"found": false}),
+            "getregistrybucket" => json!({"entries": []}),
             "getfreeregistration" => json!({
                 "active_next": true, "activation_height": 1, "memory_kib": 8, "target": (u64::MAX / 4).to_string(),
                 "anchor_height": self.anchor.0, "anchor_id": self.anchor.1,

@@ -94,7 +94,7 @@ pub fn free_register_checked(
     tried: &mut dyn FnMut(u64, u64),
 ) -> Result<Option<String>, WalletError> {
     let handle = z0_relation::registry_handle(chain_id, capability);
-    let v = rpc.call("resolveaddress", json!({ "handle": hex::encode(handle) }))?;
+    let v = crate::send::registry_entry(rpc, &handle)?;
     if v.get("found").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }

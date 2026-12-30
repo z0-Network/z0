@@ -326,8 +326,30 @@ pub fn resolve_address(rpc: &mut dyn NodeRpc, book: &crate::AddressBook, chain_i
 pub fn resolve_short_address(rpc: &mut dyn NodeRpc, chain_id: [u8; 32], text: &str) -> Result<(Vec<u8>, [u8; 4]), WalletError> {
     let t = text.trim();
     let short = crate::address::short::ShortAddress::decode(t, &chain_id)?;
-    let v = rpc.call("resolveaddress", json!({ "address": t }))?;
+    let v = registry_entry(rpc, &short.handle)?;
     short_recipient_from_entry(&short, chain_id, t, &v)
+}
+
+/// The registry's entry for `handle`, as `resolveaddress` answers it. A public node is asked
+/// for every entry that shares the first 12 bits, so it does not see which one is meant.
+pub fn registry_entry(rpc: &mut dyn NodeRpc, handle: &[u8; 32]) -> Result<Value, WalletError> {
+    let text = hex::encode(handle);
+    if !rpc.third_party() {
+        return rpc.call("resolveaddress", json!({ "handle": text }));
+    }
+    let bucket = u16::from(handle[0]) << 4 | u16::from(handle[1] >> 4);
+    let v = rpc.call("getregistrybucket", json!({ "bucket": bucket }))?;
+    let entries = v.get("entries").and_then(Value::as_array).ok_or_else(|| WalletError::Format("node: getregistrybucket answer".into()))?;
+    let Some(mut entry) = entries.iter().find(|e| e.get("handle").and_then(Value::as_str) == Some(text.as_str())).cloned() else {
+        return Ok(json!({"found": false}));
+    };
+    entry["found"] = json!(true);
+    Ok(entry)
+}
+
+/// [`registry_entry`] of this wallet's own capability.
+pub fn own_registry_entry(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<Value, WalletError> {
+    registry_entry(rpc, &z0_relation::registry_handle(&wallet.chain_id(), wallet.capability()))
 }
 
 /// Check the same registry reply for a transfer and for payment-address validation.
@@ -446,8 +468,7 @@ fn registration_burn(wallet: &Wallet, info: &NodeInfo, opts: &SendOptions) -> Re
 /// Whether this wallet's capability is in the node's address registry (`resolveaddress` on
 /// its handle; mined, final or not).
 pub fn is_registered(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<bool, WalletError> {
-    let handle = z0_relation::registry_handle(&wallet.chain_id(), wallet.capability());
-    let v = rpc.call("resolveaddress", json!({ "handle": hex::encode(handle) }))?;
+    let v = own_registry_entry(wallet, rpc)?;
     Ok(v.get("found").and_then(Value::as_bool) == Some(true))
 }
 
@@ -531,8 +552,7 @@ pub fn short_address_state(wallet: &Wallet, rpc: &mut dyn NodeRpc) -> Result<Sho
     if registry_burn(wallet, &info)?.is_none() {
         return Ok(ShortState::Unsupported);
     }
-    let handle = z0_relation::registry_handle(&wallet.chain_id(), wallet.capability());
-    let v = rpc.call("resolveaddress", json!({ "handle": hex::encode(handle) }))?;
+    let v = own_registry_entry(wallet, rpc)?;
     let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
     if !flag("found") {
         return Ok(ShortState::NotRegistered);
@@ -1689,6 +1709,39 @@ mod tests {
         // A registry answer for someone else is refused.
         let mut liar = Resolving(json!({}), json!({"found": true, "final": true, "capability": me.capability_hex()}));
         assert!(resolve_address(&mut liar, &book, chain, "Exchange").is_err());
+    }
+
+    /// A public node: one registry bucket, and the requests it saw.
+    struct Bucket(Vec<Value>, Vec<String>);
+
+    impl NodeRpc for Bucket {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            self.1.push(format!("{method} {params}"));
+            Ok(json!({ "entries": self.0 }))
+        }
+
+        fn third_party(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_public_node_is_asked_for_a_bucket_not_for_the_address() {
+        let shop = v3_wallet("z0-test");
+        let chain = shop.chain_id();
+        let handle = z0_relation::registry_handle(&chain, shop.capability());
+        let short = crate::address::short::ShortAddress::of_capability(&chain, shop.capability()).encode(&chain);
+        let entry = json!({"handle": hex::encode(handle), "capability": shop.capability_hex(), "settled": true, "final": true});
+        let other = json!({"handle": "ab".repeat(32), "capability": "00", "settled": true, "final": true});
+        let mut node = Bucket(vec![other.clone(), entry], vec![]);
+        assert_eq!(resolve_short_address(&mut node, chain, &short).unwrap().0, shop.capability());
+        assert!(is_registered(&shop, &mut node).unwrap());
+        let want = format!("getregistrybucket {}", json!({"bucket": u16::from_str_radix(&hex::encode(handle)[..3], 16).unwrap()}));
+        assert_eq!(node.1, [want.clone(), want]);
+        assert!(resolve_short_address(&mut Bucket(vec![other], vec![]), chain, &short).unwrap_err().to_string().contains("not registered"));
+        // An entry under the right handle with another capability is refused.
+        let forged = json!({"handle": hex::encode(handle), "capability": v3_wallet("z0-test").capability_hex(), "settled": true});
+        assert!(resolve_short_address(&mut Bucket(vec![forged], vec![]), chain, &short).unwrap_err().to_string().contains("does not hash"));
     }
 
     #[test]
