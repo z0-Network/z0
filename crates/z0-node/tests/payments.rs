@@ -790,7 +790,7 @@ fn a_payment_is_announced_to_a_peer_that_asked_for_it_and_pushed_to_an_older_one
     let next = |c: &mut PeerConn| loop {
         match c.recv().expect("a message") {
             Msg::Hello { .. } | Msg::Rules { .. } => continue,
-            Msg::GetBlock { block } if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block == TX_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
+            Msg::GetBlock { block } if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block == TX_SIGNAL || block == z0_node::p2p::CHAIN_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
             m => return m,
         }
     };
@@ -854,7 +854,7 @@ fn a_peer_sending_invalid_payment_proofs_is_dropped_and_banned() {
         loop {
             match c.recv() {
                 Ok(Msg::Hello { .. }) => continue,
-                Ok(Msg::GetBlock { block }) if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block == z0_node::p2p::TX_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
+                Ok(Msg::GetBlock { block }) if block == z0_node::p2p::ADDR_SIGNAL || block == z0_node::p2p::EPOCH_SIGNAL || block == z0_node::p2p::TX_SIGNAL || block == z0_node::p2p::CHAIN_SIGNAL || block[..56] == z0_node::p2p::DIGEST_SIGNAL[..56] => continue,
                 Ok(m) => panic!("unexpected {m:?}"),
                 Err(e) => return !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
             }

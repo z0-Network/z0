@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use z0_mining::parents::ProofFamily;
 use z0_mining::treasury::TreasuryParams;
 use z0_mining::Seal;
-use z0_node::p2p::{Msg, Network, PeerConn, PeerLimits, PeerTarget, WireBlock, SERVED_PATIENCE};
+use z0_node::p2p::{digest_signal, Msg, Network, PeerConn, PeerLimits, PeerTarget, WireBlock, ADDR_SIGNAL, CHAIN_SIGNAL, SERVED_PATIENCE};
 use z0_node::transport::Identity;
 use z0_node::store::StoredBlock;
 use z0_node::{NetworkParams, Node};
@@ -78,6 +78,71 @@ fn fresh_node_syncs_and_blocks_relay_across_a_line() {
     wait_for("c to sync", || tip(&c) == tip(&a));
     mine(&a, &net_a, t0 + 20, 20);
     wait_for("relay A -> B -> C", || tip(&c).0 == 7 && tip(&c) == tip(&a));
+}
+
+/// A peer that answers `GetBlocks` with one block at a time, as peers do when blocks are
+/// large. `chain`: it also names the ids of its chain. Counts the blocks it sent.
+fn one_block_peer(addr: std::net::SocketAddr, hello: Msg, blocks: Vec<([u8; 64], StoredBlock)>, chain: bool) -> Arc<Mutex<Vec<usize>>> {
+    let genesis = match &hello {
+        Msg::Hello { genesis, .. } => *genesis,
+        _ => unreachable!(),
+    };
+    let mut c = raw_peer(addr, &[hello, Msg::GetBlock { block: ADDR_SIGNAL }, Msg::GetBlock { block: digest_signal(0) }]);
+    if chain {
+        c.send(&Msg::GetBlock { block: CHAIN_SIGNAL }).unwrap();
+    }
+    let sent = Arc::new(Mutex::new(vec![]));
+    let count = sent.clone();
+    std::thread::spawn(move || {
+        while let Ok(m) = c.recv() {
+            let next = |locator: &[[u8; 64]]| locator.iter().find_map(|l| blocks.iter().position(|(id, _)| id == l).map(|i| i + 1)).unwrap_or(0);
+            let answer = match m {
+                Msg::GetChain { locator } => {
+                    let i = next(&locator);
+                    Msg::Chain { from: if i == 0 { genesis } else { blocks[i - 1].0 }, ids: blocks[i..].iter().map(|(id, _)| *id).collect() }
+                }
+                Msg::GetBlocks { locator } => {
+                    let i = next(&locator);
+                    let found: Vec<WireBlock> = blocks.get(i).map(|(_, b)| b.clone().into()).into_iter().collect();
+                    std::thread::sleep(Duration::from_millis(20));
+                    count.lock().unwrap().push(i);
+                    Msg::Blocks { more: i + 1 < blocks.len(), blocks: found }
+                }
+                _ => continue,
+            };
+            if c.send(&answer).is_err() {
+                break;
+            }
+        }
+    });
+    sent
+}
+
+#[test]
+fn a_node_far_behind_takes_different_blocks_from_several_peers() {
+    let (a, net_a, _) = node("many-a");
+    let t0 = now();
+    let blocks: Vec<_> = (1..=24u8)
+        .map(|i| {
+            let b = mine(&a, &net_a, t0 + u64::from(i), i);
+            (tip(&a).1, b)
+        })
+        .collect();
+    let hello = {
+        let n = a.lock().unwrap();
+        Msg::Hello { network: n.params().network.clone(), genesis: n.chain().ledger().genesis_id(), height: n.height() }
+    };
+    let (b, net_b, _) = node("many-b");
+    // A node that keeps its proofs takes whole blocks below the checkpoint too.
+    b.lock().unwrap().set_prune_depth(None);
+    let addr = net_b.listen("127.0.0.1:0").unwrap();
+    // Only one peer names the chain; the others speak what earlier releases speak.
+    let peers: Vec<_> = [true, false, false].into_iter().map(|chain| one_block_peer(addr, hello.clone(), blocks.clone(), chain)).collect();
+    wait_for("b to sync from its peers", || tip(&b) == tip(&a));
+    let sent: Vec<Vec<usize>> = peers.iter().map(|p| p.lock().unwrap().clone()).collect();
+    assert!(sent.iter().all(|s| s.len() >= 4), "{sent:?}");
+    let total: usize = sent.iter().map(Vec::len).sum();
+    assert!(total <= 24 + 8, "blocks asked for twice: {sent:?}");
 }
 
 #[test]

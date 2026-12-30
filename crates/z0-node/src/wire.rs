@@ -56,6 +56,8 @@ const EPOCH_ROOT: u8 = 23;
 const GET_ROOT_BLOCKS: u8 = 24;
 const HAVE_TX: u8 = 25;
 const GET_TX: u8 = 26;
+const GET_CHAIN: u8 = 27;
+const CHAIN: u8 = 28;
 /// Transaction ids in one `HaveTx` or `GetTx`.
 pub const MAX_TX_IDS: usize = 256;
 
@@ -350,6 +352,17 @@ pub fn encode(m: &Msg) -> Vec<u8> {
                 w.raw(id);
             }
         }
+        Msg::GetChain { locator } => {
+            w.u8(GET_CHAIN);
+            w.count(locator.len());
+            locator.iter().for_each(|k| w.raw(k));
+        }
+        Msg::Chain { from, ids } => {
+            w.u8(CHAIN);
+            w.raw(from);
+            w.count(ids.len());
+            ids.iter().for_each(|k| w.raw(k));
+        }
     }
     w.0
 }
@@ -412,6 +425,8 @@ pub fn encoded_len(m: &Msg) -> usize {
         Msg::EpochRoot { package, .. } => 8 + 4 + package.len(),
         Msg::GetRootBlocks { locator, .. } => 8 + 4 + 64 * locator.len(),
         Msg::HaveTx { ids } | Msg::GetTx { ids } => 4 + 65 * ids.len(),
+        Msg::GetChain { locator } => 4 + 64 * locator.len(),
+        Msg::Chain { ids, .. } => 64 + 4 + 64 * ids.len(),
     }
 }
 
@@ -489,6 +504,8 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Malformed> {
                 Msg::GetTx { ids }
             }
         }
+        GET_CHAIN => Msg::GetChain { locator: r.list(MAX_LOCATOR, 64, "locator", |r| r.key("locator"))? },
+        CHAIN => Msg::Chain { from: r.key("block")?, ids: r.list(crate::download::MAX_CHAIN, 64, "block ids", |r| r.key("block id"))? },
         _ => return Err(UNKNOWN_TAG),
     };
     if !r.0.is_empty() {
@@ -557,6 +574,9 @@ mod tests {
             Msg::HaveTx { ids: vec![(0, [13; 64]), (1, [14; 64])] },
             Msg::GetTx { ids: vec![(1, [14; 64])] },
             Msg::GetTx { ids: vec![] },
+            Msg::GetChain { locator: vec![[15; 64]; 2] },
+            Msg::Chain { from: [16; 64], ids: vec![[17; 64], [18; 64]] },
+            Msg::Chain { from: [16; 64], ids: vec![] },
         ]
     }
 
@@ -612,6 +632,7 @@ mod tests {
         over(Msg::GetBlocks { locator: vec![[0; 64]; MAX_LOCATOR + 1] }, "locator");
         over(Msg::GetBlockTxs { block: [0; 64], indexes: vec![0; MAX_TXS + 1] }, "indexes");
         over(Msg::HaveTx { ids: vec![(0, [0; 64]); MAX_TX_IDS + 1] }, "transaction ids");
+        over(Msg::Chain { from: [0; 64], ids: vec![[0; 64]; crate::download::MAX_CHAIN + 1] }, "block ids");
         over(Msg::Blocks { blocks: vec![WireBlock { header: vec![], seal: vec![], body: vec![] }; BATCH + 1], more: false }, "blocks");
         let compact = |payments: usize, stake: usize| {
             Msg::CompactBlock(Compact { header: vec![], seal: vec![], rewards: vec![], payments: vec![[0; 8]; payments], stake: vec![[0; 8]; stake], prefilled: vec![], aggregate: None })
@@ -626,7 +647,7 @@ mod tests {
     fn unknown_tags_bad_bools_and_bad_text_are_refused() {
         assert_eq!(decode(&[]), Err(Malformed("tag")));
         assert_eq!(decode(&[0]), Err(Malformed("unknown tag")));
-        assert_eq!(decode(&[27]), Err(UNKNOWN_TAG));
+        assert_eq!(decode(&[29]), Err(UNKNOWN_TAG));
         assert_eq!(decode(&[[DIGEST_BLOCKS, 0, 0, 0, 0, 1, 2].as_slice(), &[0; 12]].concat()), Err(Malformed("digest form")));
         let many = Msg::Addr { addrs: vec![PeerAddr { addr: "8.8.8.8:1".parse().unwrap(), seen: 0 }; MAX_ADDRS + 1] };
         assert_eq!(decode(&encode(&many)), Err(Malformed("addresses")));

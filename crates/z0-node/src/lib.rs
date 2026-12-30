@@ -39,6 +39,7 @@ pub mod compact;
 pub mod conflict;
 pub mod config;
 pub mod dandelion;
+pub mod download;
 #[cfg(feature = "pqzk")]
 pub mod epoch_mixed;
 #[cfg(feature = "pqzk")]
