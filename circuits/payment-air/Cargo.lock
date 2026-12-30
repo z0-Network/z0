@@ -1848,11 +1848,11 @@ dependencies = [
 
 [[package]]
 name = "z0-core"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "z0-crypto"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes-gcm",
  "getrandom",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "z0-relation"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "getrandom",
  "sha3",
