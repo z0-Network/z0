@@ -5,6 +5,23 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-30
+
+Faster sync. No consensus change: 3.0.0 and 3.0.1 follow the same chain. Recommended for pools
+and exchanges.
+
+### Changed
+
+- P2P: a node that is behind downloads different blocks from several peers at once and connects
+  them in order. The block the chain waits for is asked of a second peer after 15 s, and a peer
+  that sends nothing for 120 s is left out. Blocks come from peers of any release; the list of
+  block ids comes from a peer on 3.0.1.
+- Node: the payment proofs of downloaded blocks are checked on several threads before the blocks
+  are connected.
+- Node: the ids of main chain blocks 1 to 53,000 ship as checkpoints.
+- Node: updated header check for the parent chain relay.
+- Desktop wallet: the chain snapshot of a new wallet reaches block 53,000.
+
 ## [3.0.0] - 2026-12-30
 
 The 3.0.0 Hard Fork: a network upgrade in three steps, for the node and the desktop wallet
