@@ -5517,7 +5517,10 @@ mod tests {
     /// How long until the node closes `c` (at most 10 s), reading past what it sends.
     fn closed_after(c: &mut PeerConn) -> Option<Duration> {
         let start = Instant::now();
-        c.stream().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // macOS refuses the option on a socket the peer has closed.
+        if c.stream().set_read_timeout(Some(Duration::from_secs(10))).is_err() {
+            return Some(start.elapsed());
+        }
         loop {
             match c.recv() {
                 Ok(_) => continue,
