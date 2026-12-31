@@ -5,6 +5,35 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-31
+
+Desktop wallet update. No consensus change: 3.0.0, 3.0.1 and 3.0.2 follow the same chain.
+
+### Changed
+
+- P2P: a node stays connected to one of its seeds and goes on to the next when it is let go.
+- P2P: a node that is far behind and gains too little, not only one whose tip stands still, drops
+  the peers that gave it no blocks and holds a second seed until it has caught up.
+- Node: the ids of main chain blocks 1 to 56,400 ship as checkpoints. A node below that height
+  takes the blocks without their payment proofs from peers on 3.0.2, about a fortieth of the size.
+- Desktop wallet: the chain snapshot of a new wallet reaches block 56,400.
+- P2P: address book peers without a free slot are logged once in ten minutes.
+- Node: a checkpoint written by 3.0.1 is read, so the update replays no blocks.
+- Desktop wallet: a built-in node that is behind and gets no blocks for five minutes is shown as
+  such, and the wallet uses the public nodes until it has caught up, also when it was in use.
+- Desktop wallet: the balance page says "Node offline" when the node cannot be reached.
+
+### Fixed
+
+- Desktop wallet: on Windows the wallet could close by itself after its window was hidden. Screen
+  reader support is off on Windows.
+- Desktop wallet: recovering stakes from the 24 words is faster, and stakes are listed once their
+  keys are written. A search that failed is logged and repeated, and "Sync now" searches all
+  stakes again.
+- Desktop wallet: staking files left by another wallet file of the same name are renamed and made
+  again. Staking stopped there with "staking file does not open with this wallet's keystore key".
+  A wallet with stakes scans the chain again once after that.
+
 ## [3.0.1] - 2026-12-30
 
 Faster sync. No consensus change: 3.0.0 and 3.0.1 follow the same chain. Recommended for pools
