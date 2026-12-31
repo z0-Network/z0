@@ -468,6 +468,8 @@ pub struct Discovery {
     /// Learn addresses and dial peers from the book.
     pub enabled: bool,
     pub target_outbound: usize,
+    /// Outbound peers of a node in step with the chain; the others are let go.
+    pub settled_outbound: usize,
     pub advertise: Advertise,
     /// Accept addresses that are not publicly routable (local test networks).
     pub local: bool,
@@ -491,6 +493,7 @@ impl Default for Discovery {
         Self {
             enabled: true,
             target_outbound: 8,
+            settled_outbound: 8,
             advertise: Advertise::Off,
             local: false,
             external_port: None,
@@ -2848,7 +2851,10 @@ impl Network {
             used
         };
 
-        if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING && fds::room_for_outbound() {
+        let best = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.tx.height()).max().unwrap_or(0);
+        let syncing = best > lock_node(&self.node).height() + BEHIND_BLOCKS;
+        let target = if syncing || stuck { d.target_outbound } else { d.settled_outbound.min(d.target_outbound) };
+        if discovered + dialing.len() < target && dialing.len() < MAX_DIALING && fds::room_for_outbound() {
             let pick = {
                 let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
                 let anchor = (!st.anchors_done).then(|| book.anchors.iter().copied().find(|a| !skip(a) && !used.contains(&book.group(a)))).flatten();
@@ -2931,10 +2937,6 @@ impl Network {
                 }
             }
         }
-        let syncing = !seeds_up.is_empty() && {
-            let best = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.tx.height()).max().unwrap_or(0);
-            best > lock_node(&self.node).height() + BEHIND_BLOCKS
-        };
         if fixed + seeds_up.len() > SEEDS_HELD && !stuck && !syncing && discovered > 0 {
             let extra = &seeds_up[SEEDS_HELD.saturating_sub(fixed).min(seeds_up.len())..];
             for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| extra.contains(&p.info.id)) {
@@ -2944,11 +2946,21 @@ impl Network {
             }
         }
 
+        // In step with the chain: leave the slots of the peers least useful so far to others.
+        if discovered > target {
+            let mut spare: Vec<_> = book_peers().collect();
+            spare.sort_by_key(|(_, since, useful)| (*useful, std::cmp::Reverse(*since)));
+            let spare: Vec<PeerId> = spare.iter().take(discovered - target).map(|(i, _, _)| i.id).collect();
+            for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| spare.contains(&p.info.id)) {
+                p.tx.disconnect();
+            }
+        }
+
         // Rotate a peer that gave nothing new for `stall` while another one did.
         if st.last_rotate.is_none_or(|t| now.duration_since(t) >= d.rotate_every) {
             st.last_rotate = Some(now);
             let fresh = |u: &Option<Instant>| u.is_some_and(|u| now.duration_since(u) < d.stall);
-            if discovered >= d.target_outbound && peers.iter().any(|(_, _, u)| fresh(u)) {
+            if discovered >= target && peers.iter().any(|(_, _, u)| fresh(u)) {
                 let victim = peers
                     .iter()
                     .filter(|(i, since, u)| i.kind == PeerKind::Discovered && now.duration_since(*since) >= d.stall && !fresh(u))

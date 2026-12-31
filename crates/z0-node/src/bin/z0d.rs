@@ -2,7 +2,7 @@
 //! Usage: z0d [--network main|test|dev] [--proxy host:port] [--public-rpc addr:port
 //!            [--public-rpc-trust-proxy] [--public-rpc-max-request-mib N] [--public-rpc-rate R]]
 //!            [--max-inbound N] [--min-relay-fee ATOMS_PER_MIB]
-//!            [--seed host:port ...] [--no-discovery] [--outbound N]
+//!            [--seed host:port ...] [--no-discovery] [--outbound N] [--outbound-settled N]
 //!            [--advertise auto|off|host:port] [--upnp] [--archive | --prune-depth N]
 //!            [--voter host:port [--voter-listen addr:port] [--voter-setup FILE]]
 //!            [--epoch-roots [--epoch-threads N] [--epoch-force]]
@@ -73,7 +73,8 @@
 //! Discovery (`z0_node::p2p`): z0d learns peer addresses from its peers, keeps them in
 //! `<data_dir>/peers.txt` and holds `--outbound` (default 8) outbound peers from them, one per
 //! network group. `peer` arguments stay connected always; of the `--seed` peers one
-//! is held at a time. `--no-discovery` keeps only the configured
+//! is held at a time. `--outbound-settled` lets a node in step with the chain keep fewer.
+//! `--no-discovery` keeps only the configured
 //! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
@@ -417,6 +418,9 @@ fn main() {
         } else if a == "--outbound" || a.starts_with("--outbound=") {
             let v = a.strip_prefix("--outbound=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
             net_args.outbound = Some(v.parse().ok().filter(|n| (1..=32).contains(n)).unwrap_or_else(|| fail("--outbound needs 1..=32".into())));
+        } else if a == "--outbound-settled" || a.starts_with("--outbound-settled=") {
+            let v = a.strip_prefix("--outbound-settled=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default());
+            net_args.outbound_settled = Some(v.parse().ok().filter(|n| (1..=32).contains(n)).unwrap_or_else(|| fail("--outbound-settled needs 1..=32".into())));
         } else if a == "--advertise" || a.starts_with("--advertise=") {
             net_args.advertise = Some(a.strip_prefix("--advertise=").map(str::to_string).unwrap_or_else(|| raw.next().unwrap_or_default()));
         } else if a == "--voter" || a.starts_with("--voter=") {
@@ -679,6 +683,7 @@ fn main() {
     if let Some(n) = net_args.outbound.or(config.outbound) {
         discovery.target_outbound = n.clamp(1, 32);
     }
+    discovery.settled_outbound = net_args.outbound_settled.unwrap_or(discovery.target_outbound);
     // Behind a proxy nothing is advertised, and a name given is not even looked up.
     let advertise = net_args.advertise.or(config.advertise.clone());
     if proxied && advertise.as_deref().is_some_and(|a| a != "off" && a != "auto") {
@@ -779,6 +784,7 @@ struct NetArgs {
     no_discovery: bool,
     upnp: bool,
     outbound: Option<usize>,
+    outbound_settled: Option<usize>,
     advertise: Option<String>,
     archive: bool,
     prune_depth: Option<u64>,

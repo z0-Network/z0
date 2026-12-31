@@ -241,6 +241,8 @@ fn a_node_with_a_stuck_tip_asks_a_second_seed() {
     wallet.net.set_discovery(Discovery { stale_tip: Duration::from_secs(600), ..wallet.net.discovery() });
     wait_for("the second seed to be let go", 30, || wallet.kinds(PeerKind::Seed) == 1);
 
+    // The seeds may have learned its address as well.
+    second.net.shutdown();
     let fresh = peer("back-fresh", PeerLimits::default(), false);
     fresh.net.discover(vec![seed.target()]);
     wait_for("the fresh wallet to dial the three", 30, || fresh.kinds(PeerKind::Discovered) == 3);
@@ -249,6 +251,31 @@ fn a_node_with_a_stuck_tip_asks_a_second_seed() {
     }
     wait_for("the fresh wallet to be left with the seed", 30, || fresh.kinds(PeerKind::Discovered) == 0 && fresh.kinds(PeerKind::Seed) == 1);
     for p in others.iter().chain([&seed, &second, &wallet, &fresh]) {
+        p.net.shutdown();
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+}
+
+#[test]
+fn a_node_in_step_lets_spare_outbound_peers_go_and_keeps_its_seed() {
+    let seed = peer("spare-seed", PeerLimits::default(), true);
+    let others: Vec<Peer> = ["sa", "sb", "sc"].iter().map(|t| peer(t, PeerLimits::default(), true)).collect();
+    for o in &others {
+        o.net.discover(vec![seed.target()]);
+    }
+    wait_for("the seed to learn the three public nodes", 30, || seed.net.address_count() >= 3);
+    let wallet = peer("spare-wallet", PeerLimits::default(), false);
+    wallet.net.discover(vec![seed.target()]);
+    wait_for("the wallet to dial the three", 30, || wallet.kinds(PeerKind::Discovered) == 3);
+
+    wallet.net.set_discovery(Discovery { settled_outbound: 1, ..wallet.net.discovery() });
+    wait_for("two of them to be let go", 30, || wallet.kinds(PeerKind::Discovered) == 1);
+    for i in 0..3 {
+        mine(&seed, now() + i, 90 + i as u8);
+    }
+    wait_for("the wallet to follow the chain", 30, || tip(&wallet) == tip(&seed));
+    assert_eq!((wallet.kinds(PeerKind::Discovered), wallet.kinds(PeerKind::Seed)), (1, 1));
+    for p in others.iter().chain([&seed, &wallet]) {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
