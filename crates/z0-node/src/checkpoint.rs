@@ -1,12 +1,12 @@
 //! Node checkpoints: the replayed state, written every [`CHECKPOINT_EVERY`] blocks and after
 //! a replay, so that opening replays only the blocks stored after it.
 //!
-//! File `checkpoint.z0`: magic, the binding (this build and the network parameters), the
+//! File `checkpoint.z0`: magic, the binding (state release and network parameters), the
 //! payload length, the payload and its SHA3-512. It is written to a temporary file, synced
 //! and renamed over the old one after the block store and the archive files are synced, so
-//! the lengths it records are always on disk. Anything that does not match (another build or
-//! network, a bad checksum, a state that fails the ledger's own checks) is ignored and the
-//! whole block store is replayed instead.
+//! the lengths it records are always on disk. Anything that does not match (another state
+//! release or network, a bad checksum, a state that fails the ledger's own checks) is ignored
+//! and the whole block store is replayed instead.
 //!
 //! A node takes the parts of a checkpoint under its lock and may write them after releasing
 //! it ([`Due`], [`Writer`]); a checkpoint taken earlier never replaces a later one.
@@ -42,11 +42,15 @@ pub struct NodeParts {
 
 z0_ledger::snap_struct!(NodeParts { store_end, last_time, refs, blocks, leaves, chain });
 
-/// What a checkpoint is bound to: this build and the network's parameters.
+/// The release that last changed the chain rules or the stored state. Raise it with either, and
+/// the block store is replayed once.
+const STATE_RELEASE: &str = "3.0.1";
+
+/// What a checkpoint is bound to: the state's release and the network's parameters.
 pub fn binding(params: &NetworkParams) -> Digest64 {
     let mut h = Sha3_512::new();
     h.update(b"z0.node.checkpoint.v1");
-    h.update(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update(STATE_RELEASE.as_bytes());
     h.update(serde_json::to_vec(params).unwrap_or_default());
     // compiled forks are rules too; no fork leaves the binding as it was
     let forks = params.payment_forks().unwrap_or_default();
