@@ -2235,16 +2235,15 @@ pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn 
     let root = StakeRoot::from_keys(keys);
     let list = &registry.list[from.min(registry.list.len())..];
     let (hits, last_hit) = match_registry(wallet, keys, &root, list)?;
-    let mut added = 0;
-    let mut hot = Vec::new();
+    let mut found: Vec<BondEntry> = Vec::new();
     for (index, at) in hits {
         let (c, d, term, creation, activation, unlock, height) = &list[at];
         // A second bond on an index already held (made by a wallet that reused it) is left out.
-        if wallet.staking().bonds.iter().any(|b| b.commitment == *c || b.index == index) {
+        if wallet.staking().bonds.iter().chain(&found).any(|b| b.commitment == *c || b.index == index) {
             continue;
         }
         let secrets = root.bond(&chain, index)?;
-        let entry = BondEntry {
+        found.push(BondEntry {
             index,
             denomination: *d,
             term_epochs: *term,
@@ -2261,22 +2260,26 @@ pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn 
             ejected: !registry.forfeited.contains(&hex::encode(secrets.stake.exit_tag(&chain)))
                 && registry.slashed.contains(&hex::encode(secrets.stake.exit_tag(&chain))),
             unlock_lag_epochs: lag,
-        };
-        wallet.staking_mut().bonds.push(entry.clone());
-        let form = ClaimForm::of_wallet(wallet, keys)?;
-        watch_claims(wallet, &root, &entry, form)?;
-        hot.push(hot_bond(wallet, &root, keys, &entry, false, wallet_epoch(wallet, &entry))?);
-        added += 1;
+        });
     }
+    let added = found.len();
     if added > 0 {
+        // The wallet lists a bond once its keys are on disk: after an error the next search
+        // finds it again.
+        let hot = found.iter().map(|b| hot_bond(wallet, &root, keys, b, false, wallet_epoch(wallet, b))).collect::<Result<Vec<_>, _>>()?;
         write_hot_bonds(wallet, path, hot)?;
+        for b in &found {
+            watch_claims(wallet, &root, b, ClaimForm::of_wallet(wallet, keys)?)?;
+        }
+        wallet.staking_mut().bonds.extend(found);
     }
     let next = last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index);
     wallet.staking_mut().next_index = next;
     wallet.staking_mut().bonds.sort_by_key(|b| b.index);
-    // Open-ended bonds: their unbond requests (the node's record) set the unlock epochs.
+    // Open-ended bonds: their unbond requests (the node's record) set the unlock epochs. Without
+    // an answer the next refresh sets them.
     if added > 0 {
-        refresh_bonds(wallet, rpc, path)?;
+        let _ = refresh_bonds(wallet, rpc, path);
     }
     Ok(added)
 }
@@ -3068,6 +3071,45 @@ mod tests {
             let key = stored_keystore_key(&w).unwrap().unwrap();
             assert_eq!(read_keystore(&path, &key, &chain).unwrap().bonds.len(), w.staking().bonds.len());
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A registry of open-ended bonds that does not answer about unbond requests.
+    struct NoUnbonds(Registered);
+
+    impl NodeRpc for NoUnbonds {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+            match method {
+                "getbonds" => self.0.call(method, params),
+                "getstakinginfo" => Ok(json!({"height": 5, "attestation_window": {"epoch": 0, "first_height": 0, "last_height": 1}})),
+                _ => Err(WalletError::Node("offline".into())),
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_that_cannot_write_the_keystore_finds_the_bonds_again() {
+        let d = std::env::temp_dir().join(format!("z0-recover-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let path = d.join("w.json");
+        let pass = b"correct horse battery";
+        let mut w = Wallet::create("z0-dev", pass, crate::KdfParams::insecure_for_tests()).unwrap();
+        let keys = w.unlock(pass).unwrap();
+        let (chain, owner) = (w.chain_id(), keys.authorization_key().public_key());
+        let root = StakeRoot::from_keys(&keys);
+        let commitment = |i| hex::encode(root.bond(&chain, i).unwrap().note(chain, w.protocol_version(), &owner, 1, 1, OPEN_UNLOCK_EPOCH).unwrap().commitment());
+        let mut node = NoUnbonds(Registered(vec![commitment(0), commitment(1)]));
+
+        // The folder of the wallet file is missing.
+        assert!(recover_bonds(&mut w, &keys, &mut node, &path).is_err());
+        assert!(w.staking().bonds.is_empty() && w.staking().next_index == 0);
+
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(recover_bonds(&mut w, &keys, &mut node, &path).unwrap(), 2);
+        let key = stored_keystore_key(&w).unwrap().unwrap();
+        assert_eq!(read_keystore(&path, &key, &chain).unwrap().bonds.len(), 2);
+        assert_eq!((w.staking().bonds.len(), w.staking().next_index), (2, 2));
+        assert_eq!(recover_bonds(&mut w, &keys, &mut node, &path).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
