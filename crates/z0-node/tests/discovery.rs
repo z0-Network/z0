@@ -241,11 +241,11 @@ fn a_node_with_a_stuck_tip_asks_a_second_seed() {
     wallet.net.set_discovery(Discovery { stale_tip: Duration::from_secs(600), ..wallet.net.discovery() });
     wait_for("the second seed to be let go", 30, || wallet.kinds(PeerKind::Seed) == 1);
 
-    // The seeds may have learned its address as well.
-    second.net.shutdown();
     let fresh = peer("back-fresh", PeerLimits::default(), false);
     fresh.net.discover(vec![seed.target()]);
     wait_for("the fresh wallet to dial the three", 30, || fresh.kinds(PeerKind::Discovered) == 3);
+    // Their side of the connections is set up too.
+    std::thread::sleep(Duration::from_secs(2));
     for o in &others {
         o.net.shutdown();
     }
