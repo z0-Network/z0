@@ -1,6 +1,6 @@
 # Known limitations
 
-What z0 3.0.1 does not do yet, and what works this way by design. Trust assumptions are in
+What z0 3.0.2 does not do yet, and what works this way by design. Trust assumptions are in
 `threat-model.md` and `trust.md`.
 
 ## Proofs
@@ -23,7 +23,7 @@ What z0 3.0.1 does not do yet, and what works this way by design. Trust assumpti
   block 3,153,601.
 - Stake finality starts once a tenth of the supply is bonded in at least 16 bonds.
 - A new node validates every block from genesis. Main chain blocks up to the checkpoint at
-  53,000 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
+  56,400 skip the proof checks. The desktop wallet starts its built-in node from a chain snapshot
   checked against the same checkpoints; z0d has no snapshot sync over the network.
 - A node follows a reorganization only as deep as the proofs it keeps: one day (2,880 blocks) by
   default, seven days with `--prune-depth 20160`, any depth down to the final height with
