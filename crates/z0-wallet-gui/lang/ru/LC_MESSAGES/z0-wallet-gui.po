@@ -2845,3 +2845,16 @@ msgstr "Другой компьютер аттестует для этого к�
 #: src/model.rs
 msgid "Auto attest goes on when the wallet has synced."
 msgstr "Автоаттестация продолжится, когда кошелёк синхронизируется."
+
+#: src/main.rs
+msgid "Node offline"
+msgstr "Узел не в сети"
+
+#: src/main.rs
+msgid "No new blocks"
+msgstr "Нет новых блоков"
+
+#: src/platform/node.rs
+#, c-format
+msgid "No new blocks for {} min, reconnecting"
+msgstr "Нет новых блоков {} мин, переподключение"

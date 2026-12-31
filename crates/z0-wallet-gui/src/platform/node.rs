@@ -20,10 +20,18 @@ pub type Connector = Arc<dyn Fn() -> Result<Box<dyn NodeRpc>, WalletError> + Sen
 /// The built-in node as the status line shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalNode {
-    /// `Node starting`, `Loading chain 37%`, `Node syncing 42%`, or empty.
+    /// `Node starting`, `Loading chain 37%`, `Node syncing 42%`, `No new blocks for 6 min, ...`,
+    /// or empty.
     pub text: String,
     /// It has caught up and the wallet uses it.
     pub ready: bool,
+}
+
+impl LocalNode {
+    /// It is behind and gets no blocks.
+    pub fn is_stuck(&self) -> bool {
+        self.text.starts_with("No new blocks for")
+    }
 }
 
 pub trait NodeProvider: Send {
@@ -195,6 +203,11 @@ pub fn starting(loaded: Option<u64>) -> String {
     }
 }
 
+/// The status text while the node is behind and gets no blocks.
+pub fn no_new_blocks(waited: Duration) -> String {
+    format!("No new blocks for {} min, reconnecting", waited.as_secs() / 60)
+}
+
 /// The status text while another program holds the node's RPC port.
 pub fn port_in_use(port: u16) -> String {
     format!("Port {port} is used by another program")
@@ -231,6 +244,9 @@ fn node_args(s: &BuiltinSetup, accept: bool) -> Vec<String> {
 /// height can only be estimated from the clock.
 const BEHIND_EXACT: u64 = 2;
 const BEHIND_ESTIMATE: u64 = 240;
+/// A node that is behind and gets no block for this long is shown as stuck, and the wallet uses
+/// the public nodes until it has caught up.
+const NO_BLOCKS_WAIT: Duration = Duration::from_secs(300);
 
 /// z0d writes this to its log right before it binds the RPC port, and exits at once when the
 /// bind fails.
@@ -332,6 +348,9 @@ pub struct BuiltinNode {
     accepting: Option<bool>,
     /// Why the running z0d is not used yet, as last written to the wallet log.
     waiting: String,
+    /// The node's height and since when it is unchanged.
+    moved: Option<(u64, Instant)>,
+    no_blocks_wait: Duration,
     /// The chain snapshot a new main chain node starts from.
     fetch: Option<super::snapshot::Fetch>,
 }
@@ -642,7 +661,7 @@ fn set_aside_other_chain(data: &Path, shipped: &Path) -> Result<(), String> {
 impl BuiltinNode {
     pub fn new(setup: BuiltinSetup) -> Self {
         let off = setup.exe.is_none().then(|| "this wallet has no built-in node".to_string());
-        Self { setup, child: None, adopted: None, unanswered: None, leaving: None, resting: false, blocked: false, unsure: None, lookup, taken: port_taken, answer_wait: ANSWER_WAIT, announced: None, grace: BIND_GRACE, stop_wait: STOP_WAIT, off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new(), fetch: None }
+        Self { setup, child: None, adopted: None, unanswered: None, leaving: None, resting: false, blocked: false, unsure: None, lookup, taken: port_taken, answer_wait: ANSWER_WAIT, announced: None, grace: BIND_GRACE, stop_wait: STOP_WAIT, off, ready: Arc::new(AtomicBool::new(false)), accepting: None, waiting: String::new(), moved: None, no_blocks_wait: NO_BLOCKS_WAIT, fetch: None }
     }
 
     fn url(&self) -> String {
@@ -1008,21 +1027,34 @@ impl NodeProvider for BuiltinNode {
                     self.waiting = why;
                 }
                 self.ready.store(false, Ordering::Relaxed);
+                self.moved = None;
                 return LocalNode { text: starting(self.loading()), ready: false };
             }
         };
-        if self.is_ready() {
+        let height = info["height"].as_u64().unwrap_or(0);
+        let since = match self.moved {
+            Some((h, at)) if h == height => at,
+            _ => self.moved.insert((height, Instant::now())).1,
+        };
+        let still = since.elapsed();
+        let stuck = still >= self.no_blocks_wait;
+        if self.is_ready() && !stuck {
             return LocalNode { text: String::new(), ready: true };
         }
-        let height = info["height"].as_u64().unwrap_or(0);
         let peers = info["peers"]["count"].as_u64().unwrap_or(0);
         let Some((target, exact)) = Self::reference(cfg, &info, self.proxied()) else {
-            return LocalNode { text: "Node syncing".into(), ready: false };
+            return LocalNode { text: if self.is_ready() { String::new() } else { "Node syncing".into() }, ready: self.is_ready() };
         };
         let margin = if exact { BEHIND_EXACT } else { BEHIND_ESTIMATE };
-        if peers > 0 && height + margin >= target {
+        if height + margin >= target && (peers > 0 || self.is_ready()) {
             self.ready.store(true, Ordering::Relaxed);
             return LocalNode { text: String::new(), ready: true };
+        }
+        if self.ready.swap(false, Ordering::Relaxed) {
+            crate::log::line(&format!("built-in node: at height {height} of {target} and no new block for {} min, using the public nodes", still.as_secs() / 60));
+        }
+        if stuck {
+            return LocalNode { text: no_new_blocks(still), ready: false };
         }
         if peers == 0 {
             return LocalNode { text: connecting(peers), ready: false };
@@ -1220,6 +1252,11 @@ mod tests {
     /// Something on a local port that answers every request like a node and keeps what it got.
     #[cfg(unix)]
     fn listener() -> (u16, Arc<Mutex<Vec<String>>>) {
+        listener_with(|| json!({"height": 1, "peers": {"count": 0}}))
+    }
+
+    #[cfg(unix)]
+    fn listener_with(info: impl Fn() -> Value + Send + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1229,7 +1266,7 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = c.read(&mut buf).unwrap_or(0);
                 s.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let body = r#"{"result":{"height":1,"peers":{"count":0}}}"#;
+                let body = json!({"result": info()}).to_string();
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
@@ -1427,6 +1464,43 @@ mod tests {
         assert!(seen.lock().unwrap().iter().all(|r| r.contains("Bearer 00112233")) && !seen.lock().unwrap().is_empty());
         node.stop();
         assert!(!d.join("z0d.pid").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A node in use that falls behind and gets no blocks is shown as such and not used until it
+    /// has caught up. One at the tip of a quiet chain stays in use.
+    #[cfg(unix)]
+    #[test]
+    fn a_node_in_use_that_gets_stuck_is_left_until_it_catches_up() {
+        let _alone = crate::PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let d = data_dir("stuck");
+        // The height and how many blocks the clock says there should be.
+        let chain = Arc::new(Mutex::new((1_000u64, 1_000u64)));
+        let c = chain.clone();
+        let (port, _) = listener_with(move || {
+            let (height, target) = *c.lock().unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            json!({"height": height, "peers": {"count": 3}, "genesis_time": now - target * 30, "block_target_seconds": 30})
+        });
+        let (mut node, cfg) = builtin(fake_z0d(&d, "exec sleep 20"), &d, port);
+        node.no_blocks_wait = Duration::from_millis(400);
+        let started = Instant::now();
+        while !node.local(&cfg).ready {
+            assert!(started.elapsed() < Duration::from_secs(8), "never used");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(node.local(&cfg).ready, "at the tip");
+
+        *chain.lock().unwrap() = (1_000, 2_000);
+        let stuck = node.local(&cfg);
+        assert!(stuck.is_stuck() && !stuck.ready && !node.is_ready(), "{stuck:?}");
+        *chain.lock().unwrap() = (1_100, 2_000);
+        let moving = node.local(&cfg);
+        assert!(!moving.is_stuck() && !moving.ready, "{moving:?}");
+        *chain.lock().unwrap() = (2_000, 2_000);
+        assert_eq!(node.local(&cfg), LocalNode { text: String::new(), ready: true });
+        node.stop();
         let _ = std::fs::remove_dir_all(&d);
     }
 
