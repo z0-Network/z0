@@ -640,8 +640,8 @@ msgstr "Nodo in sincronizzazione"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Nodo in sincronizzazione {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Nodo in sincronizzazione {}%, {} blocchi rimanenti"
 
 #: src/platform/node.rs
 #, c-format

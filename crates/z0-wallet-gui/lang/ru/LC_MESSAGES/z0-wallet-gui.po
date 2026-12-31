@@ -640,8 +640,8 @@ msgstr "Узел синхронизируется"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Узел синхронизируется {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Узел синхронизируется {}%, осталось блоков: {}"
 
 #: src/platform/node.rs
 #, c-format

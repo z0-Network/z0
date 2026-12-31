@@ -640,8 +640,8 @@ msgstr "Node đang đồng bộ"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Node đang đồng bộ {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Node đang đồng bộ {}%, còn {} khối"
 
 #: src/platform/node.rs
 #, c-format

@@ -640,8 +640,8 @@ msgstr "Nó a sincronizar"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Nó a sincronizar {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Nó a sincronizar {}%, faltam {} blocos"
 
 #: src/platform/node.rs
 #, c-format

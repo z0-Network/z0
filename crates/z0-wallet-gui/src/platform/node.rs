@@ -20,7 +20,7 @@ pub type Connector = Arc<dyn Fn() -> Result<Box<dyn NodeRpc>, WalletError> + Sen
 /// The built-in node as the status line shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalNode {
-    /// `Node starting`, `Loading chain 37%`, `Node syncing 42%`, `No new blocks for 6 min, ...`,
+    /// `Node starting`, `Loading chain 37%`, `Node syncing 42.0%, 32000 blocks left`, `No new blocks for 6 min, ...`,
     /// or empty.
     pub text: String,
     /// It has caught up and the wallet uses it.
@@ -194,6 +194,9 @@ pub const WALLET_INBOUND: u16 = 16;
 /// their ids, statements and rewards only, so the data directory stops growing with the chain's
 /// proofs.
 pub const WALLET_PRUNE_DEPTH: u64 = 2_880;
+/// Outbound peers of a synced wallet node besides its seed: few, so that slots stay free for
+/// nodes that are catching up.
+const SETTLED_PEERS: usize = 4;
 
 /// The status text before z0d answers: the share of its blocks it has loaded once it says.
 pub fn starting(loaded: Option<u64>) -> String {
@@ -201,6 +204,13 @@ pub fn starting(loaded: Option<u64>) -> String {
         Some(p) => format!("Loading chain {p}%"),
         None => "Node starting".into(),
     }
+}
+
+/// Rounded down, so it says 100% only at the tip.
+fn syncing(height: u64, target: u64) -> String {
+    let left = target.saturating_sub(height);
+    let share = u128::from(height.min(target)) * 1000 / u128::from(target.max(1));
+    format!("Node syncing {}.{}%, {left} blocks left", share / 10, share % 10)
 }
 
 /// The status text while the node is behind and gets no blocks.
@@ -228,7 +238,7 @@ pub fn connecting(peers: u64) -> String {
 /// peer reached it; without, loopback only and nothing advertised.
 fn node_args(s: &BuiltinSetup, accept: bool) -> Vec<String> {
     let host = if accept { "0.0.0.0" } else { "127.0.0.1" };
-    let mut a = vec![format!("{host}:{}", s.p2p_port), "--prune-depth".into(), WALLET_PRUNE_DEPTH.to_string()];
+    let mut a = vec![format!("{host}:{}", s.p2p_port), "--prune-depth".into(), WALLET_PRUNE_DEPTH.to_string(), "--outbound-settled".into(), SETTLED_PEERS.to_string()];
     for p in seeds(&s.peers) {
         a.extend(["--seed".to_string(), p]);
     }
@@ -1059,8 +1069,7 @@ impl NodeProvider for BuiltinNode {
         if peers == 0 {
             return LocalNode { text: connecting(peers), ready: false };
         }
-        let pct = (height.saturating_mul(100) / target.max(1)).min(99);
-        LocalNode { text: format!("Node syncing {pct}%"), ready: false }
+        LocalNode { text: syncing(height, target), ready: false }
     }
 
     fn rest(&mut self) {
@@ -1109,6 +1118,7 @@ mod tests {
         assert_eq!(off[0], "127.0.0.1:9931");
         assert!(off.windows(2).any(|w| w == ["--advertise", "off"]) && !off.contains(&"--upnp".to_string()));
         assert!([&on, &off].iter().all(|a| a.windows(2).any(|w| w == ["--prune-depth", "2880"])));
+        assert!([&on, &off].iter().all(|a| a.windows(2).any(|w| w == ["--outbound-settled", "4"])));
         assert_eq!((starting(None).as_str(), starting(Some(37)).as_str()), ("Node starting", "Loading chain 37%"));
         assert_eq!(connecting(0), "Connecting to peers (0)");
     }
@@ -1470,6 +1480,14 @@ mod tests {
     /// A node in use that falls behind and gets no blocks is shown as such and not used until it
     /// has caught up. One at the tip of a quiet chain stays in use.
     #[cfg(unix)]
+    #[test]
+    fn the_share_synced_is_rounded_down() {
+        assert_eq!(syncing(56_174, 56_705), "Node syncing 99.0%, 531 blocks left");
+        assert_eq!(syncing(56_704, 56_705), "Node syncing 99.9%, 1 blocks left");
+        assert_eq!(syncing(0, 56_705), "Node syncing 0.0%, 56705 blocks left");
+        assert_eq!(syncing(5, 0), "Node syncing 0.0%, 0 blocks left");
+    }
+
     #[test]
     fn a_node_in_use_that_gets_stuck_is_left_until_it_catches_up() {
         let _alone = crate::PROCESS_TESTS.lock().unwrap_or_else(|e| e.into_inner());

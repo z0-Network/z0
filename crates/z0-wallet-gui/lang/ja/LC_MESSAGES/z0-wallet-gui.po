@@ -640,8 +640,8 @@ msgstr "ノード同期中"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "ノード同期中 {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "ノード同期中 {}%、残り {} ブロック"
 
 #: src/platform/node.rs
 #, c-format

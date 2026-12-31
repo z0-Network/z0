@@ -640,8 +640,8 @@ msgstr "노드 동기화 중"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "노드 동기화 중 {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "노드 동기화 중 {}%, 남은 블록 {}개"
 
 #: src/platform/node.rs
 #, c-format

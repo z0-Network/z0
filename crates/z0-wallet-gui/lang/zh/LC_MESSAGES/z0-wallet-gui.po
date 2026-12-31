@@ -640,8 +640,8 @@ msgstr "节点同步中"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "节点同步中 {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "节点同步中 {}%，剩余 {} 个区块"
 
 #: src/platform/node.rs
 #, c-format

@@ -640,8 +640,8 @@ msgstr "Knoten synchronisiert"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Knoten synchronisiert {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Knoten synchronisiert {}%, noch {} Blöcke"
 
 #: src/platform/node.rs
 #, c-format

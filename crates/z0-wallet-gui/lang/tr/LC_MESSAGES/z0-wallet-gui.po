@@ -640,8 +640,8 @@ msgstr "Düğüm senkronize oluyor"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Düğüm %{} senkronize oluyor"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Düğüm %{} senkronize oluyor, kalan blok: {}"
 
 #: src/platform/node.rs
 #, c-format

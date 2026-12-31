@@ -639,7 +639,7 @@ msgstr ""
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
+msgid "Node syncing {}%, {} blocks left"
 msgstr ""
 
 #: src/platform/node.rs

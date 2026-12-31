@@ -640,8 +640,8 @@ msgstr "Node menyinkronkan"
 
 #: src/platform/node.rs:458
 #, c-format
-msgid "Node syncing {}%"
-msgstr "Node menyinkronkan {}%"
+msgid "Node syncing {}%, {} blocks left"
+msgstr "Node menyinkronkan {}%, sisa {} blok"
 
 #: src/platform/node.rs
 #, c-format

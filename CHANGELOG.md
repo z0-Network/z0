@@ -17,6 +17,9 @@ Desktop wallet update. No consensus change: 3.0.0, 3.0.1 and 3.0.2 follow the sa
 - Node: the ids of main chain blocks 1 to 56,400 ship as checkpoints. A node below that height
   takes the blocks without their payment proofs from peers on 3.0.2, about a fortieth of the size.
 - Desktop wallet: the chain snapshot of a new wallet reaches block 56,400.
+- P2P: `--outbound-settled N` lets a node in step with the chain keep fewer outbound peers. The
+  built-in node of the desktop wallet keeps 4 and a seed, 8 while it catches up.
+- Desktop wallet: the share synced has a decimal and the number of blocks left.
 - P2P: address book peers without a free slot are logged once in ten minutes.
 - Node: a checkpoint written by 3.0.1 is read, so the update replays no blocks.
 - Desktop wallet: a built-in node that is behind and gets no blocks for five minutes is shown as
