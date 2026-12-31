@@ -72,8 +72,8 @@
 //! proxy and Dandelion parameters (`z0_node::config`).
 //! Discovery (`z0_node::p2p`): z0d learns peer addresses from its peers, keeps them in
 //! `<data_dir>/peers.txt` and holds `--outbound` (default 8) outbound peers from them, one per
-//! network group. `peer` arguments stay connected always; `--seed` peers only bootstrap and are
-//! released once enough others are connected. `--no-discovery` keeps only the configured
+//! network group. `peer` arguments stay connected always; of the `--seed` peers one
+//! is held at a time. `--no-discovery` keeps only the configured
 //! peers (and seeds). `--advertise` (default `auto` when the P2P address is not loopback, else
 //! `off`): the node advertises its address once a peer has dialed it back; with `--proxy` it
 //! never does. `--upnp` asks the router to open the P2P port (UPnP IGD, NAT-PMP).
@@ -697,7 +697,7 @@ fn main() {
     if discovery.enabled {
         net.set_book_path(dir.join(z0_node::addrbook::ADDR_FILE));
         eprintln!(
-            "z0d: peer discovery on: {} outbound peers from {} known addresses, {} seeds as the last resort; address {}",
+            "z0d: peer discovery on: {} outbound peers from {} known addresses, one of {} seeds; address {}",
             discovery.target_outbound,
             net.address_count(),
             seeds.len(),

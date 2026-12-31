@@ -104,6 +104,11 @@ impl<K: Copy + Eq + std::hash::Hash, B> Download<K, B> {
         now.duration_since(self.progress) > STALLED
     }
 
+    /// Whether the next block is here or being connected.
+    pub fn is_fed(&self) -> bool {
+        self.connecting || self.held.contains_key(&self.next)
+    }
+
     pub fn is_asked(&self, peer: K) -> bool {
         self.asked.contains_key(&peer)
     }

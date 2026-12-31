@@ -116,15 +116,14 @@
 //! network group (IPv4 /16, IPv6 /32) and [`MAX_OUTBOUND_PER_SOURCE`] learned unconfirmed from
 //! one source group, never a banned one. Configured
 //! peers (`peer` arguments, `z0d.json` `peers`) are kept connected as before; seeds
-//! (`--seed`) are the last resort: dialed only while the node has fewer than two other
-//! outbound peers and its book offers nothing (or has offered nothing that connected for
-//! [`Discovery::seed_wait`]), and released once [`seeds_may_go`] book peers have been
-//! connected for [`SEED_SETTLE`]. The seeds' own addresses are resolved and never dialed as book
-//! peers; a book peer that turns out to be a seed is released like one. Outbound peers
+//! (`--seed`) come on top: a node stays connected to one of them, starting with a random one
+//! and going on to the next when it is let go. The seeds' own addresses are resolved and never
+//! dialed as book peers; a book peer that turns out to be a seed counts as one. Outbound peers
 //! that gave nothing new for [`Discovery::stall`] while others did are rotated out. A node
 //! whose tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher one (or
-//! the tip is that old) drops the outbound peers that gave it no block and dials a seed
-//! whatever its peer count ([`unstick_victims`]).
+//! the tip is that old), or that is far behind and gains less than [`CATCH_UP`] times the pace
+//! of the chain over [`Discovery::slow_sync`], drops the outbound peers that gave it no block
+//! ([`unstick_victims`]) and holds a second seed until it has caught up.
 //!
 //! The address messages are only sent to a peer that announced them: right after `Hello`
 //! every node sends `GetBlock` for the reserved key [`ADDR_SIGNAL`], which earlier releases
@@ -426,9 +425,14 @@ pub const REACH_RATE: f64 = 1.0;
 const VOTE_STEM_FLUFF: f64 = 0.5;
 /// Outbound dials in progress at once, besides the configured peers.
 const MAX_DIALING: usize = 3;
-/// Other outbound peers below which seeds are dialed.
-const SEED_FLOOR: usize = 2;
-/// A book peer counts towards releasing the seeds once connected this long; seed names are
+/// Seeds a node stays connected to, and while it is stuck or its seed led it to no other peer.
+const SEEDS_HELD: usize = 1;
+const SEEDS_STUCK: usize = 2;
+/// A node far behind should gain blocks at this many times the pace of the chain.
+const CATCH_UP: u64 = 10;
+/// A seed that led to no other peer by then is not the only one asked.
+const SEED_ALONE: Duration = Duration::from_secs(10);
+/// A seed connected this long is dialed again without delay once it is lost; seed names are
 /// resolved again this often.
 const SEED_SETTLE: Duration = Duration::from_secs(30);
 const SEED_RESOLVE: Duration = Duration::from_secs(3600);
@@ -472,12 +476,13 @@ pub struct Discovery {
     pub external_port: Option<u16>,
     pub external_ip: Option<IpAddr>,
     pub tick: Duration,
-    pub seed_wait: Duration,
     pub rotate_every: Duration,
     pub stall: Duration,
     /// A tip that has not moved for this long, while a peer claims a higher one or the tip is
     /// that old, makes the node look for other peers.
     pub stale_tip: Duration,
+    /// How long a node far behind may gain too little before it looks for other peers.
+    pub slow_sync: Duration,
     pub reach_every: Duration,
 }
 
@@ -491,10 +496,10 @@ impl Default for Discovery {
             external_port: None,
             external_ip: None,
             tick: Duration::from_secs(1),
-            seed_wait: Duration::from_secs(20),
             rotate_every: Duration::from_secs(600),
             stall: Duration::from_secs(1200),
             stale_tip: Duration::from_secs(600),
+            slow_sync: Duration::from_secs(180),
             reach_every: Duration::from_secs(1800),
         }
     }
@@ -513,7 +518,7 @@ pub enum PeerKind {
     Inbound,
     /// A configured peer, kept connected.
     Manual,
-    /// A seed, held until enough other peers are connected.
+    /// A seed.
     Seed,
     /// An address from the book.
     Discovered,
@@ -574,8 +579,6 @@ struct Outbound {
     seed_dialing: Arc<AtomicBool>,
     next_seed: usize,
     redial: Redial,
-    /// Since when fewer than [`SEED_FLOOR`] other outbound peers are connected.
-    low_since: Option<Instant>,
     last_rotate: Option<Instant>,
     last_save: Option<Instant>,
     saved_once: bool,
@@ -584,6 +587,9 @@ struct Outbound {
     sources: HashMap<SocketAddr, Group>,
     /// The tip height and since when it is unchanged, and the last time stuck peers went.
     tip: Option<(u64, Instant)>,
+    /// The tip height when the pace was last measured, and whether it was too slow.
+    pace: Option<(u64, Instant)>,
+    slow: bool,
     last_unstick: Option<Instant>,
     last_resolve: Option<Instant>,
 }
@@ -907,11 +913,11 @@ struct Quiet {
 
 /// The outbound peers a node whose tip is stuck lets go: book peers connected for
 /// [`UNSTICK_GRACE`] that gave no block within `stale`, the longest connected first; with no
-/// peer claiming a higher tip (`ahead`) at most [`UNSTICK_CALM`] of them.
+/// peer claiming a higher tip (`ahead`) at most [`UNSTICK_CALM`] of them, else seeds too.
 fn unstick_victims(peers: &[Quiet], now: Instant, stale: Duration, ahead: bool) -> Vec<PeerId> {
     let mut quiet: Vec<&Quiet> = peers
         .iter()
-        .filter(|p| p.kind == PeerKind::Discovered && now.duration_since(p.since) >= UNSTICK_GRACE && !p.block.is_some_and(|b| now.duration_since(b) < stale))
+        .filter(|p| (p.kind == PeerKind::Discovered || (ahead && p.kind == PeerKind::Seed)) && now.duration_since(p.since) >= UNSTICK_GRACE && !p.block.is_some_and(|b| now.duration_since(b) < stale))
         .collect();
     quiet.sort_by_key(|p| (p.since, p.id));
     if !ahead {
@@ -929,11 +935,9 @@ fn seed_connections(peers: &[(PeerInfo, Instant, Option<Instant>)], seed_addrs: 
         .collect()
 }
 
-/// Whether the seeds may go: `settled` book peers (not seeds) connected for [`SEED_SETTLE`],
-/// at least half the outbound target but never more than [`SEED_FLOOR`] + 1, the tip not
-/// stuck and the node not syncing.
-fn seeds_may_go(settled: usize, target_outbound: usize, stuck: bool, syncing: bool) -> bool {
-    !stuck && !syncing && settled >= (target_outbound / 2).clamp(1, SEED_FLOOR + 1)
+/// Whether a node `behind` that went from height `was` to `height` in `took` gains too little.
+fn gains_too_little(behind: bool, was: u64, height: u64, took: Duration, spacing: u64) -> bool {
+    behind && height.saturating_sub(was) < (CATCH_UP * took.as_secs() / spacing.max(1)).max(1)
 }
 
 /// Wait up to `wait` for the first bytes of a newcomer's handshake.
@@ -2722,12 +2726,12 @@ impl Network {
     }
 
     /// Discover peers in a background thread (module docs): fill the outbound slots from the
-    /// address book, dial `seeds` only as the last resort and release them once enough other
-    /// peers are connected, rotate stalled peers, keep the book on disk.
+    /// address book, stay connected to one of the `seeds`, rotate stalled peers, keep the book
+    /// on disk.
     pub fn discover(&self, seeds: Vec<PeerTarget>) {
         let net = self.clone();
         thread::spawn(move || {
-            let mut st = Outbound::default();
+            let mut st = Outbound { next_seed: (crate::dandelion::unit_random() * seeds.len() as f64) as usize, ..Outbound::default() };
             net.resolve_seeds(&seeds, true);
             st.last_resolve = Some(Instant::now());
             while !net.is_stopped() {
@@ -2763,34 +2767,44 @@ impl Network {
     }
 
     /// Whether the tip has not moved for [`Discovery::stale_tip`] while a peer claims a higher
-    /// one or the tip is that old. Then, once per `stale_tip`, the outbound peers that gave no
-    /// block go ([`unstick_victims`]); the caller dials a seed.
+    /// one or the tip is that old, or the node is far behind and gains too little. Then, once
+    /// per that time, the outbound peers that gave no block go ([`unstick_victims`]); the caller
+    /// dials seeds.
     fn check_stuck(&self, d: &Discovery, st: &mut Outbound, now: Instant) -> bool {
-        let (height, tip_time) = {
+        let (height, tip_time, spacing) = {
             let n = lock_node(&self.node);
-            (n.height(), n.chain().tip_time())
+            (n.height(), n.chain().tip_time(), n.chain().work_params().block_spacing)
         };
-        if st.tip.is_none_or(|(h, _)| h != height) {
-            st.tip = Some((height, now));
-            return false;
-        }
-        if st.tip.is_some_and(|(_, at)| now.duration_since(at) < d.stale_tip) {
-            return false;
-        }
         let (quiet, claimed): (Vec<Quiet>, u64) = {
             let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             let quiet = peers.iter().filter(|p| p.info.outbound).map(|p| Quiet { id: p.info.id, kind: p.info.kind, since: p.since, block: p.tx.last_block() }).collect();
             (quiet, peers.iter().map(|p| p.tx.height()).max().unwrap_or(0))
         };
-        let ahead = claimed > height;
-        if !ahead && unix_now().saturating_sub(tip_time) < d.stale_tip.as_secs() {
+        let (ahead, tip_age) = (claimed > height, unix_now().saturating_sub(tip_time));
+        // A claim alone does not count: the tip is old too when the node is behind.
+        let behind = claimed > height + BEHIND_BLOCKS && tip_age > BEHIND_BLOCKS * spacing;
+        if st.tip.is_none_or(|(h, _)| h != height) {
+            st.tip = Some((height, now));
+        }
+        let (was, at) = *st.pace.get_or_insert((height, now));
+        let took = now.duration_since(at);
+        if took >= d.slow_sync {
+            // With the next blocks at hand it is this computer that needs the time.
+            let fed = self.download().as_ref().is_some_and(|d| d.is_fed());
+            st.slow = !fed && gains_too_little(behind, was, height, took, spacing);
+            st.pace = Some((height, now));
+        }
+        st.slow &= behind;
+        let still = st.tip.is_some_and(|(_, at)| now.duration_since(at) >= d.stale_tip) && (ahead || tip_age >= d.stale_tip.as_secs());
+        if !still && !st.slow {
             return false;
         }
-        if st.last_unstick.is_some_and(|t| now.duration_since(t) < d.stale_tip) {
+        let stale = if st.slow { d.slow_sync } else { d.stale_tip };
+        if st.last_unstick.is_some_and(|t| now.duration_since(t) < stale) {
             return true;
         }
         st.last_unstick = Some(now);
-        let victims = unstick_victims(&quiet, now, d.stale_tip, ahead);
+        let victims = unstick_victims(&quiet, now, stale, ahead);
         let mut gone = 0;
         for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| victims.contains(&p.info.id)) {
             if let Some(a) = p.info.addr {
@@ -2800,7 +2814,8 @@ impl Network {
             gone += 1;
         }
         let claim = if ahead { format!(", peers claim {claimed}") } else { String::new() };
-        eprintln!("z0d: tip stuck at {height} for {} min{claim}: {gone} outbound peers that gave no block dropped, dialing a seed", d.stale_tip.as_secs() / 60);
+        let what = if st.slow { "gains too little" } else { "stuck" };
+        eprintln!("z0d: tip {what} at {height} for {} min{claim}: {gone} outbound peers that gave no block dropped, asking the seeds", stale.as_secs() / 60);
         true
     }
 
@@ -2816,8 +2831,6 @@ impl Network {
         let seeds_up = seed_connections(&peers, &seed_addrs);
         let book_peers = || peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Discovered && !seeds_up.contains(&i.id));
         let discovered = book_peers().count();
-        let settled = book_peers().filter(|(_, since, _)| now.duration_since(*since) >= SEED_SETTLE).count();
-        let manual = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Manual).count();
         let stuck = self.check_stuck(d, st, now);
         let dialing: Vec<SocketAddr> = st.dialing.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         let connected: HashSet<SocketAddr> = peers.iter().filter_map(|(i, _, _)| i.addr).collect();
@@ -2829,11 +2842,10 @@ impl Network {
             *per_source.entry(*g).or_default() += 1;
         }
         let crowded: HashSet<Group> = per_source.into_iter().filter(|(_, n)| *n >= MAX_OUTBOUND_PER_SOURCE).map(|(g, _)| g).collect();
-        let (used, has_candidate) = {
+        let used = {
             let book = self.book.lock().unwrap_or_else(|e| e.into_inner());
             let used: HashSet<Group> = peers.iter().filter(|(i, _, _)| i.outbound).filter_map(|(i, _, _)| i.addr).chain(dialing.iter().copied()).map(|a| book.group(&a)).collect();
-            let has = book.has_candidate(unow, &used, &skip);
-            (used, has)
+            used
         };
 
         if discovered + dialing.len() < d.target_outbound && dialing.len() < MAX_DIALING && fds::room_for_outbound() {
@@ -2873,23 +2885,26 @@ impl Network {
             }
         }
 
-        // Seeds: the last resort.
-        let others = discovered + manual;
-        if others >= SEED_FLOOR || seeds.is_empty() {
-            st.low_since = None;
-        } else if st.low_since.is_none() {
-            st.low_since = Some(now);
-        }
+        let me_id = self.identity.fingerprint();
+        let is_seed = |i: &PeerInfo, t: &PeerTarget| i.outbound && (i.target.as_ref() == Some(&t.addr) || t.pin == Some(i.identity));
         for t in seeds {
             if self.turned_away.lock().unwrap_or_else(|e| e.into_inner()).remove(&t.addr) {
                 st.redial.failed(&t.addr, Duration::from_secs(5), now);
             }
         }
-        let waited = st.low_since.is_some_and(|t| now.duration_since(t) >= d.seed_wait);
-        let want_seed = stuck || (others < SEED_FLOOR && (!has_candidate || waited));
-        if want_seed && seeds_up.is_empty() && !st.seed_dialing.load(Ordering::SeqCst) && !seeds.is_empty() {
+        for (i, _, _) in peers.iter().filter(|(_, since, _)| now.duration_since(*since) >= SEED_SETTLE) {
+            if let Some(t) = seeds.iter().find(|t| is_seed(i, t)) {
+                st.redial.0.remove(&t.addr);
+            }
+        }
+        // Configured peers that are seeds count, and are never let go.
+        let fixed = peers.iter().filter(|(i, _, _)| i.kind == PeerKind::Manual && (seeds.iter().any(|t| is_seed(i, t)) || i.addr.is_some_and(|a| seed_addrs.contains(&a)))).count();
+        let alone = discovered == 0 && peers.iter().any(|(i, since, _)| seeds_up.contains(&i.id) && now.duration_since(*since) >= SEED_ALONE);
+        let want = if stuck || alone { SEEDS_STUCK } else { SEEDS_HELD };
+        if fixed + seeds_up.len() < want && !st.seed_dialing.load(Ordering::SeqCst) && !seeds.is_empty() {
             let n = seeds.len();
-            if let Some(t) = (0..n).map(|i| &seeds[(st.next_seed + i) % n]).find(|t| st.redial.due(&t.addr, now)).cloned() {
+            let free = |t: &&PeerTarget| t.pin != Some(me_id) && st.redial.due(&t.addr, now) && !peers.iter().any(|(i, _, _)| is_seed(i, t));
+            if let Some(t) = (0..n).map(|i| &seeds[(st.next_seed + i) % n]).find(free).cloned() {
                 st.next_seed = (seeds.iter().position(|s| s.addr == t.addr).unwrap_or(0) + 1) % n;
                 st.redial.failed(&t.addr, Duration::from_secs(5), now);
                 st.seed_dialing.store(true, Ordering::SeqCst);
@@ -2920,10 +2935,11 @@ impl Network {
             let best = self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.tx.height()).max().unwrap_or(0);
             best > lock_node(&self.node).height() + BEHIND_BLOCKS
         };
-        if !seeds_up.is_empty() && seeds_may_go(settled, d.target_outbound, stuck, syncing) {
-            for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| seeds_up.contains(&p.info.id)) {
+        if fixed + seeds_up.len() > SEEDS_HELD && !stuck && !syncing && discovered > 0 {
+            let extra = &seeds_up[SEEDS_HELD.saturating_sub(fixed).min(seeds_up.len())..];
+            for p in self.peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| extra.contains(&p.info.id)) {
                 let name = p.info.target.clone().or_else(|| p.info.addr.map(|a| a.to_string())).unwrap_or_else(|| "?".into());
-                eprintln!("z0d: {discovered} other peers connected: seed {name} released");
+                eprintln!("z0d: caught up: seed {name} released");
                 p.tx.disconnect();
             }
         }
@@ -3172,7 +3188,11 @@ impl Network {
                 }
                 PeerKind::Inbound => {}
             }
-            eprintln!("z0d: peer {t} has no free slot; trying the peers it passed on");
+            let quiet = conn.kind == PeerKind::Discovered;
+            if let Some(more) = if quiet { PEERS_FULL.due() } else { Some(0) } {
+                let more = if more > 0 { format!(" ({more} more since the last report)") } else { String::new() };
+                eprintln!("z0d: peer {t} has no free slot; trying the peers it passed on{more}");
+            }
         }
         "peer full".into()
     }
@@ -5075,6 +5095,7 @@ static OUT_OF_FDS: Every = Every::new(Duration::from_secs(60));
 static SEED_ROTATED: Every = Every::new(Duration::from_secs(3600));
 static INBOUND_SHORT: Every = Every::new(Duration::from_secs(60));
 static OTHER_RULES_REFUSED: Every = Every::new(Duration::from_secs(600));
+static PEERS_FULL: Every = Every::new(Duration::from_secs(600));
 static NO_THREAD: Every = Every::new(Duration::from_secs(60));
 
 fn limit_text() -> String {
@@ -5802,15 +5823,15 @@ mod tests {
             q(6, PeerKind::Discovered, ago(2000), Some(ago(900))),
             q(7, PeerKind::Discovered, ago(1000), None),
         ];
-        // A peer claims a higher tip: every book peer that gave no block lately goes.
-        assert_eq!(unstick_victims(&peers, now, stale, true), vec![1, 6, 7]);
+        // A peer claims a higher tip: every book peer and seed that gave no block lately goes.
+        assert_eq!(unstick_victims(&peers, now, stale, true), vec![1, 5, 6, 7]);
         // No one claims more (the network may just be slow): a couple at a time.
         assert_eq!(unstick_victims(&peers, now, stale, false), vec![1, 6]);
-        assert!(unstick_victims(&peers[1..5], now, stale, true).is_empty());
+        assert!(unstick_victims(&peers[1..4], now, stale, true).is_empty());
     }
 
     #[test]
-    fn seeds_are_let_go_once_enough_book_peers_settled() {
+    fn a_book_peer_at_the_address_of_a_seed_counts_as_one() {
         let now = Instant::now();
         let at = |port: u16| SocketAddr::from(([198, 51, 100, 1], port));
         let info = |id, kind, port| PeerInfo { id, addr: Some(at(port)), target: None, outbound: kind != PeerKind::Inbound, kind, identity: [0; 32] };
@@ -5824,11 +5845,16 @@ mod tests {
         let seeds: HashSet<SocketAddr> = [at(3)].into();
         // A book peer at a seed's address is a seed; an inbound or configured one is not.
         assert_eq!(seed_connections(&peers, &seeds), vec![1, 3]);
-        assert!(!seeds_may_go(2, 8, false, false));
-        assert!(seeds_may_go(3, 8, false, false));
-        assert!(!seeds_may_go(8, 8, true, false), "never while the tip is stuck");
-        assert!(!seeds_may_go(8, 8, false, true), "nor while the node syncs");
-        assert!(seeds_may_go(1, 2, false, false));
+    }
+
+    #[test]
+    fn a_node_far_behind_should_gain_on_the_chain() {
+        let three = Duration::from_secs(180);
+        // 26 blocks in three minutes, of a chain that makes six: hours to catch up.
+        assert!(gains_too_little(true, 55_000, 55_026, three, 30));
+        assert!(!gains_too_little(true, 55_000, 55_060, three, 30));
+        assert!(!gains_too_little(false, 55_000, 55_006, three, 30));
+        assert!(gains_too_little(true, 7, 7, Duration::from_secs(3), 30));
     }
 
     #[test]

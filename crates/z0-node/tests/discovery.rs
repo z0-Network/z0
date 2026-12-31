@@ -59,7 +59,6 @@ fn peer_with(tag: &str, limits: PeerLimits, advertise: bool, params: NetworkPara
         local: true,
         advertise: if advertise { Advertise::Auto } else { Advertise::Off },
         tick: Duration::from_millis(100),
-        seed_wait: Duration::from_secs(1),
         ..Discovery::default()
     });
     net.set_book_path(dir.join("peers.txt"));
@@ -154,10 +153,10 @@ fn a_new_node_finds_the_others_through_one_seed_and_syncs_without_it() {
     }
 }
 
-/// A seed's address learned like any other is not dialed as a book peer: the seed stays the
-/// last resort, and the node lets it go once other peers settled.
+/// A seed's address learned like any other is not dialed as a book peer, and the node stays
+/// connected to the seed with other peers too: blocks only the seed has still arrive.
 #[test]
-fn a_seed_is_never_a_book_peer_and_is_let_go_once_others_settled() {
+fn a_seed_is_never_a_book_peer_and_stays_connected() {
     let seed = peer("seed-book", PeerLimits::default(), true);
     let t0 = now();
     mine(&seed, t0 + 1, 70);
@@ -171,20 +170,23 @@ fn a_seed_is_never_a_book_peer_and_is_let_go_once_others_settled() {
     wallet.net.discover(vec![seed.target()]);
     wait_for("the wallet to dial the three it learned from the seed", 30, || wallet.kinds(PeerKind::Discovered) == 3);
     assert!(wallet.net.peers().iter().all(|p| p.kind != PeerKind::Discovered || p.addr != Some(seed.addr)), "the seed is not a book peer");
-    wait_for("the seed to be released", 60, || wallet.kinds(PeerKind::Seed) == 0);
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(wallet.kinds(PeerKind::Seed), 0, "not dialed again with enough peers");
-    assert!(wallet.net.peers().iter().all(|p| p.addr != Some(seed.addr)));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((wallet.kinds(PeerKind::Seed), wallet.kinds(PeerKind::Discovered)), (1, 3));
+    for o in &others {
+        o.net.shutdown();
+    }
+    mine(&seed, t0 + 2, 71);
+    wait_for("the wallet to follow the seed", 30, || tip(&wallet) == tip(&seed) && tip(&wallet).0 == 2);
     for p in others.iter().chain([&seed, &wallet]) {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 }
 
-/// A seed lets go of a node that held it long while it has other peers, and that node does not
-/// come back; a node with nobody else comes back and keeps it.
+/// A seed lets go of a node that held it long, and that node goes on to the next seed; a node
+/// that knows no other comes back and keeps it.
 #[test]
-fn a_seed_lets_go_of_nodes_that_have_other_peers() {
+fn a_node_goes_on_to_the_next_seed_when_one_lets_it_go() {
     let seed = peer("rot-seed", PeerLimits::default(), true);
     mine(&seed, now() + 1, 80);
     seed.net.rotate_as_seed(Duration::from_secs(2));
@@ -194,12 +196,12 @@ fn a_seed_lets_go_of_nodes_that_have_other_peers() {
     }
     wait_for("the seed to learn the two public nodes", 30, || seed.net.address_count() >= 2);
     let wallet = peer("rot-wallet", PeerLimits::default(), false);
-    wallet.net.discover(vec![seed.target()]);
-    wait_for("the wallet to dial the two it learned", 30, || wallet.kinds(PeerKind::Discovered) == 2);
-    wait_for("the seed to let the wallet go", 60, || wallet.kinds(PeerKind::Seed) == 0);
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(wallet.kinds(PeerKind::Seed), 0, "with two other peers it does not come back");
-    assert_eq!(wallet.kinds(PeerKind::Discovered), 2);
+    let next = peer("rot-next", PeerLimits::default(), true);
+    wallet.net.discover(vec![seed.target(), next.target()]);
+    let on = |s: &Peer| wallet.net.peers().iter().any(|p| p.kind == PeerKind::Seed && p.target.as_deref() == Some(&s.addr.to_string()));
+    wait_for("the wallet to end up at the seed that keeps it", 60, || on(&next));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(on(&next) && wallet.kinds(PeerKind::Seed) == 1);
 
     let alone = peer("rot-alone", PeerLimits::default(), false);
     alone.net.maintain_peers(vec![seed.target()], Duration::from_millis(500));
@@ -208,16 +210,15 @@ fn a_seed_lets_go_of_nodes_that_have_other_peers() {
     wait_for("the lone node to keep the seed", 5, || alone.kinds(PeerKind::Manual) == 1);
     mine(&seed, now() + 2, 81);
     wait_for("blocks to reach the lone node", 30, || tip(&alone) == tip(&seed));
-    for p in others.iter().chain([&seed, &wallet, &alone]) {
+    for p in others.iter().chain([&seed, &next, &wallet, &alone]) {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 }
 
-/// A node whose peers all drop goes back to a seed; so does one whose tip is stuck, whatever
-/// its peer count.
+/// A node whose tip is stuck holds a second seed until it moves, whatever its peer count.
 #[test]
-fn a_node_goes_back_to_a_seed_when_its_peers_drop_or_its_tip_is_stuck() {
+fn a_node_with_a_stuck_tip_asks_a_second_seed() {
     let seed = peer("back-seed", PeerLimits::default(), true);
     // An old tip: the node is stuck as soon as its tip has not moved for `stale_tip`.
     mine(&seed, now() - 7200, 85);
@@ -227,24 +228,27 @@ fn a_node_goes_back_to_a_seed_when_its_peers_drop_or_its_tip_is_stuck() {
     }
     wait_for("the seed to learn the three public nodes", 30, || seed.net.address_count() >= 3);
     let wallet = peer("back-wallet", PeerLimits::default(), false);
-    wallet.net.discover(vec![seed.target()]);
+    let second = peer("back-second", PeerLimits::default(), true);
+    wallet.net.discover(vec![seed.target(), second.target()]);
     wait_for("the wallet to dial the three", 30, || wallet.kinds(PeerKind::Discovered) == 3);
-    wait_for("the seed to be released", 60, || wallet.kinds(PeerKind::Seed) == 0);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(wallet.kinds(PeerKind::Seed), 1);
 
     wallet.net.set_discovery(Discovery { stale_tip: Duration::from_secs(3), ..wallet.net.discovery() });
-    wait_for("the stuck wallet to dial a seed", 30, || wallet.kinds(PeerKind::Seed) == 1);
+    wait_for("the stuck wallet to dial the second seed", 30, || wallet.kinds(PeerKind::Seed) == 2);
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(wallet.kinds(PeerKind::Seed), 1, "kept while the tip is stuck");
+    assert_eq!(wallet.kinds(PeerKind::Seed), 2, "kept while the tip is stuck");
+    wallet.net.set_discovery(Discovery { stale_tip: Duration::from_secs(600), ..wallet.net.discovery() });
+    wait_for("the second seed to be let go", 30, || wallet.kinds(PeerKind::Seed) == 1);
 
     let fresh = peer("back-fresh", PeerLimits::default(), false);
     fresh.net.discover(vec![seed.target()]);
     wait_for("the fresh wallet to dial the three", 30, || fresh.kinds(PeerKind::Discovered) == 3);
-    wait_for("the seed to be released", 60, || fresh.kinds(PeerKind::Seed) == 0);
     for o in &others {
         o.net.shutdown();
     }
-    wait_for("the wallet to go back to the seed once its peers are gone", 30, || fresh.kinds(PeerKind::Discovered) == 0 && fresh.kinds(PeerKind::Seed) == 1);
-    for p in others.iter().chain([&seed, &wallet, &fresh]) {
+    wait_for("the fresh wallet to be left with the seed", 30, || fresh.kinds(PeerKind::Discovered) == 0 && fresh.kinds(PeerKind::Seed) == 1);
+    for p in others.iter().chain([&seed, &second, &wallet, &fresh]) {
         p.net.shutdown();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
@@ -277,7 +281,7 @@ fn a_full_seed_redirects_a_newcomer_to_wallet_peers() {
     newcomer.net.discover(vec![seed.target()]);
     wait_for("the newcomer to reach the wallets", 30, || newcomer.kinds(PeerKind::Discovered) == 2);
     wait_for("the newcomer to sync through the wallets", 30, || tip(&newcomer) == tip(&seed));
-    assert_eq!(newcomer.kinds(PeerKind::Seed), 0);
+    wait_for("the full seed to have turned the newcomer away", 10, || newcomer.kinds(PeerKind::Seed) == 0);
     assert_eq!(seed.kinds(PeerKind::Inbound), 2, "the seed kept its two peers");
     mine(&wallets[0], t0 + 20, 70);
     wait_for("a new block to reach the newcomer", 30, || tip(&newcomer) == tip(&wallets[0]) && tip(&newcomer).0 == 6);
