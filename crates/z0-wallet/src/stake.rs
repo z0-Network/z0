@@ -75,6 +75,7 @@ use crate::{format_amount, Wallet, WalletError};
 
 /// Unused bond indices tried past the last one found when recovering bonds.
 pub const RECOVERY_GAP: u32 = 20;
+const CLAIM_KEY_THREADS: usize = 4;
 /// Bond creation and exit fee in atoms (the standard `zero` tier; fees are burned).
 pub const DEFAULT_STAKE_FEE: u64 = 0;
 /// What is not final about the proofs this wallet makes (payments and stake transactions).
@@ -191,6 +192,20 @@ impl StakeRoot {
     /// wallet's own capability, [`ClaimForm::of`]).
     pub fn claim_capability(&self, chain: &ChainId, index: u32, epoch: u64, form: &ClaimForm) -> Result<Vec<u8>, WalletError> {
         Ok(form.capability(&self.claim_keys(chain, index, epoch)?, chain)?.to_bytes())
+    }
+
+    /// [`Self::claim_capability`] for each of `epochs`, on a few threads: a bond has hundreds.
+    fn claim_capabilities(&self, chain: &ChainId, index: u32, epochs: &[u64], form: &ClaimForm) -> Result<Vec<Vec<u8>>, WalletError> {
+        let derive = |part: &[u64]| part.iter().map(|e| self.claim_capability(chain, index, *e, form)).collect::<Result<Vec<_>, _>>();
+        let derive = &derive;
+        std::thread::scope(|s| {
+            let parts: Vec<_> = epochs.chunks(epochs.len().div_ceil(CLAIM_KEY_THREADS).max(1)).map(|part| s.spawn(move || derive(part))).collect();
+            let mut all = Vec::with_capacity(epochs.len());
+            for part in parts {
+                all.extend(part.join().map_err(|_| err("claim keys"))??);
+            }
+            Ok(all)
+        })
     }
 }
 
@@ -1263,14 +1278,10 @@ fn wallet_epoch(wallet: &Wallet, b: &BondEntry) -> u64 {
 /// Add the claim capabilities of `b` ([`claim_horizon`]) to the scanner's watch list.
 fn watch_claims(wallet: &mut Wallet, root: &StakeRoot, b: &BondEntry, form: ClaimForm) -> Result<(), WalletError> {
     let chain = wallet.chain_id();
-    let mut add = Vec::new();
-    for e in claim_horizon(b, wallet_epoch(wallet, b)) {
-        let key = claim_note_key(b.index, e);
-        if wallet.scan().claim_watch.values().any(|k| *k == key) {
-            continue;
-        }
-        add.push((capability_digest(&root.claim_capability(&chain, b.index, e, &form)?), key));
-    }
+    let watched: BTreeSet<&String> = wallet.scan().claim_watch.values().collect();
+    let new: Vec<u64> = claim_horizon(b, wallet_epoch(wallet, b)).filter(|e| !watched.contains(&claim_note_key(b.index, *e))).collect();
+    let caps = root.claim_capabilities(&chain, b.index, &new, &form)?;
+    let add: Vec<_> = caps.iter().zip(&new).map(|(c, e)| (capability_digest(c), claim_note_key(b.index, *e))).collect();
     wallet.scan_mut().claim_watch.extend(add);
     Ok(())
 }
@@ -2215,6 +2226,9 @@ pub fn recover_bonds(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeR
 /// As [`recover_bonds`], matching only the registry entries from position `from` on (those
 /// registered since an earlier search): bonds the same keys made on another computer.
 pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn NodeRpc, path: &Path, from: usize) -> Result<usize, WalletError> {
+    if set_aside_foreign_files(wallet, path)? {
+        rebuild_keystore(wallet, keys, path)?;
+    }
     let chain = wallet.chain_id();
     let registry = get_registry(rpc)?;
     let lag = staking_info(rpc)?.unlock_lag_epochs;
@@ -2222,6 +2236,7 @@ pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn 
     let list = &registry.list[from.min(registry.list.len())..];
     let (hits, last_hit) = match_registry(wallet, keys, &root, list)?;
     let mut added = 0;
+    let mut hot = Vec::new();
     for (index, at) in hits {
         let (c, d, term, creation, activation, unlock, height) = &list[at];
         // A second bond on an index already held (made by a wallet that reused it) is left out.
@@ -2250,8 +2265,11 @@ pub fn recover_bonds_from(wallet: &mut Wallet, keys: &WalletKeys, rpc: &mut dyn 
         wallet.staking_mut().bonds.push(entry.clone());
         let form = ClaimForm::of_wallet(wallet, keys)?;
         watch_claims(wallet, &root, &entry, form)?;
-        write_keystore_bond(wallet, path, &root, keys, &entry, false)?;
+        hot.push(hot_bond(wallet, &root, keys, &entry, false, wallet_epoch(wallet, &entry))?);
         added += 1;
+    }
+    if added > 0 {
+        write_hot_bonds(wallet, path, hot)?;
     }
     let next = last_hit.map_or(0, |h| h + 1).max(wallet.staking().next_index);
     wallet.staking_mut().next_index = next;
@@ -2496,16 +2514,18 @@ fn write_keystore_bond(wallet: &mut Wallet, path: &Path, root: &StakeRoot, keys:
 
 /// As `write_keystore_bond` with the claim keys of [`claim_horizon`] from `now_epoch`.
 fn write_keystore_bond_at(wallet: &mut Wallet, path: &Path, root: &StakeRoot, keys: &WalletKeys, b: &BondEntry, created_here: bool, now_epoch: u64) -> Result<(), WalletError> {
+    let hot = hot_bond(wallet, root, keys, b, created_here, now_epoch)?;
+    write_hot_bonds(wallet, path, vec![hot])
+}
+
+fn hot_bond(wallet: &Wallet, root: &StakeRoot, keys: &WalletKeys, b: &BondEntry, created_here: bool, now_epoch: u64) -> Result<HotBond, WalletError> {
     let chain = wallet.chain_id();
-    let key = keystore_key(wallet)?;
     let secrets = root.bond(&chain, b.index)?;
     let note = secrets.note(chain, wallet.protocol_version(), &keys.authorization_key().public_key(), b.denomination, b.activation_epoch, b.note_unlock_epoch())?;
     let form = ClaimForm::of_wallet(wallet, keys)?;
-    let mut caps = Vec::new();
-    for e in claim_horizon(b, now_epoch) {
-        caps.push(hex::encode(root.claim_capability(&chain, b.index, e, &form)?));
-    }
-    let hot = HotBond {
+    let epochs: Vec<u64> = claim_horizon(b, now_epoch).collect();
+    let caps = root.claim_capabilities(&chain, b.index, &epochs, &form)?.iter().map(hex::encode).collect();
+    Ok(HotBond {
         index: b.index,
         commitment: b.commitment.clone(),
         denomination: b.denomination,
@@ -2516,11 +2536,17 @@ fn write_keystore_bond_at(wallet: &mut Wallet, path: &Path, root: &StakeRoot, ke
         voting_seed: hex::encode(*secrets.voting_seed),
         claim_capabilities: caps,
         created_here,
-    };
+    })
+}
+
+/// Add (or replace) `hot` in the keystore, in one write: a bond takes megabytes.
+fn write_hot_bonds(wallet: &mut Wallet, path: &Path, hot: Vec<HotBond>) -> Result<(), WalletError> {
+    let chain = wallet.chain_id();
+    let key = keystore_key(wallet)?;
     let mut ks = read_keystore(path, &key, &chain)?;
     let held = HeldBonds::of(wallet);
-    ks.bonds.retain(|x| x.index != b.index && held.holds(x));
-    ks.bonds.push(hot);
+    ks.bonds.retain(|x| held.holds(x) && hot.iter().all(|h| h.index != x.index));
+    ks.bonds.extend(hot);
     ks.bonds.sort_by_key(|x| x.index);
     write_keystore(path, &key, &chain, &ks)
 }
@@ -2567,14 +2593,38 @@ impl HeldBonds {
     }
 }
 
+/// Rename the keystore and the daemon log next to `path` when they are sealed with a key this
+/// wallet does not hold: another wallet file of that name left them. The signing journal stays.
+/// Returns whether a file was renamed; the keystore is then rebuilt.
+pub fn set_aside_foreign_files(wallet: &Wallet, path: &Path) -> Result<bool, WalletError> {
+    let key = stored_keystore_key(wallet)?;
+    let chain = wallet.chain_id();
+    let mut found = false;
+    for (file, what) in [(keystore_path(path), &b"keystore"[..]), (daemon_log_path(path), b"daemon-log")] {
+        let bytes = match std::fs::read(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let foreign = key.as_ref().is_none_or(|k| matches!(open_file(k, &chain, what, &bytes), Err(WalletError::Keys(_))));
+        if foreign {
+            std::fs::rename(&file, sibling(&file, &format!("broken-{}", now_unix())))?;
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 /// Rebuild the keystore from the wallet's bonds (after a restore, or if it was lost).
 pub fn rebuild_keystore(wallet: &mut Wallet, keys: &WalletKeys, path: &Path) -> Result<(), WalletError> {
     let root = StakeRoot::from_keys(keys);
     let bonds = wallet.staking().bonds.clone();
-    for b in bonds.iter().filter(|b| !b.slashed && b.exited_height.is_none()) {
-        write_keystore_bond(wallet, path, &root, keys, b, false)?;
+    let live = bonds.iter().filter(|b| !b.slashed && b.exited_height.is_none());
+    let hot = live.map(|b| hot_bond(wallet, &root, keys, b, false, wallet_epoch(wallet, b))).collect::<Result<Vec<_>, _>>()?;
+    if hot.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    write_hot_bonds(wallet, path, hot)
 }
 
 /// A bond as the CLI and GUI show it.
@@ -3003,6 +3053,21 @@ mod tests {
         assert_eq!(prune_keystore(&w, &path, &[]).unwrap(), 0);
         assert_eq!(prune_keystore(&w, &path, &[(1, "kept".into())]).unwrap(), 1);
         assert_eq!(held(), vec![(4, "other".to_string())]);
+
+        // Files another wallet file left at this path do not open: they make room for new ones.
+        let log = seal_file(&key, &chain, b"daemon-log", b"{}").unwrap();
+        std::fs::write(daemon_log_path(&path), &log).unwrap();
+        std::fs::write(journal_path(&path), "x").unwrap();
+        assert!(!set_aside_foreign_files(&w, &path).unwrap(), "its own files");
+        for other in [None, Some("07".repeat(32))] {
+            w.staking_mut().keystore_key = other;
+            std::fs::write(daemon_log_path(&path), &log).unwrap();
+            assert!(set_aside_foreign_files(&w, &path).unwrap());
+            assert!(!keystore_path(&path).exists() && !daemon_log_path(&path).exists() && journal_path(&path).exists());
+            rebuild_keystore(&mut w, &keys, &path).unwrap();
+            let key = stored_keystore_key(&w).unwrap().unwrap();
+            assert_eq!(read_keystore(&path, &key, &chain).unwrap().bonds.len(), w.staking().bonds.len());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

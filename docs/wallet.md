@@ -629,7 +629,9 @@ Claim keys of an open bond are derived 400 epochs ahead and extended by `stake` 
 * **Staking keystore `<wallet>.staking`** (AES-256-GCM under `K_s`, 0600): per bond only the
   HOT material: the bond opening, `k`, the voting key seed, and the public claim capability of
   every epoch of the term. With it one can attest (and, dev-native, deanonymize the bond); one
-  cannot spend anything (no owner key, no nullifier secrets, no claim keys).
+  cannot spend anything (no owner key, no nullifier secrets, no claim keys). A keystore or
+  daemon log sealed with another key, left by an earlier wallet file of the same name, is renamed
+  to `<file>.broken-<time>` and the keystore is derived again.
 * **Auto-lock.** The GUI wipes the data key after the idle time, but staking must go
   on. Auto-attest turns itself on for a wallet with a stake, with a note on the Stake page, unless
   the user turned it off or the chain shows a vote or voting key of another installation for one

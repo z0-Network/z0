@@ -1302,8 +1302,15 @@ impl Core {
     fn hold(&mut self, held: Held, now: Instant, out: &mut Vec<Event>) -> String {
         let Some(o) = self.open.as_mut() else { return String::new() };
         o.keys = Some(held.keys.clone());
+        let foreign = stake::set_aside_foreign_files(&o.wallet, &o.path);
+        if !matches!(foreign, Ok(false)) {
+            crate::log::line(&format!("staking: files of another wallet file set aside: {foreign:?}"));
+        }
         // It ran here before; in a wallet file from elsewhere the choice counts as the default.
-        let resume = o.wallet.staking().auto_attest && stake::daemon_log_path(&o.path).exists();
+        let resume = o.wallet.staking().auto_attest && stake::daemon_log_path(&o.path).exists() && !matches!(foreign, Ok(true));
+        if matches!(foreign, Ok(true)) {
+            self.stop_daemon();
+        }
         self.held = Some(held);
         self.warm_prover();
         // Payments queued long ago wait until the user confirms them again.
@@ -3455,6 +3462,33 @@ mod tests {
             let ev = c.handle(Command::SetAutoAttest { on: true, pass: Some(Secret::new(STAKER)) }, Instant::now());
             assert!(done(&ev, Op::Stake).is_ok() && c.is_staking(), "{ev:?}");
             assert_eq!(saved_choice(&path), (true, false));
+        }
+    }
+
+    #[test]
+    fn auto_attest_starts_over_the_staking_files_of_a_replaced_wallet() {
+        let d = dir("replaced");
+        let path = staked_wallet(&d);
+        let node = Staked::new(true, false);
+        for key in [None, Some("07".repeat(32))] {
+            let mut c = staker(&node, &d, false);
+            sign_in(&mut c, &path);
+            synced(&mut c);
+            assert!(c.is_staking());
+            c.shutdown();
+            let mut w = Wallet::open(&path, STAKER.as_bytes()).unwrap();
+            w.staking_mut().keystore_key = key;
+            w.save(&path).unwrap();
+
+            let mut c = staker(&node, &d, false);
+            let said = sign_in(&mut c, &path);
+            assert!(!said.contains("could not start"), "{said}");
+            let v = stake_view(&synced(&mut c));
+            assert!(c.is_staking() && !v.daemon.problem, "{v:?}");
+            c.shutdown();
+            let w = Wallet::open(&path, STAKER.as_bytes()).unwrap();
+            let key = stake::stored_keystore_key(&w).unwrap().unwrap();
+            assert_eq!(stake::read_keystore(&path, &key, &w.chain_id()).unwrap().bonds.len(), 1);
         }
     }
 
