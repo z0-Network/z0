@@ -414,7 +414,7 @@ fn supported() -> Result<(), HistoryError> {
 }
 
 fn lock(file: &File) -> Result<(), HistoryError> {
-    match file.try_lock() {
+    match crate::file_lock::try_lock(file) {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(HistoryError::Busy),
         Err(TryLockError::Error(error)) => Err(HistoryError::Io(error)),

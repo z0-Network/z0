@@ -31,6 +31,7 @@
 
 pub mod address;
 pub mod address_book;
+mod file_lock;
 pub mod headers;
 pub mod journal;
 pub mod light;

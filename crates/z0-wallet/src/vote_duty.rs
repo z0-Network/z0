@@ -234,7 +234,7 @@ impl VoteJournal {
         // A program this process has just started holds a copy of an open lock for a moment,
         // until it runs its own image.
         let mut tries = 0;
-        while lock.try_lock().is_err() {
+        while crate::file_lock::try_lock(&lock).is_err() {
             tries += 1;
             if tries == LOCK_TRIES {
                 return Err(jerr("locked: another voting duty uses this journal"));

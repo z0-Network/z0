@@ -491,7 +491,7 @@ impl DurableAnchor {
 }
 
 fn anchor_lock(file: &File) -> Result<(), SigningError> {
-    match file.try_lock() {
+    match crate::file_lock::try_lock(file) {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => Err(SigningError::AnchorBusy),
         Err(TryLockError::Error(_)) => Err(SigningError::AnchorUnavailable),

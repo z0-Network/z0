@@ -13,7 +13,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use crate::WalletError;
+use crate::{file_lock, WalletError};
 
 /// Where the slot lock lives; `None`: no slot (prove whenever asked).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,7 +37,7 @@ impl SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         if let Some(f) = self.file.take() {
-            let _ = f.unlock();
+            let _ = file_lock::unlock(&f);
         }
     }
 }
@@ -70,12 +70,12 @@ impl ProverSlot {
     pub fn acquire(&self, waiting: &mut dyn FnMut()) -> Result<SlotGuard, WalletError> {
         let Some(path) = &self.path else { return Ok(SlotGuard { file: None }) };
         let f = Self::open(path)?;
-        match f.try_lock() {
+        match file_lock::try_lock(&f) {
             Ok(()) => return Ok(SlotGuard { file: Some(f) }),
             Err(std::fs::TryLockError::WouldBlock) => waiting(),
             Err(std::fs::TryLockError::Error(e)) => return Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
         }
-        f.lock().map_err(|e| WalletError::Format(format!("prover slot {}: {e}", path.display())))?;
+        file_lock::lock(&f).map_err(|e| WalletError::Format(format!("prover slot {}: {e}", path.display())))?;
         Ok(SlotGuard { file: Some(f) })
     }
 
@@ -83,7 +83,7 @@ impl ProverSlot {
     pub fn try_acquire(&self) -> Result<Option<SlotGuard>, WalletError> {
         let Some(path) = &self.path else { return Ok(Some(SlotGuard { file: None })) };
         let f = Self::open(path)?;
-        match f.try_lock() {
+        match file_lock::try_lock(&f) {
             Ok(()) => Ok(Some(SlotGuard { file: Some(f) })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(WalletError::Format(format!("prover slot {}: {e}", path.display()))),
