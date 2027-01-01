@@ -699,15 +699,26 @@ The relay batch encoding (inside `relay_hex`): `u8 batch count`, then per batch 
 
 ## 9. Quantus node
 
-1. Build the Quantus node from `Quantus-Network/chain` at commit `75fe2ccc8a77f93a016259b9e8772cb386cb23ee` with `patches/quantus/0001-z0-job-header.patch`:
+1. Build the Quantus node from `Quantus-Network/chain` at tag `v1.0.10` with `patches/quantus/0001-z0-job-header.patch`.
+
+   The released quantus-node binaries do not have the patch. With one of them the pool runs, accepts QPoW shares and finds Quantus blocks, but it can never make a z0 block: the jobs have no `header`, and the seal needs it.
+
+   Packages on Debian and Ubuntu, next to Rust from rustup:
+
+   ```
+   apt install build-essential cmake git pkg-config libssl-dev clang libclang-dev protobuf-compiler
+   ```
+
+   Build:
 
    ```
    git clone https://github.com/Quantus-Network/chain && cd chain
-   git checkout 75fe2ccc8a77f93a016259b9e8772cb386cb23ee
+   git checkout v1.0.10
    git apply /path/to/z0/patches/quantus/0001-z0-job-header.patch
+   cargo build --release -p quantus-node
    ```
 
-   The exact Quantus release tag is confirmed with the z0 mainnet release.
+   rustup installs the toolchain the repository pins. The build takes about 35 minutes with 4 jobs. The binary is `target/release/quantus-node`. To replace a released binary, stop the node, put the new file in its place and start it with the same options and data directory.
 2. The patch adds an optional `header` field to the external miner job (`MiningRequest` of the miner API): the job's unsealed header in the 164-byte layout of section 8.4, hex. The field is omitted when absent and stock miners ignore it. The node finds and imports blocks as usual. The node attaches it only when the template's digest is exactly `[PreRuntime(b"pow_", rewards_preimage)]`.
 
    ```json
@@ -893,7 +904,7 @@ Nodes:
 - [ ] z0d of the release, on main, synced; `getinfo` shows the expected network, and peers with at least one outbound.
 - [ ] Every host on NTP.
 - [ ] Parent nodes synced on their main chains: DigiByte for SHA256d; for Scrypt the chosen parent (DigiByte, Litecoin or Dogecoin) and a Dogecoin node if it is declared as co-child.
-- [ ] Quantus node built at the pinned commit with `patches/quantus/0001-z0-job-header.patch`, started with `--rewards-inner-hash` equal to `getregistry` `treasury.quantus_rewards_preimage`; its jobs carry `header`.
+- [ ] Quantus node built from source with `patches/quantus/0001-z0-job-header.patch` (section 9), not a released binary, started with `--rewards-inner-hash` equal to `getregistry` `treasury.quantus_rewards_preimage`; its jobs carry `header`.
 
 Feed and templates:
 
