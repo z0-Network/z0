@@ -52,6 +52,9 @@ use crate::{Wallet, WalletError};
 pub const RETAINED_HEADERS: usize = 1024;
 /// Headers asked for per `getheaders` call (a public node answers at most 200).
 pub const HEADER_BATCH: u64 = 200;
+/// Blocks asked for per request: few enough that a node never cuts the answer short, so that the
+/// next requests can go out before this one is answered.
+pub const BLOCK_BATCH: u64 = 50;
 /// A tip older than this gets a warning: the node may be behind or withholding blocks.
 pub const STALE_TIP_SECS: u64 = 1800;
 /// A node this many blocks behind the best checked tip gets a warning.
@@ -597,7 +600,7 @@ fn apply_checked(wallet: &mut Wallet, rpc: &mut dyn NodeRpc, chain: &mut HeaderC
             at += 1;
             continue;
         }
-        let (_, got) = get_blocks(rpc, height, ((blocks.len() - at) as u64).min(crate::node::BATCH))?;
+        let (_, got) = get_blocks(rpc, height, ((blocks.len() - at) as u64).min(BLOCK_BATCH))?;
         if got.is_empty() {
             return Err(node_err(format!("the node returned no block at height {height}")));
         }

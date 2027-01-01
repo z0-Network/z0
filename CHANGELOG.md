@@ -5,6 +5,11 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+### Changed
+
+- Wallets that check the chain through public nodes ask for the next blocks while they check the
+  last ones, and download the payments of a block once instead of twice.
+
 ## [3.0.2] - 2026-12-31
 
 Desktop wallet update. No consensus change: 3.0.0, 3.0.1 and 3.0.2 follow the same chain.

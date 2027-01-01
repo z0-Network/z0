@@ -111,34 +111,40 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
     let heights: BTreeSet<u64> = wallet.scan().undecrypted.iter().copied().collect();
     let late = || until.is_some_and(|t| Instant::now() >= t);
     let mut fetched = Vec::new();
-    let mut windows = fetch_windows(&heights).into_iter().peekable();
-    while let Some((from, to)) = windows.next() {
+    let mut kept = std::mem::take(&mut wallet.scan_mut().kept);
+    kept.retain(|h, _| heights.contains(h));
+    let missing = heights.iter().copied().filter(|h| !kept.contains_key(h)).collect();
+    let mut windows = fetch_windows(&missing).into_iter().peekable();
+    while !kept.is_empty() || windows.peek().is_some() {
         let mut done = Vec::new();
         fetched.clear();
-        let mut at = from;
+        while let Some((h, (id, payments))) = (fetched.len() < WINDOW as usize).then(|| kept.pop_first()).flatten() {
+            fetched.push((h, id, payments));
+        }
+        let (mut at, to) = if fetched.is_empty() { windows.next().expect("one is left") } else { (1, 0) };
         while at <= to {
             let (_, blocks) = get_blocks(rpc, at, to - at + 1)?;
             if blocks.is_empty() {
                 break;
             }
             at += blocks.len() as u64;
-            fetched.extend(blocks.into_iter().filter(|b| heights.contains(&b.height)));
+            fetched.extend(blocks.into_iter().filter(|b| missing.contains(&b.height)).map(|b| (b.height, b.id, b.payment_statements)));
         }
-        for b in &fetched {
-            let h = b.height;
+        for (h, id, payments) in &fetched {
+            let h = *h;
             // Only blocks still on the chain we scanned; otherwise the next sync rewinds them.
-            if wallet.scan().id_at(h) != Some(hex::encode(b.id).as_str()) && wallet.scan().id_at(h).is_some() {
+            if wallet.scan().id_at(h) != Some(hex::encode(id).as_str()) && wallet.scan().id_at(h).is_some() {
                 continue;
             }
             match wallet.scan().marked_payments.get(&h) {
-                Some(d) if *d != statements_digest(&b.payment_statements) => {
+                Some(d) if *d != statements_digest(payments) => {
                     return Err(WalletError::Node(format!("the node's block {h} does not have the payments this wallet scanned; use another node")));
                 }
                 None if checked => continue,
                 _ => {}
             }
             report.blocks += 1;
-            for raw in &b.payment_statements {
+            for raw in payments {
                 let Ok(s) = PaymentStatement::from_bytes(raw) else { continue };
                 // The node validated the statement's tag when it connected the block; prefer the
                 // tag it reports for the chain when it does.
@@ -165,7 +171,7 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
                     report.received = report.received.saturating_add(amount);
                     wallet.scan_mut().notes.push(Note {
                         height: h,
-                        block_id: hex::encode(b.id),
+                        block_id: hex::encode(id),
                         index: j as u32,
                         role: NoteRole::Payment,
                         amount,
@@ -195,7 +201,8 @@ fn receive_with(wallet: &mut Wallet, view: &ViewSet, spend_keys: Option<&WalletK
         wallet.scan_mut().undecrypted.retain(|h| !done.contains(h));
         wallet.scan_mut().marked_payments.retain(|h, _| !done.contains(h));
         // Blocks the node could not serve stay marked and do not end the step.
-        if windows.peek().is_some() && !done.is_empty() && late() {
+        if (!kept.is_empty() || windows.peek().is_some()) && !done.is_empty() && late() {
+            wallet.scan_mut().kept = kept;
             report.left = wallet.scan().undecrypted.len() as u64;
             break;
         }
@@ -535,7 +542,7 @@ mod tests {
         let them = WalletKeys::generate().unwrap().recipient_capability(chain_id).unwrap();
         let them_b = them.to_bytes();
         let ours = pay(chain_id, &me, 500);
-        let run = |scanned: Vec<u8>, served: Vec<u8>| {
+        let run = |scanned: Vec<u8>, served: Vec<u8>, reopened: bool| {
             let mut w = w.clone();
             let mut chain = Vec::new();
             push_block(&mut chain, chain_id, &them_b, &them_b, vec![]);
@@ -543,12 +550,22 @@ mod tests {
             let mut node = FakeNode { chain_id, blocks: chain, third: true, log: vec![] };
             crate::node::sync(&mut w, &mut node).unwrap();
             node.blocks[1].payment_statements = vec![served];
+            if reopened {
+                w.scan_mut().kept.clear();
+            }
             let r = receive(&mut w, &keys, &mut node);
             (r.map(|r| r.received), w.scan().notes.len(), w.scan().undecrypted.clone(), w.scan().marked_payments.len())
         };
-        let (r, notes, marked, digests) = run(ours.clone(), ours.clone());
+        for reopened in [false, true] {
+            let (r, notes, marked, digests) = run(ours.clone(), ours.clone(), reopened);
+            assert_eq!((r.unwrap(), notes, marked, digests), (500, 1, vec![], 0));
+        }
+        // The payments held since the scan count, not what the node serves later.
+        let (r, notes, marked, digests) = run(ours.clone(), spend(chain_id, [8; 64], &them), false);
         assert_eq!((r.unwrap(), notes, marked, digests), (500, 1, vec![], 0));
-        let (r, notes, marked, digests) = run(spend(chain_id, [8; 64], &them), ours);
+        let (r, notes, ..) = run(spend(chain_id, [8; 64], &them), ours.clone(), false);
+        assert_eq!((r.unwrap(), notes), (0, 0));
+        let (r, notes, marked, digests) = run(spend(chain_id, [8; 64], &them), ours, true);
         assert!(r.unwrap_err().to_string().contains("block 1 does not have the payments"));
         assert_eq!((notes, marked, digests), (0, vec![1], 1));
     }

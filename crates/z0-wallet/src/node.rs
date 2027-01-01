@@ -70,6 +70,7 @@ pub const PUBLIC_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PUBLIC_MAX_RESPONSE: u64 = 96 * 1024 * 1024;
 
 /// Blocking HTTP(S) client for z0d's RPC (`Authorization: Bearer <token>` when there is a token).
+#[derive(Clone)]
 pub struct HttpNode {
     url: String,
     token: Zeroizing<String>,

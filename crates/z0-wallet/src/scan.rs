@@ -156,6 +156,9 @@ pub struct BlockRef {
     pub id: String,
 }
 
+/// Blocks whose payments are held in memory until they are decrypted.
+const KEPT_BLOCKS: usize = 2000;
+
 /// Scan cursor and found notes (the public part of the wallet file).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanState {
@@ -169,6 +172,10 @@ pub struct ScanState {
     /// Heights of scanned blocks with payments whose outputs were not trial-decrypted yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undecrypted: Vec<u64>,
+    /// The payments of blocks in `undecrypted` and the block id, as scanned. The others are asked
+    /// of the node again.
+    #[serde(skip)]
+    pub kept: BTreeMap<u64, ([u8; 64], Vec<Vec<u8>>)>,
     /// Digest of the payments of each block in `undecrypted` ([`payments_digest`]), as it was
     /// scanned. Absent for a block marked by an older version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -603,6 +610,9 @@ impl ScanState {
         }
         if !b.payment_statements.is_empty() {
             self.undecrypted.push(b.height);
+            if self.kept.len() < KEPT_BLOCKS {
+                self.kept.insert(b.height, (b.id, b.payment_statements.clone()));
+            }
             self.marked_payments.insert(b.height, statements_digest(&b.payment_statements));
         }
         if !self.rewound.is_empty() {
@@ -721,6 +731,7 @@ impl ScanState {
                     }
                 }
                 self.undecrypted.retain(|h| *h <= height);
+                self.kept.retain(|h, _| *h <= height);
                 self.marked_payments.retain(|h, _| *h <= height);
                 if let Some(s) = &mut self.spend_search {
                     s.next = s.next.min(height + 1);
@@ -762,6 +773,7 @@ impl ScanState {
         self.recent.clear();
         self.set_aside(|_| true);
         self.undecrypted.clear();
+        self.kept.clear();
         self.marked_payments.clear();
         self.spend_search = None;
         for p in &mut self.pending {

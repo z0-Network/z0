@@ -39,6 +39,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -203,7 +204,7 @@ pub struct PublicNodes {
     /// The network's rules: with them every node's headers are checked by the wallet.
     rules: Option<crate::headers::LightRules>,
     /// One client per node for following headers (made on first use).
-    followers: Vec<HttpNode>,
+    followers: Vec<ReadAhead>,
 }
 
 impl PublicNodes {
@@ -316,10 +317,108 @@ impl NodeRpc for PublicNodes {
     fn verified(&mut self) -> Option<crate::headers::Verified<'_>> {
         let rules = self.rules.as_ref()?;
         if self.followers.is_empty() {
-            self.followers = self.urls.iter().map(|u| HttpNode::public(u)).collect();
+            self.followers = self.urls.iter().map(|u| ReadAhead::new(HttpNode::public(u))).collect();
         }
         let servers = self.urls.iter().zip(self.followers.iter_mut()).map(|(u, c)| crate::headers::Server { name: u.clone(), rpc: c }).collect();
         Some(crate::headers::Verified { rules, servers })
+    }
+}
+
+/// Requests for blocks, and for headers, that wait ahead of the one being read.
+const BLOCKS_AHEAD: u64 = 4;
+const HEADERS_AHEAD: u64 = 1;
+/// A branch this close to the tip may still change: nothing is asked for ahead of time there.
+const UNSETTLED_BLOCKS: u64 = 64;
+/// An answer older than this is asked for again.
+const AHEAD_LIFE: Duration = Duration::from_secs(60);
+/// The wait after a node refused a request made ahead: it is asked too much at once.
+const AHEAD_PAUSE: Duration = Duration::from_secs(1);
+
+type Answer = std::sync::mpsc::Receiver<Result<Value, CallFailure>>;
+
+/// A node that is read from front to back: while the wallet checks one batch of blocks the next
+/// ones are on their way.
+struct ReadAhead {
+    node: HttpNode,
+    headers: Ahead,
+    blocks: Ahead,
+}
+
+#[derive(Default)]
+struct Ahead {
+    /// Where the last request ended, and its batch size.
+    next: (u64, u64),
+    waiting: BTreeMap<u64, (Instant, Answer)>,
+}
+
+impl ReadAhead {
+    fn new(node: HttpNode) -> Self {
+        Self { node, headers: Ahead::default(), blocks: Ahead::default() }
+    }
+}
+
+impl Ahead {
+    /// The answer for `from`, when it was asked for in the same batch size and did not fail.
+    fn take(&mut self, from: u64, count: u64) -> Option<Value> {
+        if self.next != (from, count) {
+            self.waiting.clear();
+        }
+        let (asked, answer) = self.waiting.remove(&from)?;
+        if asked.elapsed() > AHEAD_LIFE {
+            self.waiting.clear();
+            return None;
+        }
+        let answer = answer.recv().ok()?.ok();
+        if answer.is_none() {
+            self.waiting.clear();
+            std::thread::sleep(AHEAD_PAUSE);
+        }
+        answer
+    }
+
+    /// The answer for `from` was read: ask for the `depth` batches after it. A single request does
+    /// not start that, only one that goes on where the last ended.
+    fn read(&mut self, node: &HttpNode, method: &str, params: &Value, (from, count): (u64, u64), tip: u64, depth: u64) {
+        let goes_on = self.next == (from, count);
+        self.next = (from + count, count);
+        if !goes_on {
+            return;
+        }
+        for from in (1..=depth).map(|i| from + i * count).filter(|from| from + count + UNSETTLED_BLOCKS <= tip) {
+            self.waiting.entry(from).or_insert_with(|| {
+                let (send, answer) = std::sync::mpsc::channel();
+                let (mut node, method, mut params) = (node.clone(), method.to_string(), params.clone());
+                params["from"] = from.into();
+                std::thread::spawn(move || send.send(node.request(&method, params)));
+                (Instant::now(), answer)
+            });
+        }
+    }
+}
+
+impl NodeRpc for ReadAhead {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, WalletError> {
+        NodeRpc::request(self, method, params).map_err(CallFailure::into_error)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let number = |name: &str| params[name].as_u64().unwrap_or(0);
+        let batch = (number("from"), number("count"));
+        let (ahead, depth) = match method {
+            "getheaders" if batch.1 > 1 => (&mut self.headers, HEADERS_AHEAD),
+            "getblocks" if batch.1 > 1 => (&mut self.blocks, BLOCKS_AHEAD),
+            _ => return self.node.request(method, params),
+        };
+        let answer = match ahead.take(batch.0, batch.1) {
+            Some(v) => v,
+            None => self.node.request(method, params.clone())?,
+        };
+        ahead.read(&self.node, method, &params, batch, answer["tip_height"].as_u64().unwrap_or(0), depth);
+        Ok(answer)
+    }
+
+    fn third_party(&self) -> bool {
+        true
     }
 }
 
@@ -571,6 +670,69 @@ pub fn spend_witness_kept(rpc: &mut dyn NodeRpc, real: &[RealInput], sets: &Witn
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// A node with 1,000 blocks that answers `getblocks` with the first height asked for. The
+    /// request for `broken` fails once. Returns its URL and the requests it got.
+    fn numbers(broken: u64) -> (String, std::sync::Arc<Mutex<Vec<(u64, u64)>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, log) = (stream.unwrap(), log.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        lines.read_line(&mut line).unwrap();
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    lines.read_exact(&mut body).unwrap();
+                    let params = serde_json::from_slice::<Value>(&body).unwrap()["params"].clone();
+                    let batch = (params["from"].as_u64().unwrap(), params["count"].as_u64().unwrap());
+                    let first = !log.lock().unwrap().contains(&batch);
+                    log.lock().unwrap().push(batch);
+                    let (code, answer) = if batch.0 == broken && first { ("503 Busy", json!({"error": "busy"})) } else { ("200 OK", json!({"result": {"first": batch.0, "tip_height": 1000}})) };
+                    let answer = answer.to_string();
+                    write!(&stream, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
+                });
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn blocks_are_asked_for_ahead_and_read_in_order() {
+        let (url, asked) = numbers(401);
+        let mut node = ReadAhead::new(HttpNode::public(&url));
+        let mut read = |from: u64, count: u64| node.call("getblocks", json!({"from": from, "count": count})).unwrap()["first"].as_u64().unwrap();
+        for from in (1..1000).step_by(50) {
+            assert_eq!(read(from, 50), from);
+            // The wallet looks at its newest block between two steps.
+            assert_eq!(read(from + 49, 1), from + 49);
+        }
+        let mut got = asked.lock().unwrap().clone();
+        got.retain(|b| b.1 > 1);
+        got.sort_unstable();
+        let want: Vec<_> = (1..1000).step_by(50).map(|from| (from, 50)).collect();
+        got.dedup();
+        assert_eq!(got, want);
+        assert!(asked.lock().unwrap().iter().filter(|b| b.1 > 1).count() <= want.len() + 1 + BLOCKS_AHEAD as usize, "only what waited behind the failed one is asked for again");
+
+        // Somewhere else: what was asked for ahead is not used.
+        asked.lock().unwrap().clear();
+        assert_eq!((read(101, 50), read(151, 50), read(701, 50), read(201, 50)), (101, 151, 701, 201));
+        assert!(asked.lock().unwrap().iter().filter(|b| **b == (201, 50)).count() >= 1);
+    }
 
     #[test]
     fn urls_and_lists() {
