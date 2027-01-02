@@ -1111,3 +1111,59 @@ fn claims_after_the_upgrade_follow_the_keys_votes() {
     drop(node);
     std::fs::remove_dir_all(&d).ok();
 }
+
+/// A wallet closed for an update in the middle of a week, over the end of a day, goes on with
+/// the files it has: the same journal and weekly key, no second registration. It collects the
+/// day it was away for, and only the key periods without a vote are missing from the reward.
+#[test]
+fn a_wallet_closed_for_an_update_keeps_its_key_and_its_rewards() {
+    let (d, node, paths, keys, chain) = weighted_setup("update");
+    let mut rpc = Local(&node);
+    let start = |rpc: &mut Local| StakingDaemon::start_with_rng(&paths[0], keys[0].clone(), chain, rpc, cfg(), instant).unwrap();
+    let run_to = |daemon: &mut StakingDaemon, height: u64| {
+        let mut claims = vec![];
+        while node.lock().unwrap().height() < height {
+            claims.extend(daemon.step(&mut Local(&node)).unwrap().submitted.iter().map(|s| (s.1, s.2)));
+            mine(&node, &[]);
+        }
+        claims
+    };
+    let (mut daemon, report) = start(&mut rpc);
+    assert!(report.new_journal);
+    mine_to(&node, 20_160 + 70);
+    run_to(&mut daemon, 20_160 + 200);
+    mine_to(&node, WEEK3 - 400);
+    run_to(&mut daemon, WEEK3);
+    // The other bond is idle: short of a quorum, this one has per-period keys as well.
+    let weekly = |rpc: &mut Local, q: u64| period_keys(rpc, q).into_iter().filter(|k| k.1).map(|k| hex::decode(k.0).unwrap()).collect::<Vec<_>>();
+    let ks = weekly(&mut rpc, WEEK3 / K);
+    assert_eq!(ks.len(), 1);
+    let ours = ks[0].clone();
+
+    // Closed for three key periods in the day, then again over the end of it.
+    run_to(&mut daemon, WEEK3 + 8 * K);
+    drop(daemon);
+    mine_to(&node, WEEK3 + 11 * K);
+    let (mut daemon, report) = start(&mut rpc);
+    assert!(!report.new_journal, "{}", report.note);
+    run_to(&mut daemon, 22 * L - 2 * K);
+    drop(daemon);
+    mine_to(&node, 23 * L + 2 * K);
+    let votes = voted(&mut rpc, 21, &ours);
+    assert!((18..=20).contains(&votes), "{votes}");
+
+    let (mut daemon, report) = start(&mut rpc);
+    assert!(!report.new_journal, "{}", report.note);
+    let claims = run_to(&mut daemon, 23 * L + 6 * K);
+    assert_eq!(claims.iter().filter(|c| c.0 == 22).count(), 1, "{claims:?}");
+    assert!(claims.iter().any(|c| c.0 == 22 && c.1 > 0), "{claims:?}");
+    assert!(weekly(&mut rpc, 23 * L / K + 5) == ks, "one weekly key all week");
+
+    // Open all day: the next claim is for the whole day.
+    run_to(&mut daemon, 25 * L);
+    assert_eq!(voted(&mut rpc, 24, &ours), 24);
+    let claims = run_to(&mut daemon, 25 * L + 3 * K);
+    let full = share(&mut rpc, 24);
+    assert!(claims.contains(&(25, full)), "{claims:?} {full}");
+    std::fs::remove_dir_all(&d).ok();
+}
