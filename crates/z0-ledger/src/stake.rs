@@ -204,6 +204,10 @@ impl StakeKind {
             Self::FreeRegistration => "free_registration",
         }
     }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        (1..=u8::MAX).map_while(Self::from_byte).find(|k| k.name() == name)
+    }
 }
 
 /// One stake transaction as carried in a block.

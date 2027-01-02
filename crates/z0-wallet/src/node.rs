@@ -420,18 +420,7 @@ pub fn parse_blocks(v: &Value) -> Result<(u64, Vec<ScanBlock>), WalletError> {
                 Some(list) => list
                     .iter()
                     .map(|t| {
-                        // `z0_ledger::StakeKind` bytes.
-                        let kind = match t.get("kind").and_then(Value::as_str) {
-                            Some("bond_create") => 1,
-                            Some("bond_exit") => 2,
-                            Some("attestation") => 3,
-                            Some("evidence") => 4,
-                            Some("vote_batch") => 5,
-                            Some("vote_evidence") => 6,
-                            Some("registry_update") => 7,
-                            Some("unbond_request") => 8,
-                            _ => 0,
-                        };
+                        let kind = t.get("kind").and_then(Value::as_str).and_then(z0_ledger::StakeKind::from_name).map_or(0, |k| k as u8);
                         let raw = t.get("statement").and_then(Value::as_str).and_then(|s| hex::decode(s).ok()).ok_or_else(|| WalletError::Format("stake statement: bad hex".into()))?;
                         Ok((kind, raw))
                     })
@@ -702,6 +691,17 @@ pub(crate) mod tests {
         s.genesis_time = now - 30 * 86_400;
         assert!(!on_another_chain(&s, now - 30 * 86_400, now));
         assert!(on_another_chain(&s, now - 3_600, now));
+    }
+
+    #[test]
+    fn every_stake_transaction_keeps_its_kind() {
+        let kinds: Vec<z0_ledger::StakeKind> = (0..=u8::MAX).filter_map(z0_ledger::StakeKind::from_byte).collect();
+        let list: Vec<Value> = kinds.iter().map(|k| json!({"kind": k.name(), "statement": "00"})).collect();
+        let id = "00".repeat(64);
+        let block = json!({"height": 1, "id": id, "parent": id, "reward_outputs": [], "reward_openings": [], "stake_statements": list});
+        let (_, blocks) = parse_blocks(&json!({"tip_height": 1, "blocks": [block]})).unwrap();
+        let read: Vec<u8> = blocks[0].stake_statements.iter().map(|(k, _)| *k).collect();
+        assert_eq!(read, kinds.iter().map(|k| *k as u8).collect::<Vec<u8>>());
     }
 
     struct NoCalls;
