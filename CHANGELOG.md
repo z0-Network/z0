@@ -10,6 +10,12 @@ are listed with the height or genesis at which they take effect.
 - Wallets that check the chain through public nodes ask for the next blocks while they check the
   last ones, and download the payments of a block once instead of twice.
 
+### Fixed
+
+- Staking: a stake made after the first day of a week has no weekly voting key for the next week,
+  and the wallet tried to register one again and again. It now registers per-period keys and the
+  key of a later week meanwhile, and one registration that fails no longer holds up the others.
+
 ## [3.0.2] - 2026-12-31
 
 Desktop wallet update. No consensus change: 3.0.0, 3.0.1 and 3.0.2 follow the same chain.

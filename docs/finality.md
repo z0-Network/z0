@@ -304,7 +304,8 @@ deadline. A wallet that is online early in an epoch covers all of that epoch's p
 the next week (`getfinality.weekly.registration`) at a random height of the current week; a
 bond without a key for the week it is in registers one for this week too
 (`current_registration`), in the rest of the current epoch, and votes with it from the next
-epoch. It registers per-period keys only for a week whose weekly key is missing, and leaves a
+epoch. A bond that was not active in the epoch a week's keys are proven against has no weekly key
+in that week. The daemon registers per-period keys only for a week whose weekly key is missing, and leaves a
 week alone when a key of the bond is already on chain (another installation registered it). When a bond still votes
 with per-period keys in a week that has weekly keys, the wallet says so. A staker opens the
 wallet at least once a week, or pairs a `z0-voter` and lets the wallet register its keys.

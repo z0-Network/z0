@@ -268,6 +268,11 @@ const WEEK3: u64 = 30_240;
 
 /// A dev node with weekly keys from week 3 and a wallet with one 1k bond, at height 10,153.
 fn weekly_setup(tag: &str) -> (PathBuf, Mutex<Node>, PathBuf, zeroize::Zeroizing<[u8; 32]>, [u8; 32]) {
+    weekly_setup_at(tag, 10_080 + 2 + 70)
+}
+
+/// Like `weekly_setup`, with the bond made in the block after `height`.
+fn weekly_setup_at(tag: &str, height: u64) -> (PathBuf, Mutex<Node>, PathBuf, zeroize::Zeroizing<[u8; 32]>, [u8; 32]) {
     let d = dir(tag);
     let mut p = params();
     p.finality.as_mut().unwrap().weekly_from = Some(WEEK3);
@@ -278,7 +283,7 @@ fn weekly_setup(tag: &str) -> (PathBuf, Mutex<Node>, PathBuf, zeroize::Zeroizing
     w.save_new(&wpath).unwrap();
     let chain = w.chain_id();
     mine(&node, &[RewardOpening { role: RewardRole::Miner, capability: w.capability().to_vec(), amount: D1000, serial: [0x24; 32], blinding: [0x5C; 32] }]);
-    mine_to(&node, 10_080 + 2 + 70);
+    mine_to(&node, height);
     let mut rpc = Local(&node);
     let (mut w2, keys) = Wallet::open_with_keys(&wpath, PASS).unwrap();
     sync(&mut w2, &mut rpc).unwrap();
@@ -404,6 +409,51 @@ fn a_wallet_opened_mid_week_votes_from_the_next_epoch() {
     let w = fin(&mut rpc)["weekly"].clone();
     assert!(w["current_registration"].is_null(), "{w}");
     assert_eq!(w["registration"]["week"].as_u64(), Some(4), "{w}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+/// A bond made in week 2, after the epoch week 3's keys are proven against, has no weekly key
+/// in week 3: it votes with per-period keys, and its key for week 4 is registered. A
+/// registration that fails does not hold up the others either and is tried again.
+#[test]
+fn a_bond_too_new_for_a_weekly_key_votes_with_period_keys() {
+    let (d, node, wpath, key, chain) = weekly_setup_at("new-bond", 16 * L + 70);
+    let mut rpc = Local(&node);
+    mine_to(&node, 22 * L + 70);
+    let (mut daemon, _) = StakingDaemon::start_with_rng(&wpath, key, chain, &mut rpc, cfg(), instant).unwrap();
+    let week4 = z0_stake::week_key_duty_id(4);
+    let tries = Arc::new(AtomicUsize::new(0));
+    let counted = tries.clone();
+    daemon.set_registration_prover(Some(Arc::new(move |transport: &[u8], duty: &[u8; 32], _: &AtomicBool| {
+        if *duty == week4 && counted.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(WalletError::Format("no proof".into()));
+        }
+        Ok((transport.to_vec(), DEFAULT_STAKE_PROOF_SUITE))
+    })));
+    let queue = wpath.with_extension("registrations");
+    let queued = || -> Vec<(Option<u64>, Option<u64>)> {
+        let items: Vec<Value> = std::fs::read(&queue).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        items.iter().map(|q| (q["week"].as_u64(), q["period"].as_u64())).collect()
+    };
+    let mut periods_first = false;
+    while node.lock().unwrap().height() < 23 * L + 300 {
+        let r = daemon.step(&mut rpc).unwrap();
+        assert!(!r.messages.iter().any(|m| m.contains("created later")), "{r:?}");
+        let q = queued();
+        assert!(!q.iter().any(|(week, _)| *week == Some(3)), "{q:?}");
+        periods_first |= tries.load(Ordering::SeqCst) < 3 && q.iter().any(|(week, _)| week.is_none());
+        std::thread::sleep(Duration::from_millis(2));
+        mine(&node, &[]);
+    }
+    assert!(periods_first, "per-period keys wait for the weekly key");
+    assert_eq!(tries.load(Ordering::SeqCst), 3);
+    let k = rpc.call("getvotekeys", json!({"period": 23 * L / K + 1})).unwrap();
+    let ks = k["keys"].as_array().unwrap();
+    assert_eq!((ks.len(), ks[0]["weekly"].as_bool()), (1, Some(false)), "{k}");
+    let w = fin(&mut rpc)["weekly"]["registration"].clone();
+    assert_eq!((w["week"].as_u64(), w["registered"].as_u64()), (Some(4), Some(1)), "{w}");
+    let f = fin(&mut rpc);
+    assert!(f["finalized_height"].as_u64().unwrap() >= 23 * L + 100, "{f}");
     std::fs::remove_dir_all(&d).ok();
 }
 

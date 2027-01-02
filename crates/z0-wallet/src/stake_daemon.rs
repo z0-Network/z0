@@ -294,6 +294,8 @@ pub struct StakingDaemon {
     elsewhere: BTreeMap<u32, u64>,
     /// (bond, week) whose weekly key another installation registered first.
     weekly_taken: BTreeSet<(u32, u64)>,
+    /// Registrations that failed -> the height they did: the others go first for a while.
+    failed: Vec<((u32, KeyTerm), u64)>,
     /// (bond, epoch) without a counted vote of the bond's keys -> the height the node said so.
     unpaid: BTreeMap<(u32, u64), u64>,
     /// (bond, epoch) whose claim the node refused -> the height it did.
@@ -317,6 +319,9 @@ struct ClaimBinding {
 
 /// Key periods open for registration that are taken from one node answer (each costs a call).
 const MAX_OPEN_PERIODS: usize = 256;
+
+/// Blocks until a registration that failed is tried again.
+const REGISTRATION_RETRY: u64 = 10;
 
 /// Epochs a saved binding is kept: past the longest claim window.
 const BINDING_EPOCHS: u64 = 8;
@@ -454,7 +459,7 @@ impl StakingDaemon {
             None
         };
         let epoch_blocks = if info.epoch_blocks == 0 { EPOCH_BLOCKS } else { info.epoch_blocks };
-        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new(), checked: cfg.checked_height.map(|h| (h, Instant::now())) };
+        let d = Self { wallet_path: wallet_path.to_path_buf(), chain, key, signer: RestrictedStakeSigner::from_history(history), log, targets: BTreeMap::new(), cfg, rand, prover: None, votes, epoch_blocks, registration: None, registration_prove: None, open_bonds: false, ended: None, bond_forfeit, held: None, registered: (0, BTreeSet::new()), pairing: None, elsewhere: BTreeMap::new(), weekly_taken: BTreeSet::new(), failed: Vec::new(), unpaid: BTreeMap::new(), refused: BTreeMap::new(), checked: cfg.checked_height.map(|h| (h, Instant::now())) };
         d.save_log()?;
         Ok((d, report))
     }
@@ -796,10 +801,11 @@ impl StakingDaemon {
     fn registrations(&mut self, rpc: &mut dyn NodeRpc, info: &StakingInfo, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport, cancel: &AtomicBool) -> Result<(), WalletError> {
         let threaded = self.threaded_registrations();
         if threaded {
-            self.poll_registration(rpc, active, voters, rep)?;
+            self.poll_registration(rpc, info.height, active, voters, rep)?;
             if self.registration.is_some() {
                 return Ok(());
             }
+            self.failed.retain(|(_, h)| info.height < h + REGISTRATION_RETRY);
         }
         let fin = rpc.call("getfinality", json!({}))?;
         self.bond_forfeit = names_bond(&fin);
@@ -814,6 +820,11 @@ impl StakingDaemon {
             // Without the voter's key, register the wallet's own once the window is nearly over.
             let last_day = next + self.epoch_blocks >= w.last;
             for (hb, vb) in active.iter().zip(voters) {
+                // The week's keys are proven against an older epoch: a bond that was not active
+                // then has none this week and votes with per-period keys.
+                if hb.activation_epoch > w.context.epoch || self.has_failed(hb.index, term) {
+                    continue;
+                }
                 let duty = self.votes.as_ref().expect("checked");
                 let theirs = self.pairing.as_ref().and_then(|p| p.key(w.week, hb.index));
                 if duty.queue().is_some_and(|qu| qu.contains_week(hb.index, w.week))
@@ -878,6 +889,9 @@ impl StakingDaemon {
             };
             let weekly_quorum = weekly_quorum(&fin, &keys, queued);
             for (hb, vb) in active.iter().zip(voters) {
+                if self.has_failed(hb.index, KeyTerm::Period(q)) {
+                    continue;
+                }
                 let duty = self.votes.as_ref().expect("checked");
                 if duty.queue().is_some_and(|qu| qu.contains(hb.index, q)) || has_key(&keys, &duty.session_public_key(vb, q)) {
                     continue;
@@ -909,6 +923,11 @@ impl StakingDaemon {
             }
         }
         Ok(())
+    }
+
+    /// Whether the registration of `bond` for `term` failed a moment ago.
+    fn has_failed(&self, bond: u32, term: KeyTerm) -> bool {
+        self.failed.iter().any(|(r, _)| *r == (bond, term))
     }
 
     /// Start the worker thread for the registration of bond `bond` for `term` (first key period `q`).
@@ -956,7 +975,7 @@ impl StakingDaemon {
 
     /// Hand the witness to the worker once it holds the slot, and queue the proven
     /// registration. Never blocks.
-    fn poll_registration(&mut self, rpc: &mut dyn NodeRpc, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
+    fn poll_registration(&mut self, rpc: &mut dyn NodeRpc, height: u64, active: &[&HotBond], voters: &[VoterBond], rep: &mut StepReport) -> Result<(), WalletError> {
         loop {
             let Some(job) = self.registration.as_mut() else { return Ok(()) };
             let (bond, term, q, window) = (job.bond, job.term, job.period, job.window);
@@ -982,6 +1001,7 @@ impl StakingDaemon {
                     Err(e) => {
                         // dropping the job releases the slot
                         self.registration = None;
+                        self.failed.push(((bond, term), height));
                         rep.messages.push(format!("bond #{bond} {term}: {e}"));
                     }
                 },
@@ -995,6 +1015,7 @@ impl StakingDaemon {
                         queue.push_term(bond, term, q, &statement, &proof, suite, window, release)
                     });
                     if let Err(e) = queued {
+                        self.failed.push(((bond, term), height));
                         rep.messages.push(format!("bond #{bond} {term}: {e}"));
                     }
                 }
