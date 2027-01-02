@@ -5,6 +5,10 @@ are listed with the height or genesis at which they take effect.
 
 ## [Unreleased]
 
+## [3.0.3] - 2027-01-02
+
+Staking and sync fixes for the wallets. No consensus change: 3.0.0 to 3.0.3 follow the same chain.
+
 ### Changed
 
 - Wallets that check the chain through public nodes ask for the next blocks while they check the
@@ -12,6 +16,8 @@ are listed with the height or genesis at which they take effect.
 
 ### Fixed
 
+- Wallets that check the chain through public nodes stopped at the first block with a free
+  registration, the earliest at height 60,481.
 - Staking: a stake made after the first day of a week has no weekly voting key for the next week,
   and the wallet tried to register one again and again. It now registers per-period keys and the
   key of a later week meanwhile, and one registration that fails no longer holds up the others.
