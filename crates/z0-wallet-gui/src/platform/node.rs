@@ -1266,6 +1266,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn whole_request(request: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok());
+        body.len() >= length.unwrap_or(0)
+    }
+
+    #[cfg(unix)]
     fn listener_with(info: impl Fn() -> Value + Send + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -1273,9 +1281,15 @@ mod tests {
         let s = seen.clone();
         std::thread::spawn(move || {
             for mut c in l.incoming().flatten() {
-                let mut buf = [0u8; 4096];
-                let n = c.read(&mut buf).unwrap_or(0);
-                s.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let (mut request, mut buf) = (Vec::new(), [0u8; 4096]);
+                // The body may come after the head; closing before it is read resets the connection.
+                while !whole_request(&request) {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                s.lock().unwrap().push(String::from_utf8_lossy(&request).into_owned());
                 let body = json!({"result": info()}).to_string();
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
